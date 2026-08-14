@@ -44,6 +44,10 @@ LOST_PREFIX = "LOST_FROM_"
 
 AlertCode = Literal["UNCERTAIN_CROSSING", "UNCERTAIN_EXIT", "UNCERTAIN_ASSIGNMENT"]
 
+# Float frame intervals accumulate; this absorbs the drift without ever
+# shortening a dwell by a whole frame.
+DWELL_EPSILON_S = 1e-6
+
 
 @dataclass(frozen=True)
 class SackObservation:
@@ -88,7 +92,7 @@ class FsmAlert:
 
 @dataclass(frozen=True)
 class FsmNote:
-    kind: Literal["GHOST_EXIT"]
+    kind: Literal["GHOST_EXIT", "RELOAD_SUPPRESSED"]
     track_id: int
     ts: float
     vehicle_key: str | None = None
@@ -113,6 +117,18 @@ class FsmParams:
     occl_secs: float = 3.0
     conf_display: float = 0.40
     conf_commit: float = 0.65
+    # An ABSENCE must never be credited as presence: at most this much time is
+    # added to a dwell from one observation gap (≈3 frames at 12 fps).
+    max_dwell_credit_s: float = 0.25
+    # Ambiguity hysteresis: enter at iou_ambig, leave only below the margin, so
+    # an IoU flickering across the threshold cannot restart an episode (and its
+    # clip-bearing alert) every other frame.
+    iou_ambig_exit_margin: float = 0.10
+    # Minimum quiet time before the same track may raise another uncertainty.
+    alert_cooldown_s: float = 5.0
+    # How long a LOST_* track (and its dedup history) is retained; matches the
+    # session re-association window so the table cannot grow without bound.
+    lost_retention_s: float = 1800.0
 
 
 @dataclass
@@ -127,6 +143,8 @@ class _Track:
     ambiguity_active: bool = False
     ambiguity_since: float | None = None
     low_conf_alerted: bool = False  # once per attempt (FS-303 decision-time gate)
+    last_alert_ts: float | None = None
+    exit_frozen_since: float | None = None  # owner zone unobservable (see _step_track)
     committed: set[tuple[str, str]] = field(default_factory=set)  # (vehicle, kind) — FS-304
 
 
@@ -138,14 +156,52 @@ class CountingFsm:
         self.tracks: dict[int, _Track] = {}
         # Per-vehicle occlusion episodes: vehicle_key -> occlusion start ts.
         self._occl_since: dict[str, float] = {}
+        self._last_step_ts: float | None = None
 
     # ── Session integration ────────────────────────────────────────────────
 
-    def register_ghost(self, track_id: int, vehicle_key: str, ts: float) -> None:
-        """FS-404: a pre-existing sack — counted-equivalent with contribution 0."""
+    def register_ghost(self, track_id: int, vehicle_key: str, ts: float) -> bool:
+        """FS-404: a pre-existing sack — counted-equivalent with contribution 0.
+
+        Returns False and changes nothing if that track id is already live:
+        overwriting would wipe a real track's state and its FS-304 dedup
+        history, so the caller must resolve the collision instead.
+        """
+        existing = self.tracks.get(track_id)
+        if existing is not None and not existing.is_ghost:
+            return False
         self.tracks[track_id] = _Track(
             state=GHOST_INSIDE, is_ghost=True, vehicle_key=vehicle_key, last_seen_ts=ts
         )
+        return True
+
+    def rollback(self, event: FsmEvent) -> None:
+        """Undo an emitted event whose durable commit FAILED (FS-305).
+
+        ``step`` marks an event committed the moment it decides, so a failed
+        write must be reported back or the count could never be re-earned. The
+        dedup mark is removed and the track returned to the state that will
+        retry the same decision.
+        """
+        track = self.tracks.get(event.track_id)
+        if track is None:
+            return
+        track.committed.discard((event.vehicle_key, event.kind))
+        if event.kind == "LOAD":
+            track.state = INSIDE_PENDING
+        else:
+            track.state = EXIT_PENDING
+        track.dwell = 0.0
+
+    def _evict_stale(self, ts: float) -> None:
+        """Bound the track table: LOST_* tracks expire after the retention
+        horizon so a long-lived instance cannot grow without limit."""
+        for track_id, track in list(self.tracks.items()):
+            if (
+                track.state.startswith(LOST_PREFIX)
+                and (ts - track.last_seen_ts) > self.params.lost_retention_s
+            ):
+                del self.tracks[track_id]
 
     def states(self) -> dict[int, str]:
         """Snapshot for overlay coloring and shadow-mode corroboration."""
@@ -154,6 +210,24 @@ class CountingFsm:
     # ── Core step ──────────────────────────────────────────────────────────
 
     def step(self, frame: FrameInput) -> StepResult:
+        # Validate at the choke point: a malformed frame from upstream must fail
+        # loudly rather than miscompute a count quietly (the same discipline
+        # EventCommitter applies to event types).
+        if self._last_step_ts is not None and frame.ts < self._last_step_ts:
+            raise ValueError(
+                f"frame timestamps must be non-decreasing: {frame.ts} < {self._last_step_ts}"
+            )
+        keys = [v.vehicle_key for v in frame.vehicles]
+        if len(set(keys)) != len(keys):
+            raise ValueError(f"duplicate vehicle keys in one frame: {keys}")
+        for observation in frame.sacks:
+            if observation.confidence < self.params.conf_display:
+                raise ValueError(
+                    f"track {observation.track_id} confidence {observation.confidence} is below "
+                    "conf_display; sub-display detections must be dropped upstream (FS-201)"
+                )
+        self._last_step_ts = frame.ts
+
         result = StepResult()
         zones = {v.vehicle_key: v for v in frame.vehicles}
         occluded_long = self._update_occlusion(frame, zones)
@@ -164,6 +238,7 @@ class CountingFsm:
             self._step_track(obs, frame, zones, occluded_long, result)
 
         self._detect_losses(frame.ts, seen_ids, result)
+        self._evict_stale(frame.ts)
         return result
 
     # ── Occlusion bookkeeping (FS-303: >occl_frac person-occluded >occl_secs) ─
@@ -197,11 +272,20 @@ class CountingFsm:
             self.tracks[obs.track_id] = track
 
         # Re-identification within the tracker: resume the pre-loss state with
-        # full history (FS-304 — committed events are inherited).
+        # full history (FS-304 — committed events are inherited) but NEVER with
+        # the pre-loss dwell: presence must be re-earned after an absence, or a
+        # flagged uncertain crossing would convert into an instant count.
         if track.state.startswith(LOST_PREFIX):
             track.state = track.state[len(LOST_PREFIX) :]
+            track.dwell = 0.0
+            track.ambiguity_active = False
+            track.ambiguity_since = None
+            track.exit_frozen_since = None
 
-        dt = frame.ts - track.last_seen_ts if track.last_seen_ts else 0.0
+        # Only elapsed time up to max_dwell_credit_s counts toward a dwell: a
+        # detection gap is an absence, and an absence is not presence.
+        elapsed = frame.ts - track.last_seen_ts if track.last_seen_ts is not None else 0.0
+        dt = min(elapsed, self.params.max_dwell_credit_s)
         containing = [
             vz
             for vz in zones.values()
@@ -226,37 +310,78 @@ class CountingFsm:
             else:
                 self._abandon_entry(track)
         elif track.state == COUNTED_INSIDE:
-            owner_zone = zones.get(track.vehicle_key or "")
-            still_inside = (
-                owner_zone is not None
-                and not owner_zone.zone.is_degenerate()
-                and owner_zone.zone.contains(center(obs.bbox))
-            )
-            if not still_inside:
+            owner_zone = self._observable_owner_zone(track, zones)
+            if owner_zone is None:
+                # The vehicle was not detected this frame, so there is NO
+                # evidence either way. A missed vehicle bbox must never be read
+                # as "the sack left" — that would commit −1 for every counted
+                # sack on a routine detection dropout.
+                self._freeze_exit(track, frame.ts, result)
+            elif not owner_zone.zone.contains(center(obs.bbox)):
                 track.state = EXIT_PENDING
                 track.dwell = 0.0
                 track.ambiguity_active = False
                 track.low_conf_alerted = False
-            # else: movement inside the zone — no events (BR-03)
-        else:  # EXIT_PENDING — the only state left after the chain above
-            owner_zone = zones.get(track.vehicle_key or "")
-            back_inside = (
-                owner_zone is not None
-                and not owner_zone.zone.is_degenerate()
-                and owner_zone.zone.contains(center(obs.bbox))
-            )
-            if back_inside:
+                track.exit_frozen_since = None
+            else:
+                track.exit_frozen_since = None
+                # Movement inside the zone — no events (BR-03).
+        elif track.state == EXIT_PENDING:
+            owner_zone = self._observable_owner_zone(track, zones)
+            if owner_zone is None:
+                # Exit in progress but unverifiable this frame: freeze the
+                # dwell instead of counting down on missing evidence.
+                self._freeze_exit(track, frame.ts, result)
+            elif owner_zone.zone.contains(center(obs.bbox)):
                 # Edge rearrangement — return with zero events (BR-03).
                 track.state = COUNTED_INSIDE
                 track.dwell = 0.0
                 track.ambiguity_active = False
                 track.low_conf_alerted = False
+                track.exit_frozen_since = None
             else:
+                track.exit_frozen_since = None
                 self._advance_exit(track, obs, frame, occluded_long, dt, result)
+        else:
+            raise AssertionError(f"unreachable track state: {track.state!r}")
 
         track.last_seen_ts = frame.ts
         track.last_bbox = obs.bbox
         track.last_confidence = obs.confidence
+
+    def _observable_owner_zone(
+        self, track: _Track, zones: dict[str, VehicleZone]
+    ) -> VehicleZone | None:
+        """The owner vehicle's zone, or None when it cannot be observed."""
+        owner = zones.get(track.vehicle_key or "")
+        if owner is None or owner.zone.is_degenerate():
+            return None
+        return owner
+
+    def _freeze_exit(self, track: _Track, ts: float, result: StepResult) -> None:
+        """No evidence about the owner zone: hold state, alert if it persists."""
+        if track.exit_frozen_since is None:
+            track.exit_frozen_since = ts
+            return
+        if (ts - track.exit_frozen_since) > self.params.track_buffer_s and self._may_alert(
+            track, ts
+        ):
+            result.alerts.append(
+                FsmAlert(
+                    code="UNCERTAIN_EXIT",
+                    track_id=next(tid for tid, t in self.tracks.items() if t is track),
+                    ts=ts,
+                    vehicle_key=track.vehicle_key,
+                    detail="vehicle zone unobservable; count stands until reviewed",
+                )
+            )
+            track.last_alert_ts = ts
+
+    def _may_alert(self, track: _Track, ts: float) -> bool:
+        """Alert cooldown — one clip-bearing alert per track per cooldown."""
+        if track.last_alert_ts is None:
+            return True
+        return (ts - track.last_alert_ts) >= self.params.alert_cooldown_s
 
     def _begin_entry(self, track: _Track, vehicle_key: str, ts: float) -> None:
         track.state = CROSSING
@@ -294,7 +419,10 @@ class CountingFsm:
         track.ambiguity_since = None
 
         track.dwell += dt
-        if track.dwell < self.params.t_confirm_in_s:
+        # Epsilon: dwell is an accumulation of float frame intervals, so an exact
+        # threshold (0.1 × 15) lands a hair short and would delay the commit by
+        # a whole frame. The rule is dwell >= t_confirm_in, not >= plus jitter.
+        if track.dwell + DWELL_EPSILON_S < self.params.t_confirm_in_s:
             return
 
         # Decision time (FS-301/FS-303/BR-16).
@@ -313,7 +441,7 @@ class CountingFsm:
             track.dwell = 0.0  # retry when confidence recovers
             return
 
-        vehicle_key = self._attribute(track, obs, containing, frame.ts, result)
+        vehicle_key, tie_break_used = self._attribute(track, obs, containing)
         track.state = COUNTED_INSIDE
         track.vehicle_key = vehicle_key
         track.dwell = 0.0
@@ -329,7 +457,30 @@ class CountingFsm:
                     confidence=obs.confidence,
                 )
             )
-        # else: FS-304 — this (track, vehicle, LOAD) already committed once.
+            if tie_break_used:
+                # Only alert when an event actually rode on the tie-break;
+                # otherwise reviewers chase a count that was never made.
+                result.alerts.append(
+                    FsmAlert(
+                        code="UNCERTAIN_ASSIGNMENT",
+                        track_id=obs.track_id,
+                        ts=frame.ts,
+                        vehicle_key=vehicle_key,
+                        detail="overlapping vehicle zones at commit",
+                    )
+                )
+        else:
+            # FS-304 suppression is correct per spec, but a physically reloaded
+            # sack keeping the same track id would go uncounted — so say so
+            # instead of swallowing it (escalated in the SAC-9 solution note).
+            result.notes.append(
+                FsmNote(
+                    kind="RELOAD_SUPPRESSED",
+                    track_id=obs.track_id,
+                    ts=frame.ts,
+                    vehicle_key=vehicle_key,
+                )
+            )
 
     def _advance_exit(
         self,
@@ -348,7 +499,7 @@ class CountingFsm:
         track.ambiguity_since = None
 
         track.dwell += dt
-        if track.dwell < self.params.t_confirm_out_s:
+        if track.dwell + DWELL_EPSILON_S < self.params.t_confirm_out_s:
             return
 
         if obs.confidence < self.params.conf_commit:
@@ -402,7 +553,7 @@ class CountingFsm:
                 track.dwell = 0.0
             else:
                 track.dwell += dt
-                if track.dwell >= self.params.t_confirm_out_s:
+                if track.dwell + DWELL_EPSILON_S >= self.params.t_confirm_out_s:
                     track.state = GHOST_OUTSIDE
                     track.dwell = 0.0
                     result.notes.append(
@@ -413,9 +564,11 @@ class CountingFsm:
                             vehicle_key=track.vehicle_key,
                         )
                     )
-        else:  # GHOST_OUTSIDE — the only ghost state left
+        elif track.state == GHOST_OUTSIDE:
             if inside_any:
                 track.state = GHOST_INSIDE  # returned — still never counted
+        else:
+            raise AssertionError(f"unreachable ghost state: {track.state!r}")
 
     # ── Ambiguity (FS-303) ─────────────────────────────────────────────────
 
@@ -426,8 +579,14 @@ class CountingFsm:
         frame: FrameInput,
         occluded_long: dict[str, bool],
     ) -> bool:
+        # Hysteresis: entering ambiguity needs IoU above the threshold, but
+        # LEAVING it needs a clear margin — otherwise an IoU flickering across
+        # the line restarts a clip-bearing episode every other frame.
+        threshold = self.params.iou_ambig
+        if track.ambiguity_active:
+            threshold = max(0.0, self.params.iou_ambig - self.params.iou_ambig_exit_margin)
         overlap = any(
-            other.track_id != obs.track_id and iou(obs.bbox, other.bbox) > self.params.iou_ambig
+            other.track_id != obs.track_id and iou(obs.bbox, other.bbox) > threshold
             for other in frame.sacks
         )
         occluded = bool(track.vehicle_key) and occluded_long.get(track.vehicle_key or "", False)
@@ -444,15 +603,17 @@ class CountingFsm:
         if not track.ambiguity_active:
             track.ambiguity_active = True
             track.ambiguity_since = ts
-            result.alerts.append(
-                FsmAlert(
-                    code=code,
-                    track_id=obs.track_id,
-                    ts=ts,
-                    vehicle_key=track.vehicle_key,
-                    detail="dwell paused: overlapping tracks or occluded zone",
+            if self._may_alert(track, ts):
+                track.last_alert_ts = ts
+                result.alerts.append(
+                    FsmAlert(
+                        code=code,
+                        track_id=obs.track_id,
+                        ts=ts,
+                        vehicle_key=track.vehicle_key,
+                        detail="dwell paused: overlapping tracks or occluded zone",
+                    )
                 )
-            )
         elif (
             track.ambiguity_since is not None
             and (ts - track.ambiguity_since) > self.params.track_buffer_s
@@ -465,29 +626,15 @@ class CountingFsm:
     # ── Vehicle attribution (FS-307) ───────────────────────────────────────
 
     def _attribute(
-        self,
-        track: _Track,
-        obs: SackObservation,
-        containing: list[VehicleZone],
-        ts: float,
-        result: StepResult,
-    ) -> str:
+        self, track: _Track, obs: SackObservation, containing: list[VehicleZone]
+    ) -> tuple[str, bool]:
         # Callers guarantee ``containing`` is non-empty (attribution happens
         # only on frames where the center is inside at least one zone).
         if len(containing) == 1:
-            return containing[0].vehicle_key
+            return containing[0].vehicle_key, False
         # Overlapping zones: greater bbox overlap wins; reviewed by a human.
         winner = max(containing, key=lambda vz: overlap_area(obs.bbox, vz.zone))
-        result.alerts.append(
-            FsmAlert(
-                code="UNCERTAIN_ASSIGNMENT",
-                track_id=obs.track_id,
-                ts=ts,
-                vehicle_key=winner.vehicle_key,
-                detail=f"{len(containing)} overlapping vehicle zones at commit",
-            )
-        )
-        return winner.vehicle_key
+        return winner.vehicle_key, True
 
     # ── Loss handling (FS-302) ─────────────────────────────────────────────
 
@@ -498,7 +645,10 @@ class CountingFsm:
             if (ts - track.last_seen_ts) <= self.params.track_buffer_s:
                 continue
             if track.is_ghost:
-                del self.tracks[track_id]  # ghosts never count either way
+                # Ghosts are RETAINED as LOST_*, never deleted: a deleted ghost
+                # is rebuilt as a fresh normal track on re-identification and
+                # then counted — a phantom +1 for pre-existing cargo (FS-404).
+                track.state = LOST_PREFIX + track.state
             elif track.state == OUTSIDE or track.state == REMOVED:
                 del self.tracks[track_id]  # no effect (FS-302)
             elif track.state in (CROSSING, INSIDE_PENDING):
