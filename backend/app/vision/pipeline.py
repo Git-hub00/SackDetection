@@ -84,6 +84,14 @@ class Calibration:
       the FSM reasonably reads "degenerate" as a transient dropout;
     * ``bed_inset`` at or above 0.5 collapses the zone; a negative inset *grows*
       it past the bed, defeating BR-04's edge-rest rule.
+
+    **This class is in PIXELS.** `geometry.py` intersects these values with detection
+    boxes directly, so a fractional band and a pixel bbox produce a degenerate zone
+    for every vehicle — the camera counts nothing and reports healthy. The operator
+    UI works in normalised 0–1 (a zone drawn once survives an encoder resolution
+    change), so the conversion happens in exactly one place: `from_normalised`.
+    `validate()` refuses values that look like the wrong unit, because "which space
+    is this in" is otherwise unanswerable from the data.
     """
 
     loading_zone: list[tuple[float, float]]
@@ -95,6 +103,43 @@ class Calibration:
         # both covered. Round 1's record claimed this existed; it did not, and a
         # negative inset could still be introduced by replace().
         self.validate()
+
+    @classmethod
+    def from_normalised(
+        cls,
+        loading_zone: list[tuple[float, float]],
+        bed_band: tuple[float, float],
+        *,
+        width: int,
+        height: int,
+        bed_inset: float = 0.05,
+    ) -> Calibration:
+        """Convert an operator-drawn 0–1 calibration to pixels for this frame size.
+
+        The single conversion point between the two coordinate spaces. Called once
+        the frame size is known, so a camera re-encoded from 1080p to 720p keeps the
+        zone the operator drew instead of pointing at a quarter of the frame.
+        """
+        if width <= 0 or height <= 0:
+            raise ValueError(f"frame size {width}x{height} cannot scale a calibration")
+        return cls(
+            loading_zone=[(x * width, y * height) for x, y in loading_zone],
+            bed_band=(bed_band[0] * height, bed_band[1] * height),
+            bed_inset=bed_inset,
+        )
+
+    @staticmethod
+    def looks_normalised(
+        loading_zone: list[tuple[float, float]], bed_band: tuple[float, float]
+    ) -> bool:
+        """True when every value is ≤ 1.0 — i.e. this is 0–1 data, not pixels.
+
+        A real polygon drawn on any camera this system accepts (the quality floor is
+        1920x1080) spans hundreds of pixels. A "polygon" one pixel across is not
+        something an operator drew; it is normalised data in a pixel field.
+        """
+        values = [value for point in loading_zone for value in point] + list(bed_band)
+        return bool(values) and all(abs(value) <= 1.0 for value in values)
 
     def validate(self) -> None:
         if self.loading_zone and len(self.loading_zone) < 3:
@@ -112,6 +157,15 @@ class Calibration:
             raise ValueError(
                 f"bed_inset {self.bed_inset} must be within [0.0, 0.5): a negative inset "
                 "grows the interior zone past the bed and a large one collapses it"
+            )
+        if self.looks_normalised(self.loading_zone, self.bed_band):
+            # Refused rather than accepted-and-degenerate. This exact mistake made
+            # every uploaded video count zero and every operator-calibrated camera
+            # blind, in both cases with a green status dot.
+            raise ValueError(
+                f"calibration {self.loading_zone or self.bed_band} is in normalised 0-1 "
+                "coordinates but Calibration is in PIXELS — use "
+                "Calibration.from_normalised(..., width=..., height=...)"
             )
 
     def contains(self, bbox: tuple[float, float, float, float]) -> bool:
@@ -216,7 +270,10 @@ class ShadowSink(CommitSink):
 
 @dataclass
 class CameraPipeline:
-    camera_id: int
+    #: None for an offline run over a file (upload, catch-up): no camera produced
+    #: those frames, and `count_events.camera_id` is a foreign key, so a placeholder
+    #: integer makes every commit fail.
+    camera_id: int | None
     session_id: int
     vehicle_label: str
     source: FrameSource

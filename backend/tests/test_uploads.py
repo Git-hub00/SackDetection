@@ -326,6 +326,75 @@ class TestCancellation:
         assert issubclass(CancelledUpload, RuntimeError)
 
 
+# ── The real pipeline the worker builds ────────────────────────────────────
+
+
+class TestWorkerPipeline:
+    """The tests above drive a FakePipeline, so nothing here was covered.
+
+    That gap let a units bug ship: `bed_band` was passed as a fraction into a
+    pixel-space `interior_zone`, making the zone degenerate for every vehicle. Every
+    uploaded video counted zero and still reported COMPLETED.
+    """
+
+    def test_the_calibration_the_worker_builds_counts_a_clean_load(
+        self, factory: Any, tmp_path: Path
+    ) -> None:
+        from app.core.settings import load_settings
+        from app.services.upload_worker_main import build_pipeline_factory
+        from app.vision.pipeline import PipelineResult
+        from tests import fixtures  # noqa: F401 - namespace for the import below
+        from tests.fixtures import scenarios
+
+        video = scenarios.CLEAN_LOAD.write_video(tmp_path / "clean.mp4")
+        session_id = self._session(factory)
+        make = build_pipeline_factory(load_settings(), factory)
+        pipeline = make(session_id=session_id, path=video)
+        # Only the detector is swapped: the scenario's scripted detector stands in for
+        # the ONNX model, which is not present on this host. Everything else — the
+        # calibration, the FSM, the tracker, the sink — is what the worker builds.
+        pipeline.detector = scenarios.CLEAN_LOAD.detector()
+
+        result = PipelineResult(retain=None)
+        for _ in pipeline.iter_frames(result):
+            pass
+
+        assert result.frames_processed > 0, "the fixture video must decode"
+        assert [event.kind for event in result.events] == ["LOAD"], (
+            "the worker's own calibration must count a clean load — a degenerate "
+            "interior zone yields [] here and a silent net of 0 in production"
+        )
+
+    def test_the_worker_calibration_is_in_pixels_for_the_files_height(
+        self, factory: Any, tmp_path: Path
+    ) -> None:
+        from app.core.settings import load_settings
+        from app.services.upload_worker_main import UPLOAD_BED_BAND, build_pipeline_factory
+        from tests.fixtures import scenarios
+
+        video = scenarios.CLEAN_LOAD.write_video(tmp_path / "sized.mp4")
+        pipeline = build_pipeline_factory(load_settings(), factory)(
+            session_id=self._session(factory), path=video
+        )
+        low, high = pipeline.calibration.bed_band
+        # Pixels, scaled to the file's own height — not the raw 0.35/0.95 fractions.
+        assert high > low
+        assert high > 1.0, f"bed_band {(low, high)} is fractional, not pixels"
+        assert high / low == pytest.approx(UPLOAD_BED_BAND[1] / UPLOAD_BED_BAND[0], rel=0.01)
+
+    def _session(self, factory: Any) -> int:
+        with factory() as db:
+            row = SessionRow(
+                type="UPLOAD",
+                vehicle_label="Vehicle 1",
+                status="PROCESSING",
+                started_at=datetime.now(UTC),
+            )
+            db.add(row)
+            db.commit()
+            return row.id
+
+
 # ── Claiming ───────────────────────────────────────────────────────────────
 
 

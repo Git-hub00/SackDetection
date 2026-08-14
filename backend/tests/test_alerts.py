@@ -218,6 +218,70 @@ class TestEpisodes:
         row = AlertService(factory).open_alert("CAMERA_OFFLINE", camera_id=camera_id)
         assert row.severity == "red"
 
+    def test_each_unverified_window_gets_its_own_episode(self, factory: Any, seeded: Any) -> None:
+        """FS-1103: *each* gap enters the review queue.
+
+        MISSING_VIDEO is the one code nothing closes on its own, so without an
+        explicit close the second unwatched window folds into the first row: no new
+        alert, no push, no queue entry, and the surviving message still names the
+        first window's times. A session interrupted three times would show one.
+        """
+        from app.models import Gap
+        from app.services.recovery import catch_up_gap
+
+        camera_id, session_id = seeded
+        service = AlertService(factory)
+        windows = [
+            (
+                datetime(2026, 8, 14, 10, 0, tzinfo=UTC),
+                datetime(2026, 8, 14, 10, 0, 40, tzinfo=UTC),
+            ),
+            (
+                datetime(2026, 8, 14, 11, 0, tzinfo=UTC),
+                datetime(2026, 8, 14, 11, 0, 40, tzinfo=UTC),
+            ),
+        ]
+        gap_ids = []
+        with factory() as db:
+            for start, end in windows:
+                gap = Gap(
+                    camera_id=camera_id,
+                    session_id=session_id,
+                    started_at=start,
+                    ended_at=end,
+                    status="PENDING",
+                )
+                db.add(gap)
+                db.flush()
+                gap_ids.append(gap.id)
+            db.commit()
+
+        class NoSink:
+            commits_events = True
+
+            def commit(self, draft: Any) -> Any:  # pragma: no cover - never reached
+                raise AssertionError("no events to commit")
+
+        for gap_id in gap_ids:
+            catch_up_gap(
+                factory, gap_id, footage=None, analyser=None, sink=NoSink(), alert_service=service
+            )
+
+        with factory() as db:
+            rows = (
+                db.execute(
+                    sa.select(Alert)
+                    .where(Alert.code == "MISSING_VIDEO", Alert.session_id == session_id)
+                    .order_by(Alert.started_at)
+                )
+                .scalars()
+                .all()
+            )
+        assert len(rows) == 2, "one alert per unwatched window"
+        # And both are in the FS-604 queue, which is what an operator works from.
+        assert all(row.reviewed_at is None for row in rows)
+        assert "11:00:00" in rows[1].message, "the second names its OWN window"
+
     def test_active_lists_only_open_alerts(self, factory: Any, seeded: Any) -> None:
         camera_id, session_id = seeded
         service = AlertService(factory)

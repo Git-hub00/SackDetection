@@ -39,28 +39,36 @@ const NAV = [
 export function App() {
   const { state, resyncKey, bringUp } = useLive()
 
-  // Active (unended) alerts drive the banner strip; the storage level and health
-  // drive the global badges.
-  const active = useFetch(() => api.alerts({ unreviewed: true, limit: 50 }), [resyncKey])
+  // Two different questions, so two different requests. `active` is "the condition
+  // is still happening" and drives the banners; `unreviewed` is "nobody has looked
+  // at it" and drives the nav badge. Sharing one request meant marking an alert
+  // reviewed deleted the "Camera Offline" banner while the camera was still down.
+  const active = useFetch(() => api.alerts({ active: true, limit: 50 }), [resyncKey])
+  const unreviewedAlerts = useFetch(() => api.alerts({ unreviewed: true, limit: 50 }), [resyncKey])
   const storage = useFetch(() => api.storage(), [resyncKey])
 
   useLiveMessages(
     useCallback(
       (message) => {
-        if (message.t === 'alert') active.reload()
+        if (message.t === 'alert') {
+          active.reload()
+          unreviewedAlerts.reload()
+        }
       },
-      [active.reload],
+      [active.reload, unreviewedAlerts.reload],
     ),
   )
   useInterval(() => {
     active.reload()
+    unreviewedAlerts.reload()
     storage.reload()
   }, 30_000)
 
-  const unreviewed = active.data?.length ?? 0
+  const unreviewed = unreviewedAlerts.data?.length ?? 0
   const banners = (active.data ?? [])
-    // A banner represents a live condition; a closed one belongs to history, not
-    // the top of the screen (FS-602 "banners clear on condition end").
+    // Belt and braces: the server already filters to ended_at IS NULL, and a banner
+    // for a condition that has ended belongs in history, not at the top of a screen
+    // (FS-602 "banners clear on condition end").
     .filter((alert) => alert.ended_at === null)
     .slice(0, 5)
     .map((alert) => ({

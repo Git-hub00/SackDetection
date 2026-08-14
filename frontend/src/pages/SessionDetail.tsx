@@ -258,6 +258,7 @@ function Alerts({ alerts }: { alerts: AlertRow[] }) {
                   evidence clip
                 </a>
               )}
+              <ClipCaveat alert={alert} />
               <Link to={`/alerts?session_id=${alert.session_id ?? ''}`} className="text-info underline">
                 open in Alerts
               </Link>
@@ -470,6 +471,26 @@ function Corrections({ row }: { row: Detail }) {
       </table>
     </Panel>
   )
+}
+
+/** BR-19: a clip that covers only part of its window must say so.
+ *
+ *  A reviewer who watches a 40%-covered clip and sees no sack cross concludes the
+ *  count was wrong — when in fact the frames showing it were never recorded. The
+ *  alert row carries that provenance; without rendering it, the migration that
+ *  stores it changes nothing anybody can see.
+ */
+function ClipCaveat({ alert }: { alert: AlertRow }) {
+  const clip = alert.extra?.clip
+  if (!clip || clip === 'complete') return null
+  const coverage = alert.extra?.clip_coverage
+  const text =
+    clip === 'partial'
+      ? `Partial evidence — only ${Math.round((coverage ?? 0) * 100)}% of the window was recorded`
+      : clip === 'unavailable'
+        ? 'No footage was available for this window'
+        : `Clip could not be produced${alert.extra?.reason ? `: ${alert.extra.reason}` : ''}`
+  return <span className="font-medium text-warn">{text}</span>
 }
 
 function Item({ label, children }: { label: string; children: React.ReactNode }) {

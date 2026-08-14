@@ -390,6 +390,14 @@ def _mark_unverified(
             )
         db.commit()
     if alert_service is not None:
+        # Close any MISSING_VIDEO still open for this session/camera FIRST. Without
+        # this, `open_alert` folds the second unwatched window into the first row —
+        # no new alert, no push, no queue entry, and the surviving message still
+        # names the first window's times. FS-1103 requires *each* gap to enter the
+        # review queue, and a session interrupted three times must not show one.
+        alert_service.close_alert(
+            "MISSING_VIDEO", session_id=session_id, camera_id=camera_id, at=start
+        )
         alert_service.open_alert(
             "MISSING_VIDEO",
             message=(

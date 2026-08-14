@@ -75,6 +75,8 @@ export interface Alert {
   ended_at: string | null
   evidence_asset_id: number | null
   reviewed_at: string | null
+  /** Evidence provenance: `clip` is complete | partial | unavailable | failed. */
+  extra: { clip?: string; clip_coverage?: number; reason?: string } | null
 }
 
 export interface Gap {
@@ -280,6 +282,9 @@ export const api = {
       body: JSON.stringify(body),
     }),
 
+  /** `active: true` = the condition is still happening (banners);
+   *  `unreviewed: true` = nobody has looked at it yet (the FS-604 queue).
+   *  They are different questions — do not answer one with the other. */
   alerts: (filters: Record<string, unknown> = {}) => request<Alert[]>(`/api/alerts${query(filters)}`),
   reviewAlert: (id: number) => request<Alert>(`/api/alerts/${id}/review`, { method: 'POST' }),
 

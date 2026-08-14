@@ -8,8 +8,11 @@
  * camera sees now" from "this is what it saw before it stopped", and the only
  * honest way to do that is to keep the last frame and label it.
  *
- * So when the status turns bad the `<img>` src is dropped (the browser keeps the
- * last decoded frame visible) and the freeze time is stamped on it.
+ * Freezing it properly needs a copy. Dropping the `<img>`'s src does NOT leave the
+ * last frame on screen — the element goes blank — so at the moment the status turns
+ * bad the current frame is drawn into a canvas and the canvas is what stays visible,
+ * with the freeze time stamped on it. If the copy fails the tile says "no picture
+ * available" rather than showing an empty box that looks like a frozen frame.
  *
  * There is a second case that matters just as much: a camera that is *already* down
  * when the page loads. There is no last frame then — the stream was never opened —
@@ -23,6 +26,30 @@ import { streamUrl, type CameraStatus } from '../api/client'
 import { StatusDot, formatTime } from './common'
 
 const DEGRADED: CameraStatus[] = ['OFFLINE', 'UNREACHABLE', 'POOR_VIEW']
+
+/** Draw the live frame into the canvas. Returns false when there is nothing to copy.
+ *
+ *  Returning false is a real answer: a camera that was already down when the page
+ *  loaded never decoded a frame, and stamping a freeze time on an empty box would
+ *  assert the camera was working at a moment when it was not.
+ */
+function captureFrame(
+  image: HTMLImageElement | null,
+  canvas: HTMLCanvasElement | null,
+): boolean {
+  if (!image || !canvas || !image.naturalWidth || !image.naturalHeight) return false
+  try {
+    canvas.width = image.naturalWidth
+    canvas.height = image.naturalHeight
+    const context = canvas.getContext('2d')
+    if (!context) return false
+    context.drawImage(image, 0, 0)
+    return true
+  } catch {
+    // A tainted canvas or a jsdom stub: no frame, and the tile says so.
+    return false
+  }
+}
 
 const BANNER: Record<string, string> = {
   OFFLINE: 'Camera offline',
@@ -50,20 +77,27 @@ export function CameraTile({
   const degraded = DEGRADED.includes(status)
   const [frozenAt, setFrozenAt] = useState<string | null>(null)
   const wasDegraded = useRef(degraded)
-  // Whether a live stream was ever mounted in this tile. If not, there is no last
-  // frame to freeze and the tile must not pretend there is.
-  const everLive = useRef(!degraded)
+  const live = useRef<HTMLImageElement | null>(null)
+  const frozen = useRef<HTMLCanvasElement | null>(null)
 
   useEffect(() => {
-    if (degraded && !wasDegraded.current && everLive.current) {
-      setFrozenAt(new Date().toISOString())
+    if (degraded && !wasDegraded.current) {
+      // The stream element stays MOUNTED (hidden) precisely so it is still here to
+      // copy from: unmounting it on the same render would have React remove it
+      // before this effect runs, and there would be nothing to capture. Same-origin,
+      // so the canvas is not tainted.
+      const captured = captureFrame(live.current, frozen.current)
+      setFrozenAt(captured ? new Date().toISOString() : null)
+      // Copy taken — now stop the decode so a dead camera does not hold a request
+      // open for the rest of the day.
+      if (live.current) live.current.removeAttribute('src')
     }
     if (!degraded) {
       setFrozenAt(null)
-      everLive.current = true
+      if (live.current) live.current.src = streamUrl(id)
     }
     wasDegraded.current = degraded
-  }, [degraded])
+  }, [degraded, id])
 
   return (
     <div
@@ -77,20 +111,24 @@ export function CameraTile({
         className="block w-full cursor-pointer"
         aria-label={`Camera ${name}`}
       >
-        {degraded ? (
-          // No src: the last frame the browser decoded stays on screen, which is
-          // exactly the "frozen last frame" the spec asks for.
+        {/* Both are always mounted. The canvas needs somewhere to land the copy, and
+            the stream needs to still exist at the moment the copy is taken. */}
+        <canvas
+          ref={frozen}
+          aria-label={frozenAt ? `Last frame from ${name}` : undefined}
+          className={`aspect-video w-full object-cover ${degraded && frozenAt ? 'block' : 'hidden'}`}
+        />
+        <img
+          ref={live}
+          src={streamUrl(id)}
+          alt={`Annotated stream from ${name}`}
+          crossOrigin="anonymous"
+          className={`aspect-video w-full object-cover ${degraded ? 'hidden' : 'block'}`}
+        />
+        {degraded && !frozenAt && (
           <div className="flex aspect-video w-full items-center justify-center bg-slate-950">
-            <span className="text-xs text-slate-600">
-              {frozenAt ? 'last frame' : 'no picture available'}
-            </span>
+            <span className="text-xs text-slate-600">no picture available</span>
           </div>
-        ) : (
-          <img
-            src={streamUrl(id)}
-            alt={`Annotated stream from ${name}`}
-            className="aspect-video w-full object-cover"
-          />
         )}
       </button>
 

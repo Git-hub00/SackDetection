@@ -24,10 +24,36 @@ from app.services.uploads import UploadRunner
 IDLE_SLEEP_S = 5.0
 #: A camera reporting within this window counts as live work in progress.
 LIVE_ACTIVE_WINDOW_S = 5.0
-#: The camera_id recorded for upload events. No camera produced these frames, and
-#: attaching them to a real camera would corrupt that camera's health history with
-#: a file's timeline.
-NO_CAMERA = 0
+#: The camera_id recorded for upload events: **NULL, not 0**. No camera produced
+#: these frames.
+#:
+#: 0 is not a spare value — it is a foreign key to `cameras.id`, so every upload
+#: event failed to commit with a ForeignKeyViolation, the SYSTEM alert that reports
+#: that failure ALSO failed (same bad key), and the upload still finished COMPLETED
+#: with a net of 0. NULL is what the FS-304 dedup constraint already expects for
+#: upload and offline events (`NULLS NOT DISTINCT` in the DDL).
+NO_CAMERA = None
+#: The bed band used for an uncalibrated file, as a fraction of frame height. An
+#: operator draws no zone on a video, so the band spans most of the frame; the
+#: loading zone is left empty, which means "monitor the whole frame".
+UPLOAD_BED_BAND = (0.35, 0.95)
+
+
+def _frame_height(path: Path) -> int:
+    """The video's own pixel height, for scaling the band.
+
+    Falls back to 1080 (the quality floor) when the container will not report it,
+    rather than to a fraction — a band of 0.35 px makes every interior zone
+    degenerate, which is a silent zero-count.
+    """
+    import cv2
+
+    capture = cv2.VideoCapture(str(path))
+    try:
+        height = int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+    finally:
+        capture.release()
+    return height if height > 0 else 1080
 
 
 class LiveCameraDemand:
@@ -108,7 +134,14 @@ def build_pipeline_factory(settings: Settings, factory):  # noqa: ANN201
             fsm=CountingFsm(FsmParams.from_config(settings.fsm, settings.pipeline)),
             # An uncalibrated file monitors the whole frame: the operator drew no
             # zone on a video, and inventing one would silently drop detections.
-            calibration=Calibration(loading_zone=[], bed_band=(0.35, 0.95)),
+            #
+            # The band is derived from the file's OWN height, because Calibration is
+            # in pixels. Passing the fractions directly made `interior_zone`
+            # degenerate for every vehicle, so every uploaded video counted zero and
+            # still reported COMPLETED.
+            calibration=Calibration.from_normalised(
+                [], UPLOAD_BED_BAND, width=1, height=_frame_height(path)
+            ),
             sink=EventCommitter(factory, make_redis(settings.redis_url)),
             source_tag="UPLOAD",
             retain=None,  # offline runs terminate and need the whole sequence

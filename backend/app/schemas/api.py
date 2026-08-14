@@ -58,12 +58,29 @@ class CameraPatch(Model):
 
 
 class BedBand(Model):
-    y1: float
-    y2: float
+    """Vehicle-bed band as a fraction of frame height (0 = top, 1 = bottom)."""
+
+    y1: Annotated[float, Field(ge=0.0, le=1.0)]
+    y2: Annotated[float, Field(ge=0.0, le=1.0)]
+
+
+#: Normalised point. The bound is the contract: the pipeline works in pixels, and a
+#: pixel value arriving here would be stored as a calibration ~1900x larger than the
+#: frame, which silently rejects every detection.
+NormalisedPoint = tuple[
+    Annotated[float, Field(ge=0.0, le=1.0)], Annotated[float, Field(ge=0.0, le=1.0)]
+]
 
 
 class CalibrationIn(Model):
-    loading_zone: list[tuple[float, float]]
+    """FS-103 calibration **in normalised 0-1 coordinates**.
+
+    Normalised rather than pixels so a zone drawn once survives an encoder
+    resolution change. The conversion to pixels happens in exactly one place
+    (`Calibration.from_normalised`), and both ends refuse the other unit.
+    """
+
+    loading_zone: list[NormalisedPoint]
     bed_band: BedBand
     ref_frame: bool = True
 
@@ -129,6 +146,12 @@ class AlertOut(Model):
     ended_at: datetime | None = None
     evidence_asset_id: int | None = None
     reviewed_at: datetime | None = None
+    #: Evidence provenance: `clip` is complete | partial | unavailable | failed, with
+    #: `clip_coverage` when partial. Without this on the wire, the migration that
+    #: added the column changes nothing an operator can see — and a 40%-covered clip
+    #: reaches the reviewer looking complete, which is the BR-19 claim it exists to
+    #: prevent.
+    extra: dict | None = None
 
 
 class GapOut(Model):

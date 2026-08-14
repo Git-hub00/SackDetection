@@ -368,18 +368,43 @@ describe('a count never appears without its caveats', () => {
 // ── Degradation is visible ─────────────────────────────────────────────────
 
 describe('degradation is visible', () => {
-  it('labels a frame frozen, with the time, once a live feed drops', async () => {
+  it('copies the last frame to a canvas and stamps it, once a live feed drops', async () => {
+    // jsdom has no real decoder, so the capture is driven by stubbing what the
+    // component reads: a decoded size and a 2d context.
+    const stream = document.createElement('img')
+    Object.defineProperty(HTMLImageElement.prototype, 'naturalWidth', {
+      configurable: true,
+      value: 640,
+    })
+    Object.defineProperty(HTMLImageElement.prototype, 'naturalHeight', {
+      configurable: true,
+      value: 360,
+    })
+    const drawImage = vi.fn()
+    HTMLCanvasElement.prototype.getContext = vi.fn(() => ({ drawImage })) as never
+    void stream
+
     const { rerender } = render(<CameraTile id={1} name="Bay 1 north" status="OK" />)
+    expect(screen.getByRole('img').getAttribute('src')).toContain('/stream/1.mjpeg')
+
     rerender(<CameraTile id={1} name="Bay 1 north" status="OFFLINE" />)
 
     expect(screen.getByText('Camera offline')).toBeInTheDocument()
     // A frozen frame with no timestamp is indistinguishable from a live one.
     expect(await screen.findByText(/^frozen /)).toBeInTheDocument()
+    // And the frame itself must SURVIVE. Asserting only the label would pass while
+    // the tile went black, which is what UX §4.2 asks it not to do.
+    expect(drawImage).toHaveBeenCalled()
+    expect(screen.getByLabelText('Last frame from Bay 1 north')).toBeVisible()
   })
 
-  it('does not claim a frozen frame for a camera that was down on arrival', () => {
+  it('does not claim a frozen frame when the copy produced nothing', () => {
     // Nothing was ever decoded, so there is no last frame to show. Stamping a
     // freeze time here would assert the camera was working at that moment.
+    Object.defineProperty(HTMLImageElement.prototype, 'naturalWidth', {
+      configurable: true,
+      value: 0,
+    })
     render(<CameraTile id={1} name="Bay 1 north" status="OFFLINE" />)
     expect(screen.getByText('no frame received')).toBeInTheDocument()
     expect(screen.getByText('no picture available')).toBeInTheDocument()

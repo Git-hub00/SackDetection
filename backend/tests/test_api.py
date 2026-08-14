@@ -350,10 +350,40 @@ class TestCameras:
         _, camera_id, _ = make_session(client.factory)
         response = client.put(
             f"/api/cameras/{camera_id}/calibration",
-            json={"loading_zone": [[0, 0], [10, 10]], "bed_band": {"y1": 100, "y2": 200}},
+            json={"loading_zone": [[0.0, 0.0], [0.1, 0.1]], "bed_band": {"y1": 0.4, "y2": 0.8}},
         )
         assert response.status_code == 422
         assert "at least 3" in response.json()["detail"]
+
+    def test_a_pixel_valued_calibration_is_refused(self, client: Any) -> None:
+        """The wire format is normalised 0-1; pixels here are a unit error.
+
+        Stored as pixels, the zone would be ~1900x larger than the frame and reject
+        every detection. The camera would count nothing with a green status dot,
+        which is exactly what happened before the units were made explicit.
+        """
+        _, camera_id, _ = make_session(client.factory)
+        response = client.put(
+            f"/api/cameras/{camera_id}/calibration",
+            json={
+                "loading_zone": [[10, 60], [315, 60], [315, 235], [10, 235]],
+                "bed_band": {"y1": 100, "y2": 190},
+            },
+        )
+        assert response.status_code == 422
+
+    def test_a_zone_too_small_to_hold_a_sack_is_refused(self, client: Any) -> None:
+        """Valid 0-1 values can still describe a zone of a few pixels."""
+        _, camera_id, _ = make_session(client.factory)
+        response = client.put(
+            f"/api/cameras/{camera_id}/calibration",
+            json={
+                "loading_zone": [[0.10, 0.10], [0.11, 0.10], [0.11, 0.11], [0.10, 0.11]],
+                "bed_band": {"y1": 0.4, "y2": 0.8},
+            },
+        )
+        assert response.status_code == 422
+        assert "count nothing" in response.json()["detail"]
 
     def test_an_inverted_bed_band_is_refused(self, client: Any) -> None:
         _, camera_id, _ = make_session(client.factory)
@@ -368,19 +398,53 @@ class TestCameras:
 
     def test_a_valid_calibration_is_versioned(self, client: Any) -> None:
         _, camera_id, _ = make_session(client.factory)
-        zone = [[0, 0], [100, 0], [100, 100], [0, 100]]
+        # Exactly what the editor sends: normalised 0-1.
+        zone = [[0.1, 0.2], [0.9, 0.2], [0.9, 0.9], [0.1, 0.9]]
         first = client.put(
             f"/api/cameras/{camera_id}/calibration",
-            json={"loading_zone": zone, "bed_band": {"y1": 20, "y2": 80}},
+            json={"loading_zone": zone, "bed_band": {"y1": 0.20, "y2": 0.80}},
         )
         assert first.status_code == 200
         second = client.put(
             f"/api/cameras/{camera_id}/calibration",
-            json={"loading_zone": zone, "bed_band": {"y1": 25, "y2": 85}},
+            json={"loading_zone": zone, "bed_band": {"y1": 0.25, "y2": 0.85}},
         )
         calibration = second.json()["calibration"]
-        assert calibration["current"]["bed_band"]["y1"] == 25
+        assert calibration["current"]["bed_band"]["y1"] == 0.25
         assert len(calibration["history"]) == 1, "the previous version is kept (FS-103)"
+
+    def test_a_stored_calibration_converts_to_a_usable_pixel_zone(self, client: Any) -> None:
+        """The end-to-end unit contract: what the editor draws must contain a sack.
+
+        This is the assertion whose absence let the editor save a calibration that
+        made the camera blind while the API returned 200.
+        """
+        from app.vision.pipeline import Calibration
+
+        _, camera_id, _ = make_session(client.factory)
+        response = client.put(
+            f"/api/cameras/{camera_id}/calibration",
+            json={
+                "loading_zone": [[0.1, 0.2], [0.9, 0.2], [0.9, 0.9], [0.1, 0.9]],
+                "bed_band": {"y1": 0.3, "y2": 0.8},
+            },
+        )
+        assert response.status_code == 200
+        stored = response.json()["calibration"]["current"]
+
+        pixels = Calibration.from_normalised(
+            [(x, y) for x, y in stored["loading_zone"]],
+            (stored["bed_band"]["y1"], stored["bed_band"]["y2"]),
+            width=1920,
+            height=1080,
+        )
+        # A sack in the middle of a 1080p frame is inside the drawn zone.
+        assert pixels.contains((900.0, 600.0, 1000.0, 700.0)) is True
+        # And the interior zone of a truck spanning the bed is not degenerate.
+        from app.vision.geometry import interior_zone
+
+        zone = interior_zone((600.0, 400.0, 1500.0, 900.0), pixels.bed_band, pixels.bed_inset)
+        assert not zone.is_degenerate()
 
     def test_promoting_a_camera_demotes_its_siblings(self, client: Any) -> None:
         """FS-501 is a data invariant: two primaries double-count every sack."""
@@ -406,6 +470,91 @@ class TestCameras:
 
 
 class TestAlerts:
+    def test_the_active_filter_is_independent_of_review_state(self, client: Any) -> None:
+        """The banner strip asks "is this still happening"; the queue asks "has
+        anyone looked". Answering the first with the second meant marking an alert
+        reviewed deleted the "Camera Offline — Sack Count May Be Incomplete" banner
+        while the camera was still down (FS-602: banners clear on condition END).
+        """
+        _, camera_id, session_id = make_session(client.factory)
+        with client.factory() as db:
+            db.add(
+                Alert(
+                    session_id=session_id,
+                    camera_id=camera_id,
+                    code="CAMERA_OFFLINE",
+                    severity="red",
+                    message="Camera Offline — Sack Count May Be Incomplete",
+                    started_at=datetime(2026, 8, 14, 9, 10, tzinfo=UTC),
+                )
+            )
+            db.commit()
+
+        def codes(**params: Any) -> list[str]:
+            return [row["code"] for row in client.get("/api/alerts", params=params).json()]
+
+        assert "CAMERA_OFFLINE" in codes(active=True)
+        offline = next(
+            row
+            for row in client.get("/api/alerts", params={"code": "CAMERA_OFFLINE"}).json()
+            if row["session_id"] == session_id
+        )
+        assert client.post(f"/api/alerts/{offline['id']}/review").status_code == 200
+
+        # Reviewed, but the camera is STILL offline: the banner must stay.
+        assert "CAMERA_OFFLINE" in codes(active=True)
+        # And it correctly leaves the review queue.
+        assert offline["id"] not in [
+            row["id"] for row in client.get("/api/alerts", params={"unreviewed": True}).json()
+        ]
+
+    def test_active_false_returns_only_ended_conditions(self, client: Any) -> None:
+        _, camera_id, session_id = make_session(client.factory)
+        with client.factory() as db:
+            db.add(
+                Alert(
+                    session_id=session_id,
+                    camera_id=camera_id,
+                    code="POOR_VIEW",
+                    severity="orange",
+                    message="ended",
+                    started_at=datetime(2026, 8, 14, 9, 10, tzinfo=UTC),
+                    ended_at=datetime(2026, 8, 14, 9, 20, tzinfo=UTC),
+                )
+            )
+            db.commit()
+        ended = client.get("/api/alerts", params={"active": False, "session_id": session_id}).json()
+        assert [row["code"] for row in ended] == ["POOR_VIEW"]
+        assert all(row["ended_at"] is not None for row in ended)
+
+    def test_alert_evidence_provenance_is_on_the_wire(self, client: Any) -> None:
+        """A 40%-covered clip must not reach a reviewer looking complete (BR-19).
+
+        The migration stores this; without it in the response schema it changes
+        nothing anybody can see.
+        """
+        _, camera_id, session_id = make_session(client.factory)
+        with client.factory() as db:
+            db.add(
+                Alert(
+                    session_id=session_id,
+                    camera_id=camera_id,
+                    code="UNCERTAIN_CROSSING",
+                    severity="orange",
+                    message="ambiguous",
+                    started_at=datetime(2026, 8, 14, 9, 30, tzinfo=UTC),
+                    extra={"clip": "partial", "clip_coverage": 0.42},
+                )
+            )
+            db.commit()
+        row = next(
+            item
+            for item in client.get("/api/alerts", params={"session_id": session_id}).json()
+            if item["code"] == "UNCERTAIN_CROSSING"
+        )
+        assert row["extra"]["clip"] == "partial"
+        assert row["extra"]["clip_coverage"] == pytest.approx(0.42)
+
     def test_unreviewed_filter_and_review(self, client: Any) -> None:
         _, _, session_id = make_session(client.factory)
         unreviewed = client.get("/api/alerts", params={"unreviewed": True}).json()

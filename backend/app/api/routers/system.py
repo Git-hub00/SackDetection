@@ -40,8 +40,13 @@ from app.schemas.api import (
     RecordingIn,
     StorageOut,
 )
+from app.vision.geometry import polygon_area
 
 router = APIRouter(prefix="/api", tags=["system"])
+
+#: A loading zone smaller than this cannot contain a sack, so a camera calibrated
+#: with one counts nothing while reporting healthy. Roughly a 100x100 px region.
+MIN_ZONE_AREA_PX = 10_000.0
 
 
 # ── Areas ──────────────────────────────────────────────────────────────────
@@ -185,21 +190,44 @@ def update_camera(camera_id: int, body: CameraPatch, db: Session = DbSession) ->
 
 @router.put("/cameras/{camera_id}/calibration", response_model=CameraOut)
 def set_calibration(camera_id: int, body: CalibrationIn, db: Session = DbSession) -> CameraOut:
-    """FS-103. Versioned in JSONB, and validated before it can silence a camera."""
+    """FS-103. Versioned in JSONB, and validated before it can silence a camera.
+
+    **The wire format is normalised 0–1**, which is what the editor draws and what
+    survives an encoder resolution change. It is validated by converting to pixels
+    against this camera's probed frame size — the same conversion the worker will
+    do — so a zone that would be degenerate in pixels is refused here rather than
+    stored and silently zero-counting.
+    """
     from app.vision.pipeline import Calibration
 
     row = db.get(Camera, camera_id)
     if row is None:
         raise HTTPException(status_code=404, detail="camera not found")
+    probe = row.probe or {}
+    # The floor from FS-102 when the probe did not report a size: any plausible
+    # frame is large enough for the degeneracy check to be meaningful.
+    width = int(probe.get("width") or 1920)
+    height = int(probe.get("height") or 1080)
     try:
-        Calibration(
-            loading_zone=[(float(x), float(y)) for x, y in body.loading_zone],
-            bed_band=(body.bed_band.y1, body.bed_band.y2),
+        pixels = Calibration.from_normalised(
+            [(float(x), float(y)) for x, y in body.loading_zone],
+            (body.bed_band.y1, body.bed_band.y2),
+            width=width,
+            height=height,
         )
     except ValueError as exc:
         # A half-drawn polygon or an inverted bed band makes the camera count zero
         # and raise nothing, so it is refused here rather than stored.
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if pixels.loading_zone and polygon_area(pixels.loading_zone) < MIN_ZONE_AREA_PX:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"the loading zone covers {polygon_area(pixels.loading_zone):.0f} px² of a "
+                f"{width}x{height} frame — too small to contain a sack, so the camera would "
+                "count nothing"
+            ),
+        )
     history = list((row.calibration or {}).get("history", []))
     current = (row.calibration or {}).get("current")
     if current:
@@ -240,6 +268,7 @@ alerts_router = APIRouter(prefix="/api/alerts", tags=["alerts"])
 def list_alerts(
     db: Session = DbSession,
     unreviewed: bool | None = None,
+    active: bool | None = None,
     severity: str | None = None,
     code: str | None = None,
     session_id: int | None = None,
@@ -249,6 +278,13 @@ def list_alerts(
     query = select(Alert)
     if unreviewed:
         query = query.where(Alert.reviewed_at.is_(None))
+    if active is not None:
+        # "Still happening" and "nobody has looked at it" are different facts, and
+        # the banner strip needs the first one. Driving banners off `unreviewed`
+        # meant marking an alert reviewed removed the "Camera Offline — Sack Count
+        # May Be Incomplete" banner while the camera was still down (FS-602: banners
+        # clear on condition END).
+        query = query.where(Alert.ended_at.is_(None) if active else Alert.ended_at.is_not(None))
     if severity:
         query = query.where(Alert.severity == severity)
     if code:
