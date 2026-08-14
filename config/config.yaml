@@ -7,6 +7,12 @@ pipeline:
   fps: 12
   conf_display: 0.40
   conf_commit: 0.65
+  shed_fps: 8               # reduced rate when the consumer falls behind
+  max_backlog_s: 3.0        # lag above this starts shedding
+  recover_backlog_s: 1.5    # ...and only below this does it stop (hysteresis)
+  sustained_shed_s: 60      # shedding longer than this raises a SYSTEM alert
+  reconnect_start_s: 2.0    # RTSP backoff first delay
+  reconnect_max_s: 60.0     # ...and its cap
 
 fsm:
   t_confirm_in_s: 1.5
@@ -22,6 +28,14 @@ fsm:
   iou_ambig_exit_margin: 0.10   # ambiguity hysteresis (enter 0.6, leave 0.5)
   alert_cooldown_s: 5           # one clip-bearing alert per track per cooldown
   lost_retention_s: 1800        # LOST_* tracks evicted after this (ghosts never)
+
+tracker:
+  min_iou: 0.2                  # association floor
+  max_center_distance_px: 250   # re-identification gate
+  # Re-identification is gated on MOTION PLAUSIBILITY, not elapsed time: a
+  # jump larger than this multiple of the box size is a different object. A
+  # time gate made fast sacks alternate between two live ids (double count).
+  max_jump_box_multiple: 1.5
 
 sessions:
   t_vehicle_absent_s: 5

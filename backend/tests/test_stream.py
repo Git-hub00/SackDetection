@@ -1,0 +1,337 @@
+"""SAC-10 AC1/AC2: source reconnect/offline behavior and frame sampling."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from app.core.timebase import FakeClock
+from app.vision.stream import (
+    RECONNECT_MAX_S,
+    FileSource,
+    RtspSource,
+    Sampler,
+    backoff_delay,
+)
+
+FRAME = np.zeros((4, 4, 3), dtype=np.uint8)
+
+
+class FakeCapture:
+    """Scripted VideoCapture: a list of (ok, image) reads, then failures."""
+
+    def __init__(
+        self,
+        reads: list[bool],
+        *,
+        opened: bool = True,
+        clock: FakeClock | None = None,
+        tick: float = 0.0,
+    ) -> None:
+        self._reads = list(reads)
+        self._opened = opened
+        self.released = False
+        self._clock = clock
+        self._tick = tick
+
+    def isOpened(self) -> bool:  # noqa: N802 — OpenCV API name
+        return self._opened
+
+    def read(self):
+        if self._clock is not None and self._tick:
+            self._clock.advance(self._tick)
+        if not self._reads:
+            return False, None
+        ok = self._reads.pop(0)
+        return (True, FRAME.copy()) if ok else (False, None)
+
+    def release(self) -> None:
+        self.released = True
+
+    def get(self, prop: int) -> float:
+        return 0.0
+
+
+class TestBackoff:
+    def test_sequence_is_2_4_8_16_32_then_capped(self) -> None:
+        assert [backoff_delay(n) for n in range(1, 7)] == [2, 4, 8, 16, 32, RECONNECT_MAX_S]
+
+    def test_cap_holds_forever(self) -> None:
+        assert backoff_delay(50) == RECONNECT_MAX_S
+
+    def test_attempt_zero_is_first_delay(self) -> None:
+        assert backoff_delay(0) == 2.0
+
+
+class TestSampler:
+    def test_samples_to_pipeline_fps(self) -> None:
+        sampler = Sampler(pipeline_fps=12)
+        # 30 fps input over 1 s → 12 emitted.
+        emitted = [t / 30 for t in range(30) if sampler.should_emit(t / 30)]
+        assert len(emitted) == 12
+
+    def test_first_frame_always_emits(self) -> None:
+        assert Sampler(pipeline_fps=12).should_emit(0.0)
+
+    def test_sheds_when_lag_exceeds_backlog(self) -> None:
+        sampler = Sampler(pipeline_fps=12, shed_fps=8, max_backlog_s=3.0)
+        assert sampler.interval() == pytest.approx(1 / 12)
+        sampler.observe_lag(3.5, ts=0.0)
+        assert sampler.shedding is True
+        assert sampler.interval() == pytest.approx(1 / 8)
+        sampler.observe_lag(0.2, ts=1.0)
+        assert sampler.shedding is False
+
+    def test_shedding_reduces_emitted_frames(self) -> None:
+        sampler = Sampler(pipeline_fps=12, shed_fps=8, max_backlog_s=3.0)
+        sampler.observe_lag(5.0, ts=0.0)
+        emitted = [t / 30 for t in range(30) if sampler.should_emit(t / 30)]
+        assert len(emitted) == 8
+
+
+class TestFileSource:
+    def test_decodes_and_samples(self) -> None:
+        clock = FakeClock(1000.0)
+        capture = FakeCapture([True] * 30)
+        source = FileSource(
+            "movie.mp4",
+            sampler=Sampler(pipeline_fps=12),
+            nominal_fps=30.0,
+            clock=clock,
+            capture_factory=lambda _: capture,
+        )
+        frames = list(source.frames())
+        assert len(frames) == 12
+        assert frames[0].video_ts == 0.0
+        assert frames[0].index == 0 and frames[-1].index == 11
+        assert all(f.ts == 1000.0 for f in frames)  # system clock, not video time
+        assert source.health.dropped_frames == 18
+        assert capture.released is True
+
+    def test_unopenable_file_raises(self) -> None:
+        source = FileSource(
+            "missing.mp4",
+            sampler=Sampler(pipeline_fps=12),
+            capture_factory=lambda _: FakeCapture([], opened=False),
+        )
+        with pytest.raises(OSError, match="cannot open video file"):
+            list(source.frames())
+
+    def test_falls_back_to_pipeline_fps_when_unknown(self) -> None:
+        source = FileSource(
+            "movie.mp4",
+            sampler=Sampler(pipeline_fps=2),
+            clock=FakeClock(0.0),
+            capture_factory=lambda _: FakeCapture([True] * 4),
+        )
+        frames = list(source.frames())
+        assert [f.video_ts for f in frames] == [0.0, 0.5, 1.0, 1.5]
+
+
+class TestRtspSource:
+    def test_yields_frames_and_tracks_last_frame_ts(self) -> None:
+        clock = FakeClock(500.0)
+        source = RtspSource(
+            "rtsp://cam/1",
+            sampler=Sampler(pipeline_fps=10),
+            clock=clock,
+            capture_factory=lambda _: FakeCapture([True] * 5, clock=clock, tick=0.1),
+            sleep=lambda _: None,
+            max_reconnects=0,
+        )
+        frames = list(source.frames())
+        assert len(frames) == 5
+        assert source.health.last_frame_ts == pytest.approx(500.5)
+        assert source.health.offline is False
+
+    def test_unreachable_url_goes_offline_after_threshold_and_backs_off(self) -> None:
+        clock = FakeClock(0.0)
+        delays: list[float] = []
+
+        def sleep(seconds: float) -> None:
+            delays.append(seconds)
+            clock.advance(seconds)
+
+        source = RtspSource(
+            "rtsp://dead/1",
+            sampler=Sampler(pipeline_fps=12),
+            offline_after_s=10.0,
+            clock=clock,
+            capture_factory=lambda _: FakeCapture([], opened=False),
+            sleep=sleep,
+            max_reconnects=4,
+        )
+        assert list(source.frames()) == []
+        assert delays == [2.0, 4.0, 8.0, 16.0]
+        assert source.health.offline is True
+        # Dated from the moment the feed went stale, not from the sparse check
+        # that noticed it (the backoff makes checks minutes apart later on).
+        assert source.health.offline_since == pytest.approx(10.0)
+        assert source.health.reconnect_attempts == 5
+
+    def test_not_offline_before_threshold(self) -> None:
+        clock = FakeClock(0.0)
+        source = RtspSource(
+            "rtsp://dead/1",
+            sampler=Sampler(pipeline_fps=12),
+            offline_after_s=10.0,
+            clock=clock,
+            capture_factory=lambda _: FakeCapture([], opened=False),
+            sleep=lambda s: clock.advance(s),
+            max_reconnects=1,  # 2 s + 4 s of backoff — still under 10 s
+        )
+        list(source.frames())
+        assert source.health.offline is False
+
+    def test_mid_stream_drop_reconnects_and_resumes(self) -> None:
+        clock = FakeClock(100.0)
+        captures = [
+            FakeCapture([True, True], clock=clock, tick=0.2),
+            FakeCapture([True], clock=clock, tick=0.2),
+        ]
+        source = RtspSource(
+            "rtsp://flaky/1",
+            sampler=Sampler(pipeline_fps=5),
+            clock=clock,
+            capture_factory=lambda _: captures.pop(0) if captures else FakeCapture([]),
+            sleep=lambda s: clock.advance(s),
+            max_reconnects=2,
+        )
+        frames = list(source.frames())
+        assert len(frames) == 3
+        assert source.health.reconnect_attempts >= 1
+
+
+class TestSamplerReporting:
+    def test_shedding_writes_health_state_and_reports_when_sustained(self) -> None:
+        from app.vision.stream import SourceHealth
+
+        health = SourceHealth()
+        sampler = Sampler(pipeline_fps=12, shed_fps=8, max_backlog_s=3.0, health=health)
+        assert sampler.observe_lag(5.0, ts=100.0) is None
+        assert health.shedding is True and health.shedding_since == 100.0
+        assert sampler.observe_lag(5.0, ts=150.0) is None  # 50 s — not yet
+        message = sampler.observe_lag(5.0, ts=161.0)  # > 60 s sustained
+        assert message is not None and "8 fps" in message
+        assert sampler.observe_lag(5.0, ts=200.0) is None  # reported once
+
+    def test_recovery_clears_health_state(self) -> None:
+        from app.vision.stream import SourceHealth
+
+        health = SourceHealth()
+        sampler = Sampler(pipeline_fps=12, max_backlog_s=3.0, health=health)
+        sampler.observe_lag(5.0, ts=0.0)
+        sampler.observe_lag(0.1, ts=1.0)
+        assert sampler.shedding is False
+        assert health.shedding is False and health.shedding_since is None
+
+    def test_hysteresis_prevents_flapping(self) -> None:
+        sampler = Sampler(pipeline_fps=12, max_backlog_s=3.0, recover_backlog_s=1.5)
+        sampler.observe_lag(3.05, ts=0.0)
+        assert sampler.shedding is True
+        for tick, lag in enumerate([2.95, 3.05, 2.95, 2.0], start=1):
+            sampler.observe_lag(lag, ts=float(tick))
+            assert sampler.shedding is True, "lag above the recover mark must keep shedding"
+        sampler.observe_lag(1.0, ts=9.0)
+        assert sampler.shedding is False
+
+
+class TestStreamSecurity:
+    def test_only_rtsp_schemes_are_accepted(self) -> None:
+        for bad in (
+            "file:///etc/hostname",
+            "http://169.254.169.254/latest/meta-data/",
+            "concat:/etc/passwd",
+            "",
+        ):
+            with pytest.raises(ValueError, match="unsupported stream scheme"):
+                RtspSource(bad, sampler=Sampler(pipeline_fps=12))
+        RtspSource("rtsp://cam/1", sampler=Sampler(pipeline_fps=12))
+        RtspSource("rtsps://cam/1", sampler=Sampler(pipeline_fps=12))
+
+    def test_credentials_are_masked_for_logs(self) -> None:
+        from app.vision.stream import _mask
+
+        assert _mask("rtsp://admin:secret@10.0.0.5:554/ch1") == "rtsp://***@10.0.0.5:554/ch1"
+        assert _mask("rtsp://10.0.0.5/ch1") == "rtsp://10.0.0.5/ch1"
+
+
+class TestSourceCleanup:
+    def test_file_source_releases_the_capture_when_abandoned(self, tmp_path: Path) -> None:
+        capture = FakeCapture([True] * 10)
+        source = FileSource(
+            "movie.mp4",
+            sampler=Sampler(pipeline_fps=12),
+            nominal_fps=12.0,
+            clock=FakeClock(0.0),
+            capture_factory=lambda _: capture,
+        )
+        frames = source.frames()
+        next(frames)
+        frames.close()  # consumer walks away mid-iteration
+        assert capture.released is True
+
+    def test_unopenable_file_still_releases(self) -> None:
+        capture = FakeCapture([], opened=False)
+        source = FileSource(
+            "missing.mp4",
+            sampler=Sampler(pipeline_fps=12),
+            capture_factory=lambda _: capture,
+        )
+        with pytest.raises(OSError):
+            list(source.frames())
+        assert capture.released is True
+
+    def test_capture_construction_failure_takes_the_backoff_path(self) -> None:
+        clock = FakeClock(0.0)
+        attempts = {"n": 0}
+
+        def exploding(_target):
+            attempts["n"] += 1
+            raise RuntimeError("cv2 exploded")
+
+        source = RtspSource(
+            "rtsp://flaky/1",
+            sampler=Sampler(pipeline_fps=12),
+            clock=clock,
+            capture_factory=exploding,
+            sleep=lambda s: clock.advance(s),
+            max_reconnects=2,
+        )
+        assert list(source.frames()) == []  # no exception escaped
+        assert attempts["n"] == 3
+
+
+class TestRtspCleanup:
+    def test_rtsp_source_releases_the_capture_when_abandoned(self) -> None:
+        clock = FakeClock(0.0)
+        capture = FakeCapture([True] * 50, clock=clock, tick=0.1)
+        source = RtspSource(
+            "rtsp://cam/1",
+            sampler=Sampler(pipeline_fps=10),
+            clock=clock,
+            capture_factory=lambda _: capture,
+            sleep=lambda _: None,
+        )
+        frames = source.frames()
+        next(frames)
+        frames.close()  # the worker is demoted mid-stream (TDD §8 failover)
+        assert capture.released is True
+
+    def test_backoff_bounds_are_configurable(self) -> None:
+        clock = FakeClock(0.0)
+        delays: list[float] = []
+        source = RtspSource(
+            "rtsp://dead/1",
+            sampler=Sampler(pipeline_fps=12),
+            clock=clock,
+            capture_factory=lambda _: FakeCapture([], opened=False),
+            sleep=lambda s: (delays.append(s), clock.advance(s)),
+            max_reconnects=3,
+            reconnect_start_s=1.0,
+            reconnect_max_s=4.0,
+        )
+        list(source.frames())
+        assert delays == [1.0, 2.0, 4.0]  # doubling, capped at the configured max

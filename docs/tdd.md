@@ -43,7 +43,7 @@ Process model: each camera gets an isolated worker (crash containment, FR-1201);
 | Language (backend) | Python | 3.11 | PSF | CV/ML ecosystem |
 | Detector | RF-DETR-Large, fine-tuned (`rfdetr` pkg) | ≥1.9 | Apache 2.0 | Accuracy + domain transfer + commercial-safe license (BRD §14) |
 | Inference runtime | ONNX Runtime → TensorRT FP16 | TRT 10.x | — | 1080p15 ×4 real-time on one GPU |
-| Tracking | ByteTrack (via `supervision`) | latest | Apache 2.0/MIT | Robust MOT under occlusion, no re-ID model needed |
+| Tracking | Deterministic greedy-IoU tracker (in-tree) — **deviation, see §2.1** | — | — | Occlusion tolerance via a loss buffer + proximity-gated re-identification |
 | Video I/O | FFmpeg + OpenCV | 6.x / 4.10 | LGPL/Apache | RTSP decode, file decode, MP4 mux, overlay draw |
 | API | FastAPI + Uvicorn | 0.11x | MIT | Async REST + WebSocket in one service |
 | DB | PostgreSQL | 16 | PostgreSQL | Transactions for event commits, JSONB calibration |
@@ -57,6 +57,37 @@ Process model: each camera gets an isolated worker (crash containment, FR-1201);
 | Logs | structlog JSON → files | — | MIT | Debuggable, greppable |
 
 \* Redis 7.2 remains fine for on-prem single-host use; swap to Valkey (BSD) if license posture requires — API-compatible.
+
+## 2.1 Deviation: tracker (recorded at SAC-10 review)
+
+This document originally specified **ByteTrack via `supervision`**. The build
+ships a deterministic in-tree greedy-IoU tracker instead. What is gained and
+what is lost, stated plainly:
+
+**Gained.** Exact determinism (same inputs → same track ids, asserted in CI),
+no third-party MOT dependency in the counting path, and a loss buffer plus a
+proximity-gated re-identification rule that are unit-testable frame by frame.
+
+**Lost.** ByteTrack's Kalman motion model and its two-stage
+high/low-confidence association. Concretely: when two sacks cross paths, motion
+prediction would keep them apart, whereas a greedy IoU/proximity match can swap
+their identities at the crossover frame.
+
+**Why that matters and how it is bounded.** Track identity IS counting
+semantics — FS-304 deduplicates by `(track, vehicle, type)` — so an identity
+swap can produce a spurious REMOVE+LOAD pair. It cannot silently change the
+NET count for two sacks in the same vehicle, and every swap is visible in the
+event log. The deviation is therefore acceptable for the MVP but must be
+re-validated against real mill footage: **crossing-path scenarios are a named
+row of the BRD §17 validation matrix**, and if on-site accuracy (M1/M2) falls
+short, promoting the tracker to ByteTrack — or adding a motion model — is the
+first remedy, requiring no change to the counting engine because both feed the
+same `TrackedObject` contract.
+
+`supervision` is pinned in reserve for the §14 training tooling, which is not
+yet in-tree; nothing imports it today and it is not used in the live counting
+path.
+
 
 # 3. Repository Layout
 
