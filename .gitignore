@@ -1,0 +1,43 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+coverage.xml
+htmlcov/
+dist/
+build/
+
+# Node / frontend
+node_modules/
+frontend/dist/
+*.tsbuildinfo
+
+# Environment & secrets
+.env
+!.env.example
+
+# Model artifacts & media (never in git)
+*.onnx
+*.engine
+*.pt
+*.pth
+training/dataset/images/
+training/dataset/annotations/*.json
+!training/dataset/annotations/.gitkeep
+/data/
+*.mp4
+*.mkv
+*.avi
+*.mov
+!backend/tests/fixtures/**/*.mp4
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/

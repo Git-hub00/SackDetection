@@ -1,0 +1,261 @@
+# Functional Specification Document (FSD)
+## AI-Based Sack Detection, Counting & Video Analysis System
+
+| Field | Value |
+|---|---|
+| Document version | 1.0 |
+| Date | 14 August 2026 |
+| Status | Draft — implements BRD v1.0 |
+| Source documents | BRD v1.0; Requirements Q&A transcript (Q1–Q60) |
+| Companion document | Technical Design Document (TDD) v1.0 |
+
+**Purpose.** This FSD translates every requirement in BRD v1.0 into concrete, testable system behavior: modules, states, flows, screens, inputs, outputs, and error handling. Each functional spec (FS-xxx) cites the BRD requirement(s) it implements. Where the BRD marks an item [Proposed — confirm], this FSD adopts the BRD's working assumption and states the concrete value used.
+
+**Reading rules.** "Shall" = mandatory behavior. All timing values, thresholds, and limits given here are the system defaults; every one of them is a named configuration parameter (see TDD §13) so it can be tuned during validation without code change.
+
+---
+
+# 1. System Overview & Module Map
+
+| Module | Name | Implements (BRD) |
+|---|---|---|
+| M1 | Camera & Calibration Management | FR-101…FR-105, FR-1002, FR-1003 |
+| M2 | Detection & Tracking | FR-201…FR-203, FR-301…FR-303 |
+| M3 | Counting Engine | FR-401…FR-405, BR-01…BR-07, BR-16 |
+| M4 | Vehicle & Session Management | FR-501…FR-505, FR-601…FR-605, BR-08…BR-15 |
+| M5 | Multi-Camera Coordination | FR-701…FR-704 |
+| M6 | Alerts & Review | FR-1001…FR-1005, BR-17, BR-18 |
+| M7 | Web Dashboard | FR-901…FR-904 |
+| M8 | Uploaded Video Analysis | FR-801…FR-810, BR-25 |
+| M9 | Recording, Evidence & Retention | FR-1301, FR-1303…FR-1308 |
+| M10 | Corrections, Audit & History | FR-1302, FR-1401, FR-1402, BR-23, BR-24 |
+| M11 | Recovery & Catch-Up | FR-1201…FR-1204, BR-19…BR-22 |
+
+Data flows: cameras (M1) feed frames to detection/tracking (M2); M2 emits per-frame observations to the counting engine (M3), which commits count events against sessions owned by M4; M5 arbitrates when several cameras cover one area; M6 raises alerts from any module; M7 renders everything live; M8 runs the same M2+M3+M4 pipeline over uploaded files; M9 persists media; M10 records corrections; M11 guarantees durability.
+
+---
+
+# 2. M1 — Camera & Calibration Management
+
+**FS-101 · Camera registration (FR-101, FR-103).** The operator adds a camera with: display name, loading-area assignment, stream URL (RTSP) or capture-device ID, and a Primary flag (see FS-501). On save, the system probes the stream and records resolution, frame rate, and codec. Probe failure → camera saved in state `UNREACHABLE` with a specific error (connection refused / auth failed / timeout / unsupported codec).
+
+**FS-102 · Quality-floor check (FR-104).** After probing, if resolution < 1920×1080 or frame rate < 15 fps, the camera is flagged `BELOW_FLOOR`. It still operates, but every session using it carries a persistent badge "Below recommended quality — accuracy not warranted," and validation metrics exclude it.
+
+**FS-103 · Calibration editor (FR-105).** For each camera the operator draws on a live frame: (a) the **loading-zone polygon** — the region where activity is monitored; (b) the **vehicle-bed reference band** — the horizontal band where vehicle cargo openings appear, used to derive per-vehicle interior zones (FS-306). Calibrations are versioned; saving a new calibration records who/when and takes effect immediately. If a `POOR_VIEW/CAMERA_MOVED` alert (FS-604) is active, the editor shows a "recalibration recommended" notice.
+
+**FS-104 · Camera health (FR-1002, FR-1003, BR-17, BR-18).**
+- `OFFLINE`: no decodable frame for > 10 s → banner "Camera Offline — Sack Count May Be Incomplete"; outage start/end timestamps stored and linked to any active session.
+- `POOR_VIEW`: sustained (> 15 s) low brightness, high blur (variance-of-Laplacian below threshold), > 60% frame occlusion, or scene-shift versus the calibration reference frame → banner "Poor Camera View — Counting Accuracy May Be Affected"; period start/end stored.
+- Recovery clears the banner automatically and stores the end timestamp.
+
+**FS-105 · Live preview (FR-903).** Any registered camera can be previewed with the annotated overlay (FS-703) regardless of Primary status.
+
+---
+
+# 3. M2 — Detection & Tracking
+
+**FS-201 · Detection (FR-201, FR-202, FR-203).** Every sampled frame from an active camera is run through the fine-tuned two-class detector (`sack`, `vehicle`). Detections below `conf_display` (default 0.40) are discarded; detections ≥ `conf_display` are tracked; only tracks whose crossing-time confidence ≥ `conf_commit` (default 0.65) may produce count events (FS-305). The detector is a versioned artifact (TDD §14); every session records the model version that produced it.
+
+**FS-202 · Tracking (FR-301, FR-302).** Detections are associated frame-to-frame into tracks with persistent IDs. A track survives occlusion up to `track_buffer` (default 2.5 s) without a matching detection; reappearance within the buffer and gating distance keeps the same ID. Track loss beyond the buffer follows the loss rules in FS-304.
+
+**FS-203 · Per-frame observation record.** For each frame, M2 emits: camera ID, timestamp, and for each track {track ID, class, bbox, confidence, zone membership flags}. This observation stream is the sole input to M3 — counting logic never re-reads pixels.
+
+---
+
+# 4. M3 — Counting Engine
+
+**FS-301 · Track state machine (FR-401…FR-404, BR-01…BR-06).** Every `sack` track holds one state:
+
+| State | Meaning | Entry condition |
+|---|---|---|
+| OUTSIDE | In loading zone, not in any vehicle interior zone | Default on first detection |
+| CROSSING | Center point entered a vehicle interior zone | Zone entry from OUTSIDE |
+| INSIDE_PENDING | Inside zone, dwell timer running | Continuous presence in zone |
+| COUNTED_INSIDE | +1 committed for this track/vehicle | Dwell ≥ `t_confirm_in` (default 1.5 s) with confidence ≥ `conf_commit` |
+| EXIT_PENDING | Counted sack left the interior zone, dwell-out timer running | Zone exit from COUNTED_INSIDE |
+| REMOVED | −1 committed | Dwell outside ≥ `t_confirm_out` (default 1.5 s) |
+| LOST_* | Track lost; suffix records the state it was lost from | No detection > `track_buffer` |
+
+Transitions and rules:
+1. OUTSIDE→CROSSING→INSIDE_PENDING→COUNTED_INSIDE produces exactly one **+1** (BR-01). Touching the zone edge without completing the dwell produces nothing (BR-04).
+2. COUNTED_INSIDE→EXIT_PENDING→REMOVED produces exactly one **−1** (BR-02). If the sack re-enters the zone before `t_confirm_out`, it returns to COUNTED_INSIDE with no events (edge rearrangement, BR-03).
+3. Movement of a COUNTED_INSIDE track that stays within the interior zone never emits events (BR-03).
+4. A sack dropped in OUTSIDE, later carried in, counts once at the final completed entry (BR-05).
+5. Each track counts independently even when spatially adjacent to others (BR-06); simultaneous crossings by N tracks emit N events.
+
+**FS-302 · Loss handling (FR-302, BR-16).**
+- LOST_from_CROSSING or LOST_from_INSIDE_PENDING → **uncertainty event** (FS-601 type `UNCERTAIN_CROSSING`); no count.
+- LOST_from_COUNTED_INSIDE → count stands (sack presumed placed and occluded by cargo).
+- LOST_from_OUTSIDE → no effect.
+- LOST_from_EXIT_PENDING → uncertainty event `UNCERTAIN_EXIT`; count stands until reviewed.
+
+**FS-303 · Ambiguity triggers (FR-405, BR-16).** An uncertainty event is raised (and no count committed) when, during CROSSING/INSIDE_PENDING/EXIT_PENDING: confidence at decision time is in [`conf_display`, `conf_commit`); or two or more sack tracks overlap with IoU > 0.6; or the vehicle interior zone is > 50% occluded by a `person`-sized foreground blob for > 3 s. The dwell timer pauses during the ambiguity and resumes if it clears within `track_buffer`.
+
+**FS-304 · Duplicate suppression.** A (track ID, vehicle, event type) triple can be committed at most once. Re-identified tracks (same ID after occlusion) inherit their event history.
+
+**FS-305 · Event commit (FR-405, BR-16, FR-1202).** Committing an event = one atomic write of the event record (timestamp, camera, track, vehicle, type, confidence, evidence link) + session counter update, then a live push to the dashboard. If the write fails, the count does not change and a `SYSTEM` alert is raised — the dashboard never shows a number that is not durably stored.
+
+**FS-306 · Vehicle interior zone derivation (FR-401, FR-504).** For each detected vehicle, the interior zone = the vehicle's bbox intersected with the camera's vehicle-bed reference band (FS-103), inset by a configurable margin (`bed_inset`, default 5% of bbox). This is the operational definition of "inside the vehicle" per BRD Section 6 and OQ-18; for covered/closed vehicles the zone is the visible loading aperture band.
+
+**FS-307 · Sack-to-vehicle assignment (FR-504, BR-08).** A crossing is attributed to the vehicle whose interior zone contains the track's center at COUNTED_INSIDE commit time. If two vehicle zones overlap at that point, the event is attributed to the vehicle with greater bbox overlap with the track, and an `UNCERTAIN_ASSIGNMENT` alert is raised for review.
+
+---
+
+# 5. M4 — Vehicle & Session Management
+
+**FS-401 · Vehicle detection & labels (FR-501, FR-502).** `vehicle` detections inside a loading zone become vehicle tracks. The first vehicle of a calendar day is "Vehicle 1", then 2, 3… Labels reset daily; session records keep their label permanently.
+
+**FS-402 · Session lifecycle (FR-601…FR-605, BR-11…BR-15).**
+
+| State | Entry | Exit |
+|---|---|---|
+| MONITORING | System default per loading area | First qualifying load activity |
+| ACTIVE | Auto: a sack track reaches INSIDE_PENDING for a present vehicle (BR-11 — parking alone never starts a session). Manual: operator presses Start Loading | Vehicle departs or operator presses End Loading |
+| DEPARTING | Vehicle track absent from the area > 5 s | Timer `t_finalize` (default 15 s, range 10–20 s per BR-15) elapses → COMPLETED; vehicle reappears and is re-associated → back to ACTIVE (same session, BR-14) |
+| COMPLETED | Finalization or manual end | Terminal; history record written (FS-1002) |
+
+Loading pauses of any length with the vehicle still present keep the session ACTIVE (BR-13). Sack movement with no vehicle present never creates a session or events (BR-12).
+
+**FS-403 · Vehicle re-association (FR-604, BR-14).** During DEPARTING, and for up to `t_reassociate` (default 30 min, per BRD OQ-13 assumption) after COMPLETED, a returning vehicle in the same area is matched by appearance similarity + size; a match continues/reopens the same session and logs a "vehicle returned" note. Beyond the window, a new session starts.
+
+**FS-404 · Pre-existing sacks (FR-505, BR-09, BR-10).** At session start, sack detections already inside the vehicle interior zone set `preexisting_sacks = Yes` and are registered as COUNTED-equivalent *ghost* tracks with count contribution 0 — so their later movement inside the zone is ignored, but a ghost that fully exits the zone emits **no −1** (they were never +1) and instead raises an `INFO` note. Session count starts at 0 and reflects only this session's events.
+
+**FS-405 · Manual controls (FR-602).** Start Loading (select area/camera; creates ACTIVE session bound to the present vehicle or "Vehicle —" if none detected), End Loading (immediate COMPLETED, skipping DEPARTING), and a mode selector Automatic / Manual per loading area. In Manual mode, auto-start (FS-402) is disabled; counting rules are otherwise identical.
+
+---
+
+# 6. M5 — Multi-Camera Coordination
+
+**FS-501 · Primary-counter model (FR-702, FR-703, BR-07).** Each loading area designates exactly one **Primary** camera; only the Primary's counting engine commits count events for that area, which structurally guarantees one physical sack → one count even when several cameras see it. Secondary cameras run full detection/tracking for display, corroboration, and health, and their uncertainty conditions raise alerts against the same session.
+
+**FS-502 · Failover.** If the Primary goes `OFFLINE` or `POOR_VIEW` for > 10 s and a healthy Secondary covers the same area, the Secondary is promoted automatically; the switchover moment is logged and an `UNCERTAIN_HANDOVER` alert is raised because track identities do not carry across cameras. If no healthy camera remains, BR-17/BR-19 behavior applies.
+
+**FS-503 · Session unity (FR-703).** All cameras assigned to a loading area contribute to the single session of that area; the dashboard shows one count per vehicle regardless of the camera being viewed.
+
+**FS-504 · Time base (FR-704).** All modules stamp events with the synchronized system clock; camera-reported timestamps are recorded but never used for ordering. A skew monitor raises a `SYSTEM` alert if any stream's embedded time drifts > 2 s from system time.
+
+---
+
+# 7. M6 — Alerts & Review
+
+**FS-601 · Alert catalogue (FR-1001…FR-1004).**
+
+| Code | Severity/banner | Trigger | Evidence |
+|---|---|---|---|
+| UNCERTAIN_CROSSING | Orange — "Attention / Possible Counting Issue" | FS-302/FS-303 during entry | Clip |
+| UNCERTAIN_EXIT | Orange — same banner | FS-302 during exit | Clip |
+| UNCERTAIN_ASSIGNMENT | Orange — same banner | FS-307 tie-break used | Clip |
+| UNCERTAIN_HANDOVER | Orange — same banner | FS-502 promotion | Clip |
+| CAMERA_OFFLINE | Red — "Camera Offline — Sack Count May Be Incomplete" | FS-104 | Timestamps |
+| POOR_VIEW | Orange — "Poor Camera View — Counting Accuracy May Be Affected" | FS-104 | Snapshot + timestamps |
+| MISSING_VIDEO | Red — "Unverified / Missing Video" | FS-1103 | Gap record |
+| BELOW_FLOOR | Orange badge | FS-102 | — |
+| STORAGE / SYSTEM | Red | FS-905 thresholds; FS-305 write failure; FS-504 skew | Log ref |
+
+**FS-602 · Banner behavior.** Active alerts render as stacked colored banners on the live view and a count badge in navigation; banners clear automatically when the condition ends but the alert record persists.
+
+**FS-603 · Evidence clips (FR-1001, FR-1304).** Every clip-bearing alert saves video from `clip_pre` (default 10 s) before to `clip_post` (default 10 s) after the trigger, with overlay burned in, linked to the session and alert.
+
+**FS-604 · Review queue (FR-1005).** A dedicated screen lists all unreviewed alerts (filter: session, camera, type, date). Opening an alert plays its clip; "Mark reviewed" stamps time and clears it from the queue. Session records and history rows display their unreviewed-alert count until zero. Nothing auto-expires from the queue.
+
+---
+
+# 8. M7 — Web Dashboard
+
+**FS-701 · Screens.** (1) Live, (2) Multi-camera grid, (3) Session detail, (4) History, (5) Alert review, (6) Uploads, (7) Settings (cameras, calibration, recording, storage).
+
+**FS-702 · Live screen (FR-901, FR-902).** Left: annotated video of the selected camera (default: area Primary; switcher per FR-903). Right panel per active vehicle/session: Vehicle label; session status; Net / Loaded / Removed counts (net rendered largest); start time; duration; last sack activity time; mode (Auto/Manual); pre-existing-sacks badge; camera + AI status dots; unreviewed-alert count. Banner strip on top (FS-602). Manual Start/End controls. All figures update via live push within 2 s of commit (NFR-101); no page refresh.
+
+**FS-703 · Annotated video (FR-902, FR-1307).** Overlay on live and saved video: green bbox per tracked sack (orange while CROSSING/PENDING, blue once COUNTED), vehicle bbox with label, interior-zone outline (toggleable), running net count top-left, and event flashes "+1"/"−1" at commit. Internal diagnostics (track IDs, confidences) are hidden by default behind a "diagnostics" toggle (FR-902).
+
+**FS-704 · Multi-camera grid (FR-903).** 2×2 (extendable) grid of annotated streams; clicking a tile focuses it in the Live screen. Counting is unaffected by what is viewed (FR-904).
+
+**FS-705 · Session detail.** Full record per FR-1301: identity, timing, counts, original AI vs corrected count with correction history, event timeline (each event → jump to evidence), alert list, camera interruption/poor-view/missing-video periods, first/final vehicle images, saved videos with download buttons, model version.
+
+**FS-706 · History (FR-1302).** Table of sessions, filterable by date range, time, vehicle label, final count (exact/range), status, session type (Live/Upload), and alert presence; row click → Session detail.
+
+**FS-707 · Background independence (FR-904, BR-21).** All processing is server-side; browsers are pure viewers. Reopening the dashboard reflects current truth from the server within one refresh cycle.
+
+---
+
+# 9. M8 — Uploaded Video Analysis
+
+**FS-801 · Upload UI (FR-801).** The Uploads screen accepts one or more files via file picker or drag-and-drop. Client shows per-file size; files > 2 GB are refused client-side with "File exceeds the 2 GB limit" and, regardless, the server enforces the same limit (upload aborted with a specific error). Multiple files queue independently.
+
+**FS-802 · Validation (FR-802).** Accepted: MP4, MKV, AVI, MOV containers; H.264/H.265 video. On receipt the server inspects the file; failures return exact messages: "Unsupported format — allowed: MP4, MKV, AVI, MOV (H.264/H.265)"; "File is corrupt or unreadable"; "No video stream found". Valid files enter state QUEUED.
+
+**FS-803 · Queue & progress (FR-803).** States: QUEUED → PROCESSING → COMPLETED | FAILED. The screen shows per-file: state, % progress (frames processed ÷ total frames), elapsed, ETA, and a cancel control (QUEUED or PROCESSING). Live camera processing always preempts upload processing (NFR-105); when preempted, state shows "Processing (yielding to live)".
+
+**FS-804 · Analysis (FR-804).** The file is processed by the identical M2→M3→M4 pipeline in offline mode: same model version, thresholds, state machine, business rules, vehicle labeling ("Vehicle 1…" scoped to the file), pre-existing-sack handling, and uncertainty logic. Output events are stamped with video-relative timestamps.
+
+**FS-805 · Results (FR-805).** A completed upload produces an **Upload session**: net/loaded/removed counts, per-vehicle breakdown, count-over-time chart, and a chronological event list (loads, removals, uncertainty alerts) each with a video timestamp.
+
+**FS-806 · Annotated playback (FR-806).** The player streams the annotated output with the FS-703 overlay, full seek bar, event markers on the timeline, and "jump to event" from the event list. This is replay of completed analysis; the overlay and count behave exactly as the live view does.
+
+**FS-807 · Download (FR-807).** "Download annotated video" delivers the burned-in MP4; "Download source" returns the original file while retained.
+
+**FS-808 · Storage & retention (FR-808, FR-810).** Upload sessions appear in History labeled "Uploaded Video Analysis" and never mix into live-session statistics. Source and annotated files persist until the operator deletes them; the Uploads screen shows total storage used by uploads.
+
+**FS-809 · Isolation rule (FR-809, BR-25).** No upload result ever modifies a live session automatically. From an Upload session, "Use as correction reference" deep-links into the manual-correction flow (FS-1001) of a chosen live session, pre-filling the reason field with the upload session reference.
+
+---
+
+# 10. M9 — Recording, Evidence & Retention
+
+**FS-901 · First/final images (FR-1303).** On session ACTIVE, the system captures the best vehicle frame within the first 10 s; on COMPLETED, the last clear frame of the loaded vehicle before departure. Both attach to the session.
+
+**FS-902 · Full-session recording (FR-1305).** Per camera, a recording policy: Off / On / Ask-when-operator-present; default **Off** for unattended automatic sessions (BRD OQ-14 default). When On, raw footage of the whole session is kept and an annotated copy can be generated on demand; at save time the operator (or policy default) sets retention days.
+
+**FS-903 · Downloads & overlay (FR-1306, FR-1307).** All saved session videos download over the LAN with overlay burned in per FS-703.
+
+**FS-904 · Retention engine (FR-1308).** Daily job: uncertainty/warning clips and important-event clips expire after 90 days; first/final images never auto-expire; full videos expire per their chosen retention; upload media exempt (FS-808). Deletions are logged.
+
+**FS-905 · Storage guard (NFR-401).** Storage meter on Settings; at 80% a STORAGE warning, at 90% a red alert; at 95% new full-session recording and upload acceptance stop with explicit messages while **counting always continues**. Expired-clip purge runs first before any stop.
+
+---
+
+# 11. M10 — Corrections, Audit & History Data
+
+**FS-1001 · Correction flow (FR-1401, BR-23, BR-24).** On a COMPLETED session (live or upload-referenced), Correct Count opens a form: corrected net count (required), reason (optional free text), evidence reference (optional link to clip/upload session). Submission never edits the original: the session then shows "AI count: 199 · Corrected: 200" with full correction history (old value, new value, time, actor = "Operator"). Multiple corrections stack chronologically.
+
+**FS-1002 · Session record (FR-1301).** The COMPLETED record persists every field listed in BRD FR-1301 plus model version and the FS-502/FS-504 log notes; it is immutable except through FS-1001.
+
+---
+
+# 12. M11 — Recovery & Catch-Up
+
+**FS-1101 · Durable state & restart (FR-1201, FR-1202, BR-22).** Committed events are the source of truth; session counters are derivable from them. On process start after crash/power loss the system: reloads all non-COMPLETED sessions, recomputes counters from events, resumes stream processing, and records a restart marker with downtime start (last processed frame time per camera) and recovery time.
+
+**FS-1102 · Catch-up (FR-1204, BR-20).** If an NVR source is configured for a camera (TDD §11), the system requests footage covering [downtime start, recovery time], processes it through the standard pipeline tagged `source=catchup`, commits only events inside the gap window, appends them to the still-open session, and reconciles the live count. A completed catch-up logs "Recovered N events from footage."
+
+**FS-1103 · Unverified gaps (FR-1203, BR-19).** If footage is unavailable or catch-up fails, the gap is stored, the session and history row carry the red "Unverified / Missing Video" mark with exact start/recovery times, the count-may-be-incomplete warning shows on the session, and the gap enters the review queue (FS-604). The system never assumes zero movement in a gap.
+
+---
+
+# 13. Error-Handling Matrix
+
+| Condition | System behavior | User-visible result |
+|---|---|---|
+| RTSP connect/decode failure | Reconnect with exponential backoff (2 s→60 s cap) | CAMERA_OFFLINE banner + timestamps |
+| Detector/model file missing or load error | Camera worker halts counting for that camera | SYSTEM alert "AI unavailable on <camera>"; BR-19 gap handling applies |
+| Inference overload (frame backlog > 3 s) | Drop to lower sampling rate, log | AI status dot amber; SYSTEM alert if sustained > 60 s |
+| Event write failure (DB down) | No count change; retry queue | SYSTEM red alert; live view shows last durable count |
+| Disk ≥ 95% | Stop new recordings/uploads, keep counting | STORAGE red alert with exact message |
+| Upload > 2 GB | Reject pre-transfer (client) and at server | "File exceeds the 2 GB limit" |
+| Upload bad codec/corrupt | Reject in validation | Exact FS-802 message |
+| Upload worker crash mid-file | File returns to QUEUED once; second failure → FAILED | Error with retry button |
+| NVR unreachable for catch-up | Retry ×3 then give up | FS-1103 unverified gap |
+| WebSocket drop | Client auto-reconnect; full state resync on reconnect | Brief "reconnecting…" toast |
+| Clock skew > 2 s on a stream | Log + alert | SYSTEM alert naming the camera |
+
+---
+
+# 14. Functional Acceptance Criteria
+
+Acceptance is measured against BRD Section 3 metrics on the BRD Section 17 scenario set. Functionally: every scenario in Section 17 must map to observable behavior specified in this FSD (state transitions, alerts, records) with no unspecified outcome; every count shown must be reproducible from the durable event log; every miscount in validation must be covered by at least one alert whose period includes the error (M3 ≥ 95%); count latency ≤ 2 s (M4); 100% restart-recovery correctness on induced failures (M5); upload sessions of each supported container, including a file within 2% of the 2 GB limit, must complete with FS-805 results and FS-806 playback.
+
+# 15. Traceability
+
+Module map (Section 1) provides FR→module coverage; each FS cites its FRs/BRs inline. BRD requirements with no FSD behavior: none. FSD behaviors with no BRD source: FS-304 (duplicate suppression — implied by BR-01/BR-07), FS-404 ghost-track mechanism (implements BR-09 precisely), FS-502 failover (implied by FR-702/NFR-302), FS-905 storage guard (NFR-401).
+
+*End of document.*

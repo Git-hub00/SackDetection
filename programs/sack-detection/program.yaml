@@ -1,0 +1,103 @@
+# program.yaml — DERIVED by agents from programs/sack-detection/brd.md + organisation
+# defaults (flowchart node V6). The human approves this profile at Gate 0.
+# Nothing here overrides the BRD; where the BRD leaves an open question (OQ-nn),
+# this file records the working assumption the build proceeds on.
+
+program:
+  name: sack-detection
+  title: AI-Based Sack Detection, Counting & Video Analysis System
+  brd: programs/sack-detection/brd.md
+  documents:
+    fsd: docs/fsd.md          # v1.0 — provided at intake
+    tdd: docs/tdd.md          # v1.0 — provided at intake
+    ux: docs/ux-design.md     # v1.0 — authored Phase 1 (S3)
+    threat_model: docs/threat-model.md  # v1.0 — authored Phase 1 (S4)
+  stage: MVP
+  deployment_scope: single mill location
+
+# ── Technology stack (from TDD §2; binding) ─────────────────────────────────
+stack:
+  backend:
+    language: python-3.11
+    api: fastapi + uvicorn
+    db: postgresql-16 (sqlalchemy-2, alembic)
+    bus: redis-7 (streams + pub/sub)
+    logging: structlog JSON
+  vision:
+    detector: rf-detr-large (apache-2.0)     # BRD §14; fallback DEIM-D-FINE
+    inference: onnxruntime -> tensorrt-fp16  # CPU ONNX path for dev/CI
+    tracker: bytetrack (supervision)
+    video: ffmpeg-6 + opencv-4.10
+  frontend:
+    framework: react-18 + vite + typescript + tailwind
+    live_video: mjpeg @ 10 fps
+    playback: mp4 h264 over http-range
+  deploy:
+    containerization: docker-compose + nvidia-container-toolkit
+    target: ubuntu-24.04 single on-site GPU server (BRD OQ-05 default)
+
+# ── Environments ────────────────────────────────────────────────────────────
+environments:
+  dev-ci:
+    where: CI runners / developer machines (no GPU)
+    detector: scripted stub + optional onnx-cpu
+    purpose: unit + integration + contract tests; synthetic fixture videos only
+  staging:
+    where: on-site docker stack, pre-cutover
+    data: synthetic test data only (never real customer data)
+  production:
+    where: mill LAN GPU server
+    deploy_gate: G7 — human one-click only; NO agent identity can deploy
+    network: LAN-isolated per NFR-501 (no auth in MVP -> no public exposure)
+
+# ── Reference capacities & defaults adopted from BRD working assumptions ────
+assumptions_adopted:
+  cameras_mvp: 4 concurrent 1080p15 streams (OQ-06)
+  loading_areas: 1-2 (OQ-06)
+  media_storage: 2 TB at /data, warn 80% / alert 90% / stop 95% (OQ-10)
+  upload_limit: 2 GiB per file; mp4/mkv/avi/mov, h264/h265 (FR-801/802)
+  session_reassociate_window: 30 min (OQ-13)
+  full_video_default: off unless pre-enabled per camera (OQ-14)
+  dashboard_env: Chrome on Windows, 1080p, English (OQ-16)
+
+# ── Gates (approval = human plain-language reply; silence is never approval) ─
+gates:
+  g0: scope + program profile
+  g1: design baseline (FSD, TDD, UX, threat model)
+  g3: plan (epics/stories/sequence) — nothing dispatches before approval
+  g5: security verdict — only the human accepts risk
+  g6: change advisory — sets the deployment window
+  g7: production environment — human-only one-click; agents structurally excluded
+ledger: GATES.md
+
+# ── Delivery mechanics for this program run ──────────────────────────────────
+delivery:
+  repo: sharpmindlabs/SackDetection
+  integration_branch: claude/project-flow-review-sp8opa   # program mainline; PRs merge here
+  feature_branch_pattern: feature/SAC-<n>
+  review: every PR reviewed by a different agent; author never merges own change
+  review_rounds_max: 3      # then parked with a decision memo
+  lane_capacity: 1          # scaler: min(ready parallel-safe tickets, lanes, budget)
+  jira:
+    site: sharpmindlabs.atlassian.net
+    project: SAC
+  confluence:
+    space: SackDetect1
+    home_page_id: "162824366"
+
+# ── Model policy (TDD §14 hard constraint carried through) ───────────────────
+model_policy:
+  bring_up: COCO-pretrained RF-DETR checkpoint so the system runs end-to-end on
+    day one; dashboard shows "Bring-up model — counts not production-valid"
+  production_gate: fine-tuned detector precision & recall >= 0.97 on held-out
+    mill validation set (NFR-204) before live pilot
+  dataset: DR-101 — real mill footage, ~5k-15k annotated frames; REQUIRES the
+    site; cannot be produced off-site. Largest schedule risk (R-01).
+  versioning: model_versions registry; every session stamps model_version_id (OQ-19)
+
+# ── Acceptance ───────────────────────────────────────────────────────────────
+acceptance:
+  metrics: [M1, M2, M3, M4, M5]   # BRD §3
+  scenario_matrix: BRD §17
+  authority: mill owner; >=30 sessions, >=3000 sacks (OQ-20)
+  definition_of_done: TDD §19 production-readiness checklist

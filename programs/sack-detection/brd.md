@@ -1,0 +1,474 @@
+# Business Requirements Document (BRD)
+## AI-Based Sack Detection, Counting & Video Analysis System
+
+| Field | Value |
+|---|---|
+| Document version | 1.0 |
+| Date | 14 August 2026 |
+| Status | Draft — pending resolution of Open Questions (Section 15) |
+| Project stage | MVP requirements |
+| Deployment scope | Single mill location |
+| Primary interface | Web dashboard |
+| Data sources | Live CCTV streams + operator-uploaded video files |
+| Source document | Requirements Q&A transcript (Q1–Q60) |
+
+**How to read this document:** every functional requirement (FR), business rule (BR), non-functional requirement (NFR), and data requirement (DR) carries an ID, a MoSCoW priority, and a source — either a question number (Qn) from the requirements Q&A transcript or **Derived**, meaning the requirement was identified during gap analysis of that transcript rather than stated directly in it. Measurable acceptance targets live in Sections 3 and 12, undecided items in the Open Questions register (Section 15), known risks in Section 16, and full Q&A-to-requirement traceability in Section 19.
+
+> Requirements marked **[Proposed — confirm]** are defaults chosen by the author and require explicit business sign-off; until signed off, they are working assumptions, not commitments.
+
+---
+
+# 1. Executive Summary
+
+The project delivers an AI-powered system that watches vehicle-loading activity at a mill through CCTV cameras, detects and tracks each individual sack, and maintains an accurate live **net sack count per vehicle** (sacks loaded minus sacks removed). The system runs with minimal human supervision, continues operating when nobody is watching the dashboard, survives camera and server interruptions, and never hides its own uncertainty: whenever it cannot confidently determine what happened, it flags the moment, saves video evidence, and lets an operator review and correct the count later while preserving the original AI result.
+
+Alongside live monitoring, the system provides a second input path: the operator can **upload recorded loading videos (up to 2 GB per file)** and receive the same detection, tracking, and counting analysis as a live session, including an annotated playback view in the dashboard showing bounding boxes and the running count.
+
+The business goal is a count trustworthy enough to replace manual tally counting. Because "100% accuracy" is not a verifiable engineering target, this document defines measurable accuracy metrics and acceptance thresholds (Section 12, NFR-201 to NFR-204) that operationalize the intent "as close to 100% as practically possible."
+
+---
+
+# 2. Business Problem
+
+Vehicles arrive at the mill and workers load sacks manually, one by one or several at a time; a conveyor belt is sometimes used. Determining exactly how many sacks entered each vehicle currently requires manual observation, which fails in practice because:
+
+- Multiple workers load simultaneously, sometimes carrying more than one sack each.
+- Sacks overlap, occlude each other, and move at unpredictable speeds.
+- Sacks are sometimes removed after loading, and workers rearrange sacks inside the vehicle.
+- More than one vehicle is occasionally loaded at the same time, sometimes in the same camera view.
+- Loading happens indoors and outdoors, day and night, in dust and changing light.
+- Nobody can watch continuously, and manual tallies are error-prone and unauditable.
+
+Miscounts create direct commercial exposure (disputes over dispatched quantity), and the absence of evidence makes disputes unresolvable after the fact.
+
+---
+
+# 3. Business Objectives & Success Metrics
+
+**Primary objective.** For every vehicle-loading session, automatically produce a net sack count that matches a trusted manual physical count, with all periods of reduced confidence explicitly flagged and evidenced.
+
+**Formula.** Net Sack Count = Sacks Loaded − Sacks Removed. (Example: 100 loaded, 3 removed → final count 97.)
+
+**Measurable success metrics [Proposed — confirm]:**
+
+| # | Metric | Definition | MVP target |
+|---|---|---|---|
+| M1 | Net-count accuracy | 1 − (\|AI net − manual net\| ÷ manual net), per session | ≥ 99.5% under standard conditions; ≥ 98% under hard conditions (night, dust, heavy occlusion, conveyor, multi-vehicle) |
+| M2 | Exact-session rate | % of validation sessions where AI net equals manual net exactly | ≥ 90% standard; ≥ 75% hard |
+| M3 | Flagged-error coverage | % of sessions with a count error where the system raised at least one uncertainty/health alert covering the error period | ≥ 95% |
+| M4 | Count update latency | Time from confirmed load/removal event to dashboard update | ≤ 2 seconds |
+| M5 | Recovery correctness | Sessions restored after server restart with correct last-known count | 100% of tested restarts |
+
+M3 exists because the business accepted that errors will occur (Q10, Q60): the system's obligation when it errs is to have flagged the risky period so a human can audit it. An unflagged error is a more serious failure than a flagged one.
+
+---
+
+# 4. Scope
+
+## 4.1 In Scope (MVP)
+
+AI sack detection; individual sack tracking; net counting per vehicle; loading and removal event detection; vehicle detection with temporary IDs (Vehicle 1, 2, 3…); multiple simultaneous vehicles; multiple cameras with cross-camera sack de-duplication; automatic and manual session start/end; 24/7 automatic mode and manual mode; live web dashboard with annotated CCTV video and session details; camera health monitoring; AI uncertainty detection with evidence clips; loading-session history with search and filters; first/final vehicle images; optional full-session recording with operator-chosen retention and download; annotated (overlay) saved/downloaded video; manual count correction with audit trail; server-restart session recovery; catch-up analysis from recorded NVR footage where technically available; **uploaded-video analysis (≤ 2 GB per file) with counting results and annotated playback**; one mill location.
+
+## 4.2 Out of Scope (MVP)
+
+Mobile application and mobile monitoring; vehicle number-plate recognition; vehicle-type classification (lorry/tempo/mini-truck); user login and multi-role access (Admin/Supervisor/Manager); downloadable PDF reports; daily summary dashboards and analytics; sack type/brand/size/weight classification; multi-mill management; audible alarms; estimation of the quantity of pre-existing sacks already inside a vehicle.
+
+---
+
+# 5. Stakeholders & Users
+
+| Role | MVP involvement |
+|---|---|
+| Mill owner / business sponsor | Approves requirements, accuracy targets, open-question decisions, and acceptance results |
+| Operator (single logical user) | Views live activity and counts, reviews alerts and clips, starts/ends sessions manually, switches cameras, decides full-video recording and retention, downloads videos, uploads videos for analysis, corrects counts |
+| Workers | Appear on camera; no system interaction. Subject of privacy obligations (NFR-601, OQ-09) |
+| Implementation team | Builds and validates the system against this BRD |
+
+No login is required in the MVP; corrections are attributed generically to "Operator" (Q30, Q31). Named accountability arrives with authentication in a future version.
+
+---
+
+# 6. Definitions
+
+- **Sack** — a filled bag of mill product handled by workers or conveyor. Physical specification (size range, material, weight classes, colour range) is an open item (OQ-07) and is required for dataset design.
+- **Loading zone** — the calibrated region of a camera view within which vehicle-loading activity is monitored.
+- **Vehicle interior boundary** — the per-vehicle region (in camera view) crossing into which constitutes "entering the vehicle." Because a 2D camera cannot literally verify that a sack "remains inside" a closed cargo body, counting is defined against this calibrated boundary plus track persistence rules (BR-01, OQ-18).
+- **Session** — the period during which one vehicle is being loaded/unloaded, from first loading activity to confirmed departure or manual end.
+- **Track** — the maintained identity of one physical sack across consecutive frames (and across cameras after de-duplication).
+- **Loading event / Removal event** — a confirmed +1 / −1 transition for a specific track against a specific vehicle.
+- **Uncertainty event** — a period where the AI's confidence in its own counting falls below threshold; always alerted and evidenced, never silently guessed through.
+- **Live session** — a session produced from live CCTV streams. **Upload session** — an analysis produced from an operator-uploaded video file; stored and labelled separately (FR-808).
+- **Standard / hard conditions** — see M1; the exhaustive condition list is in Section 17.
+
+---
+
+# 7. Assumptions
+
+- A1. At least one existing CCTV camera provides an unobstructed view of the loading action area; exact placement is not yet fixed (Q2).
+- A2. An accessible video feed (e.g., RTSP) or a workable capture interface exists or can be installed for each camera used (Q13, Q14).
+- A3. Where the recorded-footage catch-up feature (FR-1204) is required, the NVR/DVR exposes recorded footage programmatically or via retrievable export. If it does not, catch-up degrades to the missing-footage procedure (BR-19). This assumption is unverified (OQ-01) and is a project risk (R-03).
+- A4. Sufficient real loading footage from this mill can be collected and annotated before model training (DR-101). Without it, no accuracy target in this document is achievable.
+- A5. The mill can provide manual ground-truth counts during validation (Section 17).
+- A6. Continuous operator monitoring will not exist (Q8); alert review happens after the fact (FR-1005).
+
+# 8. Constraints
+
+- C1. Single mill, single physical location for MVP (Q57).
+- C2. Existing CCTV preferred; new cameras only where accuracy demands (Q13, FR-102).
+- C3. No fixed loading rate exists; the system must not assume one (Q11).
+- C4. Architecture must permit either cloud or local/edge deployment; the choice is deferred to the TDD (Q15, OQ-05).
+- C5. Visual alerts only; no sound (Q34).
+- C6. No authentication in MVP (Q31) — with the security consequence recorded in NFR-501 and R-06.
+
+# 9. Dependencies
+
+- D1. CCTV inventory and stream-access confirmation (OQ-01) — blocks integration design and the catch-up feature.
+- D2. Annotated training dataset (DR-101) — blocks model fine-tuning and every accuracy target.
+- D3. Hardware/deployment decision (OQ-05) — blocks performance sizing, upload-processing throughput (NFR-105), and cost.
+- D4. Business sign-off of all items marked [Proposed — confirm] and of Section 15 defaults.
+
+---
+
+# 10. Functional Requirements
+
+Each requirement lists a MoSCoW priority and its source: a question number (Qn) from the requirements Q&A transcript, or "Derived" for requirements identified through gap analysis.
+
+## 10.1 Video Input & CCTV Integration
+
+**FR-101 · Existing-CCTV-first integration · Must · Q13.** The system shall integrate with the mill's existing CCTV cameras wherever they provide adequate views.
+
+**FR-102 · Additional dedicated cameras · Should · Q13.** Where existing placement or image quality cannot support the accuracy targets, dedicated cameras may be added specifically for sack counting.
+
+**FR-103 · Broad CCTV compatibility · Must · Q14.** The system shall support common CCTV technologies where an accessible feed exists: IP cameras, RTSP streams, NVR systems, DVR systems, and analog CCTV via capture hardware. Compatibility is bounded by Assumption A2 and the minimum input floor in FR-104.
+
+**FR-104 · Minimum input quality floor · Must · Derived [Proposed — confirm].** Accuracy commitments apply only to feeds meeting a minimum floor of 1080p resolution at 15 fps with the loading area occupying a usable portion of the frame. Feeds below the floor are accepted but flagged on the dashboard as "Below recommended quality — accuracy not warranted." Rationale: "support all CCTV" without a floor makes every accuracy target unfalsifiable.
+
+**FR-105 · Camera onboarding & zone calibration · Must · Derived.** For each camera, an installer/operator workflow shall define the loading zone and vehicle-interior boundary references used by the counting logic, and shall allow recalibration when a camera is moved (linked to FR-1102 poor-view detection).
+
+## 10.2 Sack Detection
+
+**FR-201 · Sack detection · Must · Q1, Q12.** The AI shall detect sacks in the monitored loading area across varying appearance, orientation, position, handling method, background, lighting, and loading speed.
+
+**FR-202 · Individual detection in groups · Must · Q51.** Every physical sack shall be detected individually even when one worker carries multiple sacks, workers move side-by-side, sacks travel close together on a conveyor, or sacks partially overlap.
+
+**FR-203 · Domain-trained model · Must · Derived.** Detection shall use a model fine-tuned on annotated footage from this mill's actual cameras (DR-101). A generic pretrained model without mill-specific fine-tuning does not satisfy this requirement.
+
+## 10.3 Sack Tracking
+
+**FR-301 · Track continuity · Must · Q19, Q51.** Each detected sack shall be tracked while visible so the same sack is not re-counted as a new object as it moves, is briefly occluded, or is handed between workers.
+
+**FR-302 · Occlusion tolerance · Must · Q9, Q12.** Tracking shall tolerate brief occlusion by workers, other sacks, or structures; where identity cannot be maintained confidently, the system raises an uncertainty event (BR-16) rather than guessing.
+
+**FR-303 · Cross-camera identity · Must · Q47.** Where multiple cameras see the same physical sack, the system shall associate the observations into a single logical track so the sack is counted exactly once (BR-07).
+
+## 10.4 Counting & Event Logic
+
+**FR-401 · Loading event (+1) · Must · Q19, Q20.** A sack is counted +1 only when its track crosses the vehicle-interior boundary and persists inside for a confirmation period; approaching, touching, or resting on the vehicle edge shall not count (BR-01, BR-04).
+
+**FR-402 · Removal event (−1) · Must · Q3.** A previously counted sack whose track clearly exits the vehicle shall decrement the count by 1 (BR-02).
+
+**FR-403 · Rearrangement immunity · Must · Q19.** Movement, rotation, stacking, or reordering of sacks inside the vehicle shall cause no count change and no duplicate events (BR-03).
+
+**FR-404 · Outside-drop handling · Must · Q52.** A sack carried toward the vehicle, dropped outside, picked up, and finally loaded counts +1 exactly once, at final loading (BR-05).
+
+**FR-405 · Confidence gating · Must · Q50.** Events are committed to the count only above the confidence threshold; sub-threshold observations produce uncertainty events instead (BR-16). Threshold ownership and tuning: OQ-15.
+
+## 10.5 Vehicle Detection & Handling
+
+**FR-501 · Vehicle detection · Must · Q1, Q5.** The system shall detect vehicles of any common type in the loading area; number plates are out of scope (Q6).
+
+**FR-502 · Temporary vehicle IDs · Must · Q21, Q22.** Detected vehicles receive temporary identifiers (Vehicle 1, Vehicle 2, …) bound to their sessions. No vehicle-type labels in MVP.
+
+**FR-503 · Multiple simultaneous vehicles · Must · Q16, Q17.** The system shall maintain fully separate live counts for multiple vehicles, whether in different loading areas, the same loading area, or the same camera view.
+
+**FR-504 · Automatic sack-to-vehicle assignment · Must · Q18.** When multiple vehicles are visible, the AI shall assign each loading/removal event to the correct vehicle without operator involvement.
+
+**FR-505 · Pre-existing sack indication · Must · Q36–Q38.** If a vehicle already contains sacks when a session starts, the dashboard shows "Pre-existing sacks detected: Yes" and the session count starts at 0; no estimation of the pre-existing quantity is attempted (BR-09).
+
+## 10.6 Session Management
+
+**FR-601 · Automatic 24/7 mode · Must · Q5, Q53.** The system shall continuously monitor feeds and open a session automatically when genuine loading activity toward a present vehicle begins — not merely when a vehicle arrives (BR-11) and never for sack movement unrelated to a vehicle (BR-12).
+
+**FR-602 · Manual mode · Must · Q5, Q53.** The operator shall be able to start and end sessions manually via Start Loading / End Loading controls, and to select between automatic and manual modes.
+
+**FR-603 · Session persistence through breaks · Must · Q56.** A session stays open through loading pauses of any length while the same vehicle remains present (BR-13).
+
+**FR-604 · Vehicle continuity · Must · Q40.** If a vehicle repositions, changes angle, or briefly leaves and returns to view, the system shall attempt to recognize it as the same vehicle and continue the same session rather than opening a duplicate (BR-14).
+
+**FR-605 · Departure finalization delay · Must · Q39.** On detected departure, the session finalizes only after a 10–20 second delay confirming no further sack movement (BR-15).
+
+## 10.7 Multi-Camera Operation
+
+**FR-701 · Concurrent multi-camera processing · Must · Q59.** The system shall process multiple cameras simultaneously; the MVP reference capacity is 4 concurrent streams [Proposed — confirm, OQ-06], with architecture allowing more cameras later without redesign.
+
+**FR-702 · Cross-camera de-duplication · Must · Q47.** Same sack in two cameras → counted once (see FR-303).
+
+**FR-703 · Cross-camera session unity · Must · Q47, Q49.** Cameras covering the same loading area contribute to one logical vehicle session, not parallel sessions.
+
+**FR-704 · Time synchronization · Must · Derived.** All cameras, the NVR, and the AI server shall share synchronized clocks (e.g., NTP) within a tolerance defined in the TDD; de-duplication (FR-702) and catch-up (FR-1204) are unreliable without it.
+
+## 10.8 Uploaded Video Analysis Module
+
+**FR-801 · Video upload · Must · Derived.** The dashboard shall let the operator upload recorded loading videos with a hard limit of **2 GB per file**. Multiple files may be uploaded; each file is processed as its own upload session.
+
+**FR-802 · Supported formats · Must · Derived [Proposed — confirm].** MP4, MKV, AVI, and MOV containers with H.264 or H.265 video are supported. Unsupported or corrupt files are rejected with a clear, specific error message; files over 2 GB are rejected before transfer completes where technically possible.
+
+**FR-803 · Processing queue & progress · Must · Derived.** Uploaded files enter a processing queue. The dashboard shows per-file status (queued / processing / complete / failed), percentage progress, and an estimated time remaining. Live CCTV counting always has priority over upload processing (NFR-105).
+
+**FR-804 · Identical analysis pipeline · Must · Derived.** Upload sessions run the same detection, tracking, vehicle association, counting rules (BR-01…BR-16), and uncertainty logic as live sessions, so results are comparable and auditable to the same standard.
+
+**FR-805 · Upload results · Must · Derived.** On completion, the system shall present: net sack count, sacks loaded, sacks removed, per-vehicle breakdown when multiple vehicles appear, count-over-time, and a timestamped list of loading, removal, and uncertainty events.
+
+**FR-806 · Annotated playback ("live tracking view") · Must · Derived.** The dashboard shall play back the processed video with bounding boxes on every detected sack and the running count overlaid, with seek control and jump-to-event navigation to each loading/removal/uncertainty timestamp. Note: for uploads this is a playback of completed analysis, not real-time monitoring; the overlay behaves identically to the live view.
+
+**FR-807 · Annotated download · Should · Derived.** The operator may download the annotated output video (overlay burned in), consistent with FR-1307's overlay standard.
+
+**FR-808 · Separate session type · Must · Derived.** Upload sessions are stored in history clearly labelled "Uploaded Video Analysis," searchable alongside live sessions but never confusable with them.
+
+**FR-809 · No automatic effect on live counts · Must · Derived (BR-25).** An upload session never modifies any live session's count automatically. The operator may cite an upload analysis as the reason for a manual correction (FR-1401), preserving the audit trail.
+
+**FR-810 · Upload retention · Should · Derived [Proposed — confirm].** Source uploads and annotated outputs are retained until the operator deletes them, with a storage-usage indicator; automatic purging policy is part of OQ-10.
+
+## 10.9 Live Web Dashboard
+
+**FR-901 · Main live view · Must · Q23, Q48.** The dashboard shall show, per active session: live CCTV video with sack bounding boxes and visible live count; Vehicle ID; session status; loaded, removed, and net counts; session start time and duration; last sack activity time; camera status; AI status; warning count; loading area/camera name; automatic/manual mode; pre-existing-sack indication.
+
+**FR-902 · Clean interface · Must · Q23.** Business information first; internal AI diagnostics kept off the main screen.
+
+**FR-903 · Camera viewing modes · Must · Q49.** Default to the best/main camera; allow manual camera switching; provide a multi-camera grid view. Counting continues regardless of what the operator is viewing.
+
+**FR-904 · Dashboard independence · Must · Q43.** Counting continues when the browser is closed, minimized, or the monitor is off; reopening the dashboard shows the correct current state (BR-21).
+
+## 10.10 Alerts & Uncertainty Handling
+
+**FR-1001 · Uncertainty alerts · Must · Q9, Q50.** On heavy occlusion, overlapping sacks, lost tracking, ambiguous objects, blocked boundaries, or unusual movement, the system continues operating, displays "Attention / Possible Counting Issue," saves a clip of the moment, and links it to the session.
+
+**FR-1002 · Camera-offline alert · Must · Q32.** Feed loss displays "Camera Offline — Sack Count May Be Incomplete" and records outage start, recovery time, and affected session.
+
+**FR-1003 · Poor-view alert · Must · Q33.** Obstruction, dust, darkness, blur, or camera movement displays "Poor Camera View — Counting Accuracy May Be Affected" with start/end times recorded.
+
+**FR-1004 · Visual alert style · Must · Q34.** Severity-coded orange/red banners; no sound in MVP.
+
+**FR-1005 · Alert review queue · Must · Derived.** Because no one watches continuously (A6), every alert persists in a per-session review list until an operator marks it reviewed; session history shows unreviewed-alert counts. This closes the gap between "system alerts" and "nobody saw the alert."
+
+## 10.11 Resilience & Recovery
+
+**FR-1201 · Restart recovery · Must · Q44.** After power loss, crash, or restart, the system automatically restores the active session, last known count, vehicle state, and event state (BR-22).
+
+**FR-1202 · Durable event log · Must · Derived.** Every committed count event is durably persisted at commit time so FR-1201 restores counts exactly, and catch-up (FR-1204) can avoid double-counting already-processed events.
+
+**FR-1203 · Missing-footage handling · Must · Q46.** If downtime footage cannot be retrieved: continue the session from the last verified count, mark the gap "Unverified / Missing Video," warn that the count may be incomplete, record downtime start/recovery times, and route to operator review. The system never silently assumes zero movement during an evidence gap (BR-19).
+
+**FR-1204 · Recorded-footage catch-up · Should · Q45.** Where the NVR retains footage covering AI downtime (A3), the system retrieves and processes it after restart, reconciling the count (e.g., 120 before failure + 5 during downtime → 125) without double-counting (BR-20). If A3 fails at this site, FR-1203 applies instead.
+
+## 10.12 History, Evidence & Retention
+
+**FR-1301 · Session history record · Must · Q24.** Each completed session stores: session ID, vehicle ID, session type (live/upload), date, start/end times, duration, loading events, removal events, final net count, pre-existing-sack flag, alert counts, camera outages, poor-view periods, missing-video periods, corrections with original AI count, first vehicle image, final loaded-vehicle image, and linked evidence clips.
+
+**FR-1302 · History search · Must · Q41.** Filter and search by date, time, vehicle ID, final count, session status, session type, and alert presence.
+
+**FR-1303 · First/final vehicle evidence · Must · Q24.** Capture an image (or short clip) of the vehicle near session start and of the loaded vehicle before departure, enabling visual identification without plate recognition.
+
+**FR-1304 · Automatic evidence clips · Must · Q9, Q25.** Automatically save clips for uncertainty events and for significant loading/removal events where useful.
+
+**FR-1305 · Optional full-session recording · Must · Q25, Q27.** The operator decides whether to record a full session video and chooses its retention period. Default for unattended automatic sessions: OQ-14 [Proposed default: do not record full video unless the operator has pre-enabled it per camera].
+
+**FR-1306 · Video download · Must · Q27.** Saved full-session videos are downloadable to local disk.
+
+**FR-1307 · AI overlay on saved video · Must · Q27, Q28.** Saved and downloaded videos carry a clean overlay: per-sack bounding boxes, running count, vehicle ID, load/remove markers, session status, and warning indicators, without obscuring the loading action.
+
+**FR-1308 · Retention rules · Must · Q26, Q27.** Images: kept until manually deleted. Uncertainty/warning clips: 90 days. Important load/removal event clips: 90 days. Full session videos: operator-chosen period. Storage sizing and disk-full behaviour: OQ-10, NFR-401.
+
+## 10.13 Corrections & Audit
+
+**FR-1401 · Manual count correction · Must · Q29.** After reviewing evidence, the operator can correct a session's final count (e.g., AI 199 → corrected 200).
+
+**FR-1402 · Audit trail · Must · Q29, Q30.** The original AI count is never overwritten. The system retains original count, corrected count, correction time, reason where provided, and attribution ("Operator" in MVP). Corrections are visible in history, never silent (BR-23, BR-24).
+
+---
+
+# 11. Business Rules
+
+1. **BR-01** Sack confirmed entering and remaining inside the vehicle boundary → **+1** (Q19, Q20).
+2. **BR-02** Counted sack confirmed exiting the vehicle → **−1** (Q3).
+3. **BR-03** Rearrangement inside the vehicle → no count change, no duplicate events (Q19).
+4. **BR-04** Sack resting on the vehicle edge/platform → no count until confirmed inside (Q20).
+5. **BR-05** Sack dropped outside, later loaded → +1 once, at final loading (Q52).
+6. **BR-06** Multiple sacks moving together → each counted individually (Q51).
+7. **BR-07** Same sack in multiple cameras → counted once (Q47).
+8. **BR-08** Multiple vehicles → strictly separate per-vehicle counts and automatic assignment (Q16–Q18).
+9. **BR-09** Pre-existing sacks → excluded; presence flagged; session starts at 0 (Q36–Q38).
+10. **BR-10** Dashboard shows net sacks of the current session only, not total vehicle contents (Q37).
+11. **BR-11** Vehicle parked without loading → no session starts (Q55).
+12. **BR-12** Sack movement with no vehicle loading → no session, no count (Q54).
+13. **BR-13** Loading break with vehicle present → same session stays open (Q56).
+14. **BR-14** Vehicle repositions or briefly leaves view → same session continues where recognizable (Q40).
+15. **BR-15** Departure → finalize only after a 10–20 s quiet period (Q39).
+16. **BR-16** Confidence below threshold → no count commit; uncertainty alert + evidence instead (Q9, Q50).
+17. **BR-17** Camera offline → banner + outage timestamps recorded (Q32).
+18. **BR-18** Poor camera view → banner + period timestamps recorded (Q33).
+19. **BR-19** Unrecoverable footage gap → mark "Unverified / Missing Video"; never assume zero movement (Q46).
+20. **BR-20** Recoverable footage gap → automatic catch-up without double counting (Q45).
+21. **BR-21** Dashboard closed → counting continues (Q43).
+22. **BR-22** Server restart → session and count recovered (Q44).
+23. **BR-23** Corrections preserve the original AI count with full audit trail (Q29).
+24. **BR-24** Only the Operator corrects counts in MVP; no login (Q30, Q31).
+25. **BR-25** Upload-session results never automatically alter live sessions (Derived).
+
+---
+
+# 12. Non-Functional Requirements
+
+## Performance
+**NFR-101 · Count latency · Must · Q35.** Dashboard count updates within 1–2 seconds of a confirmed event.
+**NFR-102 · Live-stream processing · Must.** Sustained real-time processing of the MVP camera set (FR-701) at the input floor of FR-104, with no unbounded frame backlog.
+**NFR-103 · Variable loading speed · Must · Q11.** No assumption of a fixed sacks-per-minute rate; correctness maintained across slow and burst loading.
+**NFR-104 · Dashboard responsiveness · Should.** Live view and session pages usable on a standard mill PC/browser (browser matrix: OQ-16).
+**NFR-105 · Upload throughput · Should · Derived [Proposed — confirm].** Upload sessions process at ≥ 1× real-time on the reference hardware (a 60-minute video completes in ≤ 60 minutes), and never degrade live counting below NFR-101/102.
+
+## Accuracy (operationalizing "as close to 100% as possible", Q10)
+**NFR-201 · Net-count accuracy · Must.** Meet metric M1 targets per condition class.
+**NFR-202 · Exactness · Should.** Meet metric M2.
+**NFR-203 · Flagged-error coverage · Must.** Meet metric M3 — miscounts must overwhelmingly occur inside flagged periods.
+**NFR-204 · Detection quality gate · Must [Proposed — confirm].** Fine-tuned detector reaches ≥ 0.97 precision and recall for the sack class on a held-out validation set from this mill's cameras before live pilot begins.
+
+## Reliability & Availability
+**NFR-301 · Continuous operation · Must · Q53.** 24/7 operation with automatic recovery (FR-1201) and durable events (FR-1202).
+**NFR-302 · Graceful degradation · Must.** Single-camera failure never halts counting on remaining cameras; every degradation is surfaced (FR-1002/1003).
+
+## Storage & Data
+**NFR-401 · Storage management · Must · Derived.** Storage sizing derives from OQ-10; the system shows storage usage, warns at thresholds (e.g., 80/90%), and applies the agreed purge policy rather than failing silently when disk fills.
+**NFR-402 · Backup · Should · Derived [Proposed — confirm].** Session/event database backed up daily; evidence media backup policy decided in OQ-10.
+
+## Security & Privacy
+**NFR-501 · Network exposure · Must · Derived.** With no login (C6), the dashboard, video streams, downloads, and uploads shall be reachable only from the mill's trusted network segment; no public internet exposure in MVP. Residual risk recorded as R-06.
+**NFR-601 · Worker privacy & CCTV compliance · Must · Derived.** The system records identifiable workers; deployment shall comply with applicable Indian data-protection law (including the DPDP Act, 2023) regarding notice, purpose limitation, retention, and access to CCTV-derived personal data. "Images kept permanently" (FR-1308) must be validated against this obligation (OQ-09). *This is a flag for legal review, not legal advice.*
+
+## Environment & Usability
+**NFR-701 · Operating conditions · Must · Q12.** Designed for indoor/outdoor, day/night, dust, changing light, crowding, and partial obstruction — with the explicit rule that when conditions defeat reliable vision, the system alerts (FR-1003) rather than silently claiming accuracy.
+**NFR-702 · Language & clarity · Should · Derived.** Dashboard language(s) confirmed in OQ-16 [Proposed default: English; Tamil labels as a fast-follow if operators need it].
+
+## Scalability
+**NFR-801 · Camera scalability · Must · Q59.** Add cameras beyond the MVP set without architectural redesign.
+**NFR-802 · Future expansion · Should · Q57–Q59.** Architecture leaves room for more loading areas, mobile access, and multi-mill without rework of core counting logic.
+
+---
+
+# 13. Data Requirements
+
+**DR-101 · Training dataset · Must · Derived.** Before model training: collect video from this mill's actual cameras spanning day/night, dust, single/multiple workers, conveyor, multi-sack carries, removals, rearrangement, and multiple vehicles; annotate to a written labeling guide (sack and vehicle classes, occlusion rules). Initial working size: on the order of 5,000–15,000 annotated frames with iterative expansion driven by validation errors [Proposed — confirm scope, owner, and tooling in OQ-04]. **This is the project's largest schedule risk (R-01); no accuracy target stands without it.**
+
+**DR-102 · Validation/ground-truth data · Must · Q60.** Independent sessions with trusted manual counts, held out from training, covering every condition in Section 17.
+
+**DR-103 · Event data model · Must.** Persist per-event: timestamp, camera(s), track ID, vehicle ID, event type (+1/−1/uncertainty), confidence, and evidence link — sufficient to reconstruct any session count from its event log.
+
+**DR-104 · Time base · Must.** All stored timestamps in a single synchronized time base (FR-704).
+
+---
+
+# 14. Technology Direction (informative — binding choices belong in the TDD)
+
+**Detector.** Fine-tune **RF-DETR-Large** on the mill dataset (classes: `sack`, `vehicle`). As of mid-2026 it offers 56.5 COCO AP50:95 at 6.8 ms (T4, TensorRT) with 33.9M parameters, leads the RF100-VL domain-transfer benchmark relevant to custom datasets like this one, and its Nano–Large weights are Apache 2.0 — safe for a commercial product. Credible fallback at similar accuracy and identical license: **DEIM-D-FINE (L/X)**. **YOLO26/YOLO11** are technically viable but AGPL-3.0, which forces either open-sourcing or a paid enterprise license for a commercial deployment. XL/2XL RF-DETR variants use Roboflow's PML-1.0 license and are not recommended for this product without a license review.
+
+**Tracker & event logic.** Detection alone cannot satisfy BR-01…BR-16. Pair the detector with a multi-object tracker (ByteTrack/BoT-SORT class) and a per-track state machine evaluating zone transitions against the calibrated vehicle-interior boundary (FR-105), with confidence gating (FR-405) and cross-camera association (FR-303). Counting accuracy will be dominated by this layer plus dataset quality — not by marginal detector AP differences.
+
+---
+
+# 15. Open Questions / Pending Requirements Register
+
+Each item blocks or bounds part of this BRD. Working assumptions apply until the owner answers.
+
+| ID | Question | Why it matters | Working assumption |
+|---|---|---|---|
+| OQ-01 | Exact CCTV inventory: brands, NVR/DVR model, RTSP availability, resolutions, fps, night/IR capability, mounting positions | Blocks integration design (FR-103) and decides whether catch-up (FR-1204) is even possible | RTSP available on at least one adequate camera |
+| OQ-02 | Can the NVR/DVR export or stream recorded footage programmatically? | FR-1204 is infeasible without it; feature silently degrades to FR-1203 | Unknown — treat catch-up as "Should," not "Must" |
+| OQ-03 | Final accuracy targets: confirm/adjust M1–M5 numbers | Everything in Section 12 is a proposal until signed | M1–M5 as stated |
+| OQ-04 | Dataset plan: who records footage, who annotates, which tool, how many hours, worker consent | Largest schedule risk (R-01) | Implementation team collects; ~2–4 weeks of footage across conditions |
+| OQ-05 | Deployment: edge GPU on-site vs cloud; hardware budget | Sizing for NFR-102/105, latency, catch-up bandwidth, operating cost | Single on-site GPU workstation |
+| OQ-06 | Number of cameras and loading areas in MVP | Sizes FR-701, storage, hardware | 4 streams, 1–2 loading areas |
+| OQ-07 | Sack physical spec: dimensions, material (PP woven/jute), weight classes, colour range | Shapes dataset and detection design | 25–50 kg woven sacks, mixed colours |
+| OQ-08 | Conveyor details: position, speed, does the belt end inside the vehicle? | Belt-end-inside-vehicle breaks the boundary-crossing logic and needs a special rule | Belt ends at/outside the vehicle edge |
+| OQ-09 | Privacy/DPDP posture: worker notice, retention limits, who may view/download footage | "Permanent image retention" and unauthenticated downloads may be non-compliant | Legal review before go-live |
+| OQ-10 | Storage budget: disk size, purge policy, backup of media | 90-day clips + permanent images + full videos + 2 GB uploads grow fast; disk-full must not kill counting | 2 TB local, warn at 80%, oldest expiring clips purged first |
+| OQ-11 | Alert review cadence: who reviews the FR-1005 queue and how often | Unreviewed alerts nullify metric M3's value | End-of-day review by operator |
+| OQ-12 | Closed/covered vehicles: are trucks with closed bodies or tarpaulins loaded here? | A camera cannot see "inside"; boundary-proxy counting (OQ-18) must be accepted for these | Open-body vehicles dominate |
+| OQ-13 | Session edge cases: max session duration; vehicle leaves mid-load and returns hours later — same or new session? | Prevents ambiguous history records | >30 min absence = new session |
+| OQ-14 | Full-video recording default for unattended automatic sessions | Q25 gives the operator the choice, but Q8/Q43 say nobody may be present to choose | Off unless pre-enabled per camera |
+| OQ-15 | Confidence threshold ownership: initial value, who tunes, retuning process after model updates | FR-405/BR-16 behaviour depends on it | Set during validation; changes logged |
+| OQ-16 | Dashboard environment: OS/browser versions, screen size at the loading area, language(s) | UI compatibility and NFR-702 | Chrome on Windows, 1080p display, English |
+| OQ-17 | Upload sources: are uploaded videos from these same mill cameras or arbitrary devices (phones)? Expected typical duration? | Arbitrary-source video weakens accuracy promises (unknown angle/quality); FR-104 floor applies | Same-mill camera exports |
+| OQ-18 | Business acceptance of the boundary-proxy definition of "inside the vehicle" (Section 6) | Q19/Q20 as literally written are unverifiable by a 2D camera for enclosed bodies | Accepted as defined |
+| OQ-19 | Model update / retraining policy: cadence, validation gate before deploying a new model, version records in session history | Accuracy drifts as conditions change; sessions must record which model produced them | Model version stored per session |
+| OQ-20 | Acceptance authority: who signs off validation results (Section 17) and against which sample size | Prevents an unfalsifiable "as close to 100%" dispute at handover | Mill owner; ≥ 30 sessions, ≥ 3,000 sacks total |
+
+---
+
+# 16. Risks
+
+| ID | Risk | Impact | Mitigation |
+|---|---|---|---|
+| R-01 | Insufficient or unrepresentative training data | Accuracy targets missed; project stalls at pilot | DR-101 scheduled first; iterative annotation driven by validation failures |
+| R-02 | Existing cameras unusable (angle, resolution, night performance) | Detection floor (FR-104) unmet | Early site survey (OQ-01); dedicated cameras per FR-102 |
+| R-03 | NVR cannot serve recorded footage | Catch-up (FR-1204) impossible | Verify in OQ-02; rely on FR-1203 unverified-gap handling |
+| R-04 | Closed-body/tarpaulin vehicles obscure loading | "Remains inside" unverifiable; boundary proxy weaker | OQ-12/OQ-18 decision; camera placement above tailgate |
+| R-05 | Cross-camera de-duplication errors | Double or missed counts in multi-camera areas | Time sync (FR-704), overlap calibration, validation scenario coverage |
+| R-06 | No authentication | Anyone on the LAN can view workers, download videos, correct counts | NFR-501 network isolation; authentication prioritized in v2 roadmap |
+| R-07 | Storage exhaustion from videos/uploads | Recording and evidence capture fail | NFR-401 thresholds and purge policy (OQ-10) |
+| R-08 | Stakeholder expects literal 100% accuracy | Acceptance dispute | M1–M5 signed before build (OQ-03); M3 frames errors as auditable |
+| R-09 | Privacy non-compliance (DPDP) | Legal exposure; forced redesign of retention | OQ-09 legal review before go-live |
+| R-10 | Upload processing starves live counting | Live counts lag or drop frames | NFR-105 priority rule; queue throttling |
+
+---
+
+# 17. MVP Validation & Acceptance
+
+AI counts are compared against trusted manual physical counts across real or representative sessions covering: single worker; multiple workers; side-by-side carries; one worker with multiple sacks; conveyor loading; fast and slow loading; sack removal; in-vehicle rearrangement; sack dropped outside; multiple vehicles (same and different areas, same camera); multiple cameras with shared visibility; vehicle briefly leaving view; pre-existing sacks; long loading breaks; day, night, poor light, dust, partial obstruction; camera outage; poor camera view; server restart; recoverable and unrecoverable footage gaps; and **uploaded-video sessions of each supported format, including a file near the 2 GB limit**.
+
+Acceptance requires meeting M1–M5 over the OQ-20 sample under the sign-off authority named there. Every failed session must show either a correct count or a flagged period covering the error (M3); an unflagged miscount is an acceptance defect.
+
+---
+
+# 18. Future Roadmap
+
+Vehicle identification (number plates, vehicle types); mobile app with live view, counts, and alerts; user management with roles and named audit attribution; PDF reports and loading certificates; daily/weekly analytics and accuracy trends; sack type/brand/size intelligence; multi-mill centralized monitoring.
+
+---
+
+# 19. Traceability — Q&A to Requirements
+
+| Q | Requirement(s) | Q | Requirement(s) |
+|---|---|---|---|
+| Q1 | FR-201, FR-501 | Q31 | BR-24, C6 |
+| Q2 | A1, FR-105 | Q32 | FR-1002, BR-17 |
+| Q3 | FR-402, BR-02 | Q33 | FR-1003, BR-18 |
+| Q4 | Out of scope 4.2 | Q34 | FR-1004, C5 |
+| Q5 | FR-601, FR-602 | Q35 | NFR-101 |
+| Q6 | Out of scope 4.2 | Q36 | FR-505, BR-09 |
+| Q7 | FR-901; mobile out of scope | Q37 | BR-10 |
+| Q8 | A6, FR-1005 | Q38 | FR-505 |
+| Q9 | FR-1001, BR-16 | Q39 | FR-605, BR-15 |
+| Q10 | Section 3 metrics, NFR-201 | Q40 | FR-604, BR-14 |
+| Q11 | NFR-103, C3 | Q41 | FR-1302 |
+| Q12 | NFR-701, FR-201 | Q42 | Out of scope 4.2 |
+| Q13 | FR-101, FR-102 | Q43 | FR-904, BR-21 |
+| Q14 | FR-103 | Q44 | FR-1201, BR-22 |
+| Q15 | C4, OQ-05 | Q45 | FR-1204, BR-20 |
+| Q16 | FR-503, BR-08 | Q46 | FR-1203, BR-19 |
+| Q17 | FR-503 | Q47 | FR-303, FR-702, BR-07 |
+| Q18 | FR-504 | Q48 | FR-901 |
+| Q19 | FR-401, FR-403, BR-01/03 | Q49 | FR-903 |
+| Q20 | FR-401, BR-04 | Q50 | FR-405, BR-16 |
+| Q21 | FR-502 | Q51 | FR-202, BR-06 |
+| Q22 | Out of scope 4.2 | Q52 | FR-404, BR-05 |
+| Q23 | FR-901, FR-902 | Q53 | FR-601, NFR-301 |
+| Q24 | FR-1301, FR-1303 | Q54 | BR-12 |
+| Q25 | FR-1304, FR-1305 | Q55 | BR-11 |
+| Q26 | FR-1308 | Q56 | FR-603, BR-13 |
+| Q27 | FR-1305–FR-1307 | Q57 | C1 |
+| Q28 | FR-1307 | Q58 | Out of scope 4.2 |
+| Q29 | FR-1401, FR-1402, BR-23 | Q59 | FR-701, NFR-801 |
+| Q30 | BR-24 | Q60 | Section 17, DR-102 |
+
+Derived requirements (no direct Q&A source): FR-104, FR-105, FR-203, FR-704, FR-801–FR-810, FR-1005, FR-1202, NFR-105, NFR-2xx targets, NFR-401/402, NFR-501, NFR-601, NFR-702, DR-101–DR-104, BR-25, Sections 14–16.
+
+*End of document.*
