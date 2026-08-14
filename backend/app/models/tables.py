@@ -179,8 +179,17 @@ class Alert(Base):
     message: Mapped[str] = mapped_column(Text, nullable=False)
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    evidence_asset_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    evidence_asset_id: Mapped[int | None] = mapped_column(
+        # ON DELETE SET NULL: a clip expiring under FS-904 must not delete the alert
+        # that the clip was evidence for.
+        ForeignKey("media_assets.id", ondelete="SET NULL"),
+        nullable=True,
+    )
     reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    #: Evidence provenance: whether the clip is complete, partial (with the measured
+    #: coverage), unavailable or failed. BR-19 forbids implying coverage that was
+    #: never recorded, so the caveat lives on the row a reviewer reads.
+    extra: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
 
 
 class MediaAsset(Base):
