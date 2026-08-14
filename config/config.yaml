@@ -46,6 +46,13 @@ health:
   offline_after_s: 10
   poor_view_after_s: 15
   skew_alert_s: 2
+  # FS-104 quality limits. Named keys because validation retunes these against
+  # the real plant lighting; hard-coded module constants cannot be retuned
+  # without a code change (FSD reading rules).
+  brightness_min: 40          # mean luma below this is "low brightness"
+  blur_min: 100               # variance of Laplacian below this is "blurred"
+  dark_max: 0.60              # fraction of near-black pixels (lens blocked/dark)
+  scene_shift_max_px: 12      # camera displacement vs the calibration reference
 
 quality_floor:
   min_width: 1920

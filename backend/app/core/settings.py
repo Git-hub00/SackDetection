@@ -88,6 +88,10 @@ class HealthCfg(_Section):
     offline_after_s: float = Field(gt=0)
     poor_view_after_s: float = Field(gt=0)
     skew_alert_s: float = Field(gt=0)
+    brightness_min: float = Field(ge=0, le=255)
+    blur_min: float = Field(gt=0)
+    dark_max: float = Field(gt=0.0, le=1.0)
+    scene_shift_max_px: float = Field(gt=0)
 
 
 class QualityFloorCfg(_Section):

@@ -347,6 +347,28 @@ server: {bind: 0.0.0.0, port: 8080, lan_only: true}
 ```
 Env vars: `DATABASE_URL`, `REDIS_URL`, `MEDIA_ROOT`, `TZ`. Every FSD default cross-references a key here.
 
+### 13a. Addendum — keys added during build
+
+The block above is the TDD v1.0 baseline. The keys below were added while implementing the
+sections that reference them, because the FSD reading rules require **every** threshold to be a
+named key here: a value hard-coded in a module cannot be retuned during validation without a
+code change. Each entry names the requirement that forced it. `config/config.yaml` and the
+closed pydantic schema in `app/core/settings.py` are the enforced form of this table.
+
+| Section · key | Default | Requirement it serves |
+|---|---|---|
+| `health.brightness_min` | 40 | FS-104 poor-view: mean luma floor |
+| `health.blur_min` | 100 | FS-104 poor-view: variance-of-Laplacian floor |
+| `health.dark_max` | 0.60 | FS-104 poor-view: near-black frame fraction |
+| `health.scene_shift_max_px` | 12 | FS-104/FR-1003 camera movement, measured in pixels of displacement |
+| `pipeline.shed_fps`, `max_backlog_s`, `recover_backlog_s`, `sustained_shed_s` | 8, 3.0, 1.5, 60 | FSD §13 inference-overload row (shed rate + hysteresis + sustained alert) |
+| `pipeline.reconnect_start_s`, `reconnect_max_s` | 2.0, 60.0 | FSD §13 RTSP backoff row (2 s → 60 s cap) |
+| `fsm.max_dwell_credit_frames` | 3 | FS-301 dwell: an absence is never credited as presence, denominated in frames so a shed sampling rate cannot inflate it |
+| `fsm.iou_ambig_exit_margin` | 0.10 | FS-302 ambiguity hysteresis (enter 0.6, leave 0.5) |
+| `fsm.alert_cooldown_s` | 5 | FS-601 one clip-bearing alert per track per cooldown |
+| `fsm.lost_retention_s` | 1800 | Bounds the LOST_* track table; matches the FS-403 re-association window |
+| `tracker.min_iou`, `max_center_distance_px`, `max_jump_box_multiple` | 0.2, 250, 1.5 | FS-202 association and re-identification gates |
+
 # 14. Model Lifecycle (offline, prerequisite for production accuracy)
 
 1. **Data** `training/dataset/` COCO format: `images/{train,val,test}`, `annotations/*.json`; sourcing per BRD DR-101 (mill footage across all Section 17 conditions); labeling guide: box every visible sack ≥40 px, class `sack`; box every vehicle, class `vehicle`; occluded >70% → skip; consistent through handoffs.
