@@ -8,7 +8,7 @@ one-click on the production environment — no agent identity can deploy.
 |---|---|---|---|---|---|
 | G0 | Scope + program profile (program.yaml) | **APPROVED** | "Approved" (human reply, verbatim) | 2026-08-14 | [Gate 0 package](https://sharpmindlabs.atlassian.net/wiki/spaces/SackDetect1/pages/163053569) |
 | G1 | Design baseline: FSD v1.0, TDD v1.0, UX v1.0, threat model v1.0 | **APPROVED** | "Approved" (human reply, verbatim) | 2026-08-14 | [Gate 1 package](https://sharpmindlabs.atlassian.net/wiki/spaces/SackDetect1/pages/163053569) |
-| G3 | Plan: epics, stories, sequence, real-vs-stubbed expectations | PENDING | — | — | Gate 3 package (Confluence) |
+| G3 | Plan: epics, stories, sequence, real-vs-stubbed expectations | **APPROVED** | "Approved — unlock the build queue" (human reply, verbatim) | 2026-08-14 | [Gate 3 package](https://sharpmindlabs.atlassian.net/wiki/spaces/SackDetect1/pages/163151873) |
 | G5 | Security verdict — human accepts risk or blocks | NOT REACHED | — | — | — |
 | G6 | Change advisory — deployment window | NOT REACHED | — | — | — |
 | G7 | Production deploy — human one-click only | NOT REACHED | — | — | — |
