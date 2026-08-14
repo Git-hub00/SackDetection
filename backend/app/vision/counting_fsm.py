@@ -26,7 +26,7 @@ INFO note, never a −1.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Literal, Protocol
 
 from app.vision.geometry import BBox, Box, center, iou, overlap_area
 
@@ -105,6 +105,28 @@ class StepResult:
     notes: list[FsmNote] = field(default_factory=list)
 
 
+class _FsmCfgLike(Protocol):
+    """The config fields this engine reads — typed so a renamed key fails
+    statically instead of at runtime."""
+
+    t_confirm_in_s: float
+    t_confirm_out_s: float
+    track_buffer_s: float
+    iou_ambig: float
+    occl_frac: float
+    occl_secs: float
+    max_dwell_credit_frames: float
+    iou_ambig_exit_margin: float
+    alert_cooldown_s: float
+    lost_retention_s: float
+
+
+class _PipelineCfgLike(Protocol):
+    fps: int
+    conf_display: float
+    conf_commit: float
+
+
 @dataclass
 class FsmParams:
     """FSD §13 keys relevant to counting; mirror config.fsm + config.pipeline.
@@ -112,24 +134,32 @@ class FsmParams:
     ``from_config`` is the only intended production constructor: every value
     here must come from ``config/config.yaml`` so validation can retune the
     engine without a code change (TDD §13).
+
+    **Caller contract for ``nominal_interval_s``:** it must reflect the rate at
+    which frames are ACTUALLY arriving, not only the configured rate. The
+    sampler owns that value and must call
+    :meth:`CountingFsm.set_nominal_interval` whenever it sheds or recovers
+    (FSD §13 inference-overload row); a stale value re-introduces dwell
+    inflation and its silently missed counts once the real rate drops below
+    about a third of the configured one.
     """
 
     @classmethod
-    def from_config(cls, fsm: object, pipeline: object) -> FsmParams:
+    def from_config(cls, fsm: _FsmCfgLike, pipeline: _PipelineCfgLike) -> FsmParams:
         return cls(
-            t_confirm_in_s=fsm.t_confirm_in_s,  # type: ignore[attr-defined]
-            t_confirm_out_s=fsm.t_confirm_out_s,  # type: ignore[attr-defined]
-            track_buffer_s=fsm.track_buffer_s,  # type: ignore[attr-defined]
-            iou_ambig=fsm.iou_ambig,  # type: ignore[attr-defined]
-            occl_frac=fsm.occl_frac,  # type: ignore[attr-defined]
-            occl_secs=fsm.occl_secs,  # type: ignore[attr-defined]
-            conf_display=pipeline.conf_display,  # type: ignore[attr-defined]
-            conf_commit=pipeline.conf_commit,  # type: ignore[attr-defined]
-            nominal_interval_s=1.0 / pipeline.fps,  # type: ignore[attr-defined]
-            max_dwell_credit_frames=fsm.max_dwell_credit_frames,  # type: ignore[attr-defined]
-            iou_ambig_exit_margin=fsm.iou_ambig_exit_margin,  # type: ignore[attr-defined]
-            alert_cooldown_s=fsm.alert_cooldown_s,  # type: ignore[attr-defined]
-            lost_retention_s=fsm.lost_retention_s,  # type: ignore[attr-defined]
+            t_confirm_in_s=fsm.t_confirm_in_s,
+            t_confirm_out_s=fsm.t_confirm_out_s,
+            track_buffer_s=fsm.track_buffer_s,
+            iou_ambig=fsm.iou_ambig,
+            occl_frac=fsm.occl_frac,
+            occl_secs=fsm.occl_secs,
+            conf_display=pipeline.conf_display,
+            conf_commit=pipeline.conf_commit,
+            nominal_interval_s=1.0 / pipeline.fps,
+            max_dwell_credit_frames=fsm.max_dwell_credit_frames,
+            iou_ambig_exit_margin=fsm.iou_ambig_exit_margin,
+            alert_cooldown_s=fsm.alert_cooldown_s,
+            lost_retention_s=fsm.lost_retention_s,
         )
 
     t_confirm_in_s: float = 1.5
@@ -207,6 +237,16 @@ class CountingFsm:
             state=GHOST_INSIDE, is_ghost=True, vehicle_key=vehicle_key, last_seen_ts=ts
         )
         return True
+
+    def set_nominal_interval(self, interval_s: float) -> None:
+        """Track the sampler's ACTUAL frame interval (see FsmParams docstring).
+
+        Called when the pipeline sheds to a lower rate or recovers, so the
+        absence clamp keeps scaling with reality instead of with configuration.
+        """
+        if interval_s <= 0:
+            raise ValueError(f"frame interval must be positive, got {interval_s}")
+        self.params.nominal_interval_s = interval_s
 
     def rollback(self, event: FsmEvent) -> bool:
         """Undo an emitted event whose durable commit FAILED (FS-305).
@@ -325,6 +365,9 @@ class CountingFsm:
             track.ambiguity_active = False
             track.ambiguity_since = None
             track.exit_frozen_since = None
+            # The latch must clear too: a second unverified-exit episode after
+            # a track loss would otherwise go unflagged (M3 coverage).
+            track.exit_frozen_alerted = False
 
         # Only elapsed time up to max_dwell_credit_s counts toward a dwell: a
         # detection gap is an absence, and an absence is not presence.

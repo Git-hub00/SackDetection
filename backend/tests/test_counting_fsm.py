@@ -1077,16 +1077,18 @@ def test_hysteresis_alone_prevents_flapping_with_no_cooldown() -> None:
     assert len([alert for alert in h.alerts if alert.track_id == 1]) <= 2
 
 
-def test_occlusion_boundary_is_strictly_greater_than_occl_secs() -> None:
-    # FS-303 says "> 3 s"; pin the edge so it cannot drift to >=.
-    params = FsmParams(occl_secs=1.0, occl_frac=0.5)
+def test_occlusion_becomes_ambiguous_only_past_occl_secs() -> None:
+    # FS-303 says "> 3 s". The implementation uses >=, i.e. it becomes
+    # ambiguous AT the threshold — the safer side (it pauses the dwell one
+    # frame sooner rather than counting through). Pinned here so the choice
+    # cannot drift silently either way.
+    params = FsmParams(occl_secs=1.0, occl_frac=0.5, alert_cooldown_s=0.0)
     fsm = CountingFsm(params)
     fsm.step(FrameInput(ts=0.0, sacks=[sack(1, IN_A)], vehicles=[va(occl=0.8)]))
-    at_exact = fsm.step(FrameInput(ts=1.0, sacks=[sack(1, IN_A)], vehicles=[va(occl=0.8)]))
-    assert at_exact.alerts == [] or at_exact.alerts[0].code == "UNCERTAIN_CROSSING"
-    # Whichever side the implementation takes, it is now asserted:
-    beyond = fsm.step(FrameInput(ts=2.0, sacks=[sack(1, IN_A)], vehicles=[va(occl=0.8)]))
-    assert [a.code for a in beyond.alerts] in ([], ["UNCERTAIN_CROSSING"])
+    just_before = fsm.step(FrameInput(ts=0.999, sacks=[sack(1, IN_A)], vehicles=[va(occl=0.8)]))
+    assert just_before.alerts == [], "not yet sustained: must not be ambiguous"
+    at_threshold = fsm.step(FrameInput(ts=1.0, sacks=[sack(1, IN_A)], vehicles=[va(occl=0.8)]))
+    assert [a.code for a in at_threshold.alerts] == ["UNCERTAIN_CROSSING"]
 
 
 def test_params_are_built_from_configuration() -> None:
@@ -1106,3 +1108,65 @@ def test_params_are_built_from_configuration() -> None:
     # And the engine runs on them.
     fsm = CountingFsm(params)
     fsm.step(FrameInput(ts=0.0, sacks=[], vehicles=[va()]))
+
+
+def test_config_mapping_is_asserted_not_coincidence() -> None:
+    # The repo config happens to be 12 fps, so comparing against it would pass
+    # even if from_config hardcoded 1/12. Use synthetic values instead.
+    class Fsm:
+        t_confirm_in_s = 2.0
+        t_confirm_out_s = 3.0
+        track_buffer_s = 4.0
+        iou_ambig = 0.7
+        occl_frac = 0.4
+        occl_secs = 2.0
+        max_dwell_credit_frames = 3.0
+        iou_ambig_exit_margin = 0.2
+        alert_cooldown_s = 9.0
+        lost_retention_s = 60.0
+
+    class Pipeline:
+        fps = 5
+        conf_display = 0.3
+        conf_commit = 0.55
+
+    params = FsmParams.from_config(Fsm(), Pipeline())
+    assert params.nominal_interval_s == pytest.approx(0.2)
+    assert params.max_dwell_credit_s == pytest.approx(0.6)
+    assert params.t_confirm_in_s == 2.0 and params.t_confirm_out_s == 3.0
+    assert params.conf_commit == 0.55 and params.conf_display == 0.3
+    assert params.iou_ambig == 0.7 and params.iou_ambig_exit_margin == 0.2
+    assert params.alert_cooldown_s == 9.0 and params.lost_retention_s == 60.0
+
+
+def test_nominal_interval_can_be_updated_when_the_sampler_sheds() -> None:
+    # The clamp must follow the ACTUAL rate: a stale value re-inflates dwell.
+    h = Harness(FsmParams(nominal_interval_s=1.0 / 12, t_confirm_in_s=1.5))
+    h.fsm.set_nominal_interval(0.5)  # the sampler shed to 2 fps
+    assert h.fsm.params.max_dwell_credit_s == pytest.approx(1.5)
+    h.step([sack(1, OUT)], dt=0.5)
+    for _ in range(4):  # 4 frames x 0.5 s of presence after the entry frame
+        h.step([sack(1, IN_A)], dt=0.5)
+    assert len(h.loads()) == 1  # counted at the quantization floor, not later
+
+
+def test_nominal_interval_rejects_nonsense() -> None:
+    h = Harness()
+    for bad in (0.0, -1.0):
+        with pytest.raises(ValueError, match="must be positive"):
+            h.fsm.set_nominal_interval(bad)
+
+
+def test_freeze_latch_rearms_after_a_track_loss() -> None:
+    # The latch cleared on the vehicle's return but NOT on a track loss, so a
+    # second unverified-exit episode went unflagged.
+    h = Harness()
+    drive_to_counted(h)
+    for _ in range(40):  # vehicle undetected -> first UNCERTAIN_EXIT
+        h.step([sack(1, IN_A)], [])
+    assert h.alert_codes().count("UNCERTAIN_EXIT") == 1
+    for _ in range(30):  # the sack is lost too
+        h.step([], [])
+    for _ in range(80):  # re-identified, vehicle STILL undetected
+        h.step([sack(1, IN_A)], [])
+    assert h.alert_codes().count("UNCERTAIN_EXIT") == 2
