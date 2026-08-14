@@ -120,7 +120,7 @@ def upgrade() -> None:
     op.create_index(
         "ix_sessions_started_at_desc",
         "sessions",
-        ["started_at"],
+        [sa.literal_column("started_at DESC")],
         unique=False,
         postgresql_using="btree",
     )
@@ -185,7 +185,7 @@ def upgrade() -> None:
         sa.Column("type", sa.Text(), nullable=False),
         sa.Column("source", sa.Text(), server_default=sa.text("'LIVE'"), nullable=False),
         sa.Column("ts", sa.DateTime(timezone=True), nullable=False),
-        sa.Column("confidence", sa.Float(), nullable=False),
+        sa.Column("confidence", sa.REAL(), nullable=False),
         sa.Column("evidence_asset_id", sa.BigInteger(), nullable=True),
         sa.Column("extra", postgresql.JSONB(astext_type=sa.Text()), nullable=True),
         sa.ForeignKeyConstraint(
@@ -263,7 +263,7 @@ def upgrade() -> None:
         sa.Column("filename", sa.Text(), nullable=False),
         sa.Column("size_bytes", sa.BigInteger(), nullable=False),
         sa.Column("status", sa.Text(), server_default=sa.text("'QUEUED'"), nullable=False),
-        sa.Column("progress", sa.Float(), server_default=sa.text("0"), nullable=False),
+        sa.Column("progress", sa.REAL(), server_default=sa.text("0"), nullable=False),
         sa.Column("error", sa.Text(), nullable=True),
         sa.Column("total_frames", sa.BigInteger(), nullable=True),
         sa.Column("session_id", sa.BigInteger(), nullable=True),

@@ -93,6 +93,42 @@ def test_partial_indexes_have_where_clauses(engine: sa.engine.Engine) -> None:
     assert "retention_until IS NOT NULL" in rows["ix_media_assets_retention"]
 
 
+def test_no_drift_between_models_migration_and_database(engine: sa.engine.Engine) -> None:
+    # Drift-lock: the ORM models, the checked-in migration, and the migrated
+    # database must be one schema. Any divergence fails here permanently.
+    from alembic.autogenerate import compare_metadata
+    from alembic.migration import MigrationContext
+
+    from app.models import Base
+
+    with engine.connect() as conn:
+        diffs = compare_metadata(MigrationContext.configure(conn), Base.metadata)
+    assert diffs == [], f"model/migration drift detected: {diffs}"
+
+
+def test_confidence_and_progress_are_real_not_double(engine: sa.engine.Engine) -> None:
+    with engine.connect() as conn:
+        rows = conn.execute(
+            text(
+                "SELECT table_name, column_name, data_type FROM information_schema.columns"
+                " WHERE (table_name, column_name) IN"
+                " (('count_events','confidence'), ('uploads','progress'))"
+            )
+        ).all()
+    assert {(r.table_name, r.data_type) for r in rows} == {
+        ("count_events", "real"),
+        ("uploads", "real"),
+    }
+
+
+def test_sessions_started_at_index_is_desc(engine: sa.engine.Engine) -> None:
+    with engine.connect() as conn:
+        indexdef = conn.execute(
+            text("SELECT indexdef FROM pg_indexes WHERE indexname = 'ix_sessions_started_at_desc'")
+        ).scalar_one()
+    assert "started_at DESC" in indexdef
+
+
 def test_required_defaults(engine: sa.engine.Engine) -> None:
     with engine.begin() as conn:
         area_id = conn.execute(

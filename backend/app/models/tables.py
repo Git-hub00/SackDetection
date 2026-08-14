@@ -12,11 +12,11 @@ from __future__ import annotations
 from datetime import datetime
 
 from sqlalchemy import (
+    REAL,
     BigInteger,
     Boolean,
     Computed,
     DateTime,
-    Float,
     ForeignKey,
     Index,
     Integer,
@@ -87,7 +87,8 @@ class SessionRow(Base):
 
     __tablename__ = "sessions"
     __table_args__ = (
-        Index("ix_sessions_started_at_desc", "started_at", postgresql_using="btree"),
+        # DESC per the DDL (newest-first history listing is the hot path).
+        Index("ix_sessions_started_at_desc", text("started_at DESC"), postgresql_using="btree"),
         Index("ix_sessions_status", "status"),
     )
 
@@ -158,7 +159,7 @@ class CountEvent(Base):
     )  # LIVE|CATCHUP|UPLOAD
     # System-clock time base (DR-104); uploads carry video-relative time in extra.video_ts.
     ts: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
-    confidence: Mapped[float] = mapped_column(Float, nullable=False)
+    confidence: Mapped[float] = mapped_column(REAL, nullable=False)  # DDL says REAL
     evidence_asset_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     extra: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
 
@@ -232,7 +233,7 @@ class Upload(Base):
         Text, nullable=False, default="QUEUED", server_default=text("'QUEUED'")
     )
     progress: Mapped[float] = mapped_column(
-        Float, nullable=False, default=0.0, server_default=text("0")
+        REAL, nullable=False, default=0.0, server_default=text("0")
     )
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
     total_frames: Mapped[int | None] = mapped_column(BigInteger, nullable=True)

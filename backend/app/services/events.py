@@ -89,6 +89,15 @@ class EventCommitter:
         written (best effort, separate transaction), and ``failed`` returns;
         the caller must not advance its own state past the failure.
         """
+        # Runtime guard, not just typing: CATCHUP/UPLOAD parsers feed this
+        # choke point with untrusted data, and an unknown type would silently
+        # break the counters == event-log invariant (FS-1101).
+        if draft.type not in ("LOAD", "REMOVE"):
+            error = ValueError(f"invalid event type {draft.type!r} — only LOAD/REMOVE count")
+            log.error("event_type_invalid", type=str(draft.type), session_id=draft.session_id)
+            self._raise_system_alert(draft, error)
+            return CommitResult(status="failed")
+
         session = self._factory()
         try:
             event = CountEvent(
@@ -111,6 +120,9 @@ class EventCommitter:
                 .values({column: column + 1})
             )
             session.commit()
+            # Captured before close(): the committed path must not depend on
+            # the factory's expire_on_commit configuration.
+            event_id = event.id
         except IntegrityError as exc:
             session.rollback()
             if not _is_dedup_violation(exc):
@@ -139,7 +151,7 @@ class EventCommitter:
         self._publish(draft, counters)
         return CommitResult(
             status="committed",
-            event_id=event.id,
+            event_id=event_id,
             loaded=counters[0],
             removed=counters[1],
             net=counters[2],

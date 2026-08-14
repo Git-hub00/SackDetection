@@ -182,6 +182,50 @@ def test_write_failure_changes_nothing_and_raises_system_alert(
     assert spy.published == []  # nothing was pushed for a non-durable count
 
 
+def test_unknown_event_type_is_rejected_before_touching_counters(
+    factory: Any, session_id: int
+) -> None:
+    # The runtime guard: a junk type must never reach the counter ternary,
+    # where it would corrupt the counters == event-log invariant (FS-1101).
+    spy = SpyPublisher()
+    committer = EventCommitter(factory, spy)
+    result = committer.commit(_draft(session_id, track=1, type_="CORRECTION"))
+    assert result.status == "failed"
+    assert _counters(factory, session_id) == (0, 0, 0)
+    with factory() as db:
+        assert db.execute(select(sa.func.count(CountEvent.id))).scalar_one() == 0
+        alert = db.execute(select(Alert)).scalars().one()
+        assert alert.code == "SYSTEM" and "invalid event type" in alert.message
+    assert spy.published == []
+    with factory() as db:
+        assert recompute_counters(db, session_id) == (0, 0)
+
+
+def test_db_level_failure_rolls_back_the_flushed_insert(factory: Any, session_id: int) -> None:
+    # Real DB-level atomicity: the INSERT autoflushes to PostgreSQL, then the
+    # counter UPDATE fails server-side (integer out of range) — the flushed
+    # insert must roll back with it.
+    with factory() as db:
+        db.execute(
+            text("UPDATE sessions SET loaded_count = 2147483647 WHERE id = :id"),
+            {"id": session_id},
+        )
+        db.commit()
+    spy = SpyPublisher()
+    committer = EventCommitter(factory, spy)
+    result = committer.commit(_draft(session_id, track=21))
+    assert result.status == "failed"
+    with factory() as db:
+        assert db.execute(select(sa.func.count(CountEvent.id))).scalar_one() == 0
+        loaded = db.execute(
+            select(SessionRow.loaded_count).where(SessionRow.id == session_id)
+        ).scalar_one()
+        assert loaded == 2147483647  # unchanged
+        alert = db.execute(select(Alert)).scalars().one()
+        assert alert.code == "SYSTEM"
+    assert spy.published == []
+
+
 def test_fk_violation_is_failure_not_duplicate(factory: Any) -> None:
     # A missing session is a real failure; classifying it as "duplicate"
     # would silently drop count events.

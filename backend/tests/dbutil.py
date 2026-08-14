@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import sqlalchemy as sa
@@ -27,7 +28,13 @@ def wipe_schema(engine: sa.engine.Engine) -> None:
 
 
 def fresh_migrated_engine(database_url: str) -> sa.engine.Engine:
-    """Clean schema + `alembic upgrade head` — the exact production bootstrap path."""
+    """Clean schema + `alembic upgrade head` — the exact production bootstrap path.
+
+    env.py prefers the DATABASE_URL env var, so it is forced into lockstep with
+    the wiped database here — otherwise one database could be wiped while a
+    different one is migrated.
+    """
+    os.environ["DATABASE_URL"] = database_url
     engine = sa.create_engine(database_url, future=True)
     wipe_schema(engine)
     command.upgrade(alembic_config(database_url), "head")
