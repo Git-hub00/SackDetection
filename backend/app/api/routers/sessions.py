@@ -227,6 +227,21 @@ def add_correction(session_id: int, body: CorrectionIn, db: Session = DbSession)
     row = db.get(SessionRow, session_id)
     if row is None:
         raise HTTPException(status_code=404, detail="session not found")
+    if row.status not in ("COMPLETED", "FAILED"):
+        # FS-1001 says a correction applies to a COMPLETED session, and the reason is
+        # not procedural. `corrected_count` is what every "final count" reader uses —
+        # the History filter, the row display, the docket. Setting it while sacks are
+        # still going on freezes the quoted figure at a number the load has already
+        # passed: the AI's net climbs to 120 and the session reports 92 for ever, with
+        # both numbers correct as of different moments and nothing saying so.
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"session {session_id} is {row.status}; a correction can only be applied "
+                "once loading has finished, because it fixes the final count and this "
+                "count is still moving"
+            ),
+        )
     original = int(row.net_count)
     correction = Correction(
         session_id=session_id,

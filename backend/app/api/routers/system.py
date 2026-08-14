@@ -40,6 +40,7 @@ from app.schemas.api import (
     RecordingIn,
     StorageOut,
 )
+from app.services.retention import storage_verdict
 from app.vision.geometry import polygon_area
 
 router = APIRouter(prefix="/api", tags=["system"])
@@ -554,26 +555,48 @@ def _redis_ok(settings: Settings) -> bool:
 
 @router.get("/storage", response_model=StorageOut)
 def storage(db: Session = DbSession, settings: Settings = AppSettings) -> StorageOut:
-    usage = shutil.disk_usage(settings.media_root)
-    used_pct = usage.used / usage.total * 100 if usage.total else 0.0
+    """FS-903 storage meter.
+
+    The level comes from `retention.storage_verdict`, which is also what the
+    retention worker and the upload guard consult. It used to be re-derived here from
+    the same three numbers, and two mutations of this copy — never returning STOP, and
+    never returning WARN — survived the entire suite: the boundaries agreed by
+    coincidence and nothing held them together. One ladder, one place.
+
+    A disk that cannot be measured is reported as a fault, not as a 500. The Settings
+    badge is the only place an operator learns the volume is filling; a 500 leaves it
+    frozen at its last good value, so a lost media volume surfaces nowhere at all.
+    """
+    thresholds = settings.storage
+    try:
+        verdict = storage_verdict(
+            settings.media_root,
+            warn_pct=thresholds.warn_pct,
+            alert_pct=thresholds.alert_pct,
+            stop_pct=thresholds.stop_pct,
+        )
+        usage = shutil.disk_usage(settings.media_root)
+        total_bytes = usage.total
+    except OSError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "error": "the media volume could not be measured",
+                "media_root": str(settings.media_root),
+                "reason": str(exc),
+            },
+        ) from exc
+
     by_kind = {
         str(kind): int(total or 0)
         for kind, total in db.execute(
             select(MediaAsset.kind, func.sum(MediaAsset.size_bytes)).group_by(MediaAsset.kind)
         ).all()
     }
-    thresholds = settings.storage
-    level = "OK"
-    if used_pct >= thresholds.stop_pct:
-        level = "STOP"
-    elif used_pct >= thresholds.alert_pct:
-        level = "ALERT"
-    elif used_pct >= thresholds.warn_pct:
-        level = "WARN"
     return StorageOut(
-        used_pct=round(used_pct, 2),
-        total_bytes=usage.total,
-        free_bytes=usage.free,
+        used_pct=round(verdict.used_pct, 2),
+        total_bytes=total_bytes,
+        free_bytes=verdict.free_bytes,
         by_kind=by_kind,
-        level=level,  # type: ignore[arg-type]
+        level=verdict.level,  # type: ignore[arg-type]
     )

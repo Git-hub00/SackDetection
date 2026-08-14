@@ -210,10 +210,23 @@ function Row({
           {alert.evidence_asset_id === null ? (
             // Said out loud rather than shown as an empty player: "no clip" is a
             // fact the reviewer needs, and a blank box reads as a loading failure.
-            <p className="text-xs text-slate-400">
-              No evidence clip was saved for this alert. Check the session's full video for the
-              period around {formatTime(alert.started_at)}.
-            </p>
+            //
+            // And "never recorded" is not the same as "expired". One is a fault to
+            // chase, the other is the retention policy working as designed, and the
+            // reviewer's next action differs. The link is nulled when the file is
+            // purged, so without this the two were indistinguishable.
+            alert.extra?.clip === 'expired' ? (
+              <p className="text-xs text-slate-400">
+                The evidence clip for this alert has passed its retention period and been
+                deleted. Check the session's full video for the period around{' '}
+                {formatTime(alert.started_at)}.
+              </p>
+            ) : (
+              <p className="text-xs text-slate-400">
+                No evidence clip was saved for this alert. Check the session's full video for the
+                period around {formatTime(alert.started_at)}.
+              </p>
+            )
           ) : (
             <>
               {/* The caveat belongs HERE above all — this is the screen where a

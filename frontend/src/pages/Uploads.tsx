@@ -24,6 +24,16 @@ const MAX_BYTES = 2 * 1024 * 1024 * 1024
 
 const ACTIVE = new Set(['QUEUED', 'PROCESSING', 'PREEMPTED'])
 
+/**
+ * How long an upload may sit without a progress write before the screen says so.
+ *
+ * The server reclaims at 15 minutes (`UploadRunner.STALE_AFTER_S`). This is
+ * deliberately shorter: the operator watching the bar should learn before the
+ * janitor does, and 3 minutes is far longer than any legitimate checkpoint gap even
+ * while preempted.
+ */
+const STALL_WARN_S = 180
+
 export function Uploads() {
   const { resyncKey } = useLive()
   const uploads = useFetch(() => api.uploads(), [resyncKey])
@@ -138,6 +148,7 @@ export function Uploads() {
       </Panel>
 
       <ErrorNote error={uploads.error} />
+      <ErrorNote error={storage.error} />
 
       <Panel title={`Queue (${rows.length})`}>
         {rows.length === 0 ? (
@@ -178,6 +189,13 @@ function Card({ row, onCancel }: { row: Upload; onCancel: () => void }) {
   const pct = Math.round((row.progress ?? 0) * 100)
   const cancellable = row.status === 'QUEUED' || row.status === 'PROCESSING' || row.status === 'PREEMPTED'
   const elapsed = Math.max(0, Math.round((Date.now() - Date.parse(row.created_at)) / 1000))
+  // Seconds since the row last moved. `updated_at` is written on every checkpoint,
+  // so a frozen value means the worker is not checkpointing — i.e. it is gone.
+  const stalledFor =
+    row.updated_at && cancellable
+      ? Math.max(0, Math.round((Date.now() - Date.parse(row.updated_at)) / 1000))
+      : 0
+  const stalled = stalledFor >= STALL_WARN_S
 
   return (
     <li className="rounded border border-slate-800 bg-slate-950/60 px-3 py-2">
@@ -201,17 +219,31 @@ function Card({ row, onCancel }: { row: Upload; onCancel: () => void }) {
 
       <div className="mt-2 h-1.5 overflow-hidden rounded bg-slate-800">
         <div
-          className={`h-full ${row.status === 'FAILED' ? 'bg-critical' : 'bg-info'}`}
+          className={`h-full ${
+            row.status === 'FAILED' ? 'bg-critical' : stalled ? 'bg-warn' : 'bg-info'
+          }`}
           style={{ width: `${pct}%` }}
         />
       </div>
+
+      {/* A dead worker renders exactly like a slow one — PROCESSING, a part-full bar,
+          and an ETA that grows on every poll — so the only honest signal is how long
+          the row has actually sat still. The server reclaims it after 15 minutes; this
+          says so at 3, because someone watching a bar deserves to know sooner than the
+          janitor does. */}
+      {stalled && (
+        <p className="mt-1 text-[11px] text-warn">
+          No progress for {Math.round(stalledFor / 60)} min — the worker analysing this file
+          may have stopped. It is returned to the queue automatically.
+        </p>
+      )}
 
       <div className="mt-1 flex flex-wrap gap-x-4 text-[11px] text-slate-500">
         <span className="tabular-nums">{pct}%</span>
         {row.total_frames !== null && <span>{row.total_frames} frames</span>}
         <span>elapsed {elapsed}s</span>
         {/* A blank ETA rather than a guess: FS-803 shows this to someone waiting. */}
-        <span>ETA {row.eta_seconds !== null ? `${row.eta_seconds}s` : '—'}</span>
+        <span>ETA {row.eta_seconds !== null && !stalled ? `${row.eta_seconds}s` : '—'}</span>
         <span>queued {formatTime(row.created_at)}</span>
       </div>
 

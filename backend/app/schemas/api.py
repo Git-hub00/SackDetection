@@ -245,6 +245,12 @@ class UploadOut(Model):
     session_id: int | None = None
     created_at: datetime
     eta_seconds: int | None = None
+    #: When this row last actually moved. On the wire because a dead worker is
+    #: otherwise indistinguishable from a slow one: PROCESSING, a 60% bar, and an ETA
+    #: that grows on every poll all render exactly like work in progress. With this,
+    #: the Uploads screen can say the analysis has stopped responding rather than
+    #: leaving an operator watching a bar that will never move again.
+    updated_at: datetime | None = None
 
 
 # ── System ─────────────────────────────────────────────────────────────────

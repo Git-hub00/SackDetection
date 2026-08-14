@@ -183,6 +183,8 @@ export interface Upload {
   session_id: number | null
   created_at: string
   eta_seconds: number | null
+  /** When the row last actually moved. Null on older rows. */
+  updated_at: string | null
 }
 
 export interface Paged<T> {
@@ -324,7 +326,11 @@ export const streamUrl = (cameraId: number) => `/stream/${cameraId}.mjpeg`
 
 export type LiveMessage =
   | { t: 'hello'; resync: string[]; bring_up_model: boolean; model_version_name: string | null }
-  | { t: 'ping' }
+  // The server sends this every 10 s whether or not anything is happening, so the
+  // client can tell "nothing is going on" from "nothing is reaching me". `ts` is what
+  // it was sent at; the watchdog only needs the arrival, but the stamp makes a
+  // stalled feed diagnosable from a browser console.
+  | { t: 'ping'; ts?: string }
   | {
       t: 'count'
       session_id: number

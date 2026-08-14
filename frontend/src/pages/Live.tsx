@@ -218,6 +218,9 @@ export function Live() {
       <div className="space-y-3">
         <ErrorNote error={actionError} />
         <ErrorNote error={sessions.error} />
+        {/* Without the area list there are no Start Loading controls. Silently, the
+            screen just looks like a site with no bays configured. */}
+        <ErrorNote error={areas.error} />
 
         {active.length === 0 && !sessions.loading && (
           <Panel title="Active sessions">

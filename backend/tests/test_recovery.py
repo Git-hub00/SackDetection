@@ -675,3 +675,111 @@ class TestGapArithmetic:
         with factory() as db:
             assert session_is_unverified(db, session_id) is False
             assert gap_total_seconds(db, session_id) == 0.0
+
+
+def _new_area(factory: Any) -> int:
+    with factory() as db:
+        area = LoadingArea(name=f"Area {uuid4().hex[:8]}")
+        db.add(area)
+        db.commit()
+        return int(area.id)
+
+
+class TestSessionsRecordTheirModel:
+    """OQ-19. Which model produced this count is the first question a dispute asks.
+
+    `sessions.model_version_id` was in the schema and nothing wrote it, so the detail
+    endpoint fell back to whatever is active *when the page is opened*. Once a
+    validated model is activated, every session counted last month by a bring-up model
+    renders with no bring-up banner and names the validated model as its producer —
+    confidently, and wrongly.
+    """
+
+    def test_a_new_session_records_the_active_model(self, factory: Any) -> None:
+        from app.models import ModelVersion
+        from app.services.session_store import SqlSessionStore
+        from app.services.sessions import OpenSessionSpec
+
+        with factory() as db:
+            db.execute(sa.text("UPDATE model_versions SET is_active = false"))
+            model = ModelVersion(
+                name=f"m-{uuid4().hex[:6]}", engine_path="/models/x.onnx", is_active=True
+            )
+            db.add(model)
+            db.commit()
+            model_id = int(model.id)
+
+        area_id = _new_area(factory)
+        session_id = SqlSessionStore(factory).open_session(
+            OpenSessionSpec(
+                area_id=area_id,
+                vehicle_label="Vehicle 1",
+                mode="AUTO",
+                preexisting_sacks=False,
+                started_at=T0,
+            )
+        )
+
+        with factory() as db:
+            assert db.get(SessionRow, session_id).model_version_id == model_id
+
+    def test_the_stamp_survives_a_later_model_becoming_active(self, factory: Any) -> None:
+        """The whole point: history must not be rewritten by today's configuration."""
+        from app.models import ModelVersion
+        from app.services.session_store import SqlSessionStore
+        from app.services.sessions import OpenSessionSpec
+
+        with factory() as db:
+            db.execute(sa.text("UPDATE model_versions SET is_active = false"))
+            first = ModelVersion(
+                name=f"bringup-{uuid4().hex[:6]}", engine_path="/models/a.onnx", is_active=True
+            )
+            db.add(first)
+            db.commit()
+            first_id = int(first.id)
+
+        area_id = _new_area(factory)
+        session_id = SqlSessionStore(factory).open_session(
+            OpenSessionSpec(
+                area_id=area_id,
+                vehicle_label="Vehicle 1",
+                mode="AUTO",
+                preexisting_sacks=False,
+                started_at=T0,
+            )
+        )
+
+        with factory() as db:
+            db.get(ModelVersion, first_id).is_active = False
+            db.add(
+                ModelVersion(
+                    name=f"validated-{uuid4().hex[:6]}",
+                    engine_path="/models/b.onnx",
+                    is_active=True,
+                )
+            )
+            db.commit()
+
+        with factory() as db:
+            assert db.get(SessionRow, session_id).model_version_id == first_id
+
+    def test_no_registered_model_stamps_nothing_rather_than_guessing(self, factory: Any) -> None:
+        from app.services.session_store import SqlSessionStore
+        from app.services.sessions import OpenSessionSpec
+
+        with factory() as db:
+            db.execute(sa.text("UPDATE model_versions SET is_active = false"))
+            db.commit()
+
+        area_id = _new_area(factory)
+        session_id = SqlSessionStore(factory).open_session(
+            OpenSessionSpec(
+                area_id=area_id,
+                vehicle_label="Vehicle 1",
+                mode="AUTO",
+                preexisting_sacks=False,
+                started_at=T0,
+            )
+        )
+        with factory() as db:
+            assert db.get(SessionRow, session_id).model_version_id is None

@@ -7,6 +7,13 @@
  * 2. **A late response cannot overwrite a newer one.** Each run carries a sequence
  *    number and a stale reply is dropped, so switching filters quickly cannot leave
  *    the table showing the results of a filter that is no longer selected.
+ * 3. **Data is dropped when the QUESTION changes, kept when only the answer is
+ *    refreshed.** These are not the same thing, and conflating them put one record's
+ *    figures under another record's heading: navigating `/sessions/7` → `/sessions/8`
+ *    left session 7's net, gaps and corrections on screen under session 8's id until
+ *    the fetch returned. Rule 1 is about a *reload* of the same query — showing
+ *    slightly old data with a warning beats showing nothing. Rule 3 is about a
+ *    *different* query, where the old data is not old, it is about something else.
  */
 
 import { useCallback, useEffect, useRef, useState } from 'react'
@@ -26,10 +33,22 @@ export function useFetch<T>(load: () => Promise<T>, deps: unknown[]): Fetched<T>
   const latest = useRef(0)
   const loadRef = useRef(load)
   loadRef.current = load
+  const previousDeps = useRef<unknown[] | null>(null)
 
   useEffect(() => {
     const run = ++latest.current
     let alive = true
+    // A changed dependency means a different question is being asked, so whatever is
+    // on screen is an answer to the previous one. Clearing it makes the screen show
+    // its loading state instead of the wrong record's numbers under the right
+    // record's heading. A bare `reload()` does not come through here, so a refresh of
+    // the same query still keeps its data (rule 1).
+    const before = previousDeps.current
+    previousDeps.current = deps
+    if (before !== null && (before.length !== deps.length || deps.some((d, i) => !Object.is(d, before[i])))) {
+      setData(null)
+      setError(null)
+    }
     setLoading(true)
     loadRef
       .current()

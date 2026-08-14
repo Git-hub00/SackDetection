@@ -47,6 +47,11 @@ export function Grid() {
   return (
     <div className="space-y-3">
       <ErrorNote error={cameras.error} />
+      {/* `health` carries the per-camera banners — including "No worker is processing
+          this camera — nothing is being counted". Discarding its error made every one
+          of those disappear with no trace, which is the same tile a healthy camera
+          renders. A banner that can vanish on a failed request is not a warning. */}
+      <ErrorNote error={health.error} />
       <Panel
         title={`All cameras (${list.length})`}
         actions={<StaleBadge state={state} />}

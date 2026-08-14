@@ -634,3 +634,49 @@ class TestStorageGuard:
             assert not any(row.code == "STORAGE" for row in service.active())
         finally:
             sh.disk_usage = original  # type: ignore[assignment]
+
+
+class TestMessagesStayCurrent:
+    """A folded alert keeps one row; it must not keep stale text.
+
+    The disk filling is one STORAGE episode from 81% to 96%, so folding is right.
+    But "storage at 90%, recording will stop at 95%" and "storage at 95%, recording
+    and uploads have STOPPED" are different facts, and the second is the only one
+    with a consequence an operator can act on. Silently keeping the first meant the
+    level that actually does something was never announced.
+    """
+
+    def test_a_worsening_condition_updates_the_text_without_a_new_row(self, factory: Any) -> None:
+        service = AlertService(factory, Spy())
+        first = service.open_alert("STORAGE", message="Storage 90% full — free space urgently.")
+        second = service.open_alert(
+            "STORAGE",
+            message="Storage 96% full — new recording and uploads are stopped.",
+        )
+
+        assert second.id == first.id, "still one episode"
+        with factory() as db:
+            # By id: the engine is module-scoped and earlier tests leave STORAGE rows.
+            row = db.get(Alert, first.id)
+            assert "stopped" in row.message
+            assert row.ended_at is None, "the disk is still full"
+
+    def test_an_unchanged_message_writes_nothing(self, factory: Any) -> None:
+        """Called every tick of a four-hour outage; it must not churn the row."""
+        publisher = Spy()
+        service = AlertService(factory, publisher)
+        service.open_alert("CAMERA_OFFLINE", camera_id=1, message="Camera Offline")
+        before = len(publisher.messages)
+        service.open_alert("CAMERA_OFFLINE", camera_id=1, message="Camera Offline")
+        assert len(publisher.messages) == before
+
+
+class TestPointInTimeAlertsDoNotPinBanners:
+    def test_the_catalogue_says_which_codes_last(self) -> None:
+        """The banner strip renders `ended_at IS NULL`, so this is what keeps it usable."""
+        lasting = {code for code, spec in CATALOGUE.items() if spec.lasting}
+        assert lasting == {"CAMERA_OFFLINE", "POOR_VIEW", "BELOW_FLOOR", "STORAGE"}
+        # MISSING_VIDEO names a window that has already ended by the time it is
+        # written; leaving it open pinned a red banner nothing could ever clear.
+        assert CATALOGUE["MISSING_VIDEO"].lasting is False
+        assert CATALOGUE["SYSTEM"].lasting is False

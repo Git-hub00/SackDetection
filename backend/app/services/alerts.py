@@ -165,6 +165,23 @@ class AlertService:
         with self._factory() as db:
             existing = self._find_open(db, code, session_id=session_id, camera_id=camera_id)
             if existing is not None:
+                # The condition is the same; what it SAYS may not be. A disk going
+                # 91% -> 96% is still one STORAGE episode, but "storage at 90%,
+                # recording will stop at 95%" and "storage at 95%, recording and
+                # uploads have STOPPED" are different facts — and the second is the
+                # only one with a consequence. Folding silently kept the first text
+                # for ever, so the level with the actual effect was never announced.
+                if message and message != existing.message:
+                    existing.message = message
+                    if extra:
+                        existing.extra = {**(existing.extra or {}), **extra}
+                    db.commit()
+                    db.refresh(existing)
+                    log.info("alert_message_updated", code=code, alert_id=existing.id)
+                    # `updated`, not `opened`: the banner strip must refresh its text
+                    # without the client treating it as a new incident to badge.
+                    self._publish(existing, event="updated")
+                db.expunge(existing)
                 log.debug("alert_already_open", code=code, alert_id=existing.id)
                 return existing
             row = Alert(

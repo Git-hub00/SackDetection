@@ -142,6 +142,7 @@ def purge_expired(
                 session_id=asset.session_id,
                 retention_until=expiry.isoformat(),
             )
+            _mark_evidence_expired(db, asset)
             db.delete(asset)
             deleted += 1
         db.commit()
@@ -149,6 +150,32 @@ def purge_expired(
     report = PurgeReport(scanned, deleted, freed, protected, missing, errors)
     log.info("retention_run_complete", **report.__dict__)
     return report
+
+
+def _mark_evidence_expired(db: Session, asset: MediaAsset) -> None:
+    """Tell any alert that pointed at this clip that it is gone, and why.
+
+    The FK is `ON DELETE SET NULL`, so the link disappears cleanly — and that is the
+    problem. The alert then renders "No evidence clip was saved for this alert", which
+    is false: one was saved and it lawfully expired. Meanwhile `extra` still said
+    `{"clip": "complete"}`, so the row simultaneously claimed a complete clip and no
+    clip at all, and the truth existed only in a log line.
+
+    A reviewer opening a 100-day-old alert needs to know the difference between
+    "nothing was ever recorded here" and "the recording expired under the retention
+    policy" — the first is a fault to chase, the second is the policy working.
+    """
+    linked = db.execute(select(Alert).where(Alert.evidence_asset_id == asset.id)).scalars().all()
+    for alert in linked:
+        alert.extra = {
+            **(alert.extra or {}),
+            "clip": "expired",
+            "clip_expired_at": datetime.now(UTC).isoformat(),
+            "clip_retention_until": (
+                asset.retention_until.isoformat() if asset.retention_until else None
+            ),
+        }
+        log.info("evidence_expired_on_alert", alert_id=alert.id, asset_id=asset.id)
 
 
 def storage_verdict(

@@ -59,7 +59,12 @@ export function Settings() {
       />
       <Areas areas={areas.data ?? []} error={areas.error} onChanged={reloadAll} />
       <Storage storage={storage.data} error={storage.error} />
-      <SystemHealth health={health.data} error={health.error} models={models.data ?? []} />
+      <SystemHealth
+        health={health.data}
+        error={health.error}
+        models={models.data ?? []}
+        modelsError={models.error}
+      />
     </div>
   )
 }
@@ -270,8 +275,17 @@ function Cameras({
                     className={`${INPUT} w-20`}
                   />
                 </label>
-                <span className="text-slate-500">
-                  {camera.calibration ? 'calibrated' : 'not calibrated — counts nothing yet'}
+                {/* Not "counts nothing yet" — that was false and reassuring in the
+                    wrong direction. An uncalibrated camera has an empty loading zone,
+                    and `Calibration.contains()` answers True for one, so the camera
+                    counts the WHOLE FRAME with FS-103's filter switched off: a forklift
+                    crossing the yard behind the truck is inside the zone. Doing nothing
+                    would be safe; counting everything is not, and an operator who reads
+                    "counts nothing yet" has no reason to hurry. */}
+                <span className={camera.calibration ? 'text-slate-500' : 'text-warn'}>
+                  {camera.calibration
+                    ? 'calibrated'
+                    : 'not calibrated — counting the whole frame, not the loading zone'}
                 </span>
               </div>
 
@@ -494,14 +508,17 @@ function SystemHealth({
   health,
   error,
   models,
+  modelsError,
 }: {
   health: import('../api/client').Health | null
   error: string | null
   models: import('../api/client').ModelVersion[]
+  modelsError: string | null
 }) {
   return (
     <Panel title="System">
       <ErrorNote error={error} />
+      <ErrorNote error={modelsError} />
       {!health ? (
         <Empty>Loading…</Empty>
       ) : (
@@ -564,7 +581,14 @@ function SystemHealth({
         Model versions
       </h3>
       {models.length === 0 ? (
-        <Empty>No model registered. The system cannot count until one is activated.</Empty>
+        // A failed request and an empty registry are different facts with different
+        // fixes, and "No model registered. The system cannot count" is an alarming
+        // claim to make on the strength of one dropped response.
+        <Empty>
+          {modelsError
+            ? 'The model registry could not be read, so it is not known which model is active.'
+            : 'No model registered. The system cannot count until one is activated.'}
+        </Empty>
       ) : (
         <table className="mt-1 w-full text-left text-xs">
           <thead className="uppercase tracking-wide text-slate-500">

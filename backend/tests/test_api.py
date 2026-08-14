@@ -1290,3 +1290,80 @@ class TestSystem:
             "/stream/{camera_id}.mjpeg",
         ):
             assert expected in paths, f"{expected} is missing from the API"
+
+
+class TestCorrectionTiming:
+    def test_a_correction_on_a_still_loading_session_is_refused(self, client: Any) -> None:
+        """FS-1001 applies a correction to a COMPLETED session, and it is not red tape.
+
+        `corrected_count` is what every "final count" reader uses — the History
+        filter, the row display, the docket. Setting it while sacks are still going on
+        freezes the quoted figure at a number the load has already passed: the AI's net
+        climbs to 120 and the session reports 92 for ever, both correct as of different
+        moments with nothing on screen to say so.
+        """
+        _, _, session_id = make_session(client.factory)
+        with client.factory() as db:
+            db.get(SessionRow, session_id).status = "ACTIVE"
+            db.commit()
+
+        response = client.post(f"/api/sessions/{session_id}/corrections", json={"corrected_net": 5})
+        assert response.status_code == 409
+        assert "still moving" in response.json()["detail"]
+
+        with client.factory() as db:
+            assert db.get(SessionRow, session_id).corrected_count is None
+
+    def test_a_correction_on_a_finished_session_is_accepted(self, client: Any) -> None:
+        _, _, session_id = make_session(client.factory)  # seeded COMPLETED
+        assert (
+            client.post(
+                f"/api/sessions/{session_id}/corrections", json={"corrected_net": 5}
+            ).status_code
+            == 201
+        )
+
+
+class TestStorageEndpoint:
+    def test_an_unmeasurable_volume_is_a_503_not_a_500(
+        self, client: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The badge is the only place an operator learns the disk is filling.
+
+        A 500 leaves it frozen at its last good value, so a lost media volume — the
+        thing that stops recording and uploads entirely — surfaces nowhere at all.
+        """
+        import shutil as shutil_module
+
+        def gone(_path: Any) -> Any:
+            raise OSError("no such device")
+
+        monkeypatch.setattr(shutil_module, "disk_usage", gone)
+        response = client.get("/api/storage")
+        assert response.status_code == 503
+        assert "could not be measured" in response.json()["detail"]["error"]
+
+    def test_the_level_comes_from_the_shared_ladder(
+        self, client: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """One implementation of FS-905, not two that agree by coincidence.
+
+        Two mutations of the endpoint's own copy — never returning STOP, never
+        returning WARN — survived the whole suite, because nothing pinned the
+        boundaries here to the ones the retention worker and the upload guard use.
+        """
+        import shutil as shutil_module
+
+        monkeypatch.setattr(
+            shutil_module,
+            "disk_usage",
+            lambda _p: type("U", (), {"total": 1000, "used": 960, "free": 40})(),
+        )
+        assert client.get("/api/storage").json()["level"] == "STOP"
+
+        monkeypatch.setattr(
+            shutil_module,
+            "disk_usage",
+            lambda _p: type("U", (), {"total": 1000, "used": 850, "free": 150})(),
+        )
+        assert client.get("/api/storage").json()["level"] == "WARN"
