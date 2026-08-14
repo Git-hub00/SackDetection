@@ -41,6 +41,16 @@ sessions:
   t_vehicle_absent_s: 5
   t_finalize_s: 15          # BR-15 bounds 10–20 s, enforced by the loader
   t_reassociate_min: 30
+  t_primary_unhealthy_s: 10     # FS-502 promotion threshold
+  failover_cooldown_s: 30       # no second promotion inside this window (anti-flap)
+  # FS-403 re-association match. Two gates, both required: a size gate (relative
+  # area difference) and an appearance gate. Between `ambiguous` and `match` the
+  # system does NOT guess the same vehicle — it opens a new session and raises
+  # UNCERTAIN_ASSIGNMENT, because silently merging two vehicles corrupts a
+  # finalized record while a duplicate session is visibly wrong and fixable.
+  reassoc_size_tolerance: 0.35
+  reassoc_match_min: 0.72
+  reassoc_ambiguous_min: 0.55
 
 health:
   offline_after_s: 10

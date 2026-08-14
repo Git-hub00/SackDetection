@@ -80,6 +80,11 @@ class SessionsCfg(_Section):
     t_vehicle_absent_s: float = Field(gt=0)
     t_finalize_s: float
     t_reassociate_min: float = Field(gt=0)
+    t_primary_unhealthy_s: float = Field(gt=0)
+    failover_cooldown_s: float = Field(ge=0)
+    reassoc_size_tolerance: float = Field(gt=0, le=1.0)
+    reassoc_match_min: float = Field(ge=0.0, le=1.0)
+    reassoc_ambiguous_min: float = Field(ge=0.0, le=1.0)
 
     @field_validator("t_finalize_s")
     @classmethod
@@ -89,6 +94,14 @@ class SessionsCfg(_Section):
         if not (10.0 <= v <= 20.0):
             raise ValueError("t_finalize_s must be within 10–20 s (BR-15)")
         return v
+
+    @model_validator(mode="after")
+    def _match_above_ambiguous(self) -> SessionsCfg:
+        # Inverted thresholds would make every marginal re-association a
+        # confident merge — two vehicles' loads in one record, and no alert.
+        if self.reassoc_match_min < self.reassoc_ambiguous_min:
+            raise ValueError("reassoc_match_min must be >= reassoc_ambiguous_min")
+        return self
 
 
 class HealthCfg(_Section):
