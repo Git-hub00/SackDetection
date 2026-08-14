@@ -41,6 +41,12 @@ class PipelineCfg(_Section):
     fps: int = Field(gt=0, le=60)
     conf_display: float = Field(ge=0.0, le=1.0)
     conf_commit: float = Field(ge=0.0, le=1.0)
+    shed_fps: int = Field(gt=0, le=60)
+    max_backlog_s: float = Field(gt=0)
+    recover_backlog_s: float = Field(gt=0)
+    sustained_shed_s: float = Field(gt=0)
+    reconnect_start_s: float = Field(gt=0)
+    reconnect_max_s: float = Field(gt=0)
 
 
 class FsmCfg(_Section):
@@ -55,6 +61,12 @@ class FsmCfg(_Section):
     iou_ambig_exit_margin: float = Field(ge=0.0, le=1.0)
     alert_cooldown_s: float = Field(ge=0.0)
     lost_retention_s: float = Field(gt=0)
+
+
+class TrackerCfg(_Section):
+    min_iou: float = Field(ge=0.0, le=1.0)
+    max_center_distance_px: float = Field(gt=0)
+    max_jump_box_multiple: float = Field(gt=0)
 
 
 class SessionsCfg(_Section):
@@ -128,6 +140,7 @@ class FileConfig(_Section):
 
     pipeline: PipelineCfg
     fsm: FsmCfg
+    tracker: TrackerCfg
     sessions: SessionsCfg
     health: HealthCfg
     quality_floor: QualityFloorCfg
@@ -144,6 +157,7 @@ class Settings(_Section):
 
     pipeline: PipelineCfg
     fsm: FsmCfg
+    tracker: TrackerCfg
     sessions: SessionsCfg
     health: HealthCfg
     quality_floor: QualityFloorCfg
