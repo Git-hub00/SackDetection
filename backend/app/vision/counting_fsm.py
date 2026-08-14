@@ -92,7 +92,7 @@ class FsmAlert:
 
 @dataclass(frozen=True)
 class FsmNote:
-    kind: Literal["GHOST_EXIT", "RELOAD_SUPPRESSED"]
+    kind: Literal["GHOST_EXIT", "RELOAD_SUPPRESSED", "REMOVAL_SUPPRESSED", "DWELL_FORFEITED"]
     track_id: int
     ts: float
     vehicle_key: str | None = None
@@ -107,7 +107,30 @@ class StepResult:
 
 @dataclass
 class FsmParams:
-    """FSD §13 keys relevant to counting; mirror config.fsm + config.pipeline."""
+    """FSD §13 keys relevant to counting; mirror config.fsm + config.pipeline.
+
+    ``from_config`` is the only intended production constructor: every value
+    here must come from ``config/config.yaml`` so validation can retune the
+    engine without a code change (TDD §13).
+    """
+
+    @classmethod
+    def from_config(cls, fsm: object, pipeline: object) -> FsmParams:
+        return cls(
+            t_confirm_in_s=fsm.t_confirm_in_s,  # type: ignore[attr-defined]
+            t_confirm_out_s=fsm.t_confirm_out_s,  # type: ignore[attr-defined]
+            track_buffer_s=fsm.track_buffer_s,  # type: ignore[attr-defined]
+            iou_ambig=fsm.iou_ambig,  # type: ignore[attr-defined]
+            occl_frac=fsm.occl_frac,  # type: ignore[attr-defined]
+            occl_secs=fsm.occl_secs,  # type: ignore[attr-defined]
+            conf_display=pipeline.conf_display,  # type: ignore[attr-defined]
+            conf_commit=pipeline.conf_commit,  # type: ignore[attr-defined]
+            nominal_interval_s=1.0 / pipeline.fps,  # type: ignore[attr-defined]
+            max_dwell_credit_frames=fsm.max_dwell_credit_frames,  # type: ignore[attr-defined]
+            iou_ambig_exit_margin=fsm.iou_ambig_exit_margin,  # type: ignore[attr-defined]
+            alert_cooldown_s=fsm.alert_cooldown_s,  # type: ignore[attr-defined]
+            lost_retention_s=fsm.lost_retention_s,  # type: ignore[attr-defined]
+        )
 
     t_confirm_in_s: float = 1.5
     t_confirm_out_s: float = 1.5
@@ -117,9 +140,18 @@ class FsmParams:
     occl_secs: float = 3.0
     conf_display: float = 0.40
     conf_commit: float = 0.65
-    # An ABSENCE must never be credited as presence: at most this much time is
-    # added to a dwell from one observation gap (≈3 frames at 12 fps).
-    max_dwell_credit_s: float = 0.25
+    # An ABSENCE must never be credited as presence, but the cap has to scale
+    # with the sampling rate: an absolute cap inflates every dwell once the
+    # pipeline sheds to a lower fps (FSD §13 inference-overload row), which
+    # would silently stop counting short visits exactly when the system is
+    # already degraded. Denominated in frames instead.
+    nominal_interval_s: float = 1.0 / 12
+    max_dwell_credit_frames: float = 3.0
+
+    @property
+    def max_dwell_credit_s(self) -> float:
+        return self.max_dwell_credit_frames * self.nominal_interval_s
+
     # Ambiguity hysteresis: enter at iou_ambig, leave only below the margin, so
     # an IoU flickering across the threshold cannot restart an episode (and its
     # clip-bearing alert) every other frame.
@@ -145,6 +177,7 @@ class _Track:
     low_conf_alerted: bool = False  # once per attempt (FS-303 decision-time gate)
     last_alert_ts: float | None = None
     exit_frozen_since: float | None = None  # owner zone unobservable (see _step_track)
+    exit_frozen_alerted: bool = False  # one alert per freeze EPISODE, not per cooldown
     committed: set[tuple[str, str]] = field(default_factory=set)  # (vehicle, kind) — FS-304
 
 
@@ -175,7 +208,7 @@ class CountingFsm:
         )
         return True
 
-    def rollback(self, event: FsmEvent) -> None:
+    def rollback(self, event: FsmEvent) -> bool:
         """Undo an emitted event whose durable commit FAILED (FS-305).
 
         ``step`` marks an event committed the moment it decides, so a failed
@@ -185,18 +218,29 @@ class CountingFsm:
         """
         track = self.tracks.get(event.track_id)
         if track is None:
-            return
-        track.committed.discard((event.vehicle_key, event.kind))
+            # The caller must be able to tell "retryable" from "durably lost
+            # and unknown to the engine" — the FS-305 hole this closes.
+            return False
+        key = (event.vehicle_key, event.kind)
+        if key not in track.committed:
+            return False
+        track.committed.discard(key)
         if event.kind == "LOAD":
             track.state = INSIDE_PENDING
         else:
             track.state = EXIT_PENDING
         track.dwell = 0.0
+        return True
 
     def _evict_stale(self, ts: float) -> None:
         """Bound the track table: LOST_* tracks expire after the retention
         horizon so a long-lived instance cannot grow without limit."""
         for track_id, track in list(self.tracks.items()):
+            if track.is_ghost:
+                # Ghost identity must outlive any retention clock: an evicted
+                # ghost is rebuilt as a normal track and counted — the phantom
+                # +1 this design exists to prevent. Ghosts end with the session.
+                continue
             if (
                 track.state.startswith(LOST_PREFIX)
                 and (ts - track.last_seen_ts) > self.params.lost_retention_s
@@ -316,22 +360,24 @@ class CountingFsm:
                 # evidence either way. A missed vehicle bbox must never be read
                 # as "the sack left" — that would commit −1 for every counted
                 # sack on a routine detection dropout.
-                self._freeze_exit(track, frame.ts, result)
+                self._freeze_exit(obs.track_id, track, frame.ts, result)
             elif not owner_zone.zone.contains(center(obs.bbox)):
                 track.state = EXIT_PENDING
                 track.dwell = 0.0
                 track.ambiguity_active = False
                 track.low_conf_alerted = False
                 track.exit_frozen_since = None
+                track.exit_frozen_alerted = False
             else:
                 track.exit_frozen_since = None
+                track.exit_frozen_alerted = False
                 # Movement inside the zone — no events (BR-03).
         elif track.state == EXIT_PENDING:
             owner_zone = self._observable_owner_zone(track, zones)
             if owner_zone is None:
                 # Exit in progress but unverifiable this frame: freeze the
                 # dwell instead of counting down on missing evidence.
-                self._freeze_exit(track, frame.ts, result)
+                self._freeze_exit(obs.track_id, track, frame.ts, result)
             elif owner_zone.zone.contains(center(obs.bbox)):
                 # Edge rearrangement — return with zero events (BR-03).
                 track.state = COUNTED_INSIDE
@@ -339,8 +385,10 @@ class CountingFsm:
                 track.ambiguity_active = False
                 track.low_conf_alerted = False
                 track.exit_frozen_since = None
+                track.exit_frozen_alerted = False
             else:
                 track.exit_frozen_since = None
+                track.exit_frozen_alerted = False
                 self._advance_exit(track, obs, frame, occluded_long, dt, result)
         else:
             raise AssertionError(f"unreachable track state: {track.state!r}")
@@ -358,24 +406,32 @@ class CountingFsm:
             return None
         return owner
 
-    def _freeze_exit(self, track: _Track, ts: float, result: StepResult) -> None:
-        """No evidence about the owner zone: hold state, alert if it persists."""
+    def _freeze_exit(self, track_id: int, track: _Track, ts: float, result: StepResult) -> None:
+        """No evidence about the owner zone: hold state, alert ONCE if it persists.
+
+        The alert is latched per episode. Without the latch a multi-minute
+        vehicle-detector outage re-alerts every cooldown for every counted
+        sack — measured at 1800 clip-bearing alerts for 30 sacks over five
+        minutes, which is hours of burned-in video into a queue that never
+        auto-expires (FS-604) and against the storage guard (FS-905).
+        """
         if track.exit_frozen_since is None:
             track.exit_frozen_since = ts
             return
-        if (ts - track.exit_frozen_since) > self.params.track_buffer_s and self._may_alert(
-            track, ts
-        ):
+        if track.exit_frozen_alerted:
+            return
+        if (ts - track.exit_frozen_since) > self.params.track_buffer_s:
+            track.exit_frozen_alerted = True
+            track.last_alert_ts = ts
             result.alerts.append(
                 FsmAlert(
                     code="UNCERTAIN_EXIT",
-                    track_id=next(tid for tid, t in self.tracks.items() if t is track),
+                    track_id=track_id,
                     ts=ts,
                     vehicle_key=track.vehicle_key,
                     detail="vehicle zone unobservable; count stands until reviewed",
                 )
             )
-            track.last_alert_ts = ts
 
     def _may_alert(self, track: _Track, ts: float) -> bool:
         """Alert cooldown — one clip-bearing alert per track per cooldown."""
@@ -532,6 +588,17 @@ class CountingFsm:
                     confidence=obs.confidence,
                 )
             )
+        else:
+            # Symmetric with RELOAD_SUPPRESSED: a second removal of the same
+            # track is suppressed per FS-304, but never silently.
+            result.notes.append(
+                FsmNote(
+                    kind="REMOVAL_SUPPRESSED",
+                    track_id=obs.track_id,
+                    ts=frame.ts,
+                    vehicle_key=vehicle_key,
+                )
+            )
 
     def _step_ghost(
         self,
@@ -620,8 +687,19 @@ class CountingFsm:
             and track.dwell > 0.0
         ):
             # FS-303: the timer resumes only if ambiguity clears within
-            # track_buffer; beyond it the attempt starts over.
+            # track_buffer; beyond it the attempt starts over. Destroying
+            # accumulated presence is always recorded — the alert may be
+            # cooled down, but the RECORD must never be, or a miscount can
+            # land outside every flagged period (BR-16, M3).
             track.dwell = 0.0
+            result.notes.append(
+                FsmNote(
+                    kind="DWELL_FORFEITED",
+                    track_id=obs.track_id,
+                    ts=ts,
+                    vehicle_key=track.vehicle_key,
+                )
+            )
 
     # ── Vehicle attribution (FS-307) ───────────────────────────────────────
 

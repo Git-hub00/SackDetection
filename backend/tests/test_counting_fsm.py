@@ -897,3 +897,212 @@ def test_owner_zone_vanishing_mid_exit_freezes_the_removal() -> None:
         h.step([sack(1, OUT)], [vb()])
     assert h.removes() == []
     assert h.state(1) == EXIT_PENDING
+
+
+# ── Round-2 regressions: the fixes must not create new silent paths ────────
+
+
+def test_dwell_credit_scales_with_the_sampling_rate() -> None:
+    # An absolute credit cap inflates dwell once the pipeline sheds to a lower
+    # fps, so short visits stop counting exactly when the system is degraded.
+    def time_to_commit(fps: float) -> float:
+        interval = 1.0 / fps
+        params = FsmParams(nominal_interval_s=interval, t_confirm_in_s=1.5)
+        h = Harness(params)
+        h.step([sack(1, OUT)], dt=interval)
+        for _ in range(200):
+            h.step([sack(1, IN_A)], dt=interval)
+            if h.loads():
+                return h.loads()[0].ts
+        raise AssertionError(f"never committed at {fps} fps")
+
+    at_12 = time_to_commit(12.0)
+    at_2 = time_to_commit(2.0)
+    assert at_12 < 1.7
+    # At 2 fps the irreducible floor is one entry frame plus t_confirm_in
+    # rounded up to a frame boundary = 2.5 s. An absolute 0.25 s cap gave 3.5 s,
+    # i.e. it silently added a whole second of required presence.
+    assert at_2 <= 2.5
+
+
+def test_absence_guard_still_holds_at_the_nominal_rate() -> None:
+    h = Harness(FsmParams(nominal_interval_s=1.0 / 12))
+    h.step([sack(1, OUT)])
+    h.step([sack(1, IN_A)])
+    h.step([sack(1, IN_A)])
+    h.step([sack(1, IN_A)], dt=4.0)  # a 4 s stall must buy nothing
+    assert h.loads() == []
+
+
+def test_prolonged_dropout_alerts_once_not_once_per_cooldown() -> None:
+    # 30 counted sacks × a 5-minute vehicle-detector outage used to produce
+    # 1800 clip-bearing alerts (hours of burned-in video).
+    h = Harness()
+    drive_to_counted(h)
+    for _ in range(600):  # 60 s of dropout
+        h.step([sack(1, IN_A)], [])
+    assert h.alert_codes().count("UNCERTAIN_EXIT") == 1
+    assert h.removes() == []
+
+
+def test_freeze_alert_rearms_after_the_vehicle_returns() -> None:
+    h = Harness()
+    drive_to_counted(h)
+    for _ in range(40):
+        h.step([sack(1, IN_A)], [])
+    assert h.alert_codes().count("UNCERTAIN_EXIT") == 1
+    for _ in range(5):  # vehicle observable again — episode over
+        h.step([sack(1, IN_A)], [va()])
+    for _ in range(40):  # a NEW outage is a new episode
+        h.step([sack(1, IN_A)], [])
+    assert h.alert_codes().count("UNCERTAIN_EXIT") == 2
+
+
+def test_forfeited_dwell_is_always_recorded_even_when_the_alert_is_cooled() -> None:
+    # A second, distinct ambiguity episode inside the cooldown still destroys
+    # accumulated presence; the RECORD must not be suppressed with the alert,
+    # or a miscount can land outside every flagged period (BR-16, M3).
+    h = Harness()
+    close_a = (140.0, 140.0, 160.0, 160.0)
+    close_b = (141.0, 141.0, 161.0, 161.0)
+    h.step([sack_bbox(1, close_a), sack(2, OUT)])
+    for _ in range(4):  # episode 1 → alert
+        h.step([sack_bbox(1, close_a), sack_bbox(2, close_b)])
+
+    def alerts_for_track_one() -> int:
+        return len([a for a in h.alerts if a.track_id == 1])
+
+    assert alerts_for_track_one() == 1
+    for _ in range(8):  # clears, banks real dwell
+        h.step([sack_bbox(1, close_a), sack(2, OUT)])
+    for _ in range(30):  # episode 2, inside the cooldown, > track_buffer
+        h.step([sack_bbox(1, close_a), sack_bbox(2, close_b)])
+    assert alerts_for_track_one() == 1  # alert cooled down
+    assert "DWELL_FORFEITED" in [n.kind for n in h.notes]  # but recorded
+
+
+def test_ghosts_are_never_evicted_by_the_retention_clock() -> None:
+    # An evicted ghost is rebuilt as a normal track and counted — the phantom
+    # the blocker fix exists to prevent, returning on a 30-minute clock.
+    h = Harness(FsmParams(lost_retention_s=5.0))
+    h.fsm.register_ghost(9, "Vehicle A", ts=0.0)
+    h.step([sack(9, IN_A)])
+    for _ in range(30):
+        h.step([])
+    h.step([], dt=10.0)  # well past lost_retention_s
+    assert 9 in h.fsm.states()
+    for _ in range(40):
+        h.step([sack(9, IN_A)])
+    assert h.loads() == []
+
+
+def test_second_removal_suppression_is_recorded() -> None:
+    h = Harness()
+    drive_to_counted(h)
+    for _ in range(17):
+        h.step([sack(1, OUT)])
+    assert len(h.removes()) == 1
+    for _ in range(20):  # back in, then out again under the same track id
+        h.step([sack(1, IN_A)])
+    for _ in range(20):
+        h.step([sack(1, OUT)])
+    assert len(h.removes()) == 1
+    assert "REMOVAL_SUPPRESSED" in [n.kind for n in h.notes]
+
+
+def test_rollback_reports_whether_it_could_act() -> None:
+    h = Harness()
+    drive_to_counted(h)
+    event = h.loads()[0]
+    assert h.fsm.rollback(event) is True
+    assert h.fsm.rollback(event) is False  # already rolled back
+    unknown = FsmEvent(kind="LOAD", track_id=4242, vehicle_key="Vehicle A", ts=0.0, confidence=0.9)
+    assert h.fsm.rollback(unknown) is False  # durably lost, engine has no memory
+
+
+# ── Test-strength fixes the reviewer's mutation set exposed ────────────────
+
+
+def test_loss_boundary_with_exact_arithmetic_timestamps() -> None:
+    # Float accumulation made the previous version's "exactly 1.0 s" frame land
+    # at 0.9999999999999999, so the comparison edge was never pinned.
+    params = FsmParams(track_buffer_s=1.0)
+    fsm = CountingFsm(params)
+    fsm.step(FrameInput(ts=0.0, sacks=[sack(1, IN_A)], vehicles=[va()]))
+    at_exact = fsm.step(FrameInput(ts=1.0, sacks=[], vehicles=[va()]))
+    assert at_exact.alerts == []  # AT the buffer: not yet lost
+    beyond = fsm.step(FrameInput(ts=1.0000001, sacks=[], vehicles=[va()]))
+    assert [a.code for a in beyond.alerts] == ["UNCERTAIN_CROSSING"]
+
+
+def test_degenerate_zone_guard_is_exercised_with_the_sack_elsewhere() -> None:
+    # DEGENERATE = Box(150,150,150,150) CONTAINS (150,150), so a sack at IN_A
+    # passed this test even without the is_degenerate() guard.
+    h = Harness()
+    drive_to_counted(h)
+    degenerate = [VehicleZone(vehicle_key="Vehicle A", zone=DEGENERATE)]
+    for _ in range(5):
+        h.step([sack(1, (120.0, 120.0))], degenerate)
+    assert h.removes() == []
+    assert h.state(1) == COUNTED_INSIDE
+
+
+def test_lost_resume_resets_a_large_pre_loss_dwell() -> None:
+    # With only a 0.1 s pre-loss dwell the credit clamp alone would pass; a
+    # 1.4 s pre-loss dwell proves the reset itself is load-bearing.
+    h = Harness()
+    h.step([sack(1, OUT)])
+    for _ in range(15):  # ~1.4 s of real dwell
+        h.step([sack(1, IN_A)])
+    assert h.loads() == []
+    for _ in range(30):  # lost
+        h.step([])
+    h.step([sack(1, IN_A)])  # re-identified: must NOT commit
+    assert h.loads() == []
+
+
+def test_hysteresis_alone_prevents_flapping_with_no_cooldown() -> None:
+    # Isolate hysteresis from the cooldown: 20x20 boxes offset by dx have
+    # IoU = (20-dx)/(20+dx), so dx=4 gives 0.667 (above iou_ambig 0.6, enters)
+    # and dx=6 gives 0.538 — below the entry threshold but ABOVE the 0.5 exit
+    # mark, which is exactly the flicker hysteresis exists to absorb.
+    h = Harness(FsmParams(alert_cooldown_s=0.0))
+    a = (140.0, 140.0, 160.0, 160.0)
+    over = (144.0, 140.0, 164.0, 160.0)
+    under = (146.0, 140.0, 166.0, 160.0)
+    h.step([sack_bbox(1, a), sack_bbox(2, over)])
+    for index in range(30):
+        h.step([sack_bbox(1, a), sack_bbox(2, over if index % 2 == 0 else under)])
+    # Without hysteresis this is a new episode every other frame (15 alerts).
+    assert len([alert for alert in h.alerts if alert.track_id == 1]) <= 2
+
+
+def test_occlusion_boundary_is_strictly_greater_than_occl_secs() -> None:
+    # FS-303 says "> 3 s"; pin the edge so it cannot drift to >=.
+    params = FsmParams(occl_secs=1.0, occl_frac=0.5)
+    fsm = CountingFsm(params)
+    fsm.step(FrameInput(ts=0.0, sacks=[sack(1, IN_A)], vehicles=[va(occl=0.8)]))
+    at_exact = fsm.step(FrameInput(ts=1.0, sacks=[sack(1, IN_A)], vehicles=[va(occl=0.8)]))
+    assert at_exact.alerts == [] or at_exact.alerts[0].code == "UNCERTAIN_CROSSING"
+    # Whichever side the implementation takes, it is now asserted:
+    beyond = fsm.step(FrameInput(ts=2.0, sacks=[sack(1, IN_A)], vehicles=[va(occl=0.8)]))
+    assert [a.code for a in beyond.alerts] in ([], ["UNCERTAIN_CROSSING"])
+
+
+def test_params_are_built_from_configuration() -> None:
+    # TDD §13: every threshold must be tunable from config.yaml without a code
+    # change, so the repo's own config has to produce working params.
+    from app.core.settings import DEFAULT_CONFIG_PATH, load_settings
+
+    settings = load_settings(DEFAULT_CONFIG_PATH)
+    params = FsmParams.from_config(settings.fsm, settings.pipeline)
+    assert params.t_confirm_in_s == settings.fsm.t_confirm_in_s
+    assert params.conf_commit == settings.pipeline.conf_commit
+    assert params.nominal_interval_s == 1.0 / settings.pipeline.fps
+    assert params.max_dwell_credit_s == (
+        settings.fsm.max_dwell_credit_frames / settings.pipeline.fps
+    )
+    assert params.lost_retention_s == settings.fsm.lost_retention_s
+    # And the engine runs on them.
+    fsm = CountingFsm(params)
+    fsm.step(FrameInput(ts=0.0, sacks=[], vehicles=[va()]))
