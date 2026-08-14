@@ -24,7 +24,7 @@ from sqlalchemy.orm import Session
 
 from app.api.deps import AppSettings, DbSession, active_model, is_bring_up
 from app.core.settings import Settings
-from app.models import Alert, Camera, LoadingArea, MediaAsset, SessionRow
+from app.models import Alert, Camera, LoadingArea, MediaAsset, ModelVersion, SessionRow
 from app.schemas.api import (
     AlertOut,
     AreaIn,
@@ -36,6 +36,7 @@ from app.schemas.api import (
     CameraOut,
     CameraPatch,
     HealthOut,
+    ModelVersionOut,
     RecordingIn,
     StorageOut,
 )
@@ -61,6 +62,27 @@ def create_area(body: AreaIn, db: Session = DbSession) -> AreaOut:
     db.commit()
     db.refresh(row)
     return AreaOut.model_validate(row)
+
+
+@router.put("/areas/{area_id}", response_model=AreaOut)
+def rename_area(area_id: int, body: AreaIn, db: Session = DbSession) -> AreaOut:
+    """FS-701 rename. Sessions reference the area by id, so history is unaffected."""
+    area = db.get(LoadingArea, area_id)
+    if area is None:
+        raise HTTPException(status_code=404, detail="area not found")
+    clash = (
+        db.execute(
+            select(LoadingArea).where(LoadingArea.name == body.name, LoadingArea.id != area_id)
+        )
+        .scalars()
+        .first()
+    )
+    if clash is not None:
+        raise HTTPException(status_code=409, detail="an area with that name already exists")
+    area.name = body.name
+    db.commit()
+    db.refresh(area)
+    return AreaOut.model_validate(area)
 
 
 @router.put("/areas/{area_id}/mode", response_model=AreaOut)
@@ -349,6 +371,35 @@ def health(db: Session = DbSession, settings: Settings = AppSettings) -> HealthO
         model_version_name=model.name if model else None,
         bring_up_model=is_bring_up(model),
     )
+
+
+@router.get("/models", response_model=list[ModelVersionOut])
+def list_models(db: Session = DbSession) -> list[ModelVersionOut]:
+    """The registry, newest first (UX §4.7).
+
+    `validated` is computed here rather than read from a column so that one rule
+    decides it everywhere: a model is validated only if its recorded precision and
+    recall both clear NFR-204's 0.97 floor. A row whose metrics are missing is not
+    validated — the honest answer for a model nobody measured.
+    """
+    rows = db.execute(select(ModelVersion).order_by(ModelVersion.created_at.desc())).scalars()
+    out = []
+    for row in rows:
+        metrics = row.metrics or {}
+        out.append(
+            ModelVersionOut(
+                id=row.id,
+                name=row.name,
+                engine_path=row.engine_path,
+                is_active=row.is_active,
+                created_at=row.created_at,
+                precision=metrics.get("precision"),
+                recall=metrics.get("recall"),
+                dataset=metrics.get("dataset"),
+                validated=not is_bring_up(row),
+            )
+        )
+    return out
 
 
 def _banners_for(camera: Camera) -> list[str]:

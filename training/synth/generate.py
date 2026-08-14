@@ -21,7 +21,7 @@ import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from synth.scene import CLASS_NAMES, SceneParams, render  # noqa: E402
+from synth.scene import CLASS_NAMES, SceneParams, render
 
 #: Seed blocks per split. Disjoint by construction.
 SEED_BASE = {"train": 1_000_000, "val": 5_000_000, "test": 9_000_000}
@@ -32,19 +32,26 @@ def _one(args: tuple[Path, str, int, int, int, int]) -> int:
     scene = render(seed, SceneParams(width=width, height=height))
     stem = f"{split}_{index:06d}"
     cv2.imwrite(str(root / "images" / split / f"{stem}.jpg"), scene.image)
-    lines = [f"{cls} {x:.6f} {y:.6f} {w:.6f} {h:.6f}" for cls, x, y, w, h in scene.labels]
-    (root / "labels" / split / f"{stem}.txt").write_text("\n".join(lines), encoding="utf-8")
+    lines = [
+        f"{cls} {x:.6f} {y:.6f} {w:.6f} {h:.6f}" for cls, x, y, w, h in scene.labels
+    ]
+    (root / "labels" / split / f"{stem}.txt").write_text(
+        "\n".join(lines), encoding="utf-8"
+    )
     return len(scene.labels)
 
 
-def build(root: Path, counts: dict[str, int], width: int, height: int, workers: int) -> dict:
+def build(
+    root: Path, counts: dict[str, int], width: int, height: int, workers: int
+) -> dict:
     for split in counts:
         (root / "images" / split).mkdir(parents=True, exist_ok=True)
         (root / "labels" / split).mkdir(parents=True, exist_ok=True)
     summary: dict[str, int] = {}
     for split, count in counts.items():
         jobs = [
-            (root, split, index, SEED_BASE[split] + index, width, height) for index in range(count)
+            (root, split, index, SEED_BASE[split] + index, width, height)
+            for index in range(count)
         ]
         with ProcessPoolExecutor(max_workers=workers) as pool:
             boxes = list(pool.map(_one, jobs, chunksize=16))
@@ -57,7 +64,9 @@ def build(root: Path, counts: dict[str, int], width: int, height: int, workers: 
         "test": "images/test",
         "names": dict(enumerate(CLASS_NAMES)),
     }
-    (root / "data.yaml").write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+    (root / "data.yaml").write_text(
+        yaml.safe_dump(data, sort_keys=False), encoding="utf-8"
+    )
     return summary
 
 

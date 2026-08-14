@@ -29,10 +29,14 @@ MATCH_TOLERANCE_PX = 6.0
 MIN_AGREEMENT = 0.95
 
 
-def _detections(model, images: list[np.ndarray], imgsz: int, conf: float) -> list[list[tuple]]:
+def _detections(
+    model, images: list[np.ndarray], imgsz: int, conf: float
+) -> list[list[tuple]]:
     out = []
     for image in images:
-        result = model.predict(image, imgsz=imgsz, conf=conf, device="cpu", verbose=False)[0]
+        result = model.predict(
+            image, imgsz=imgsz, conf=conf, device="cpu", verbose=False
+        )[0]
         boxes = []
         for box in result.boxes:
             x1, y1, x2, y2 = (float(v) for v in box.xyxy[0].tolist())
@@ -61,12 +65,18 @@ def _agreement(reference: list[list[tuple]], candidate: list[list[tuple]]) -> fl
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--weights", type=Path, default=Path("training/artifacts/best.pt"))
+    parser.add_argument(
+        "--weights", type=Path, default=Path("training/artifacts/best.pt")
+    )
     parser.add_argument("--imgsz", type=int, default=512)
     parser.add_argument("--conf", type=float, default=0.25)
-    parser.add_argument("--samples", type=Path, default=Path("training/dataset/synth/images/test"))
+    parser.add_argument(
+        "--samples", type=Path, default=Path("training/dataset/synth/images/test")
+    )
     parser.add_argument("--check", type=int, default=12)
-    parser.add_argument("--report", type=Path, default=Path("training/artifacts/export.json"))
+    parser.add_argument(
+        "--report", type=Path, default=Path("training/artifacts/export.json")
+    )
     args = parser.parse_args()
 
     import cv2
@@ -74,7 +84,9 @@ def main() -> int:
 
     model = YOLO(str(args.weights))
     onnx_path = Path(
-        model.export(format="onnx", imgsz=args.imgsz, dynamic=False, simplify=True, device="cpu")
+        model.export(
+            format="onnx", imgsz=args.imgsz, dynamic=False, simplify=True, device="cpu"
+        )
     )
     print(f"exported {onnx_path}")
 

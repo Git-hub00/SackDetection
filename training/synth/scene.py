@@ -72,7 +72,11 @@ class Camera:
         translation = -rotation @ eye
         extrinsic = np.hstack([rotation, translation.reshape(3, 1)])
         intrinsic = np.array(
-            [[self.focal, 0.0, self.width / 2], [0.0, self.focal, self.height / 2], [0, 0, 1.0]]
+            [
+                [self.focal, 0.0, self.width / 2],
+                [0.0, self.focal, self.height / 2],
+                [0, 0, 1.0],
+            ]
         )
         return intrinsic @ extrinsic
 
@@ -255,7 +259,11 @@ def _build_objects(rng: np.random.Generator, params: SceneParams) -> list[Box3D]
                     bed_y + rng.uniform(-bed_half_y, bed_half_y),
                     bed_top + size * rng.uniform(0.4, 2.4),
                 ),
-                size=(size * rng.uniform(0.9, 1.5), size, size * rng.uniform(0.45, 0.8)),
+                size=(
+                    size * rng.uniform(0.9, 1.5),
+                    size,
+                    size * rng.uniform(0.45, 0.8),
+                ),
                 colour=_sack_colour(rng),
                 label=CLASS_SACK,
                 yaw=math.radians(rng.uniform(-180, 180)),
@@ -267,7 +275,11 @@ def _build_objects(rng: np.random.Generator, params: SceneParams) -> list[Box3D]
         objects.append(
             Box3D(
                 centre=(rng.uniform(-5.0, 5.0), rng.uniform(-3.5, 3.5), size * 0.35),
-                size=(size * rng.uniform(0.9, 1.5), size, size * rng.uniform(0.45, 0.8)),
+                size=(
+                    size * rng.uniform(0.9, 1.5),
+                    size,
+                    size * rng.uniform(0.45, 0.8),
+                ),
                 colour=_sack_colour(rng),
                 label=CLASS_SACK,
                 yaw=math.radians(rng.uniform(-180, 180)),
@@ -281,9 +293,21 @@ def _build_objects(rng: np.random.Generator, params: SceneParams) -> list[Box3D]
         shade = int(rng.integers(20, 95))
         objects.append(
             Box3D(
-                centre=(rng.uniform(-4.5, 4.5), rng.uniform(-3.0, 3.0), rng.uniform(0.8, 0.95)),
-                size=(rng.uniform(0.35, 0.55), rng.uniform(0.25, 0.4), rng.uniform(1.5, 1.9)),
-                colour=(shade, shade + int(rng.integers(0, 30)), shade + int(rng.integers(0, 40))),
+                centre=(
+                    rng.uniform(-4.5, 4.5),
+                    rng.uniform(-3.0, 3.0),
+                    rng.uniform(0.8, 0.95),
+                ),
+                size=(
+                    rng.uniform(0.35, 0.55),
+                    rng.uniform(0.25, 0.4),
+                    rng.uniform(1.5, 1.9),
+                ),
+                colour=(
+                    shade,
+                    shade + int(rng.integers(0, 30)),
+                    shade + int(rng.integers(0, 40)),
+                ),
                 label=-1,
                 yaw=math.radians(rng.uniform(-180, 180)),
             )
@@ -292,8 +316,16 @@ def _build_objects(rng: np.random.Generator, params: SceneParams) -> list[Box3D]
         shade = int(rng.integers(45, 190))
         objects.append(
             Box3D(
-                centre=(rng.uniform(-9.0, 9.0), rng.uniform(-6.0, 7.0), rng.uniform(0.1, 1.6)),
-                size=(rng.uniform(0.3, 2.4), rng.uniform(0.3, 2.4), rng.uniform(0.2, 2.2)),
+                centre=(
+                    rng.uniform(-9.0, 9.0),
+                    rng.uniform(-6.0, 7.0),
+                    rng.uniform(0.1, 1.6),
+                ),
+                size=(
+                    rng.uniform(0.3, 2.4),
+                    rng.uniform(0.3, 2.4),
+                    rng.uniform(0.2, 2.2),
+                ),
                 colour=(shade, shade, shade),
                 label=-1,
                 yaw=math.radians(rng.uniform(-180, 180)),
@@ -305,7 +337,11 @@ def _build_objects(rng: np.random.Generator, params: SceneParams) -> list[Box3D]
 def _draw_ground(image: np.ndarray, camera: Camera, rng: np.random.Generator) -> None:
     """A floor with perspective-correct markings, so the model sees real vanishing lines."""
     floor = int(rng.integers(55, 150))
-    image[:] = (floor, floor + int(rng.integers(0, 14)), floor + int(rng.integers(0, 20)))
+    image[:] = (
+        floor,
+        floor + int(rng.integers(0, 14)),
+        floor + int(rng.integers(0, 20)),
+    )
     horizon = camera.project(np.array([[0.0, 400.0, 0.0]]))
     if not np.isnan(horizon).any():
         y = int(np.clip(horizon[0, 1], 0, camera.height - 1))
@@ -371,13 +407,19 @@ def _paste(
     alpha = (mask.astype(np.float32) / 255.0)[:, :, None]
     body = np.empty((y1 - y0, x1 - x0, 3), np.float32)
     body[:] = colour
-    modulation = (_fabric(mask.shape, rng) * _shade_gradient(mask.shape, rng))[:, :, None]
+    modulation = (_fabric(mask.shape, rng) * _shade_gradient(mask.shape, rng))[
+        :, :, None
+    ]
     body = np.clip(body * modulation, 0, 255)
     region = image[y0:y1, x0:x1].astype(np.float32)
-    image[y0:y1, x0:x1] = np.clip(region * (1 - alpha) + body * alpha, 0, 255).astype(np.uint8)
+    image[y0:y1, x0:x1] = np.clip(region * (1 - alpha) + body * alpha, 0, 255).astype(
+        np.uint8
+    )
 
 
-def _shadow(image: np.ndarray, camera: Camera, box: Box3D, rng: np.random.Generator) -> None:
+def _shadow(
+    image: np.ndarray, camera: Camera, box: Box3D, rng: np.random.Generator
+) -> None:
     """A blurred contact shadow. Without one, every object looks pasted on."""
     cx, cy, cz = box.centre
     sx, sy, sz = box.size
@@ -436,7 +478,9 @@ def _draw_box(
     return float(x1), float(y1), float(x2), float(y2)
 
 
-def _photometry(image: np.ndarray, rng: np.random.Generator, params: SceneParams) -> np.ndarray:
+def _photometry(
+    image: np.ndarray, rng: np.random.Generator, params: SceneParams
+) -> np.ndarray:
     out = image.astype(np.float32)
     if rng.random() < params.night_chance:
         out *= rng.uniform(0.16, 0.42)
@@ -446,7 +490,13 @@ def _photometry(image: np.ndarray, rng: np.random.Generator, params: SceneParams
             int(rng.uniform(0.2, 0.8) * out.shape[1]),
             int(rng.uniform(0.3, 0.9) * out.shape[0]),
         )
-        cv2.circle(overlay, centre, int(rng.uniform(0.18, 0.5) * out.shape[1]), (255, 250, 235), -1)
+        cv2.circle(
+            overlay,
+            centre,
+            int(rng.uniform(0.18, 0.5) * out.shape[1]),
+            (255, 250, 235),
+            -1,
+        )
         overlay = cv2.GaussianBlur(overlay, (0, 0), out.shape[1] * 0.08)
         out = np.clip(out + overlay * rng.uniform(0.25, 0.7), 0, 255)
     out *= rng.uniform(*params.brightness)
@@ -456,7 +506,9 @@ def _photometry(image: np.ndarray, rng: np.random.Generator, params: SceneParams
     out[:, :, 0] += shift  # blue
     out[:, :, 2] -= shift  # red
     if rng.random() < params.backlit_chance:
-        gradient = np.linspace(rng.uniform(0.4, 0.9), rng.uniform(1.1, 2.0), out.shape[1])
+        gradient = np.linspace(
+            rng.uniform(0.4, 0.9), rng.uniform(1.1, 2.0), out.shape[1]
+        )
         if rng.random() < 0.5:
             gradient = gradient[::-1]
         out *= gradient[None, :, None]

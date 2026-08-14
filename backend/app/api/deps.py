@@ -46,22 +46,44 @@ def active_model(db: Session) -> ModelVersion | None:
     )
 
 
+#: NFR-204's floor, and the only bar that clears the bring-up banner.
+ACCURACY_FLOOR = 0.97
+#: Any of these in a metrics blob means "measured on data that cannot certify".
+SYNTHETIC_MARKERS = ("synthetic", "synth", "simulated")
+
+
 def is_bring_up(model: ModelVersion | None) -> bool:
     """True while no model has cleared NFR-204.
 
-    Absence of a model counts as bring-up, and so does a model whose metrics do
-    not record a pass. The default is the cautious one on purpose: a missing
-    metrics blob must not read as a validated model, because the banner it
-    suppresses is the only thing telling an operator the count is not warranted.
+    The rule, in priority order:
+
+    1. No model at all is bring-up.
+    2. **A recorded verdict is final.** `PASS` clears the banner; anything else —
+       `BRING_UP`, `FAIL`, or a value nobody recognises — keeps it. This ordering is
+       the point of the function: the evaluation harness refuses to certify a model
+       trained on synthetic scenes *however good its numbers are*, and a rule that
+       consulted the numbers first would let a 0.99/0.98 synthetic score suppress
+       the one banner telling the operator those figures are not warranted.
+    3. With no verdict recorded, the numeric floor decides, and a dataset that names
+       itself synthetic still cannot pass.
+    4. Anything unmeasured is bring-up. The cautious default is deliberate: a
+       missing metrics blob must never read as a validated model.
     """
     if model is None:
         return True
     metrics = model.metrics or {}
-    if metrics.get("verdict") == "PASS":
-        return False
+
+    verdict = metrics.get("verdict")
+    if verdict is not None:
+        return str(verdict).upper() != "PASS"
+
+    if metrics.get("dataset_is_synthetic"):
+        return True
+    dataset = str(metrics.get("dataset", "")).lower()
+    if any(marker in dataset for marker in SYNTHETIC_MARKERS):
+        return True
+
     precision, recall = metrics.get("precision"), metrics.get("recall")
     if isinstance(precision, (int, float)) and isinstance(recall, (int, float)):
-        return not (
-            precision >= 0.97 and recall >= 0.97 and not metrics.get("dataset_is_synthetic")
-        )
+        return not (precision >= ACCURACY_FLOOR and recall >= ACCURACY_FLOOR)
     return True

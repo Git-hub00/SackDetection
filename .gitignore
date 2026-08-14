@@ -28,6 +28,14 @@ frontend/dist/
 *.pt
 *.pth
 training/dataset/images/
+# Training run outputs: checkpoints, per-epoch CSVs and logs are large,
+# machine-generated and reproducible from the scripts. The model CARD and the
+# evaluation report are the artifacts worth keeping, and they are committed
+# explicitly below.
+runs/
+training/runs/
+!training/runs/*/model_card.json
+training/artifacts/
 training/dataset/annotations/*.json
 !training/dataset/annotations/.gitkeep
 /data/

@@ -42,7 +42,9 @@ def evaluate(weights: Path, data: Path, split: str, imgsz: int) -> dict:
     from ultralytics import YOLO
 
     model = YOLO(str(weights))
-    metrics = model.val(data=str(data), split=split, imgsz=imgsz, device="cpu", plots=False)
+    metrics = model.val(
+        data=str(data), split=split, imgsz=imgsz, device="cpu", plots=False
+    )
     box = metrics.box
     per_class = {}
     for index, name in (metrics.names or {}).items():
@@ -81,11 +83,17 @@ def evaluate(weights: Path, data: Path, split: str, imgsz: int) -> dict:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--weights", type=Path, default=Path("training/artifacts/best.pt"))
-    parser.add_argument("--data", type=Path, default=Path("training/dataset/synth/data.yaml"))
+    parser.add_argument(
+        "--weights", type=Path, default=Path("training/artifacts/best.pt")
+    )
+    parser.add_argument(
+        "--data", type=Path, default=Path("training/dataset/synth/data.yaml")
+    )
     parser.add_argument("--split", default="test")
     parser.add_argument("--imgsz", type=int, default=512)
-    parser.add_argument("--report", type=Path, default=Path("training/artifacts/evaluation.json"))
+    parser.add_argument(
+        "--report", type=Path, default=Path("training/artifacts/evaluation.json")
+    )
     args = parser.parse_args()
 
     report = evaluate(args.weights, args.data, args.split, args.imgsz)

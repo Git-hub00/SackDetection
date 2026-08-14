@@ -27,10 +27,14 @@ from app.schemas.api import UploadOut
 
 router = APIRouter(prefix="/api/uploads", tags=["uploads"])
 
+# The FSD quotes these strings and says "failures return exact messages", so they
+# are transcribed from FS-801/FS-802 verbatim — including the em dash — rather than
+# paraphrased. `BAD_FORMAT` covers both an unaccepted container and an unaccepted
+# codec because FS-802 lists one message for the pair.
 TOO_LARGE = "File exceeds the 2 GB limit"
-BAD_CONTAINER = "Unsupported file type. Use MP4, MKV, AVI or MOV."
-BAD_CODEC = "Unsupported video codec. Use H.264 or HEVC."
-NOT_VIDEO = "That file is not a video the system can read."
+BAD_FORMAT = "Unsupported format — allowed: MP4, MKV, AVI, MOV (H.264/H.265)"
+CORRUPT = "File is corrupt or unreadable"
+NO_VIDEO_STREAM = "No video stream found"
 CHUNK = 1024 * 1024
 
 
@@ -47,7 +51,7 @@ async def create_upload(
     original = Path(file.filename or "upload").name
     suffix = Path(original).suffix.lower().lstrip(".")
     if suffix not in {c.lower() for c in settings.uploads.containers}:
-        raise HTTPException(status_code=422, detail={"error": BAD_CONTAINER})
+        raise HTTPException(status_code=422, detail={"error": BAD_FORMAT})
 
     target = _upload_dir(settings) / f"{uuid4().hex}.{suffix}"
     written = 0
@@ -71,7 +75,10 @@ async def create_upload(
     probe = _probe_video(target)
     if not probe.get("ok"):
         target.unlink(missing_ok=True)
-        raise HTTPException(status_code=422, detail={"error": NOT_VIDEO, "probe": probe})
+        raise HTTPException(
+            status_code=422,
+            detail={"error": probe.get("error", CORRUPT), "probe": probe},
+        )
     codec = str(probe.get("codec", "")).lower()
     allowed = {c.lower() for c in settings.uploads.codecs}
     # An unknown codec string is accepted rather than refused: OpenCV cannot always
@@ -79,7 +86,7 @@ async def create_upload(
     # operator can see plays elsewhere is the worse error.
     if codec and codec not in allowed and codec not in {"unknown", ""}:
         target.unlink(missing_ok=True)
-        raise HTTPException(status_code=422, detail={"error": BAD_CODEC, "probe": probe})
+        raise HTTPException(status_code=422, detail={"error": BAD_FORMAT, "probe": probe})
 
     row = Upload(
         filename=original,
@@ -105,21 +112,33 @@ async def create_upload(
 
 
 def _probe_video(path: Path) -> dict:
+    """Inspect the stored file and name the failure the way FS-802 names it.
+
+    The two failure messages are not interchangeable. "No video stream found" tells
+    an operator the file is fine but contains no picture (an audio-only recording,
+    a container the NVR exported without its video track); "File is corrupt or
+    unreadable" tells them the bytes are damaged. Collapsing both into one message
+    sends them looking in the wrong place, so the distinction is drawn here: a file
+    that opens with zero dimensions has no video stream, and anything that will not
+    open or will not decode is unreadable.
+    """
     import cv2
 
     capture = cv2.VideoCapture(str(path))
     try:
         if not capture.isOpened():
-            return {"ok": False, "reason": "could not be opened"}
+            return {"ok": False, "reason": "could not be opened", "error": CORRUPT}
         frames = int(capture.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
         fps = float(capture.get(cv2.CAP_PROP_FPS) or 0.0)
         width = int(capture.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
         height = int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+        if width <= 0 or height <= 0:
+            return {"ok": False, "reason": "no video stream", "error": NO_VIDEO_STREAM}
         raw = int(capture.get(cv2.CAP_PROP_FOURCC) or 0)
         fourcc = "".join(chr((raw >> shift) & 0xFF) for shift in (0, 8, 16, 24)).strip()
         ok, _ = capture.read()
         if not ok:
-            return {"ok": False, "reason": "no decodable frames"}
+            return {"ok": False, "reason": "no decodable frames", "error": CORRUPT}
         return {
             "ok": True,
             "frames": frames or None,

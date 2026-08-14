@@ -53,6 +53,11 @@ def train(
 ) -> Path:
     from ultralytics import YOLO
 
+    # Absolute: ultralytics resolves a relative `project` against its own settings
+    # root, so `training/runs` landed under `runs/detect/training/runs/…` and the
+    # artifacts were not where every other script and the install guide look for
+    # them. Resolving here keeps one documented location.
+    project = project.resolve()
     model = YOLO(weights)
     model.train(
         data=str(data),
@@ -89,18 +94,27 @@ def train(
         "trained_at": datetime.now(UTC).isoformat(),
         "data": str(data),
         "start_weights": weights,
+        # Recorded so a resumed run is not mistaken for a from-scratch one: the
+        # epoch count below is this invocation's, not the total the weights have
+        # seen, and reading it as the total would overstate how much training the
+        # model has actually had.
+        "continued_from_checkpoint": weights.endswith(("last.pt", "best.pt")),
         "epochs": epochs,
         "imgsz": imgsz,
         "licence_note": LICENCE_NOTE,
         "synthetic": "synth" in str(data),
     }
-    (run / "model_card.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
+    (run / "model_card.json").write_text(
+        json.dumps(metadata, indent=2), encoding="utf-8"
+    )
     return best
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--data", type=Path, default=Path("training/dataset/synth/data.yaml"))
+    parser.add_argument(
+        "--data", type=Path, default=Path("training/dataset/synth/data.yaml")
+    )
     parser.add_argument("--weights", default="yolo11n.pt")
     parser.add_argument("--epochs", type=int, default=40)
     parser.add_argument("--imgsz", type=int, default=512)

@@ -1,0 +1,391 @@
+/**
+ * Typed API client and live socket — the only place the dashboard talks to the
+ * backend.
+ *
+ * Two rules the whole UI depends on:
+ *
+ * 1. **A number never appears without its caveats.** Every response type carries
+ *    the fields that qualify a count (`bringUpModel`, `notes`, alert counts), and
+ *    the screens are built so those are rendered next to the figure rather than on
+ *    a separate tab nobody opens.
+ * 2. **A stale screen must look stale.** The socket reports its own connection
+ *    state and, on reconnect, tells the caller to resync from REST (FS-707).
+ *    Silently continuing to show the last count received is how an operator ends
+ *    up trusting a number from twenty minutes ago.
+ */
+
+export type SessionStatus = 'ACTIVE' | 'DEPARTING' | 'COMPLETED' | 'PROCESSING' | 'FAILED'
+export type CameraStatus = 'OK' | 'OFFLINE' | 'POOR_VIEW' | 'UNREACHABLE'
+
+export interface SessionSummary {
+  id: number
+  type: string
+  area_id: number | null
+  vehicle_label: string
+  status: SessionStatus
+  mode: string
+  preexisting_sacks: boolean
+  loaded_count: number
+  removed_count: number
+  net_count: number
+  corrected_net: number | null
+  started_at: string | null
+  ended_at: string | null
+  finalized_at: string | null
+  alert_count: number
+  unreviewed_alert_count: number
+}
+
+export interface SessionNote {
+  kind: string
+  message: string
+  at?: string
+}
+
+export interface CountEvent {
+  id: number
+  camera_id: number | null
+  track_id: number
+  vehicle_label: string
+  type: 'LOAD' | 'REMOVE'
+  source: string
+  ts: string
+  confidence: number
+  evidence_asset_id: number | null
+}
+
+export interface Correction {
+  id: number
+  original_net: number
+  corrected_net: number
+  reason: string | null
+  evidence_ref: string | null
+  actor: string
+  created_at: string
+}
+
+export interface Alert {
+  id: number
+  session_id: number | null
+  camera_id: number | null
+  code: string
+  severity: string
+  message: string
+  started_at: string
+  ended_at: string | null
+  evidence_asset_id: number | null
+  reviewed_at: string | null
+}
+
+export interface Gap {
+  id: number
+  camera_id: number
+  started_at: string
+  ended_at: string
+  status: string
+}
+
+export interface MediaAsset {
+  id: number
+  kind: string
+  size_bytes: number
+  camera_id: number | null
+  ts_start: string | null
+  ts_end: string | null
+  retention_until: string | null
+}
+
+export interface SessionDetail extends SessionSummary {
+  notes: SessionNote[]
+  events: CountEvent[]
+  corrections: Correction[]
+  alerts: Alert[]
+  gaps: Gap[]
+  media: MediaAsset[]
+  model_version_name: string | null
+  bring_up_model: boolean
+}
+
+export interface Camera {
+  id: number
+  name: string
+  area_id: number
+  stream_url: string
+  is_primary: boolean
+  status: CameraStatus
+  below_floor: boolean
+  probe: Record<string, unknown> | null
+  calibration: Record<string, unknown> | null
+  recording_policy: string
+  recording_retention_days: number | null
+}
+
+export interface Area {
+  id: number
+  name: string
+}
+
+export interface CameraHealth {
+  id: number
+  name: string
+  status: CameraStatus
+  below_floor: boolean
+  fps: number | null
+  lag_ms: number | null
+  banners: string[]
+}
+
+export interface Health {
+  cameras: CameraHealth[]
+  db: boolean
+  redis: boolean
+  gpu: Record<string, unknown> | null
+  model_version_name: string | null
+  bring_up_model: boolean
+}
+
+export interface ModelVersion {
+  id: number
+  name: string
+  engine_path: string
+  is_active: boolean
+  created_at: string
+  precision: number | null
+  recall: number | null
+  dataset: string | null
+  /** Cleared NFR-204 (P and R ≥ 0.97). Computed server-side by one rule. */
+  validated: boolean
+}
+
+export interface Storage {
+  used_pct: number
+  total_bytes: number
+  free_bytes: number
+  by_kind: Record<string, number>
+  level: 'OK' | 'WARN' | 'ALERT' | 'STOP'
+}
+
+export interface Upload {
+  id: number
+  filename: string
+  size_bytes: number
+  status: string
+  progress: number
+  error: string | null
+  total_frames: number | null
+  session_id: number | null
+  created_at: string
+  eta_seconds: number | null
+}
+
+export interface Paged<T> {
+  items: T[]
+  page: { total: number; page: number; per_page: number }
+}
+
+export class ApiError extends Error {
+  constructor(
+    readonly status: number,
+    message: string,
+    readonly detail?: unknown,
+  ) {
+    super(message)
+  }
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const response = await fetch(path, {
+    ...init,
+    headers: { 'Content-Type': 'application/json', ...(init?.headers ?? {}) },
+  })
+  if (!response.ok) {
+    let detail: unknown
+    let message = `${response.status} ${response.statusText}`
+    try {
+      const body = await response.json()
+      detail = body?.detail ?? body
+      // The API's refusal messages are written for operators (the exact FS-802
+      // upload strings, for instance), so they are surfaced verbatim instead of
+      // being replaced by a generic failure.
+      if (typeof detail === 'string') message = detail
+      else if (detail && typeof detail === 'object' && 'error' in detail)
+        message = String((detail as { error: unknown }).error)
+    } catch {
+      /* a non-JSON error body: the status line is all we have */
+    }
+    throw new ApiError(response.status, message, detail)
+  }
+  if (response.status === 204) return undefined as T
+  return (await response.json()) as T
+}
+
+function query(params: Record<string, unknown>): string {
+  const search = new URLSearchParams()
+  for (const [key, value] of Object.entries(params)) {
+    if (value === undefined || value === null || value === '') continue
+    search.set(key, String(value))
+  }
+  const text = search.toString()
+  return text ? `?${text}` : ''
+}
+
+export const api = {
+  areas: () => request<Area[]>('/api/areas'),
+  createArea: (name: string) =>
+    request<Area>('/api/areas', { method: 'POST', body: JSON.stringify({ name }) }),
+  renameArea: (id: number, name: string) =>
+    request<Area>(`/api/areas/${id}`, { method: 'PUT', body: JSON.stringify({ name }) }),
+  setAreaMode: (id: number, mode: 'AUTO' | 'MANUAL') =>
+    request<Area>(`/api/areas/${id}/mode`, { method: 'PUT', body: JSON.stringify({ mode }) }),
+
+  cameras: () => request<Camera[]>('/api/cameras'),
+  createCamera: (body: {
+    name: string
+    area_id: number
+    stream_url: string
+    is_primary: boolean
+  }) => request<Camera>('/api/cameras', { method: 'POST', body: JSON.stringify(body) }),
+  updateCamera: (id: number, body: Partial<Pick<Camera, 'name' | 'stream_url' | 'is_primary'>>) =>
+    request<Camera>(`/api/cameras/${id}`, { method: 'PUT', body: JSON.stringify(body) }),
+  setCalibration: (
+    id: number,
+    body: { loading_zone: [number, number][]; bed_band: { y1: number; y2: number } },
+  ) =>
+    request<Camera>(`/api/cameras/${id}/calibration`, {
+      method: 'PUT',
+      body: JSON.stringify({ ...body, ref_frame: true }),
+    }),
+  setRecording: (id: number, policy: string, retention_days: number | null) =>
+    request<Camera>(`/api/cameras/${id}/recording`, {
+      method: 'POST',
+      body: JSON.stringify({ policy, retention_days }),
+    }),
+
+  sessions: (filters: Record<string, unknown> = {}) =>
+    request<Paged<SessionSummary>>(`/api/sessions${query(filters)}`),
+  session: (id: number) => request<SessionDetail>(`/api/sessions/${id}`),
+  startSession: (area_id: number) =>
+    request<SessionSummary>('/api/sessions/start', {
+      method: 'POST',
+      body: JSON.stringify({ area_id }),
+    }),
+  endSession: (id: number) =>
+    request<SessionSummary>(`/api/sessions/${id}/end`, { method: 'POST' }),
+  addCorrection: (
+    id: number,
+    body: { corrected_net: number; reason?: string; evidence_ref?: string },
+  ) =>
+    request<Correction>(`/api/sessions/${id}/corrections`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  alerts: (filters: Record<string, unknown> = {}) => request<Alert[]>(`/api/alerts${query(filters)}`),
+  reviewAlert: (id: number) => request<Alert>(`/api/alerts/${id}/review`, { method: 'POST' }),
+
+  uploads: () => request<Upload[]>('/api/uploads'),
+  upload: (id: number) => request<Upload>(`/api/uploads/${id}`),
+  cancelUpload: (id: number) => request<Upload>(`/api/uploads/${id}/cancel`, { method: 'POST' }),
+  uploadFile: async (file: File): Promise<Upload> => {
+    const form = new FormData()
+    form.append('file', file)
+    const response = await fetch('/api/uploads', { method: 'POST', body: form })
+    if (!response.ok) {
+      const body = await response.json().catch(() => ({}))
+      const detail = body?.detail ?? body
+      const message =
+        detail && typeof detail === 'object' && 'error' in detail
+          ? String((detail as { error: unknown }).error)
+          : `${response.status} ${response.statusText}`
+      throw new ApiError(response.status, message, detail)
+    }
+    return (await response.json()) as Upload
+  },
+
+  health: () => request<Health>('/api/health'),
+  storage: () => request<Storage>('/api/storage'),
+  models: () => request<ModelVersion[]>('/api/models'),
+}
+
+export const mediaUrl = (id: number) => `/api/media/${id}`
+export const streamUrl = (cameraId: number) => `/stream/${cameraId}.mjpeg`
+
+// ── Live socket ────────────────────────────────────────────────────────────
+
+export type LiveMessage =
+  | { t: 'hello'; resync: string[]; bring_up_model: boolean; model_version_name: string | null }
+  | { t: 'ping' }
+  | {
+      t: 'count'
+      session_id: number
+      vehicle: string
+      loaded: number
+      removed: number
+      net: number
+      event: 'LOAD' | 'REMOVE'
+      ts: string
+    }
+  | { t: 'session'; session_id: number; status: SessionStatus }
+  | { t: 'alert'; id: number; code: string; severity: string; camera_id: number | null; session_id: number | null }
+  | { t: 'camera'; camera_id: number; status: CameraStatus }
+  | { t: 'upload'; upload_id: number; status: string; progress: number; eta_seconds: number | null }
+
+export type ConnectionState = 'connecting' | 'open' | 'closed'
+
+export interface LiveHandlers {
+  onMessage: (message: LiveMessage) => void
+  onState: (state: ConnectionState) => void
+  /** Called on every (re)connect. FS-707: the client must refetch rather than
+   *  assume it saw everything that happened while it was away. */
+  onResync: () => void
+}
+
+/** Connect with backoff, reporting state so the UI can show that it is stale. */
+export function connectLive(handlers: LiveHandlers): () => void {
+  let socket: WebSocket | null = null
+  let attempt = 0
+  let closed = false
+  let timer: number | undefined
+  let keepAlive: number | undefined
+
+  const open = () => {
+    if (closed) return
+    handlers.onState('connecting')
+    const scheme = window.location.protocol === 'https:' ? 'wss' : 'ws'
+    socket = new WebSocket(`${scheme}://${window.location.host}/ws`)
+
+    socket.onopen = () => {
+      attempt = 0
+      handlers.onState('open')
+      handlers.onResync()
+      // The server reads from the socket to notice a disconnect promptly, so a
+      // periodic client message is what keeps that detection timely.
+      keepAlive = window.setInterval(() => socket?.send('ping'), 20_000)
+    }
+    socket.onmessage = (event) => {
+      try {
+        handlers.onMessage(JSON.parse(event.data) as LiveMessage)
+      } catch {
+        /* a malformed frame must not tear down the live view */
+      }
+    }
+    socket.onclose = () => {
+      window.clearInterval(keepAlive)
+      handlers.onState('closed')
+      if (closed) return
+      attempt += 1
+      // 1, 2, 4, 8, 16, capped at 20 s — the same shape as the RTSP backoff, so a
+      // reconnect storm cannot be what takes the API down.
+      timer = window.setTimeout(open, Math.min(1000 * 2 ** (attempt - 1), 20_000))
+    }
+    socket.onerror = () => socket?.close()
+  }
+
+  open()
+  return () => {
+    closed = true
+    window.clearTimeout(timer)
+    window.clearInterval(keepAlive)
+    socket?.close()
+  }
+}

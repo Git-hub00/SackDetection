@@ -1,0 +1,620 @@
+/**
+ * Settings — UX §4.7, FS-701.
+ *
+ * Four blocks: cameras (with the calibration editor), areas, storage, and system
+ * health including the model registry.
+ *
+ * The judgement calls worth stating:
+ *
+ * * **Probe errors are shown verbatim.** "Add camera" fails with whatever the
+ *   server learned from the stream ("401 Unauthorized", "connection refused"). A
+ *   generic "could not add camera" turns a 30-second password fix into a support
+ *   call (UX journey 4).
+ * * **The model registry shows precision and recall per row, and marks which rows
+ *   are validated.** A settings page that lists model names without their measured
+ *   accuracy invites someone to activate a model nobody evaluated.
+ * * **Recalibration is recommended, not silently required.** When a camera is in
+ *   POOR_VIEW the calibration block says so, because a moved camera whose zone is
+ *   now pointing at a wall counts nothing and looks configured.
+ */
+
+import { useState } from 'react'
+import { api, type Camera } from '../api/client'
+import { useFetch } from '../hooks/useFetch'
+import { useLive } from '../ws/LiveContext'
+import { CalibrationEditor, type Point } from '../components/CalibrationEditor'
+import {
+  Button,
+  Empty,
+  ErrorNote,
+  Panel,
+  StatusDot,
+  formatBytes,
+  formatTime,
+} from '../components/common'
+
+export function Settings() {
+  const { resyncKey } = useLive()
+  const areas = useFetch(() => api.areas(), [resyncKey])
+  const cameras = useFetch(() => api.cameras(), [resyncKey])
+  const health = useFetch(() => api.health(), [resyncKey])
+  const storage = useFetch(() => api.storage(), [resyncKey])
+  const models = useFetch(() => api.models(), [resyncKey])
+
+  const reloadAll = () => {
+    areas.reload()
+    cameras.reload()
+    health.reload()
+    storage.reload()
+    models.reload()
+  }
+
+  return (
+    <div className="space-y-3">
+      <Cameras
+        cameras={cameras.data ?? []}
+        areas={areas.data ?? []}
+        error={cameras.error}
+        onChanged={reloadAll}
+      />
+      <Areas areas={areas.data ?? []} error={areas.error} onChanged={reloadAll} />
+      <Storage storage={storage.data} error={storage.error} />
+      <SystemHealth health={health.data} error={health.error} models={models.data ?? []} />
+    </div>
+  )
+}
+
+// ── Cameras ────────────────────────────────────────────────────────────────
+
+function Cameras({
+  cameras,
+  areas,
+  error,
+  onChanged,
+}: {
+  cameras: Camera[]
+  areas: { id: number; name: string }[]
+  error: string | null
+  onChanged: () => void
+}) {
+  const [adding, setAdding] = useState(false)
+  const [calibrating, setCalibrating] = useState<number | null>(null)
+  const [actionError, setActionError] = useState<string | null>(null)
+  const [form, setForm] = useState({ name: '', area_id: '', stream_url: '', is_primary: false })
+  const [busy, setBusy] = useState(false)
+
+  const add = async () => {
+    setBusy(true)
+    setActionError(null)
+    try {
+      await api.createCamera({
+        name: form.name,
+        area_id: Number(form.area_id),
+        stream_url: form.stream_url,
+        is_primary: form.is_primary,
+      })
+      setForm({ name: '', area_id: '', stream_url: '', is_primary: false })
+      setAdding(false)
+      onChanged()
+    } catch (exc) {
+      // Verbatim: the probe's own reason is what the operator needs to act on.
+      setActionError(exc instanceof Error ? exc.message : String(exc))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const act = async (run: () => Promise<unknown>) => {
+    setActionError(null)
+    try {
+      await run()
+      onChanged()
+    } catch (exc) {
+      setActionError(exc instanceof Error ? exc.message : String(exc))
+    }
+  }
+
+  return (
+    <Panel
+      title={`Cameras (${cameras.length})`}
+      actions={
+        <Button tone="primary" onClick={() => setAdding((current) => !current)}>
+          {adding ? 'Close' : 'Add camera'}
+        </Button>
+      }
+    >
+      <ErrorNote error={error} />
+      <ErrorNote error={actionError} />
+
+      {adding && (
+        <div className="mb-4 grid gap-2 rounded border border-slate-800 p-3 text-xs sm:grid-cols-2">
+          <label className="block">
+            <span className="mb-1 block text-slate-400">Name</span>
+            <input
+              value={form.name}
+              onChange={(event) => setForm({ ...form, name: event.target.value })}
+              className={INPUT}
+              placeholder="Bay 1 — north"
+            />
+          </label>
+          <label className="block">
+            <span className="mb-1 block text-slate-400">Loading area</span>
+            <select
+              value={form.area_id}
+              onChange={(event) => setForm({ ...form, area_id: event.target.value })}
+              className={INPUT}
+            >
+              <option value="">Select…</option>
+              {areas.map((area) => (
+                <option key={area.id} value={area.id}>
+                  {area.name}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="block sm:col-span-2">
+            <span className="mb-1 block text-slate-400">RTSP URL</span>
+            <input
+              value={form.stream_url}
+              onChange={(event) => setForm({ ...form, stream_url: event.target.value })}
+              className={INPUT}
+              placeholder="rtsp://user:password@10.0.0.20:554/Streaming/Channels/101"
+            />
+          </label>
+          <label className="flex items-center gap-2 text-slate-300">
+            <input
+              type="checkbox"
+              checked={form.is_primary}
+              onChange={(event) => setForm({ ...form, is_primary: event.target.checked })}
+            />
+            Primary for this area (the camera whose counts are committed)
+          </label>
+          <div className="sm:col-span-2">
+            <Button
+              tone="primary"
+              disabled={busy || !form.name || !form.area_id || !form.stream_url}
+              onClick={add}
+            >
+              Probe and add
+            </Button>
+          </div>
+        </div>
+      )}
+
+      {cameras.length === 0 ? (
+        <Empty>No cameras yet. Add one to start counting.</Empty>
+      ) : (
+        <ul className="space-y-3">
+          {cameras.map((camera) => (
+            <li key={camera.id} className="rounded border border-slate-800 p-3">
+              <div className="flex flex-wrap items-center gap-3">
+                <span className="font-medium text-slate-100">{camera.name}</span>
+                <StatusDot status={camera.status} />
+                {camera.is_primary ? (
+                  <span className="rounded bg-info/20 px-1.5 py-0.5 text-[10px] font-semibold uppercase text-info">
+                    primary
+                  </span>
+                ) : (
+                  <button
+                    type="button"
+                    className="text-xs text-info underline"
+                    onClick={() => act(() => api.updateCamera(camera.id, { is_primary: true }))}
+                  >
+                    make primary
+                  </button>
+                )}
+                {camera.below_floor && (
+                  <span className="rounded bg-warn/20 px-1.5 py-0.5 text-[10px] font-semibold uppercase text-warn">
+                    below quality floor
+                  </span>
+                )}
+                <span className="ml-auto flex gap-2">
+                  <Button
+                    onClick={() => setCalibrating(calibrating === camera.id ? null : camera.id)}
+                  >
+                    {calibrating === camera.id ? 'Close editor' : 'Calibrate'}
+                  </Button>
+                </span>
+              </div>
+
+              <p className="mt-1 truncate text-xs text-slate-500">{camera.stream_url}</p>
+
+              {camera.probe && (
+                <dl className="mt-2 flex flex-wrap gap-x-4 text-[11px] text-slate-500">
+                  {Object.entries(camera.probe)
+                    .filter(([key]) => key !== 'ok')
+                    .map(([key, value]) => (
+                      <span key={key}>
+                        {key}: <span className="text-slate-300">{String(value)}</span>
+                      </span>
+                    ))}
+                </dl>
+              )}
+
+              <div className="mt-2 flex flex-wrap items-center gap-3 text-xs">
+                <label className="flex items-center gap-2">
+                  <span className="text-slate-400">Recording</span>
+                  <select
+                    value={camera.recording_policy}
+                    onChange={(event) =>
+                      act(() =>
+                        api.setRecording(
+                          camera.id,
+                          event.target.value,
+                          camera.recording_retention_days,
+                        ),
+                      )
+                    }
+                    className={INPUT}
+                  >
+                    <option value="OFF">Off</option>
+                    <option value="ON">On</option>
+                    <option value="ASK">Ask</option>
+                  </select>
+                </label>
+                <label className="flex items-center gap-2">
+                  <span className="text-slate-400">Retention days</span>
+                  <input
+                    type="number"
+                    min={1}
+                    defaultValue={camera.recording_retention_days ?? ''}
+                    onBlur={(event) =>
+                      act(() =>
+                        api.setRecording(
+                          camera.id,
+                          camera.recording_policy,
+                          event.target.value ? Number(event.target.value) : null,
+                        ),
+                      )
+                    }
+                    className={`${INPUT} w-20`}
+                  />
+                </label>
+                <span className="text-slate-500">
+                  {camera.calibration ? 'calibrated' : 'not calibrated — counts nothing yet'}
+                </span>
+              </div>
+
+              {/* A moved camera looks configured and counts nothing, so the
+                  recommendation is attached to the state that reveals it. */}
+              {camera.status === 'POOR_VIEW' && (
+                <p className="mt-2 rounded border border-warn/40 bg-warn/10 px-2 py-1 text-xs text-warn">
+                  Recalibration recommended — this camera's view has changed since it was
+                  calibrated.
+                </p>
+              )}
+
+              {calibrating === camera.id && (
+                <div className="mt-3 border-t border-slate-800 pt-3">
+                  <CalibrationEditor
+                    cameraId={camera.id}
+                    initialZone={
+                      ((camera.calibration as { current?: { loading_zone?: Point[] } } | null)
+                        ?.current?.loading_zone ?? undefined) as Point[] | undefined
+                    }
+                    initialBand={
+                      (camera.calibration as { current?: { bed_band?: { y1: number; y2: number } } } | null)
+                        ?.current?.bed_band
+                    }
+                    onCancel={() => setCalibrating(null)}
+                    onSave={async (zone, band) => {
+                      await api.setCalibration(camera.id, { loading_zone: zone, bed_band: band })
+                      setCalibrating(null)
+                      onChanged()
+                    }}
+                  />
+                </div>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+    </Panel>
+  )
+}
+
+// ── Areas ──────────────────────────────────────────────────────────────────
+
+function Areas({
+  areas,
+  error,
+  onChanged,
+}: {
+  areas: { id: number; name: string }[]
+  error: string | null
+  onChanged: () => void
+}) {
+  const [name, setName] = useState('')
+  const [editing, setEditing] = useState<number | null>(null)
+  const [draft, setDraft] = useState('')
+  const [actionError, setActionError] = useState<string | null>(null)
+
+  const act = async (run: () => Promise<unknown>) => {
+    setActionError(null)
+    try {
+      await run()
+      onChanged()
+    } catch (exc) {
+      setActionError(exc instanceof Error ? exc.message : String(exc))
+    }
+  }
+
+  return (
+    <Panel title={`Loading areas (${areas.length})`}>
+      <ErrorNote error={error} />
+      <ErrorNote error={actionError} />
+      <ul className="space-y-2 text-sm">
+        {areas.map((area) => (
+          <li key={area.id} className="flex flex-wrap items-center gap-3">
+            {editing === area.id ? (
+              <>
+                <input
+                  value={draft}
+                  onChange={(event) => setDraft(event.target.value)}
+                  className={`${INPUT} max-w-xs`}
+                />
+                <Button
+                  tone="primary"
+                  disabled={!draft.trim()}
+                  onClick={() =>
+                    act(async () => {
+                      await api.renameArea(area.id, draft.trim())
+                      setEditing(null)
+                    })
+                  }
+                >
+                  Save
+                </Button>
+                <Button onClick={() => setEditing(null)}>Cancel</Button>
+              </>
+            ) : (
+              <>
+                <span className="text-slate-100">{area.name}</span>
+                <button
+                  type="button"
+                  className="text-xs text-info underline"
+                  onClick={() => {
+                    setEditing(area.id)
+                    setDraft(area.name)
+                  }}
+                >
+                  rename
+                </button>
+                <span className="ml-auto flex gap-1">
+                  {(['AUTO', 'MANUAL'] as const).map((mode) => (
+                    <Button key={mode} onClick={() => act(() => api.setAreaMode(area.id, mode))}>
+                      {mode === 'AUTO' ? 'Auto' : 'Manual'}
+                    </Button>
+                  ))}
+                </span>
+              </>
+            )}
+          </li>
+        ))}
+      </ul>
+
+      <div className="mt-3 flex gap-2 border-t border-slate-800 pt-3">
+        <input
+          value={name}
+          onChange={(event) => setName(event.target.value)}
+          placeholder="New area name"
+          className={`${INPUT} max-w-xs text-sm`}
+        />
+        <Button
+          tone="primary"
+          disabled={!name.trim()}
+          onClick={() =>
+            act(async () => {
+              await api.createArea(name.trim())
+              setName('')
+            })
+          }
+        >
+          Add area
+        </Button>
+      </div>
+    </Panel>
+  )
+}
+
+// ── Storage ────────────────────────────────────────────────────────────────
+
+const LEVEL_TEXT: Record<string, string> = {
+  OK: 'Normal.',
+  WARN: 'Above 80% — the oldest clips will be purged sooner than their retention.',
+  ALERT: 'Above 90% — purging is aggressive; check retention settings.',
+  STOP: 'Above 95% — new recording is stopped to protect counting.',
+}
+
+function Storage({
+  storage,
+  error,
+}: {
+  storage: import('../api/client').Storage | null
+  error: string | null
+}) {
+  return (
+    <Panel title="Storage">
+      <ErrorNote error={error} />
+      {!storage ? (
+        <Empty>Loading…</Empty>
+      ) : (
+        <>
+          <div className="relative h-4 overflow-hidden rounded bg-slate-800">
+            <div
+              className={`h-full ${
+                storage.level === 'STOP' || storage.level === 'ALERT'
+                  ? 'bg-critical'
+                  : storage.level === 'WARN'
+                    ? 'bg-warn'
+                    : 'bg-ok'
+              }`}
+              style={{ width: `${Math.min(100, storage.used_pct)}%` }}
+            />
+            {/* FS-903's thresholds drawn where they actually are, so a bar at 88%
+                reads as "past the first mark" rather than "mostly fine". */}
+            {[80, 90, 95].map((mark) => (
+              <span
+                key={mark}
+                title={`${mark}%`}
+                style={{ left: `${mark}%` }}
+                className="absolute top-0 h-full w-px bg-slate-950"
+              />
+            ))}
+          </div>
+          <div className="mt-1 flex flex-wrap gap-x-4 text-xs text-slate-400">
+            <span className="tabular-nums">{storage.used_pct.toFixed(1)}% used</span>
+            <span>{formatBytes(storage.free_bytes)} free</span>
+            <span>{formatBytes(storage.total_bytes)} total</span>
+            <span
+              className={
+                storage.level === 'OK' ? 'text-slate-400' : 'font-semibold text-warn'
+              }
+            >
+              {storage.level}: {LEVEL_TEXT[storage.level]}
+            </span>
+          </div>
+          <ul className="mt-3 grid gap-1 text-xs sm:grid-cols-2 lg:grid-cols-3">
+            {Object.entries(storage.by_kind).map(([kind, bytes]) => (
+              <li key={kind} className="flex justify-between border-b border-slate-800/60 py-0.5">
+                <span className="text-slate-400">{kind}</span>
+                <span className="tabular-nums text-slate-200">{formatBytes(bytes)}</span>
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
+    </Panel>
+  )
+}
+
+// ── System ─────────────────────────────────────────────────────────────────
+
+function SystemHealth({
+  health,
+  error,
+  models,
+}: {
+  health: import('../api/client').Health | null
+  error: string | null
+  models: import('../api/client').ModelVersion[]
+}) {
+  return (
+    <Panel title="System">
+      <ErrorNote error={error} />
+      {!health ? (
+        <Empty>Loading…</Empty>
+      ) : (
+        <>
+          <div className="flex flex-wrap gap-4 text-xs">
+            <Chip label="Database" ok={health.db} />
+            <Chip label="Redis" ok={health.redis} />
+            <span className="text-slate-400">
+              Active model:{' '}
+              <span className="text-slate-200">{health.model_version_name ?? 'none'}</span>
+              {health.bring_up_model && (
+                <span className="ml-2 rounded bg-warn/20 px-1.5 py-0.5 font-semibold text-warn">
+                  bring-up
+                </span>
+              )}
+            </span>
+          </div>
+
+          <table className="mt-3 w-full text-left text-xs">
+            <thead className="uppercase tracking-wide text-slate-500">
+              <tr>
+                <th className="py-1 pr-3">Camera</th>
+                <th className="py-1 pr-3">Status</th>
+                <th className="py-1 pr-3 text-right">fps</th>
+                <th className="py-1 pr-3 text-right">lag</th>
+                <th className="py-1">Notices</th>
+              </tr>
+            </thead>
+            <tbody>
+              {health.cameras.map((camera) => (
+                <tr key={camera.id} className="border-t border-slate-800">
+                  <td className="py-1 pr-3 text-slate-200">{camera.name}</td>
+                  <td className="py-1 pr-3">
+                    <StatusDot status={camera.status} />
+                  </td>
+                  <td className="py-1 pr-3 text-right tabular-nums text-slate-300">
+                    {camera.fps?.toFixed(1) ?? '—'}
+                  </td>
+                  <td className="py-1 pr-3 text-right tabular-nums text-slate-300">
+                    {camera.lag_ms ?? '—'}
+                  </td>
+                  <td className="py-1 text-warn">{camera.banners.join('; ') || '—'}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </>
+      )}
+
+      <h3 className="mt-4 text-xs font-semibold uppercase tracking-wide text-slate-400">
+        Model versions
+      </h3>
+      {models.length === 0 ? (
+        <Empty>No model registered. The system cannot count until one is activated.</Empty>
+      ) : (
+        <table className="mt-1 w-full text-left text-xs">
+          <thead className="uppercase tracking-wide text-slate-500">
+            <tr>
+              <th className="py-1 pr-3">Name</th>
+              <th className="py-1 pr-3">Registered</th>
+              <th className="py-1 pr-3 text-right">Precision</th>
+              <th className="py-1 pr-3 text-right">Recall</th>
+              <th className="py-1 pr-3">Dataset</th>
+              <th className="py-1">State</th>
+            </tr>
+          </thead>
+          <tbody>
+            {models.map((model) => (
+              <tr key={model.id} className="border-t border-slate-800">
+                <td className="py-1 pr-3 text-slate-200">{model.name}</td>
+                <td className="py-1 pr-3 text-slate-400">{formatTime(model.created_at)}</td>
+                <td className="py-1 pr-3 text-right tabular-nums text-slate-300">
+                  {model.precision !== null ? model.precision.toFixed(3) : '—'}
+                </td>
+                <td className="py-1 pr-3 text-right tabular-nums text-slate-300">
+                  {model.recall !== null ? model.recall.toFixed(3) : '—'}
+                </td>
+                <td className="py-1 pr-3 text-slate-400">{model.dataset ?? '—'}</td>
+                <td className="py-1">
+                  {model.is_active && (
+                    <span className="mr-1 rounded bg-info/20 px-1.5 py-0.5 font-semibold text-info">
+                      active
+                    </span>
+                  )}
+                  {model.validated ? (
+                    <span className="rounded bg-ok/20 px-1.5 py-0.5 font-semibold text-ok">
+                      validated
+                    </span>
+                  ) : (
+                    <span className="rounded bg-warn/20 px-1.5 py-0.5 font-semibold text-warn">
+                      not validated
+                    </span>
+                  )}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+    </Panel>
+  )
+}
+
+function Chip({ label, ok }: { label: string; ok: boolean }) {
+  return (
+    <span className="flex items-center gap-1.5">
+      <span className={`inline-block h-2.5 w-2.5 rounded-full ${ok ? 'bg-ok' : 'bg-critical'}`} />
+      <span className="text-slate-300">
+        {label} {ok ? 'up' : 'down'}
+      </span>
+    </span>
+  )
+}
+
+const INPUT =
+  'rounded border border-slate-700 bg-slate-950 px-2 py-1 text-slate-100 focus:border-info focus:outline-none'

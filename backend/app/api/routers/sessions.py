@@ -36,6 +36,11 @@ router = APIRouter(prefix="/api/sessions", tags=["sessions"])
 MAX_PER_PAGE = 200
 
 
+def _csv(value: str) -> list[str]:
+    """Split a comma-separated filter, dropping blanks so "A," is not a NULL match."""
+    return [part.strip() for part in value.split(",") if part.strip()]
+
+
 @router.get("", response_model=SessionPage)
 def list_sessions(
     db: Session = DbSession,
@@ -45,18 +50,26 @@ def list_sessions(
     vehicle: str | None = None,
     date_from: datetime | None = None,
     date_to: datetime | None = None,
+    count: int | None = None,
     count_min: int | None = None,
     count_max: int | None = None,
     has_alerts: bool | None = None,
+    has_unreviewed_alerts: bool | None = None,
     page: int = Query(1, ge=1),
     per_page: int = Query(50, ge=1, le=MAX_PER_PAGE),
 ) -> SessionPage:
-    """FS-706 history with every documented filter."""
+    """FS-706 history with every documented filter.
+
+    `status` and `type` accept a comma-separated list. The Live screen asks for
+    "ACTIVE,DEPARTING" in one request, and an equality test against that string
+    matches nothing — a filter that silently returns an empty page is worse than no
+    filter at all, because the screen looks like "no vehicles are loading".
+    """
     query = select(SessionRow)
     if type:
-        query = query.where(SessionRow.type == type)
+        query = query.where(SessionRow.type.in_(_csv(type)))
     if status:
-        query = query.where(SessionRow.status == status)
+        query = query.where(SessionRow.status.in_(_csv(status)))
     if area_id is not None:
         query = query.where(SessionRow.area_id == area_id)
     if vehicle:
@@ -65,6 +78,14 @@ def list_sessions(
         query = query.where(SessionRow.started_at >= date_from)
     if date_to is not None:
         query = query.where(SessionRow.started_at <= date_to)
+    if count is not None:
+        # FS-706 asks for "exact or range". Exact is compared against the figure the
+        # operator would quote — the correction when one exists, otherwise the AI's
+        # net — because searching for the number on the weighbridge docket and being
+        # told "no sessions" is the failure this filter exists to prevent.
+        query = query.where(
+            func.coalesce(SessionRow.corrected_count, SessionRow.net_count) == count
+        )
     if count_min is not None:
         query = query.where(SessionRow.net_count >= count_min)
     if count_max is not None:
@@ -72,6 +93,13 @@ def list_sessions(
     if has_alerts is not None:
         exists = select(Alert.id).where(Alert.session_id == SessionRow.id).exists()
         query = query.where(exists if has_alerts else ~exists)
+    if has_unreviewed_alerts is not None:
+        pending = (
+            select(Alert.id)
+            .where(Alert.session_id == SessionRow.id, Alert.reviewed_at.is_(None))
+            .exists()
+        )
+        query = query.where(pending if has_unreviewed_alerts else ~pending)
 
     total = db.execute(select(func.count()).select_from(query.subquery())).scalar_one()
     rows = (

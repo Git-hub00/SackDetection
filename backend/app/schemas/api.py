@@ -243,6 +243,22 @@ class HealthOut(Model):
     bring_up_model: bool = True
 
 
+class ModelVersionOut(Model):
+    """A row of the registry table on the Settings screen (UX §4.7)."""
+
+    id: int
+    name: str
+    engine_path: str
+    is_active: bool
+    created_at: datetime
+    precision: float | None = None
+    recall: float | None = None
+    dataset: str | None = None
+    #: Whether this model cleared NFR-204. Computed from the metrics by the same
+    #: rule the bring-up banner uses, so the table and the banner cannot disagree.
+    validated: bool = False
+
+
 class StorageOut(Model):
     used_pct: float
     total_bytes: int

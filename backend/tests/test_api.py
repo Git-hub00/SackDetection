@@ -48,6 +48,14 @@ def client(engine: sa.engine.Engine, tmp_path: Path, monkeypatch: pytest.MonkeyP
     # config nobody can reason about), so the test builds a modified copy.
     settings = deps.load_settings().model_copy(update={"media_root": str(media)})
     factory = make_session_factory(engine)
+    # The engine is module-scoped, and `model_versions` is the one table whose rows
+    # change what OTHER endpoints answer: an active model switches `bring_up_model`
+    # everywhere. Sessions and cameras are namespaced per test by unique names, but
+    # the active model is global by definition, so it is cleared per test rather
+    # than leaking a validated model into a test that expects none.
+    with factory() as db:
+        db.execute(sa.text("DELETE FROM model_versions"))
+        db.commit()
     deps.get_settings.cache_clear()
     deps._session_factory.cache_clear()  # noqa: SLF001
     # The override must be keyed on the ORIGINAL function object: `Depends(...)` in
@@ -153,6 +161,73 @@ class TestSessions:
             for row in client.get("/api/sessions", params={"has_alerts": False}).json()["items"]
         ]
         assert flagged not in ids
+
+    def test_a_comma_separated_status_matches_either_value(self, client: Any) -> None:
+        """The Live screen asks for ACTIVE,DEPARTING in one request.
+
+        An equality test against that string matches nothing, and an empty page on
+        the Live screen reads as "no vehicle is being loaded" — the exact wrong
+        conclusion while a truck is under the chute.
+        """
+        _, _, completed = make_session(client.factory)
+        with client.factory() as db:
+            db.get(SessionRow, completed).status = "DEPARTING"
+            db.commit()
+        ids = [
+            row["id"]
+            for row in client.get("/api/sessions", params={"status": "ACTIVE,DEPARTING"}).json()[
+                "items"
+            ]
+        ]
+        assert completed in ids
+
+    def test_exact_count_filter_matches_the_corrected_figure(self, client: Any) -> None:
+        """FS-706 "exact" searches the number an operator would quote.
+
+        Once a session is corrected, the corrected net is the figure on the docket.
+        Matching only `net_count` would answer "no sessions" for a count the
+        operator is holding in their hand.
+        """
+        _, _, session_id = make_session(client.factory, loaded=10, removed=1)  # net 9
+        assert (
+            client.post(
+                f"/api/sessions/{session_id}/corrections", json={"corrected_net": 12}
+            ).status_code
+            == 201
+        )
+
+        by_corrected = client.get("/api/sessions", params={"count": 12}).json()["items"]
+        assert session_id in [row["id"] for row in by_corrected]
+        by_original = client.get("/api/sessions", params={"count": 9}).json()["items"]
+        assert session_id not in [row["id"] for row in by_original]
+
+    def test_exact_count_filter_uses_net_when_uncorrected(self, client: Any) -> None:
+        _, _, session_id = make_session(client.factory, loaded=10, removed=1)
+        ids = [
+            row["id"] for row in client.get("/api/sessions", params={"count": 9}).json()["items"]
+        ]
+        assert session_id in ids
+
+    def test_has_unreviewed_alerts_filter_tracks_the_review_stamp(self, client: Any) -> None:
+        _, _, session_id = make_session(client.factory)  # seeded with one unreviewed alert
+
+        def matches(flag: bool) -> list[int]:
+            body = client.get("/api/sessions", params={"has_unreviewed_alerts": flag}).json()
+            return [row["id"] for row in body["items"]]
+
+        assert session_id in matches(True)
+        assert session_id not in matches(False)
+
+        alert_id = client.get("/api/alerts", params={"session_id": session_id}).json()[0]["id"]
+        assert client.post(f"/api/alerts/{alert_id}/review").status_code == 200
+
+        # Reviewed, so it leaves the "needs attention" set but keeps has_alerts.
+        assert session_id not in matches(True)
+        assert session_id in matches(False)
+        assert session_id in [
+            row["id"]
+            for row in client.get("/api/sessions", params={"has_alerts": True}).json()["items"]
+        ]
 
     def test_detail_carries_the_full_fs705_payload(self, client: Any) -> None:
         _, camera_id, session_id = make_session(client.factory)
@@ -388,16 +463,191 @@ class TestMedia:
         assert client.get(f"/api/media/{asset_id}").status_code == 410
 
 
+class TestBringUpRule:
+    """`is_bring_up` decides whether the banner that qualifies every count is shown.
+
+    It is tested directly, not only through the API, because the ordering inside it
+    is the safety property: a recorded verdict must beat good-looking numbers. The
+    training pipeline deliberately refuses to certify a model trained on synthetic
+    scenes, and that refusal is worthless if 0.99 precision can override it.
+    """
+
+    @staticmethod
+    def _model(metrics: dict | None) -> Any:
+        from app.models import ModelVersion
+
+        return ModelVersion(name="m", engine_path="/m.onnx", metrics=metrics)
+
+    def test_no_model_is_bring_up(self) -> None:
+        from app.api.deps import is_bring_up
+
+        assert is_bring_up(None) is True
+
+    def test_missing_metrics_is_bring_up(self) -> None:
+        from app.api.deps import is_bring_up
+
+        assert is_bring_up(self._model(None)) is True
+        assert is_bring_up(self._model({})) is True
+
+    def test_a_bring_up_verdict_beats_excellent_numbers(self) -> None:
+        from app.api.deps import is_bring_up
+
+        assert (
+            is_bring_up(self._model({"precision": 0.999, "recall": 0.995, "verdict": "BRING_UP"}))
+            is True
+        )
+
+    def test_a_fail_verdict_beats_excellent_numbers(self) -> None:
+        from app.api.deps import is_bring_up
+
+        assert (
+            is_bring_up(self._model({"precision": 0.99, "recall": 0.99, "verdict": "FAIL"})) is True
+        )
+
+    def test_an_unrecognised_verdict_stays_cautious(self) -> None:
+        from app.api.deps import is_bring_up
+
+        assert (
+            is_bring_up(self._model({"precision": 0.99, "recall": 0.99, "verdict": "??"})) is True
+        )
+
+    def test_a_pass_verdict_clears_the_banner(self) -> None:
+        from app.api.deps import is_bring_up
+
+        assert is_bring_up(self._model({"verdict": "PASS"})) is False
+        assert is_bring_up(self._model({"verdict": "pass"})) is False
+
+    def test_a_synthetic_dataset_cannot_pass_on_numbers_alone(self) -> None:
+        from app.api.deps import is_bring_up
+
+        by_name = self._model({"precision": 0.99, "recall": 0.99, "dataset": "synth-v3"})
+        by_flag = self._model({"precision": 0.99, "recall": 0.99, "dataset_is_synthetic": True})
+        assert is_bring_up(by_name) is True
+        assert is_bring_up(by_flag) is True
+
+    def test_real_numbers_at_the_floor_clear_the_banner(self) -> None:
+        from app.api.deps import ACCURACY_FLOOR, is_bring_up
+
+        assert (
+            is_bring_up(
+                self._model(
+                    {"precision": ACCURACY_FLOOR, "recall": ACCURACY_FLOOR, "dataset": "mill-a"}
+                )
+            )
+            is False
+        )
+
+    def test_one_metric_below_the_floor_keeps_the_banner(self) -> None:
+        from app.api.deps import is_bring_up
+
+        assert is_bring_up(self._model({"precision": 0.98, "recall": 0.9699})) is True
+        assert is_bring_up(self._model({"precision": 0.9699, "recall": 0.98})) is True
+
+    def test_a_non_numeric_metric_is_bring_up(self) -> None:
+        from app.api.deps import is_bring_up
+
+        assert is_bring_up(self._model({"precision": "high", "recall": "high"})) is True
+
+
+class TestModelRegistry:
+    """UX §4.7: the table an operator reads before trusting or activating a model."""
+
+    def _register(self, client: Any, name: str, metrics: dict | None, active: bool) -> int:
+        from app.models import ModelVersion
+
+        with client.factory() as db:
+            row = ModelVersion(
+                name=name, engine_path=f"/models/{name}.onnx", metrics=metrics, is_active=active
+            )
+            db.add(row)
+            db.commit()
+            return row.id
+
+    def test_a_model_without_metrics_is_reported_unvalidated(self, client: Any) -> None:
+        """The cautious default. An unmeasured model must not read as a good one."""
+        self._register(client, "no-metrics", None, False)
+        row = next(m for m in client.get("/api/models").json() if m["name"] == "no-metrics")
+        assert row["validated"] is False
+        assert row["precision"] is None and row["recall"] is None
+
+    def test_a_synthetic_bring_up_model_is_reported_unvalidated(self, client: Any) -> None:
+        """Good numbers on synthetic data are still not NFR-204 evidence."""
+        self._register(
+            client,
+            "synthetic-bringup",
+            {"precision": 0.99, "recall": 0.98, "verdict": "BRING_UP", "dataset": "synthetic"},
+            True,
+        )
+        row = next(m for m in client.get("/api/models").json() if m["name"] == "synthetic-bringup")
+        assert row["validated"] is False
+        assert row["is_active"] is True
+        assert row["dataset"] == "synthetic"
+
+    def test_a_passing_model_is_reported_validated(self, client: Any) -> None:
+        self._register(
+            client,
+            "field-validated",
+            {"precision": 0.981, "recall": 0.974, "verdict": "PASS", "dataset": "mill-a-week-1"},
+            False,
+        )
+        row = next(m for m in client.get("/api/models").json() if m["name"] == "field-validated")
+        assert row["validated"] is True
+        assert row["precision"] == pytest.approx(0.981)
+
+    def test_the_table_agrees_with_the_health_banner(self, client: Any) -> None:
+        """One rule decides both, so the table and the banner cannot contradict."""
+        self._register(client, "active-bringup", {"precision": 0.5, "recall": 0.4}, True)
+        active = next(m for m in client.get("/api/models").json() if m["is_active"])
+        assert client.get("/api/health").json()["bring_up_model"] is not active["validated"]
+
+
+class TestAreas:
+    def test_an_area_can_be_renamed_without_touching_history(self, client: Any) -> None:
+        area_id, _, session_id = make_session(client.factory)
+        before = client.get(f"/api/sessions/{session_id}").json()
+
+        response = client.put(f"/api/areas/{area_id}", json={"name": "Bay 1 — renamed"})
+        assert response.status_code == 200
+        assert response.json()["name"] == "Bay 1 — renamed"
+
+        after = client.get(f"/api/sessions/{session_id}").json()
+        assert after["area_id"] == before["area_id"]
+        assert (after["net_count"], after["loaded_count"]) == (
+            before["net_count"],
+            before["loaded_count"],
+        )
+
+    def test_renaming_onto_an_existing_name_is_refused(self, client: Any) -> None:
+        first = client.post("/api/areas", json={"name": f"A {uuid4().hex[:6]}"}).json()
+        second = client.post("/api/areas", json={"name": f"B {uuid4().hex[:6]}"}).json()
+        assert (
+            client.put(f"/api/areas/{second['id']}", json={"name": first["name"]}).status_code
+            == 409
+        )
+
+    def test_renaming_an_area_to_its_own_name_succeeds(self, client: Any) -> None:
+        """The uniqueness check must exclude the row being renamed."""
+        area = client.post("/api/areas", json={"name": f"Same {uuid4().hex[:6]}"}).json()
+        assert (
+            client.put(f"/api/areas/{area['id']}", json={"name": area["name"]}).status_code == 200
+        )
+
+    def test_renaming_a_missing_area_is_a_404(self, client: Any) -> None:
+        assert client.put("/api/areas/999999", json={"name": "ghost"}).status_code == 404
+
+
 class TestUploads:
     def test_an_unsupported_container_gets_the_exact_fs802_message(self, client: Any) -> None:
-        from app.api.routers.uploads import BAD_CONTAINER
+        from app.api.routers.uploads import BAD_FORMAT
 
         response = client.post(
             "/api/uploads", files={"file": ("clip.wmv", b"x" * 32, "video/x-ms-wmv")}
         )
         assert response.status_code == 422
-        assert response.json()["detail"]["error"] == BAD_CONTAINER
-        assert BAD_CONTAINER == "Unsupported file type. Use MP4, MKV, AVI or MOV."
+        assert response.json()["detail"]["error"] == BAD_FORMAT
+        # Transcribed from FS-802, em dash included: the FSD says "exact messages",
+        # and a paraphrase here is a requirement quietly not met.
+        assert BAD_FORMAT == "Unsupported format — allowed: MP4, MKV, AVI, MOV (H.264/H.265)"
 
     def test_an_oversized_file_is_refused_by_bytes_received(
         self, client: Any, monkeypatch: pytest.MonkeyPatch
@@ -421,20 +671,33 @@ class TestUploads:
         assert not list(client.media.glob("uploads/*")), "the partial file is removed"
 
     def test_a_non_video_with_a_video_extension_is_refused(self, client: Any) -> None:
-        from app.api.routers.uploads import NOT_VIDEO
+        from app.api.routers.uploads import CORRUPT
 
         response = client.post(
             "/api/uploads", files={"file": ("fake.mp4", b"not a video at all", "video/mp4")}
         )
         assert response.status_code == 422
-        assert response.json()["detail"]["error"] == NOT_VIDEO
+        assert response.json()["detail"]["error"] == CORRUPT
+        assert CORRUPT == "File is corrupt or unreadable"
+
+    def test_the_two_unreadable_messages_are_distinct(self) -> None:
+        """FS-802 lists them separately, so they must not collapse into one string.
+
+        "No video stream found" and "File is corrupt or unreadable" send an operator
+        to different places — a bad export versus damaged bytes — and the probe
+        chooses between them on whether the container opened with real dimensions.
+        """
+        from app.api.routers.uploads import CORRUPT, NO_VIDEO_STREAM
+
+        assert NO_VIDEO_STREAM == "No video stream found"
+        assert CORRUPT != NO_VIDEO_STREAM
 
     def test_an_mpeg4_file_is_refused_by_codec(self, client: Any, tmp_path: Path) -> None:
         """FS-802 allows H.264/HEVC only; OpenCV's mp4v writer produces MPEG-4."""
         import cv2
         import numpy as np
 
-        from app.api.routers.uploads import BAD_CODEC
+        from app.api.routers.uploads import BAD_FORMAT
 
         path = tmp_path / "mpeg4.mp4"
         writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"), 12, (64, 48))
@@ -445,7 +708,7 @@ class TestUploads:
             "/api/uploads", files={"file": ("mpeg4.mp4", path.read_bytes(), "video/mp4")}
         )
         assert response.status_code == 422
-        assert response.json()["detail"]["error"] == BAD_CODEC
+        assert response.json()["detail"]["error"] == BAD_FORMAT
 
     def test_a_real_h264_video_is_accepted_and_listed(self, client: Any, tmp_path: Path) -> None:
         import subprocess
