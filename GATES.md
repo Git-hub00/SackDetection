@@ -34,6 +34,36 @@ rule enforced throughout: **an author never approves or merges its own change**,
 review that reaches three rounds without convergence is parked with a decision memo
 rather than merged.
 
+### Review record for PR #7
+
+Eight independent reviews ran against this branch, each by an agent that did not write
+the code under review:
+
+| Review | Verdict | Blockers | Majors | Blockers fixed |
+|---|---|---|---|---|
+| SAC-11 round 1 | CHANGES REQUESTED | 2 | 7 | 2 |
+| SAC-12 rounds 1–3 | CHANGES REQUESTED → resolved | 4 | 9 | 4 |
+| SAC-13 round 1 | CHANGES REQUESTED | 6 | 7 | 6 |
+| SAC-13 round 2 | CHANGES REQUESTED | 6 | 8 | 6 |
+| SAC-13 round 3 | BLOCK | 4 | 5 | 4 |
+| SAC-14 round 1 | CHANGES REQUESTED | 3 | 3 | 3 |
+| SAC-15 round 1 | CHANGES REQUESTED | 2 | 6 | 2 |
+| SAC-18 round 1 | CHANGES REQUESTED | 2 | 8 | 2 |
+| SAC-20 round 1 | CHANGES REQUESTED | 3 | 6 | 3 |
+
+**All 32 blockers are fixed. Roughly 20 majors are not**, and are enumerated with
+reasoning in the review files rather than left implicit.
+
+SAC-13 reached the three-round cap, so it is parked with
+[`SAC-13-decision-memo.md`](programs/sack-detection/reviews/SAC-13-decision-memo.md)
+as the flow requires. The memo states the one thing a human should weigh before
+approving: **the post-round-3 fixes have not themselves had an adversarial review
+round**, and on this branch three separate fixes had previously passed their own new
+tests while changing nothing. A targeted verification pass
+([`SAC-13-verification.md`](programs/sack-detection/reviews/SAC-13-verification.md))
+checks each fix against its specific claim, including mutation tests where a claim
+could be falsified; it is deliberately not a substitute for a review round.
+
 ## Record format
 
 Each verdict row links the package the human saw, quotes the human's reply

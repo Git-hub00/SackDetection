@@ -14,17 +14,34 @@ promise at the process level rather than the code level.
 
 | Suite | Count | Status |
 |---|---|---|
-| Backend (pytest) | 758 | all passing |
-| Frontend (Vitest) | 30 | all passing |
-| **Total** | **788** | **all passing** |
+| Backend (pytest) | 897 | all passing |
+| Frontend (Vitest) | 34 | all passing |
+| **Total** | **931** | **all passing** |
 
 Static analysis: `ruff check` clean, `ruff format --check` clean, `mypy` clean over
-46 modules, `bandit` clean apart from one informational B404 (the intentional
+51 modules, `bandit` clean apart from one informational B404 (the intentional
 `subprocess` import that drives ffmpeg). Frontend: `tsc --noEmit` clean,
-`vite build` clean (226 kB, 70 kB gzipped).
+`vite build` clean (245 kB, 76 kB gzipped), `npm audit --audit-level=high` clean.
 
-Migrations: two revisions, `9da8f9030fd9` → `b1c4e77a2f18`, applied from empty on
-every test run — so the schema in the repository is the schema the tests exercise.
+The counting engine (`counting_fsm` + `geometry`) is held at **100% branch coverage**
+by a separate CI gate, because that is the module where a missed branch is a missed
+sack.
+
+Migrations: four revisions, `9da8f9030fd9` → `b1c4e77a2f18` → `c2d5f88b3a41` →
+`d3e6a99c4b52`, applied from empty on every test run — so the schema in the
+repository is the schema the tests exercise.
+
+### What the count does not tell you
+
+931 passing tests were also the state of this project when eight independent reviews
+found 32 blocking defects, several of which meant a headline feature did nothing at
+all: the live view could never render a frame, uncertainty alerts were never written,
+a sack already on the truck was counted again. Three fixes passed their own new tests
+while changing nothing.
+
+A test count measures how much was checked, not whether the right things were. The
+review records in `programs/sack-detection/reviews/` are the more honest artefact and
+should be read alongside this one.
 
 ---
 
@@ -80,13 +97,24 @@ reports which are referenced by code and by tests. Full table in
 `docs/traceability.md`.
 
 - 186 requirement ids across 6 families.
-- FS family (the behavioural spec): 37 covered by code *and* tests, 12 named by code
-  only, 5 with no reference.
-- BR family (business rules): 15 covered, 4 code-only, 6 unreferenced.
+- 68 covered by code **and** tests directly; 36 more covered through the FSD's own
+  decomposition (the code annotates `FS-301`, the FSD says FS-301 implements
+  `FR-401`); 14 asserted by a test and named by no module, which is the correct shape
+  for a performance budget.
+- **2 real gaps**, and neither is code: FR-102 (buy dedicated cameras where placement
+  cannot meet the accuracy target) and DR-102 (validation footage with trusted manual
+  counts). Both need the mill.
+- 1 dangling requirement id: the BRD cites **FR-1102** in FR-105's prose and defines
+  it nowhere. A documentation defect to correct at the next BRD revision, recorded
+  rather than silently satisfied.
+- Open questions are reported separately as decisions rather than scored like
+  requirements: 8 of 20 have a working assumption recorded in `program.yaml`.
 
-The FR family shows many apparent gaps because FRs are implemented *through* their FS
-ids and the tool matches literal strings; the FS row is the meaningful signal. The
-tool documents this limitation itself rather than presenting a flattering number.
+An earlier version of this section reported 51 FR gaps. That was wrong in the more
+dangerous direction — the tool was not following the FSD's decomposition — and 51
+false gaps in one family teach a reader to skim the column, so the real gap goes
+unread too. The tool now follows the citations, distinguishes direct evidence from
+transitive, and flags dangling ids; it found the one above.
 
 ### Deliberately not built
 
@@ -94,8 +122,15 @@ tool documents this limitation itself rather than presenting a flattering number
 |---|---|
 | NVR catch-up fetching | TDD §11 leaves the recorder protocol to deployment. The seam exists (`FootageSource`), and an unconfigured NVR produces an honest `UNVERIFIED` gap with the red mark — never a silent resume. |
 | Full-session recording (FS-902) | The policy, retention column and API exist; the recorder writing the MP4 does not. Policy defaults to Off (BRD OQ-14). |
-| Annotated upload playback export (FS-806/807) | Analysis and results exist; burning the overlay into a downloadable copy does not. Source download works. |
 | Authentication | C6, by decision. Consequence recorded as NFR-501/R-06. |
+| Dedicated cameras where placement cannot meet the target (FR-102) | A procurement decision, not software. Nothing here can satisfy it. |
+| Validation set with trusted manual counts (DR-102) | Needs the mill. It is also the single thing blocking NFR-204 and therefore the bring-up banner. |
+
+**Now built, having been on this list:** FS-901 (first/final vehicle images) and
+FS-806/FS-807 (annotated upload playback and download). Both were Must requirements
+whose supporting machinery — media kinds, retention rules, UI panels, the overlay
+renderer itself — was fully present with nothing ever producing the artefact. The
+traceability audit is what surfaced them; they were not on any to-do list.
 
 ---
 
