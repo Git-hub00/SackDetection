@@ -1,0 +1,466 @@
+"""Restart recovery, gaps and NVR catch-up — FS-1101, FS-1102, FS-1103.
+
+The governing rule is BR-19: **the system never assumes zero movement in a gap.**
+Everything here follows from that. A window nobody watched is recorded as
+unverified and shown as unverified, and the count for that session is presented as
+possibly incomplete — for as long as the record exists. Silently resuming with the
+counters intact would produce a number that looks as trustworthy as any other and
+is quietly missing however many sacks moved while the process was dead.
+
+Recovery on start-up, in order:
+
+1. Reload every non-COMPLETED session.
+2. **Recompute counters from the event log** (FS-1101). The events are the source
+   of truth; the counter columns are a cache. If a crash landed between the insert
+   and the counter update, the cache is the thing that is wrong, so it is rebuilt
+   rather than trusted.
+3. Work out per-camera downtime from `last_frame_ts:<camera_id>` and open a gap for
+   each window.
+4. Record a restart marker with the downtime start and the recovery time.
+
+Then, per gap: ask the NVR for the footage. Got it → process through the standard
+pipeline tagged `source=catchup`, commit only events *inside the window*, and mark
+the gap RECOVERED. No footage → mark it UNVERIFIED, raise MISSING_VIDEO, and leave
+the red mark on the session.
+
+The "only inside the window" clamp is load-bearing. An NVR asked for 10 minutes
+routinely returns 12, and the FS-304 dedup constraint does not help here: those
+extra frames produce genuinely new track ids, so without the clamp catch-up would
+double-count every sack in the overlap.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from typing import Protocol
+
+import structlog
+from sqlalchemy import select
+from sqlalchemy.orm import Session, sessionmaker
+
+from app.models import Camera, Gap, SessionRow, SystemState
+from app.services.events import EventDraft, restore_counters_from_events
+
+log = structlog.get_logger("recovery")
+
+LAST_FRAME_KEY = "last_frame_ts:{camera_id}"
+RESTART_MARKER_KEY = "restart_marker"
+
+#: Downtime shorter than this is not a gap. A worker restart during a deploy takes
+#: a second or two, and flagging every one as "Unverified / Missing Video" would
+#: train operators to ignore the mark that matters.
+MIN_GAP_S = 5.0
+#: A gap longer than this is almost certainly a system that was off overnight
+#: rather than a crash mid-load. Still recorded — just not chased through the NVR,
+#: which would ask for hours of footage and stall the queue.
+MAX_CATCHUP_S = 4 * 60 * 60
+
+
+@dataclass
+class RecoveryReport:
+    sessions_reloaded: int = 0
+    counters_corrected: int = 0
+    gaps_opened: int = 0
+    downtime_start: datetime | None = None
+    recovered_at: datetime | None = None
+    #: (camera_id, seconds) per gap, for the log line an operator reads later.
+    gap_windows: list[tuple[int, float]] = field(default_factory=list)
+
+
+@dataclass
+class CatchupReport:
+    gap_id: int
+    status: str  # RECOVERED | UNVERIFIED
+    events_committed: int = 0
+    events_outside_window: int = 0
+    reason: str | None = None
+
+
+class FootageSource(Protocol):
+    """An NVR or archive that can produce footage for a window (TDD §11).
+
+    Returning None means "no footage for that window", which is a normal answer —
+    an NVR with a shorter retention than the outage, or no NVR configured at all.
+    It must lead to UNVERIFIED, never to a silent resume.
+    """
+
+    def fetch(self, camera_id: int, start: datetime, end: datetime) -> str | None: ...
+
+
+class CatchupAnalyser(Protocol):
+    """Runs the standard pipeline over recovered footage.
+
+    Returns drafts rather than committing, so this module can enforce the window
+    clamp in one place instead of trusting each analyser to do it.
+    """
+
+    def analyse(
+        self, camera_id: int, session_id: int, path: str, start: datetime, end: datetime
+    ) -> list[EventDraft]: ...
+
+
+# ── Start-up recovery ──────────────────────────────────────────────────────
+
+
+def recover_on_start(
+    session_factory: sessionmaker[Session],
+    *,
+    now: datetime | None = None,
+    min_gap_s: float = MIN_GAP_S,
+) -> RecoveryReport:
+    """FS-1101. Rebuild counters from events and open a gap per camera downtime."""
+    moment = now or datetime.now(UTC)
+    report = RecoveryReport(recovered_at=moment)
+
+    with session_factory() as db:
+        open_sessions = (
+            db.execute(select(SessionRow).where(SessionRow.status.not_in(("COMPLETED", "FAILED"))))
+            .scalars()
+            .all()
+        )
+        report.sessions_reloaded = len(open_sessions)
+
+        for row in open_sessions:
+            before = (row.loaded_count, row.removed_count)
+            loaded, removed = restore_counters_from_events(db, row.id)
+            if (loaded, removed) != before:
+                # The counter columns are a cache of the event log. A crash between
+                # the insert and the update leaves the cache wrong, and trusting it
+                # would carry a wrong number forward forever.
+                report.counters_corrected += 1
+                log.warning(
+                    "counters_rebuilt_from_events",
+                    session_id=row.id,
+                    stored=before,
+                    from_events=(loaded, removed),
+                )
+
+        earliest: datetime | None = None
+        for camera in db.execute(select(Camera)).scalars().all():
+            last_seen = _last_frame_ts(db, camera.id)
+            if last_seen is None:
+                continue
+            downtime = (moment - last_seen).total_seconds()
+            if downtime < min_gap_s:
+                continue
+            session_id = _open_session_for_area(db, camera.area_id)
+            db.add(
+                Gap(
+                    camera_id=camera.id,
+                    session_id=session_id,
+                    started_at=last_seen,
+                    ended_at=moment,
+                    status="PENDING",
+                )
+            )
+            report.gaps_opened += 1
+            report.gap_windows.append((camera.id, downtime))
+            earliest = last_seen if earliest is None else min(earliest, last_seen)
+            log.warning(
+                "gap_opened",
+                camera_id=camera.id,
+                session_id=session_id,
+                downtime_s=round(downtime, 1),
+            )
+
+        report.downtime_start = earliest
+        _write_marker(db, report)
+        db.commit()
+
+    log.info(
+        "recovery_complete",
+        sessions=report.sessions_reloaded,
+        counters_corrected=report.counters_corrected,
+        gaps=report.gaps_opened,
+    )
+    return report
+
+
+def _last_frame_ts(db: Session, camera_id: int) -> datetime | None:
+    row = db.get(SystemState, LAST_FRAME_KEY.format(camera_id=camera_id))
+    if row is None or not isinstance(row.value, dict):
+        return None
+    raw = row.value.get("ts")
+    if raw is None:
+        return None
+    try:
+        # Stored as an epoch float by the pipeline's persist_last_frame_ts hook.
+        return datetime.fromtimestamp(float(raw), UTC)
+    except (TypeError, ValueError, OSError):
+        log.warning("last_frame_ts_unreadable", camera_id=camera_id, value=raw)
+        return None
+
+
+def _open_session_for_area(db: Session, area_id: int | None) -> int | None:
+    if area_id is None:
+        return None
+    row = (
+        db.execute(
+            select(SessionRow).where(
+                SessionRow.area_id == area_id,
+                SessionRow.status.in_(("ACTIVE", "DEPARTING")),
+            )
+        )
+        .scalars()
+        .first()
+    )
+    return row.id if row else None
+
+
+def _write_marker(db: Session, report: RecoveryReport) -> None:
+    payload = {
+        "downtime_start": report.downtime_start.isoformat() if report.downtime_start else None,
+        "recovered_at": report.recovered_at.isoformat() if report.recovered_at else None,
+        "sessions_reloaded": report.sessions_reloaded,
+        "counters_corrected": report.counters_corrected,
+        "gaps_opened": report.gaps_opened,
+    }
+    row = db.get(SystemState, RESTART_MARKER_KEY)
+    if row is None:
+        db.add(SystemState(key=RESTART_MARKER_KEY, value=payload))
+    else:
+        row.value = payload
+
+
+# ── Catch-up ───────────────────────────────────────────────────────────────
+
+
+def catch_up_gap(
+    session_factory: sessionmaker[Session],
+    gap_id: int,
+    *,
+    footage: FootageSource | None,
+    analyser: CatchupAnalyser | None,
+    sink,
+    alert_service=None,
+    max_catchup_s: float = MAX_CATCHUP_S,
+) -> CatchupReport:
+    """FS-1102 on success, FS-1103 on any failure. Never a silent resume."""
+    with session_factory() as db:
+        gap = db.get(Gap, gap_id)
+        if gap is None:
+            return CatchupReport(gap_id, "UNVERIFIED", reason="the gap record disappeared")
+        if gap.status != "PENDING":
+            return CatchupReport(gap_id, gap.status, reason="already resolved")
+        camera_id, session_id = gap.camera_id, gap.session_id
+        start, end = gap.started_at, gap.ended_at
+
+    window_s = (end - start).total_seconds()
+    if footage is None or analyser is None:
+        return _mark_unverified(
+            session_factory,
+            gap_id,
+            camera_id,
+            session_id,
+            start,
+            end,
+            alert_service,
+            "no NVR source is configured for this camera",
+        )
+    if window_s > max_catchup_s:
+        return _mark_unverified(
+            session_factory,
+            gap_id,
+            camera_id,
+            session_id,
+            start,
+            end,
+            alert_service,
+            f"the gap is {window_s / 3600:.1f} h — longer than catch-up will fetch",
+        )
+
+    try:
+        path = footage.fetch(camera_id, start, end)
+    except Exception as exc:  # noqa: BLE001 - any NVR failure is an unverified gap
+        return _mark_unverified(
+            session_factory,
+            gap_id,
+            camera_id,
+            session_id,
+            start,
+            end,
+            alert_service,
+            f"the NVR request failed: {exc}",
+        )
+    if path is None:
+        return _mark_unverified(
+            session_factory,
+            gap_id,
+            camera_id,
+            session_id,
+            start,
+            end,
+            alert_service,
+            "the NVR has no footage covering this window",
+        )
+    if session_id is None:
+        # Footage exists but there is no open session to append to. Recorded rather
+        # than dropped: something moved during the window and nothing counted it.
+        return _mark_unverified(
+            session_factory,
+            gap_id,
+            camera_id,
+            session_id,
+            start,
+            end,
+            alert_service,
+            "no session was open for this camera's area during the gap",
+        )
+
+    try:
+        drafts = analyser.analyse(camera_id, session_id, path, start, end)
+    except Exception as exc:  # noqa: BLE001
+        return _mark_unverified(
+            session_factory,
+            gap_id,
+            camera_id,
+            session_id,
+            start,
+            end,
+            alert_service,
+            f"analysis of the recovered footage failed: {exc}",
+        )
+
+    committed = outside = 0
+    for draft in drafts:
+        if not _inside(draft.ts, start, end):
+            # An NVR asked for 10 minutes routinely returns 12. Those frames produce
+            # NEW track ids, so FS-304's dedup constraint does not catch them and
+            # every sack in the overlap would be counted twice.
+            outside += 1
+            continue
+        result = sink.commit(draft)
+        if result.status == "committed":
+            committed += 1
+
+    with session_factory() as db:
+        gap = db.get(Gap, gap_id)
+        if gap is not None:
+            gap.status = "RECOVERED"
+        _append_note(
+            db,
+            session_id,
+            "CATCHUP_RECOVERED",
+            f"Recovered {committed} events from footage covering "
+            f"{start.isoformat()} to {end.isoformat()}.",
+        )
+        db.commit()
+    if alert_service is not None:
+        alert_service.close_alert("MISSING_VIDEO", session_id=session_id, camera_id=camera_id)
+    log.info(
+        "catchup_recovered",
+        gap_id=gap_id,
+        camera_id=camera_id,
+        events=committed,
+        outside_window=outside,
+    )
+    return CatchupReport(gap_id, "RECOVERED", committed, outside)
+
+
+def _inside(ts: datetime, start: datetime, end: datetime) -> bool:
+    moment = ts if ts.tzinfo else ts.replace(tzinfo=UTC)
+    return start <= moment <= end
+
+
+def _mark_unverified(
+    session_factory: sessionmaker[Session],
+    gap_id: int,
+    camera_id: int,
+    session_id: int | None,
+    start: datetime,
+    end: datetime,
+    alert_service,
+    reason: str,
+) -> CatchupReport:
+    """FS-1103. The gap is stored, marked, alerted and queued for review."""
+    with session_factory() as db:
+        gap = db.get(Gap, gap_id)
+        if gap is not None:
+            gap.status = "UNVERIFIED"
+        if session_id is not None:
+            _append_note(
+                db,
+                session_id,
+                "MISSING_VIDEO",
+                # Exact times, per FS-1103, and the plain statement BR-19 requires.
+                f"Unverified / Missing Video from {start.isoformat()} to {end.isoformat()} "
+                f"({(end - start).total_seconds():.0f} s) — {reason}. "
+                "Sacks moved in this window may not be counted.",
+            )
+        db.commit()
+    if alert_service is not None:
+        alert_service.open_alert(
+            "MISSING_VIDEO",
+            message=(
+                f"Unverified / Missing Video — {start.strftime('%H:%M:%S')} to "
+                f"{end.strftime('%H:%M:%S')}: {reason}"
+            ),
+            session_id=session_id,
+            camera_id=camera_id,
+            at=end,
+        )
+    log.warning("gap_unverified", gap_id=gap_id, camera_id=camera_id, reason=reason)
+    return CatchupReport(gap_id, "UNVERIFIED", reason=reason)
+
+
+def _append_note(db: Session, session_id: int, kind: str, message: str) -> None:
+    row = db.get(SessionRow, session_id)
+    if row is None:
+        return
+    row.notes = [
+        *(row.notes or []),
+        {"kind": kind, "message": message, "at": datetime.now(UTC).isoformat()},
+    ]
+
+
+def pending_gaps(session_factory: sessionmaker[Session]) -> list[int]:
+    with session_factory() as db:
+        return [
+            int(gap_id)
+            for gap_id in db.execute(
+                select(Gap.id).where(Gap.status == "PENDING").order_by(Gap.started_at)
+            ).scalars()
+        ]
+
+
+def session_is_unverified(db: Session, session_id: int) -> bool:
+    """Whether the red mark belongs on this session (FS-1103).
+
+    Any unverified gap is enough, forever. A later successful catch-up of a
+    *different* window does not make an earlier unwatched one verified.
+    """
+    return (
+        db.execute(
+            select(Gap.id).where(Gap.session_id == session_id, Gap.status == "UNVERIFIED").limit(1)
+        ).scalar_one_or_none()
+        is not None
+    )
+
+
+def gap_total_seconds(db: Session, session_id: int) -> float:
+    """Unverified seconds for a session, merging overlaps.
+
+    Two cameras down over the same minute is one unwatched minute, not two. Summing
+    per-camera durations would overstate the exposure — and the figure is quoted to
+    an operator deciding whether to trust a count.
+    """
+    windows = [
+        (gap.started_at, gap.ended_at)
+        for gap in db.execute(
+            select(Gap).where(Gap.session_id == session_id, Gap.status == "UNVERIFIED")
+        ).scalars()
+    ]
+    if not windows:
+        return 0.0
+    windows.sort()
+    total = timedelta()
+    current_start, current_end = windows[0]
+    for start, end in windows[1:]:
+        if start <= current_end:
+            current_end = max(current_end, end)
+        else:
+            total += current_end - current_start
+            current_start, current_end = start, end
+    total += current_end - current_start
+    return total.total_seconds()
