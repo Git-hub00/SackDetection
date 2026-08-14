@@ -238,6 +238,15 @@ class CountingFsm:
         )
         return True
 
+    def reset_timeline(self) -> None:
+        """Forget the last step time after the source's clock jumped.
+
+        Only the monotonicity bound is cleared — track states and the committed
+        set are kept, because a clock jump is not evidence that anything left the
+        bed. The caller must raise an uncertainty alert for the discontinuity.
+        """
+        self._last_step_ts = None
+
     def set_nominal_interval(self, interval_s: float) -> None:
         """Track the sampler's ACTUAL frame interval (see FsmParams docstring).
 

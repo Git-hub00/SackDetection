@@ -72,6 +72,14 @@ clips:
   post_s: 10
   retention_days: 90
 
+ring:
+  # Rolling on-disk video window per camera, from which evidence clips are cut.
+  # The loader rejects a window shorter than pre_s + post_s + segment_len_s: a
+  # short window silently truncates every clip's pre-roll, because by the time
+  # the post-roll exists the pre-roll has already aged out.
+  window_s: 60
+  segment_len_s: 5
+
 uploads:
   max_bytes: 2147483648     # hard 2 GiB cap (FR-801)
   containers: [mp4, mkv, avi, mov]

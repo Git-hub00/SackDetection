@@ -172,3 +172,33 @@ def test_settings_are_frozen() -> None:
     s = load_settings(REPO_CONFIG)
     with pytest.raises(ValidationError):
         s.pipeline.fps = 99  # type: ignore[misc]
+
+
+def test_ring_window_must_hold_a_whole_clip(tmp_path: Path) -> None:
+    """A short ring silently truncates every evidence clip's pre-roll (FS-603)."""
+    raw = yaml.safe_load(DEFAULT_CONFIG_PATH.read_text(encoding="utf-8"))
+    raw["ring"]["window_s"] = raw["clips"]["pre_s"] + raw["clips"]["post_s"]  # one segment short
+    path = tmp_path / "short-ring.yaml"
+    path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    with pytest.raises(SettingsError, match="ring.window_s"):
+        load_settings(path)
+
+
+def test_ring_window_exactly_large_enough_is_accepted(tmp_path: Path) -> None:
+    raw = yaml.safe_load(DEFAULT_CONFIG_PATH.read_text(encoding="utf-8"))
+    raw["ring"]["window_s"] = (
+        raw["clips"]["pre_s"] + raw["clips"]["post_s"] + raw["ring"]["segment_len_s"]
+    )
+    path = tmp_path / "exact-ring.yaml"
+    path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    assert load_settings(path).ring.window_s == 25.0
+
+
+def test_health_quality_thresholds_are_required_keys(tmp_path: Path) -> None:
+    """FS-104's limits must be retunable without a code change (FSD reading rules)."""
+    raw = yaml.safe_load(DEFAULT_CONFIG_PATH.read_text(encoding="utf-8"))
+    del raw["health"]["scene_change_max"]
+    path = tmp_path / "no-shift.yaml"
+    path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    with pytest.raises(SettingsError, match="scene_change_max"):
+        load_settings(path)

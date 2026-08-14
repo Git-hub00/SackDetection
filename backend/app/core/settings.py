@@ -21,7 +21,14 @@ import os
 from pathlib import Path
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 # backend/app/core/settings.py → repo root is three levels above ``app``.
 # In containers the same relative shape holds: /srv/backend/app + /srv/config.
@@ -109,6 +116,11 @@ class ClipsCfg(_Section):
     retention_days: int = Field(gt=0)
 
 
+class RingCfg(_Section):
+    window_s: float = Field(gt=0)
+    segment_len_s: float = Field(gt=0)
+
+
 class UploadsCfg(_Section):
     max_bytes: int = Field(gt=0)
     containers: list[str]
@@ -152,11 +164,23 @@ class FileConfig(_Section):
     health: HealthCfg
     quality_floor: QualityFloorCfg
     clips: ClipsCfg
+    ring: RingCfg
     uploads: UploadsCfg
     storage: StorageCfg
     stream_out: StreamOutCfg
     model: ModelCfg
     server: ServerCfg
+
+    @model_validator(mode="after")
+    def _ring_window_holds_a_whole_clip(self) -> FileConfig:
+        required = self.clips.pre_s + self.clips.post_s + self.ring.segment_len_s
+        if self.ring.window_s < required:
+            raise ValueError(
+                f"ring.window_s ({self.ring.window_s}) must be at least "
+                f"clips.pre_s + clips.post_s + ring.segment_len_s ({required}); a shorter "
+                "window truncates every evidence clip's pre-roll with no warning"
+            )
+        return self
 
 
 class Settings(_Section):
@@ -169,6 +193,7 @@ class Settings(_Section):
     health: HealthCfg
     quality_floor: QualityFloorCfg
     clips: ClipsCfg
+    ring: RingCfg
     uploads: UploadsCfg
     storage: StorageCfg
     stream_out: StreamOutCfg

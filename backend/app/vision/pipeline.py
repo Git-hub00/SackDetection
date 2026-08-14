@@ -1,0 +1,895 @@
+"""The per-camera pipeline — TDD §7, wiring only.
+
+    source → sample → detect → track → geometry → counting FSM → commit
+                                                        ↓
+                                              overlay → frame bus
+
+This module deliberately contains NO counting rules. It moves data between
+components that were each proved on their own, so "what the camera sees" and
+"what CI checks" cannot drift: the same FSM instance that passes the golden
+scenario table decides every event here.
+
+Zone derivation lives here because it needs both the camera calibration and
+this frame's vehicle tracks (FS-306); the FSM receives ready-made zones.
+
+**One clock decides identity and dwell: media time.** Everything that reasons
+about *which object is which* or *how long it has been somewhere* — the tracker's
+expiry and motion-plausibility gates, and every FSM threshold — runs on
+``frame.video_ts``. Wall time (``frame.ts``) is used only where the real world is
+the subject: camera health, the FS-1101 last-frame marker, and the stored event
+timestamp (DR-104). Mixing the two is not a cosmetic error: a file decoded at
+250× real time makes the tracker see gaps 250× too small, which both splits one
+sack into two live ids (double count) and lets a second sack inherit the first
+one's identity and its committed-event set (silent undercount).
+
+**A failed commit is un-decided, not forgotten.** When the sink cannot persist an
+event the FSM is rolled back so the count can be re-earned, and the failure is
+surfaced; leaving the FSM latched means the sack is never counted again and
+nothing says so.
+
+**One bad frame does not end counting.** The frame loop classifies errors:
+transient ones are counted and alerted past a threshold, fatal ones close the
+source and raise a SYSTEM alert with a gap record (FSD §13, BR-19). An unguarded
+loop meant a single NTP step or CUDA hiccup silently stopped the camera forever.
+"""
+
+from __future__ import annotations
+
+import time
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, field, replace
+
+import numpy as np
+import structlog
+
+from app.core.timebase import utc_from_ts
+from app.services.events import CommitResult, EventDraft
+from app.vision.counting_fsm import (
+    CountingFsm,
+    FrameInput,
+    FsmAlert,
+    FsmEvent,
+    FsmNote,
+    SackObservation,
+    VehicleZone,
+)
+from app.vision.detect import Detector
+from app.vision.geometry import Box, bottom_center, center, interior_zone, point_in_polygon
+from app.vision.health import (
+    BANNER_OFFLINE,
+    CameraHealth,
+    FrameQuality,
+    HealthPeriod,
+    measure_quality,
+    static_cell_mask,
+)
+from app.vision.observations import FrameObservation, TrackedObject
+from app.vision.overlay import FlashEvent, OverlayInput, OverlayStyle, render
+from app.vision.stream import Frame, FrameSource, Sampler
+from app.vision.tracker import TrackerBundle
+
+log = structlog.get_logger("pipeline")
+
+
+@dataclass(frozen=True)
+class Calibration:
+    """Per-camera geometry (FS-103): the monitored region and the bed band.
+
+    Validated on construction because every malformed variant fails *silently*
+    and identically — the camera counts zero and raises nothing:
+
+    * a 1–2 vertex polygon (an FS-103 drawing left half-finished) filters out
+      every detection forever, so the frame looks empty;
+    * a zero-height or inverted bed band makes the interior zone degenerate, and
+      the FSM reasonably reads "degenerate" as a transient dropout;
+    * ``bed_inset`` at or above 0.5 collapses the zone; a negative inset *grows*
+      it past the bed, defeating BR-04's edge-rest rule.
+    """
+
+    loading_zone: list[tuple[float, float]]
+    bed_band: tuple[float, float]
+    bed_inset: float = 0.05
+
+    def __post_init__(self) -> None:
+        # On the dataclass itself, so `Calibration(...)` and `replace(...)` are
+        # both covered. Round 1's record claimed this existed; it did not, and a
+        # negative inset could still be introduced by replace().
+        self.validate()
+
+    def validate(self) -> None:
+        if self.loading_zone and len(self.loading_zone) < 3:
+            raise ValueError(
+                f"loading_zone has {len(self.loading_zone)} vertices: a polygon needs at "
+                "least 3, and a half-drawn one silently rejects every detection"
+            )
+        low, high = self.bed_band
+        if not high > low:
+            raise ValueError(
+                f"bed_band {self.bed_band} is degenerate or inverted — the interior zone "
+                "would never contain a sack"
+            )
+        if not 0.0 <= self.bed_inset < 0.5:
+            raise ValueError(
+                f"bed_inset {self.bed_inset} must be within [0.0, 0.5): a negative inset "
+                "grows the interior zone past the bed and a large one collapses it"
+            )
+
+    def contains(self, bbox: tuple[float, float, float, float]) -> bool:
+        """Loading-zone membership uses the bbox bottom-center (ground plane)."""
+        if not self.loading_zone:
+            return True  # uncalibrated camera monitors the whole frame
+        return point_in_polygon(bottom_center(bbox), self.loading_zone)
+
+
+@dataclass
+class PipelineResult:
+    """What one run produced — for tests, upload results and catch-up.
+
+    The per-frame collections are bounded by ``retain``: a live worker runs for
+    months, and an unbounded observation list costs roughly 200 MB per camera per
+    day, which ends counting by OOM. Offline runners (uploads, catch-up) set
+    ``retain=None`` because they genuinely need the whole sequence and terminate.
+    """
+
+    frames_processed: int = 0
+    events: list[FsmEvent] = field(default_factory=list)
+    alerts: list[FsmAlert] = field(default_factory=list)
+    notes: list[FsmNote] = field(default_factory=list)
+    commit_results: list[CommitResult] = field(default_factory=list)
+    observations: list[FrameObservation] = field(default_factory=list)
+    last_frame_ts: float | None = None
+    #: Worker-level SYSTEM conditions (FSD §13), distinct from per-track alerts.
+    system_alerts: list[PipelineAlert] = field(default_factory=list)
+    #: Errors caught inside the frame loop, newest last (never silently dropped).
+    failures: list[str] = field(default_factory=list)
+    #: How many events the FSM decided but the sink could not persist.
+    commit_failures: int = 0
+    #: Queued retries that later landed durably.
+    retries_succeeded: int = 0
+    #: Queued retries discarded because the queue was full — counts genuinely lost.
+    retries_dropped: int = 0
+    #: Frames that raised and were tolerated (distinct from frames_processed).
+    frames_failed: int = 0
+    #: Caller-supplied callbacks that raised and were absorbed.
+    callback_failures: int = 0
+    #: Set when the loop stopped because of a fatal error rather than end-of-stream.
+    stopped_on_error: str | None = None
+    #: None keeps everything; an int keeps only the most recent N per collection.
+    retain: int | None = None
+
+    def _trim(self) -> None:
+        if self.retain is None:
+            return
+        limit = self.retain
+        for name in (
+            "events",
+            "alerts",
+            "notes",
+            "commit_results",
+            "observations",
+            "failures",
+            "system_alerts",
+        ):
+            values = getattr(self, name)
+            if len(values) > limit:
+                del values[:-limit]
+
+
+class _FatalPipelineError(RuntimeError):
+    """Counting for this camera cannot continue (model gone, decoder dead)."""
+
+
+@dataclass(frozen=True)
+class PipelineAlert:
+    """A SYSTEM-class condition the loop itself detected (FSD §13 error matrix).
+
+    Kept separate from ``FsmAlert``: those are per-track counting uncertainties
+    with an FS-601 code, while these are worker-level failures. Folding them
+    together would put "the detector died" into the same list as "this crossing
+    was ambiguous" and lose the distinction the review queue needs.
+    """
+
+    code: str  # FS-601 catalogue: SYSTEM here
+    message: str
+    ts: float  # wall clock (DR-104) — this is a real-world event
+    media_ts: float
+
+
+class CommitSink:
+    """Where committed events go. The live worker uses EventCommitter; the
+    upload/catch-up runner uses the same interface with a different source
+    tag; shadow (non-primary) cameras use ``ShadowSink`` and commit nothing
+    (FS-501 — primary-only commit, enforced structurally).
+
+    ``commits_events`` tells the pipeline whether a "not stored" answer is
+    news. Without it a shadow camera's deliberate suppression is
+    indistinguishable from a real duplicate-suppression event.
+    """
+
+    commits_events: bool = True
+
+    def commit(self, draft: EventDraft) -> CommitResult:  # pragma: no cover - interface
+        raise NotImplementedError
+
+
+class ShadowSink(CommitSink):
+    """Non-primary camera: runs the full FSM for display/alerts, commits nothing.
+
+    Answers ``shadow``, not ``duplicate``: a retry or reconciliation caller that
+    saw "duplicate" would conclude the event was durably stored somewhere, and a
+    secondary promoted after its FSM had already latched a suppressed decision
+    would never commit that load at all (FS-502).
+    """
+
+    commits_events = False
+
+    def __init__(self) -> None:
+        self.suppressed: list[EventDraft] = []
+
+    def commit(self, draft: EventDraft) -> CommitResult:
+        self.suppressed.append(draft)
+        return CommitResult(status="shadow")  # nothing durable, nothing published
+
+
+@dataclass
+class CameraPipeline:
+    camera_id: int
+    session_id: int
+    vehicle_label: str
+    source: FrameSource
+    detector: Detector
+    tracker: TrackerBundle
+    fsm: CountingFsm
+    calibration: Calibration
+    sink: CommitSink
+    health: CameraHealth | None = None
+    source_tag: str = "LIVE"  # LIVE | UPLOAD | CATCHUP
+    #: The frame the FS-103 calibration was drawn on, against which movement is
+    #: judged. Nothing assigned it before, so FR-1003's camera-movement check was
+    #: inert on every camera while health still reported OK. When none is supplied
+    #: the first frame is adopted, which makes the check relative to worker start —
+    #: a camera moved BEFORE a restart then reads as unmoved, so a stored reference
+    #: (media_assets.kind = REF_FRAME) is strongly preferred.
+    reference_frame: object | None = None
+    #: Called with the closed health periods to persist (BR-17/BR-18). Without a
+    #: consumer the list grows for the worker's lifetime.
+    persist_health_periods: Callable[[int, list[HealthPeriod]], None] | None = None
+    on_frame: Callable[[FrameObservation, object], None] | None = None
+    #: (code, message, wall_ts) for every SYSTEM condition the loop detects.
+    on_alert: Callable[[str, str, float], None] | None = None
+    overlay_style: OverlayStyle | None = None
+    #: Default ON: with it off, FR-1003's poor-view detection never runs at all
+    #: while camera health still reports OK — a degraded view with a green dot.
+    measure_health: bool = True
+    persist_last_frame_ts: Callable[[int, float], None] | None = None
+    last_frame_ts_interval_s: float = 1.0
+    #: Durable counters at start-up, so the burned-in NET is not 0 until this
+    #: process happens to commit something (FS-1101 restarts mid-session).
+    opening_counters: tuple[int, int] = (0, 0)
+    session_status: str = ""
+    #: Consecutive failing frames tolerated before the worker gives up and alerts.
+    max_consecutive_failures: int = 30
+    #: Bound on retained per-frame records. Defaults to a bound because the
+    #: unbounded value is what caused the OOM; offline runners opt into None.
+    retain: int | None = 512
+    #: Consecutive out-of-order frames tolerated before the timeline is re-based.
+    max_consecutive_skips: int = 12
+    #: One worker-level alert per code per this many seconds.
+    alert_cooldown_s: float = 30.0
+    #: Minimum wall-clock gap between two frame-quality measurements.
+    quality_interval_s: float = 1.0
+    #: Bound on drafts awaiting retry after a write failure (FSD §13 retry queue).
+    max_retry_queue: int = 256
+    #: Drives FS-104 shed/recover and keeps the FSM's nominal interval truthful.
+    sampler: Sampler | None = None
+    #: Monotonic source for measuring per-frame processing cost (injectable).
+    monotonic: Callable[[], float] = time.perf_counter
+
+    def __post_init__(self) -> None:
+        self.calibration.validate()
+        self._counters = self.opening_counters
+        style = self.overlay_style or OverlayStyle()
+        self._flash_window_s = style.flash_ms / 1000.0
+        self._max_flashes = 32
+        self._lag_s = 0.0
+        self._last_media_ts: float | None = None
+        self._last_persist_ts: float | None = None
+        self._last_quality_ts: float | None = None
+        self._alerted_at: dict[str, float] = {}
+        self._consecutive_failures = 0
+        self._consecutive_skips = 0
+        self._static_mask: tuple[tuple[tuple[int, int], int, int], np.ndarray] | None = None
+        self._adopted_reference = False
+        self._retry_queue: list[EventDraft] = []
+        self._recent_media_ts: list[float] = []
+        self._reset_run_state()
+        self._nominal_interval_s = self.sampler.interval() if self.sampler else None
+        if self._nominal_interval_s is not None:
+            self.fsm.set_nominal_interval(self._nominal_interval_s)
+
+    def run(self) -> PipelineResult:
+        result = PipelineResult(retain=self.retain)
+        for _ in self.iter_frames(result):
+            pass
+        return result
+
+    def iter_frames(self, result: PipelineResult) -> Iterator[Frame]:
+        """Process frames one at a time, yielding each after it is handled."""
+        self._reset_run_state()
+        flashes: list[FlashEvent] = []
+
+        for frame in self.source.frames():
+            try:
+                if self._skip_out_of_order(frame, result):
+                    yield frame
+                    continue
+                started = self.monotonic()
+                self._process(frame, result, flashes)
+                self._observe_backpressure(frame, self.monotonic() - started, result)
+                self._last_media_ts = frame.video_ts
+                self._consecutive_failures = 0
+                self._consecutive_skips = 0
+            except _FatalPipelineError as exc:
+                # The detector or the model is gone: counting for this camera is
+                # over until it is fixed, and FSD §13 requires an explicit alert
+                # plus BR-19 gap handling rather than a quiet stop.
+                result.stopped_on_error = str(exc)
+                result.frames_failed += 1
+                self._note_failure(result, f"fatal: {exc}")
+                self._alert(
+                    result,
+                    "SYSTEM",
+                    f"AI unavailable on this camera: {exc}",
+                    frame,
+                    kind="fatal",
+                    force=True,
+                )
+                self._close_source()
+                return
+            except Exception as exc:  # noqa: BLE001 - deliberate boundary
+                self._consecutive_failures += 1
+                result.frames_failed += 1
+                self._note_failure(result, f"{type(exc).__name__}: {exc}")
+                if self._consecutive_failures >= self.max_consecutive_failures:
+                    result.stopped_on_error = (
+                        f"{self._consecutive_failures} consecutive frame failures"
+                    )
+                    self._alert(
+                        result,
+                        "SYSTEM",
+                        f"camera worker stopped after {self._consecutive_failures} consecutive "
+                        f"frame failures: {exc}",
+                        frame,
+                        kind="stopped",
+                        force=True,
+                    )
+                    self._close_source()
+                    return
+                self._alert(
+                    result, "SYSTEM", f"frame processing failed: {exc}", frame, kind="frame"
+                )
+
+            self._persist_marker(frame)
+            result._trim()  # noqa: SLF001 - the dataclass owns its own bound
+            yield frame
+
+    def _reset_run_state(self) -> None:
+        """Per-run counters. ``iter_frames`` is single-use per source, but the
+        instance is not, and stale state made a second run fail every frame."""
+        self._last_media_ts = None
+        self._last_persist_ts = None
+        self._consecutive_failures = 0
+        self._consecutive_skips = 0
+        self._last_quality_ts = None
+        self._alerted_at = {}
+
+    def _skip_out_of_order(self, frame: Frame, result: PipelineResult) -> bool:
+        """True when this frame's media time cannot be reconciled with the last.
+
+        The FSM rejects a decreasing timestamp by raising, and ``RtspSource``
+        derives ``video_ts`` from a wall clock chrony can step in **either**
+        direction. Skipping is right for a stray reordered frame, but skipping
+        forever is not: a single forward step leaves every later frame "in the
+        past" relative to a bound that only advances on success, so counting
+        stops for the life of the worker while nothing looks like a stop. After
+        ``max_consecutive_skips`` the timeline is re-based deliberately and the
+        engines are told, once.
+        """
+        last = self._last_media_ts
+        if last is None or frame.video_ts >= last:
+            return False
+        self._consecutive_skips += 1
+        if self._consecutive_skips <= self.max_consecutive_skips:
+            self._note_failure(
+                result,
+                f"media time went backwards ({frame.video_ts:.3f} < {last:.3f}) — frame skipped",
+            )
+            self._alert(
+                result, "SYSTEM", "stream time went backwards", frame, kind="time-backwards"
+            )
+            return True
+        # The stream's clock has genuinely moved. Re-base rather than skip: a
+        # deliberate discontinuity with one alert beats an invisible dead camera.
+        self._note_failure(
+            result,
+            f"media time did not recover after {self._consecutive_skips} frames — timeline "
+            f"re-based to {frame.video_ts:.3f}; track identities do not carry across the jump",
+        )
+        self._alert(
+            result,
+            "SYSTEM",
+            "stream timeline jumped and was re-based; counting resumed with new track identities",
+            frame,
+            kind="time-rebased",
+            force=True,
+        )
+        self.fsm.reset_timeline()
+        self.tracker.reset()
+        self._last_media_ts = None
+        self._consecutive_skips = 0
+        return False
+
+    def _persist_marker(self, frame: Frame) -> None:
+        """FS-1101 needs this to compute the downtime window after a crash.
+
+        LIVE only: an upload or catch-up run stamped with processing time would
+        overwrite the real camera's marker and corrupt that window.
+        """
+        if self.persist_last_frame_ts is None or self.source_tag != "LIVE":
+            return
+        due = (
+            self._last_persist_ts is None
+            or (frame.ts - self._last_persist_ts) >= self.last_frame_ts_interval_s
+        )
+        if not due:
+            return
+        if self._safe_call(self.persist_last_frame_ts, self.camera_id, frame.ts):
+            self._last_persist_ts = frame.ts
+
+    def tick(self, ts: float) -> list[PipelineAlert]:
+        """Advance wall-clock health with no frame — a stalled source is an input.
+
+        The frame loop blocks inside the source's reconnect backoff, so nothing
+        in here can notice an outage on its own. A supervisor timer calls this;
+        without it ``CameraHealth.on_tick`` is never reached and the FS-104 /
+        BR-17 "Camera Offline — Sack Count May Be Incomplete" banner is
+        unreachable no matter how long the feed is dead.
+
+        **Not thread-safe.** ``CameraHealth`` holds indices into its period list
+        and has no lock, so a supervisor must call this on the same thread that
+        drives ``iter_frames`` (or serialise the two itself). Two concurrent
+        ticks can double-emit CAMERA_OFFLINE and corrupt the period indices.
+        """
+        out: list[PipelineAlert] = []
+        if self.health is None:
+            return out
+        before = self.health.status
+        self.health.on_tick(ts)
+        if self.health.status == "OFFLINE" and before != "OFFLINE":
+            alert = PipelineAlert(code="CAMERA_OFFLINE", message=BANNER_OFFLINE, ts=ts, media_ts=ts)
+            out.append(alert)
+            self._safe_call(self.on_alert, alert.code, alert.message, ts)
+        self.drain_health_periods()
+        return out
+
+    def _process(self, frame: Frame, result: PipelineResult, flashes: list[FlashEvent]) -> None:
+        """Everything that happens to one frame. Raises on failure; the caller classifies."""
+        loaded, removed = self._counters
+        result.last_frame_ts = frame.ts
+
+        if self.reference_frame is None and not self._adopted_reference:
+            # Adopt the first frame so the movement check is active at all, and say
+            # plainly what that costs: it detects movement since THIS start, not
+            # since calibration.
+            self.reference_frame = frame.image.copy()
+            self._adopted_reference = True
+            log.warning(
+                "calibration_reference_adopted_from_first_frame",
+                camera_id=self.camera_id,
+                detail="camera movement is judged relative to worker start, not to calibration",
+            )
+        quality: FrameQuality | None = None
+        if self.measure_health and self.health is not None and self._quality_due(frame.ts):
+            # Throttled, and never computed when nothing consumes it. Measured at
+            # 1080p: 28 ms without a reference frame and 225 ms WITH one (phase
+            # correlation dominates) — 2.7x the whole 83 ms frame budget per
+            # camera. poor_view_after_s is 15 s, so a ~1 Hz sample loses nothing,
+            # and CameraHealth already treats an unmeasured frame as "unknown"
+            # rather than "fine".
+            quality = measure_quality(
+                frame.image,
+                self.reference_frame,  # type: ignore[arg-type]
+                thresholds=self.health.thresholds,
+                static_mask=self._static_mask_for(frame),
+            )
+            self._last_quality_ts = frame.ts
+        if self.health is not None:
+            # on_tick BEFORE on_frame: if frames stopped and have now resumed,
+            # this is what records the outage that just ended. on_frame then
+            # closes it, so the period lands in the record with both timestamps
+            # instead of the gap vanishing (BR-17).
+            result.system_alerts.extend(self.tick(frame.ts))
+            # Wall time: health is about the real world, not the media timeline.
+            self.health.on_frame(frame.ts, quality)
+
+        try:
+            detections = self.detector.detect(frame.image)
+        except Exception as exc:
+            raise _FatalPipelineError(f"detector failed: {exc}") from exc
+        in_zone = [d for d in detections if self.calibration.contains(d.bbox)]
+        # Media time: association and expiry are identity questions, and the
+        # tracker must see the same intervals the FSM does.
+        sacks, vehicles = self.tracker.update(in_zone, ts=frame.video_ts)
+
+        zones = self._derive_zones(vehicles)
+        # FS-203 zone-membership flags: the tracker cannot fill these (it has no
+        # calibration), so this stage — which owns it — does.
+        observation = FrameObservation(
+            camera_id=self.camera_id,
+            ts=frame.ts,
+            video_ts=frame.video_ts,
+            model_version_name=self.detector.model_version_name,
+            sacks=[self._with_zones(s, zones) for s in sacks],
+            vehicles=[self._with_zones(v, zones) for v in vehicles],
+        )
+        result.observations.append(observation)
+        # Media time again: for a live stream video_ts is elapsed wall time so the
+        # two agree, but for a file decoded at max speed they do not — wall time
+        # here makes dwell thresholds unreachable and every upload session counts
+        # zero, breaking FS-804's "identical analysis pipeline" guarantee.
+        step = self.fsm.step(
+            FrameInput(
+                ts=frame.video_ts,
+                sacks=[
+                    SackObservation(track_id=s.track_id, bbox=s.bbox, confidence=s.confidence)
+                    for s in sacks
+                ],
+                vehicles=list(zones.values()),
+            )
+        )
+        result.events.extend(step.events)
+        result.alerts.extend(step.alerts)
+        result.notes.extend(step.notes)
+
+        loaded, removed = self._drain_retry_queue(result, frame, loaded, removed)
+
+        for event in step.events:
+            commit = self.sink.commit(self._draft(event, frame))
+            result.commit_results.append(commit)
+            if commit.status == "committed":
+                # Only overwrite from a sink that actually reports session
+                # counters; `or 0` turned an opening (57, 3) into (0, 0) for an
+                # offline sink that reports none.
+                if commit.loaded is not None:
+                    loaded = commit.loaded
+                if commit.removed is not None:
+                    removed = commit.removed
+                bbox = next((s.bbox for s in sacks if s.track_id == event.track_id), (0, 0, 0, 0))
+                flashes.append(FlashEvent(kind=event.kind, ts=event.ts, bbox=bbox))
+            elif commit.status == "failed":
+                self._on_commit_failed(event, result, frame)
+            elif commit.status == "duplicate":
+                # The FSM only emits an event it considers new, so a committing
+                # sink answering "already there" means the two disagree about what
+                # is stored. FS-304's key is (track, vehicle, type) while the
+                # table's is (session, camera, track, type), so this is reachable
+                # for one sack moved between two trucks — and it drops a real
+                # count. Never treated as benign.
+                self._note_failure(
+                    result,
+                    f"sink reported a duplicate for a newly decided {event.kind} on track "
+                    f"{event.track_id} ({event.vehicle_key}) — count not stored",
+                )
+                self._alert(
+                    result,
+                    "SYSTEM",
+                    f"count event suppressed as a duplicate although the counting engine "
+                    f"considered it new (track {event.track_id}, {event.vehicle_key})",
+                    frame,
+                    kind="unexpected-duplicate",
+                )
+
+        self._counters = (loaded, removed)
+
+        if self.on_frame is not None:
+            annotated = render(
+                OverlayInput(
+                    frame=frame.image,
+                    ts=frame.video_ts,  # same base as the flash timestamps
+                    sacks=sacks,
+                    vehicles=vehicles,
+                    track_states=self.fsm.states(),
+                    zones={key: vz.zone for key, vz in zones.items()},
+                    net=loaded - removed,
+                    loaded=loaded,
+                    removed=removed,
+                    flashes=[f for f in flashes if frame.video_ts - f.ts <= self._flash_window_s],
+                    banners=self.health.banners() if self.health else [],
+                    vehicle_labels={v.track_id: self.vehicle_label for v in vehicles},
+                    session_status=self.session_status,
+                    commits_enabled=self.sink.commits_events,
+                ),
+                self.overlay_style,
+            )
+            self._safe_call(self.on_frame, observation, annotated, result=result)
+        # Bounded to the flash window: trimming only the render left the list
+        # growing for the life of the worker.
+        del flashes[: max(0, len(flashes) - self._max_flashes)]
+        # Counted last, so a frame that failed is not reported as processed: an
+        # FS-804 progress bar built on this would otherwise read 100% having
+        # counted nothing.
+        result.frames_processed += 1
+
+    def _observe_backpressure(self, frame: Frame, elapsed_s: float, result: PipelineResult) -> None:
+        """Feed the sampler real processing lag and follow its rate decision.
+
+        Nothing called ``observe_lag`` before, so ``shedding`` stayed False
+        forever: the FSD §13 inference-overload row was unimplemented and its
+        SYSTEM alert unreachable. And whenever the rate *does* change the FSM must
+        be told, because ``FsmParams`` denominates the dwell credit in frames —
+        a stale interval silently stops counting short visits exactly when the
+        system is already struggling.
+        """
+        if self.sampler is None:
+            return
+        budget = self.sampler.interval()
+        # ACCUMULATED deficit, not a smoothed instantaneous overshoot. max_backlog_s
+        # is a backlog: an exponential average of per-frame overshoot converges to
+        # the overshoot, so with the shipped 3.0 s threshold a machine running 3x
+        # over budget never shed at all — it took a single 3.09 s frame. A deficit
+        # that accumulates crosses the threshold in bounded time and drains when
+        # the worker catches up, which is what the FSD row describes.
+        self._lag_s = max(0.0, self._lag_s + elapsed_s - budget)
+        message = self.sampler.observe_lag(self._lag_s, ts=frame.ts)
+        if message is not None:
+            self._note_failure(result, message)
+            self._alert(result, "SYSTEM", message, frame, kind="shedding")
+        # The FsmParams contract is the rate frames ACTUALLY arrive at, not the
+        # configured one: under overload the real interval is what keeps the
+        # frame-denominated dwell credit honest.
+        measured = self._measured_interval(frame)
+        interval = measured if measured is not None else self.sampler.interval()
+        if self._nominal_interval_s is None or abs(interval - self._nominal_interval_s) > 1e-6:
+            self._nominal_interval_s = interval
+            self.fsm.set_nominal_interval(interval)
+            log.info(
+                "sampling_rate_changed",
+                camera_id=self.camera_id,
+                interval_s=round(interval, 4),
+                shedding=self.sampler.shedding,
+            )
+
+    def _on_commit_failed(self, event: FsmEvent, result: PipelineResult, frame: Frame) -> None:
+        """FSD §13: no count change, a retry queue, and a red SYSTEM alert.
+
+        Two mechanisms, because neither alone is enough. The FSM rollback lets the
+        decision be re-earned by re-observation, but only while the sack stays
+        tracked; if the truck departs before the database returns, that count is
+        gone. So the draft is *also* queued for retry, and the queue is bounded and
+        loud when it overflows — a silently dropped retry is the same undercount by
+        another route.
+        """
+        result.commit_failures += 1
+        rolled_back = self.fsm.rollback(event)
+        draft = self._draft(event, frame)
+        if len(self._retry_queue) < self.max_retry_queue:
+            self._retry_queue.append(draft)
+            queued = f"queued for retry ({len(self._retry_queue)} pending)"
+        else:
+            result.retries_dropped += 1
+            queued = (
+                f"RETRY QUEUE FULL at {self.max_retry_queue} — this count is lost and the "
+                "session total is now known to be low"
+            )
+            self._note_failure(result, queued)
+        outcome = "rolled back" if rolled_back else "ROLLBACK FAILED"
+        message = f"commit failed for {event.kind} on track {event.track_id}; {outcome}, {queued}"
+        self._note_failure(result, message)
+        self._alert(
+            result,
+            "SYSTEM",
+            f"Event write failed — count unchanged. {message}",
+            frame,
+            kind="commit-failed",
+        )
+
+    def _drain_retry_queue(
+        self, result: PipelineResult, frame: Frame, loaded: int, removed: int
+    ) -> tuple[int, int]:
+        """Re-attempt queued drafts. FS-304's UNIQUE makes a double-retry a no-op."""
+        if not self._retry_queue:
+            return loaded, removed
+        still_failing: list[EventDraft] = []
+        for draft in self._retry_queue:
+            outcome = self.sink.commit(draft)
+            result.commit_results.append(outcome)
+            if outcome.status == "committed":
+                if outcome.loaded is not None:
+                    loaded = outcome.loaded
+                if outcome.removed is not None:
+                    removed = outcome.removed
+                result.retries_succeeded += 1
+                log.info("event_retry_succeeded", camera_id=self.camera_id, type=draft.type)
+            elif outcome.status == "duplicate":
+                # Already durable — the first attempt landed after all, or another
+                # retry did. Dedup is why replaying a draft is safe (FS-304).
+                result.retries_succeeded += 1
+            else:
+                still_failing.append(draft)
+        self._retry_queue = still_failing
+        if still_failing:
+            self._alert(
+                result,
+                "SYSTEM",
+                f"{len(still_failing)} count event(s) still unwritten — the displayed total is "
+                "behind the counted total",
+                frame,
+                kind="retry-pending",
+            )
+        return loaded, removed
+
+    def _static_mask_for(self, frame: Frame) -> np.ndarray | None:
+        """Grid cells outside the loading zone, cached per frame geometry.
+
+        The calibration is what tells us where nothing should move, so the
+        movement check is confined to it — inside the zone a truck legitimately
+        replaces the view and no snapshot comparison can tell that from a knock.
+        """
+        if self.health is None:
+            return None
+        height, width = frame.image.shape[:2]
+        key = (self.health.thresholds.grid, width, height)
+        if self._static_mask is None or self._static_mask[0] != key:
+            mask = static_cell_mask(
+                self.health.thresholds.grid, self.calibration.loading_zone, (width, height)
+            )
+            self._static_mask = (key, mask)
+        return self._static_mask[1]
+
+    def drain_health_periods(self) -> list[HealthPeriod]:
+        """Hand closed health periods to the persistence callback and forget them."""
+        if self.health is None:
+            return []
+        closed = self.health.drain_periods()
+        if closed and self.persist_health_periods is not None:
+            self._safe_call(self.persist_health_periods, self.camera_id, closed)
+        return closed
+
+    def _quality_due(self, ts: float) -> bool:
+        last = self._last_quality_ts
+        return last is None or (ts - last) >= self.quality_interval_s
+
+    def _measured_interval(self, frame: Frame) -> float | None:
+        """Mean media-time interval over a short window of recent frames."""
+        self._recent_media_ts.append(frame.video_ts)
+        if len(self._recent_media_ts) > 12:
+            del self._recent_media_ts[0]
+        if len(self._recent_media_ts) < 3:
+            return None
+        span = self._recent_media_ts[-1] - self._recent_media_ts[0]
+        steps = len(self._recent_media_ts) - 1
+        return span / steps if span > 0 else None
+
+    @property
+    def pending_retries(self) -> int:
+        """Events decided but not yet durable. Non-zero means the count is low."""
+        return len(self._retry_queue)
+
+    def _note_failure(self, result: PipelineResult, message: str) -> None:
+        result.failures.append(message)
+        log.error("pipeline_frame_failure", camera_id=self.camera_id, detail=message)
+
+    def _alert(
+        self,
+        result: PipelineResult,
+        code: str,
+        message: str,
+        frame: Frame,
+        *,
+        kind: str | None = None,
+        force: bool = False,
+    ) -> None:
+        """Record a worker-level condition, at most once per cooldown per kind.
+
+        The cooldown is not cosmetic: a database outage produced ~2,400 identical
+        SYSTEM alerts an hour in review, each delivered through ``on_alert`` to the
+        very dependency that was down, into a queue FS-604 never expires.
+
+        Two rules keep it from silencing anything that matters. It is keyed on
+        ``kind``, not on the FS-601 ``code``, so "the stream jumped" cannot suppress
+        "the commit failed" — every SYSTEM condition would otherwise share one
+        bucket. And ``force`` bypasses it entirely for terminal alerts: suppressing
+        "the worker stopped" is precisely the silence this cooldown must not cause.
+        """
+        bucket = kind or code
+        last = self._alerted_at.get(bucket)
+        if not force and last is not None and (frame.ts - last) < self.alert_cooldown_s:
+            return
+        self._alerted_at[bucket] = frame.ts
+        result.system_alerts.append(
+            PipelineAlert(code=code, message=message, ts=frame.ts, media_ts=frame.video_ts)
+        )
+        self._safe_call(self.on_alert, code, message, frame.ts)
+
+    def _safe_call(
+        self,
+        callback: Callable[..., object] | None,
+        *args: object,
+        result: PipelineResult | None = None,
+    ) -> bool:
+        """Invoke a caller-supplied callback; a failure in it never stops counting.
+
+        Every callback here is an I/O boundary — the alert sink writes a row, the
+        frame bus publishes to Redis, the marker writes to PostgreSQL. Those are
+        the same dependencies whose failure the error handling exists to absorb,
+        so letting one escape from *inside* the handler killed the worker exactly
+        as before it was guarded.
+        """
+        if callback is None:
+            return False
+        try:
+            callback(*args)
+        except Exception as exc:  # noqa: BLE001 - deliberate boundary
+            name = getattr(callback, "__name__", type(callback).__name__)
+            log.warning(
+                "pipeline_callback_failed",
+                camera_id=self.camera_id,
+                callback=name,
+                error=str(exc),
+            )
+            if result is not None:
+                # Absorbed, but not hidden: a frame bus that has been failing for
+                # an hour is something an operator needs to be able to see.
+                result.callback_failures += 1
+                result.failures.append(f"callback {name} failed: {type(exc).__name__}: {exc}")
+            return False
+        return True
+
+    def _close_source(self) -> None:
+        closer = getattr(self.source, "close", None)
+        if callable(closer):
+            try:
+                closer()
+            except Exception as exc:  # noqa: BLE001 - shutdown must not mask the cause
+                log.warning("source_close_failed", camera_id=self.camera_id, error=str(exc))
+
+    def _with_zones(self, tracked: TrackedObject, zones: dict[str, VehicleZone]) -> TrackedObject:
+        """Attach FS-203 membership flags for the loading zone and each vehicle.
+
+        The ``loading`` flag is recomputed rather than assumed: detections are
+        filtered by the loading zone before tracking today, so it is always True
+        for a live track — but FS-203 specifies the flag per track, and an offline
+        or catch-up caller that skips the pre-filter needs the real answer.
+        """
+        flags = {"loading": self.calibration.contains(tracked.bbox)}
+        for key, vehicle_zone in zones.items():
+            flags[key] = not vehicle_zone.zone.is_degenerate() and vehicle_zone.zone.contains(
+                center(tracked.bbox)
+            )
+        return replace(tracked, zones=flags)
+
+    def _derive_zones(self, vehicles: list[TrackedObject]) -> dict[str, VehicleZone]:
+        zones: dict[str, VehicleZone] = {}
+        for vehicle in vehicles:
+            key = f"vehicle-{vehicle.track_id}"
+            zone: Box = interior_zone(
+                vehicle.bbox, self.calibration.bed_band, self.calibration.bed_inset
+            )
+            zones[key] = VehicleZone(vehicle_key=key, zone=zone)
+        return zones
+
+    def _draft(self, event: FsmEvent, frame: Frame) -> EventDraft:
+        # Stored ``ts`` is always the system clock (DR-104 single time base);
+        # the media-relative time the FSM decided on travels in ``extra`` so
+        # upload results and catch-up windows can be reconstructed exactly.
+        return EventDraft(
+            session_id=self.session_id,
+            camera_id=self.camera_id,
+            track_id=event.track_id,
+            vehicle_label=self.vehicle_label,
+            type=event.kind,
+            ts=utc_from_ts(frame.ts),
+            confidence=event.confidence,
+            source=self.source_tag,  # type: ignore[arg-type]
+            extra={"video_ts": event.ts, "vehicle_key": event.vehicle_key},
+        )

@@ -77,6 +77,7 @@ class Sampler:
         shed_fps: int = 8,
         max_backlog_s: float = 3.0,
         recover_backlog_s: float | None = None,
+        sustained_shed_s: float = 60.0,
         health: SourceHealth | None = None,
     ) -> None:
         self.pipeline_fps = pipeline_fps
@@ -89,7 +90,10 @@ class Sampler:
             recover_backlog_s if recover_backlog_s is not None else max_backlog_s * 0.5
         )
         self.health = health
-        self.sustained_shed_s = 60.0  # FSD §13: SYSTEM alert if sustained > 60 s
+        # FSD §13: SYSTEM alert if sustained > 60 s. A constructor argument, not a
+        # hard-coded constant: config.pipeline.sustained_shed_s is the named key
+        # validation retunes, and a literal here would make that key inert.
+        self.sustained_shed_s = sustained_shed_s
         self._next_due: float | None = None
         self.shedding = False
         self._shedding_since: float | None = None

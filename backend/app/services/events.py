@@ -52,7 +52,10 @@ class EventDraft:
 
 @dataclass(frozen=True)
 class CommitResult:
-    status: Literal["committed", "duplicate", "failed"]
+    #: ``shadow`` is a non-primary camera declining to commit by design (FS-501).
+    #: It is deliberately distinct from ``duplicate``, which asserts the event is
+    #: already durably stored — a claim a shadow sink cannot make.
+    status: Literal["committed", "duplicate", "failed", "shadow"]
     event_id: int | None = None
     loaded: int | None = None
     removed: int | None = None
@@ -76,6 +79,11 @@ def _is_dedup_violation(exc: IntegrityError) -> bool:
 
 
 class EventCommitter:
+    #: This sink does persist events, so a "duplicate" answer from it is a real
+    #: FS-304 suppression and a caller may act on it (see CommitSink in
+    #: app/vision/pipeline.py).
+    commits_events = True
+
     def __init__(self, session_factory: sessionmaker[Session], publisher: Publisher) -> None:
         self._factory = session_factory
         self._publisher = publisher
