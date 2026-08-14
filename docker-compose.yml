@@ -1,0 +1,86 @@
+# Runtime services per TDD §4. GPU reservation is an overlay
+# (docker-compose.gpu.yml) so the same file runs on CPU-only dev hosts;
+# the on-site GPU server uses: docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d
+# Postgres and Redis publish no host ports: compose-internal network only (threat model §5).
+
+x-backend: &backend
+  build: ./backend
+  restart: unless-stopped
+  environment:
+    SACKCOUNT_CONFIG: /srv/config/config.yaml
+    DATABASE_URL: ${DATABASE_URL}
+    REDIS_URL: ${REDIS_URL}
+    MEDIA_ROOT: /data
+    TZ: ${TZ:-Asia/Kolkata}
+  volumes:
+    - ./config:/srv/config:ro
+    - ${MEDIA_ROOT:-./data}:/data
+  depends_on:
+    postgres:
+      condition: service_healthy
+    redis:
+      condition: service_started
+
+services:
+  postgres:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-sackcount}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-sackcount}
+      TZ: ${TZ:-Asia/Kolkata}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-sackcount}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:7
+    restart: unless-stopped
+
+  api:
+    <<: *backend
+    command: uvicorn app.api.main:app --host 0.0.0.0 --port 8080
+    ports:
+      - "8080:8080"   # LAN-only exposure is enforced at the host firewall (NFR-501, ops/install.md)
+
+  session-manager:
+    <<: *backend
+    command: python -m app.services.session_manager_main
+
+  camera-workers:
+    # One supervisor container; it spawns one isolated process per enabled
+    # camera (crash containment per TDD §1) and restarts children that die.
+    <<: *backend
+    command: python -m app.vision.camera_supervisor
+
+  upload-worker:
+    <<: *backend
+    command: python -m app.services.upload_worker_main
+
+  catchup-worker:
+    <<: *backend
+    command: python -m app.services.catchup_worker_main
+    profiles: ["catchup"]   # 0..1 on demand (TDD §4)
+
+  retention-worker:
+    <<: *backend
+    command: python -m app.services.retention_worker_main
+
+  frontend:
+    image: nginx:alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+    volumes:
+      - ./frontend/dist:/usr/share/nginx/html:ro
+      - ./ops/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      - api
+
+volumes:
+  pgdata:

@@ -1,0 +1,22 @@
+# GPU overlay for the on-site server (NVIDIA Container Toolkit required).
+# Usage: docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d
+services:
+  camera-workers:
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+
+  upload-worker:
+    # Shares the same GPU at low priority; the worker yields to live counting
+    # by watching the live-lag gauge (NFR-105, TDD §10).
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]

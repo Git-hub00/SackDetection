@@ -1,0 +1,201 @@
+"""Configuration loading — the single source of tunables (TDD §13).
+
+Every FSD timing/threshold default is a named key in ``config/config.yaml``.
+The loader is deliberately strict: a missing section, a missing key, or an
+unknown key fails at startup with a specific error. A system that silently
+runs on half a config is exactly the kind of hidden uncertainty the BRD
+forbids (NFR-701 in spirit).
+
+Connection/environment values (``DATABASE_URL``, ``REDIS_URL``, ``MEDIA_ROOT``,
+``TZ``) come from environment variables, never from the YAML (TDD §13). The
+YAML is validated against a schema containing ONLY the §13 sections, so a
+YAML file that tries to carry ``database_url`` (or any other non-§13 key) is
+rejected loudly instead of being silently ignored. ``DATABASE_URL`` and
+``REDIS_URL`` are required and non-empty — there are no silent fallback
+credentials.
+"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+import yaml
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+
+# backend/app/core/settings.py → repo root is three levels above ``app``.
+# In containers the same relative shape holds: /srv/backend/app + /srv/config.
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+DEFAULT_CONFIG_PATH = _REPO_ROOT / "config" / "config.yaml"
+
+
+class SettingsError(RuntimeError):
+    """Raised when configuration is missing, malformed, or contains unknown keys."""
+
+
+class _Section(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+class PipelineCfg(_Section):
+    fps: int = Field(gt=0, le=60)
+    conf_display: float = Field(ge=0.0, le=1.0)
+    conf_commit: float = Field(ge=0.0, le=1.0)
+
+
+class FsmCfg(_Section):
+    t_confirm_in_s: float = Field(gt=0)
+    t_confirm_out_s: float = Field(gt=0)
+    track_buffer_s: float = Field(gt=0)
+    iou_ambig: float = Field(ge=0.0, le=1.0)
+    occl_frac: float = Field(ge=0.0, le=1.0)
+    occl_secs: float = Field(gt=0)
+    bed_inset: float = Field(ge=0.0, le=0.5)
+
+
+class SessionsCfg(_Section):
+    t_vehicle_absent_s: float = Field(gt=0)
+    t_finalize_s: float
+    t_reassociate_min: float = Field(gt=0)
+
+    @field_validator("t_finalize_s")
+    @classmethod
+    def _finalize_within_br15(cls, v: float) -> float:
+        # BR-15: departure finalization delay is 10–20 s. The bound lives here
+        # so no tuning session can quietly configure the rule away.
+        if not (10.0 <= v <= 20.0):
+            raise ValueError("t_finalize_s must be within 10–20 s (BR-15)")
+        return v
+
+
+class HealthCfg(_Section):
+    offline_after_s: float = Field(gt=0)
+    poor_view_after_s: float = Field(gt=0)
+    skew_alert_s: float = Field(gt=0)
+
+
+class QualityFloorCfg(_Section):
+    min_width: int = Field(gt=0)
+    min_height: int = Field(gt=0)
+    min_fps: int = Field(gt=0)
+
+
+class ClipsCfg(_Section):
+    pre_s: float = Field(gt=0)
+    post_s: float = Field(gt=0)
+    retention_days: int = Field(gt=0)
+
+
+class UploadsCfg(_Section):
+    max_bytes: int = Field(gt=0)
+    containers: list[str]
+    codecs: list[str]
+
+
+class StorageCfg(_Section):
+    root: str
+    warn_pct: int = Field(gt=0, lt=100)
+    alert_pct: int = Field(gt=0, lt=100)
+    stop_pct: int = Field(gt=0, lt=100)
+
+
+class StreamOutCfg(_Section):
+    mjpeg_fps: int = Field(gt=0, le=30)
+    jpeg_quality: int = Field(ge=1, le=100)
+
+
+class ModelCfg(_Section):
+    active: str
+
+
+class ServerCfg(_Section):
+    bind: str
+    port: int = Field(gt=0, lt=65536)
+    lan_only: bool
+
+
+class FileConfig(_Section):
+    """The complete, closed schema of config.yaml — exactly the TDD §13 sections.
+
+    Environment-sourced values are deliberately NOT part of this model, so a
+    YAML file carrying ``database_url``/``redis_url``/``media_root``/``tz`` (or
+    anything else) is an unknown-key error, never a silent no-op.
+    """
+
+    pipeline: PipelineCfg
+    fsm: FsmCfg
+    sessions: SessionsCfg
+    health: HealthCfg
+    quality_floor: QualityFloorCfg
+    clips: ClipsCfg
+    uploads: UploadsCfg
+    storage: StorageCfg
+    stream_out: StreamOutCfg
+    model: ModelCfg
+    server: ServerCfg
+
+
+class Settings(_Section):
+    """Runtime view: validated file config + required environment connections."""
+
+    pipeline: PipelineCfg
+    fsm: FsmCfg
+    sessions: SessionsCfg
+    health: HealthCfg
+    quality_floor: QualityFloorCfg
+    clips: ClipsCfg
+    uploads: UploadsCfg
+    storage: StorageCfg
+    stream_out: StreamOutCfg
+    model: ModelCfg
+    server: ServerCfg
+
+    database_url: str
+    redis_url: str
+    media_root: str
+    tz: str
+
+
+def _env(name: str) -> str | None:
+    """Read an env var treating empty/whitespace as unset (compose substitutes
+    '' for anything missing from .env — that must fail loudly, not parse)."""
+    value = os.environ.get(name, "").strip()
+    return value or None
+
+
+def _required_env(name: str) -> str:
+    value = _env(name)
+    if value is None:
+        raise SettingsError(
+            f"{name} must be set in the environment (see .env.example); "
+            "it is never read from config.yaml and has no default"
+        )
+    return value
+
+
+def load_settings(path: str | os.PathLike[str] | None = None) -> Settings:
+    """Load, validate, and env-resolve the configuration. Fails loudly."""
+    if path is None:
+        path = os.environ.get("SACKCOUNT_CONFIG") or DEFAULT_CONFIG_PATH
+    cfg_path = Path(path)
+    if not cfg_path.is_file():
+        raise SettingsError(f"config file not found: {cfg_path}")
+    try:
+        raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    except yaml.YAMLError as exc:
+        raise SettingsError(f"config is not valid YAML: {cfg_path}: {exc}") from exc
+    if not isinstance(raw, dict):
+        raise SettingsError(f"config root must be a mapping: {cfg_path}")
+
+    try:
+        file_cfg = FileConfig.model_validate(raw)
+    except ValidationError as exc:
+        raise SettingsError(f"config invalid ({cfg_path}):\n{exc}") from exc
+
+    return Settings(
+        **{name: getattr(file_cfg, name) for name in FileConfig.model_fields},
+        database_url=_required_env("DATABASE_URL"),
+        redis_url=_required_env("REDIS_URL"),
+        media_root=_env("MEDIA_ROOT") or file_cfg.storage.root,
+        tz=_env("TZ") or "UTC",
+    )

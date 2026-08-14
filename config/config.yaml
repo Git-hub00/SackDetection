@@ -1,0 +1,61 @@
+# Single source of tunables (TDD §13). Every FSD timing/threshold default lives
+# here as a named key so validation can retune without code change (FSD reading
+# rules). Structure and defaults are exactly TDD §13; the settings loader
+# rejects unknown or missing keys loudly.
+
+pipeline:
+  fps: 12
+  conf_display: 0.40
+  conf_commit: 0.65
+
+fsm:
+  t_confirm_in_s: 1.5
+  t_confirm_out_s: 1.5
+  track_buffer_s: 2.5
+  iou_ambig: 0.6
+  occl_frac: 0.5
+  occl_secs: 3
+  bed_inset: 0.05
+
+sessions:
+  t_vehicle_absent_s: 5
+  t_finalize_s: 15          # BR-15 bounds 10–20 s, enforced by the loader
+  t_reassociate_min: 30
+
+health:
+  offline_after_s: 10
+  poor_view_after_s: 15
+  skew_alert_s: 2
+
+quality_floor:
+  min_width: 1920
+  min_height: 1080
+  min_fps: 15
+
+clips:
+  pre_s: 10
+  post_s: 10
+  retention_days: 90
+
+uploads:
+  max_bytes: 2147483648     # hard 2 GiB cap (FR-801)
+  containers: [mp4, mkv, avi, mov]
+  codecs: [h264, hevc]
+
+storage:
+  root: /data
+  warn_pct: 80
+  alert_pct: 90
+  stop_pct: 95
+
+stream_out:
+  mjpeg_fps: 10
+  jpeg_quality: 70
+
+model:
+  active: auto              # resolved from model_versions.is_active (TDD §14)
+
+server:
+  bind: 0.0.0.0
+  port: 8080
+  lan_only: true
