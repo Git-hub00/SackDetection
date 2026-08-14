@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+"""Accuracy gate — NFR-204 requires precision AND recall ≥ 0.97 (TDD §14 step 3).
+
+    python3 training/evaluate.py --weights training/artifacts/best.pt \
+        --data training/dataset/synth/data.yaml --split test
+
+**This script will not certify a model on synthetic data, and that is deliberate.**
+NFR-204 is a claim about a real mill: "precision & recall ≥0.97 on held-out mill
+test set". A figure measured on generated images says the model learned the
+generator, which is a necessary step and not the same claim. When the dataset is
+synthetic the verdict is `BRING_UP` however good the numbers are, and only a
+dataset marked real can produce `PASS`.
+
+A dataset is treated as real unless its path or its `data.yaml` says otherwise, so
+the failure mode is a *harder* gate rather than an accidental pass.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from datetime import UTC, datetime
+from pathlib import Path
+
+import yaml
+
+PRECISION_FLOOR = 0.97
+RECALL_FLOOR = 0.97
+
+
+def looks_synthetic(data: Path) -> bool:
+    if "synth" in str(data).lower():
+        return True
+    try:
+        raw = yaml.safe_load(data.read_text(encoding="utf-8")) or {}
+    except OSError:
+        return False
+    return bool(raw.get("synthetic")) or "synth" in str(raw.get("path", "")).lower()
+
+
+def evaluate(weights: Path, data: Path, split: str, imgsz: int) -> dict:
+    from ultralytics import YOLO
+
+    model = YOLO(str(weights))
+    metrics = model.val(data=str(data), split=split, imgsz=imgsz, device="cpu", plots=False)
+    box = metrics.box
+    per_class = {}
+    for index, name in (metrics.names or {}).items():
+        try:
+            precision, recall, ap50, ap = box.class_result(int(index))
+        except (IndexError, TypeError):  # pragma: no cover - class absent from split
+            continue
+        per_class[name] = {
+            "precision": round(float(precision), 4),
+            "recall": round(float(recall), 4),
+            "mAP50": round(float(ap50), 4),
+            "mAP50_95": round(float(ap), 4),
+        }
+    synthetic = looks_synthetic(data)
+    precision, recall = float(box.mp), float(box.mr)
+    meets_floor = precision >= PRECISION_FLOOR and recall >= RECALL_FLOOR
+    return {
+        "evaluated_at": datetime.now(UTC).isoformat(),
+        "weights": str(weights),
+        "data": str(data),
+        "split": split,
+        "imgsz": imgsz,
+        "dataset_is_synthetic": synthetic,
+        "precision": round(precision, 4),
+        "recall": round(recall, 4),
+        "mAP50": round(float(box.map50), 4),
+        "mAP50_95": round(float(box.map), 4),
+        "per_class": per_class,
+        "floors": {"precision": PRECISION_FLOOR, "recall": RECALL_FLOOR},
+        "meets_numeric_floor": meets_floor,
+        # BRING_UP is not a soft PASS. It means: this model may run, the UI must
+        # keep the "counts not production-valid" banner up, and NFR-204 is unmet.
+        "verdict": "BRING_UP" if synthetic else ("PASS" if meets_floor else "FAIL"),
+    }
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--weights", type=Path, default=Path("training/artifacts/best.pt"))
+    parser.add_argument("--data", type=Path, default=Path("training/dataset/synth/data.yaml"))
+    parser.add_argument("--split", default="test")
+    parser.add_argument("--imgsz", type=int, default=512)
+    parser.add_argument("--report", type=Path, default=Path("training/artifacts/evaluation.json"))
+    args = parser.parse_args()
+
+    report = evaluate(args.weights, args.data, args.split, args.imgsz)
+    args.report.parent.mkdir(parents=True, exist_ok=True)
+    args.report.write_text(json.dumps(report, indent=2), encoding="utf-8")
+
+    print(f"precision {report['precision']:.4f}  recall {report['recall']:.4f}")
+    print(f"mAP50 {report['mAP50']:.4f}  mAP50-95 {report['mAP50_95']:.4f}")
+    for name, values in report["per_class"].items():
+        print(f"  {name:<8} P {values['precision']:.4f}  R {values['recall']:.4f}")
+    print(f"verdict: {report['verdict']}")
+    if report["verdict"] == "BRING_UP":
+        print(
+            "  synthetic dataset — NFR-204 is NOT met by this number. The bring-up\n"
+            "  banner stays up until a real labelled mill set clears the same floors."
+        )
+    print(f"report -> {args.report}")
+    return 0 if report["verdict"] in ("PASS", "BRING_UP") else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

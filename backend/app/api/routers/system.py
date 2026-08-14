@@ -1,0 +1,401 @@
+"""Areas, cameras, alerts, health, storage and media — TDD §6.
+
+Two things here are load-bearing rather than plumbing:
+
+* **Media is served by id only.** No path ever comes from the request, so there is
+  no traversal to defend against (TDD §16). A stored path outside the media root is
+  refused even though only this system writes those rows — the check costs nothing
+  and a database someone has edited is exactly when you want it.
+* **Health reports the model's validation state.** A dashboard that shows a count
+  without knowing whether the model has cleared NFR-204 cannot honestly render the
+  bring-up banner, so `bring_up_model` travels with every health poll.
+"""
+
+from __future__ import annotations
+
+import shutil
+from datetime import UTC, datetime
+from pathlib import Path
+
+from fastapi import APIRouter, HTTPException, Query, Response
+from fastapi.responses import FileResponse
+from sqlalchemy import func, select, text, update
+from sqlalchemy.orm import Session
+
+from app.api.deps import AppSettings, DbSession, active_model, is_bring_up
+from app.core.settings import Settings
+from app.models import Alert, Camera, LoadingArea, MediaAsset, SessionRow
+from app.schemas.api import (
+    AlertOut,
+    AreaIn,
+    AreaModeIn,
+    AreaOut,
+    CalibrationIn,
+    CameraHealthOut,
+    CameraIn,
+    CameraOut,
+    CameraPatch,
+    HealthOut,
+    RecordingIn,
+    StorageOut,
+)
+
+router = APIRouter(prefix="/api", tags=["system"])
+
+
+# ── Areas ──────────────────────────────────────────────────────────────────
+
+
+@router.get("/areas", response_model=list[AreaOut])
+def list_areas(db: Session = DbSession) -> list[AreaOut]:
+    rows = db.execute(select(LoadingArea).order_by(LoadingArea.id)).scalars().all()
+    return [AreaOut.model_validate(row) for row in rows]
+
+
+@router.post("/areas", response_model=AreaOut, status_code=201)
+def create_area(body: AreaIn, db: Session = DbSession) -> AreaOut:
+    if db.execute(select(LoadingArea).where(LoadingArea.name == body.name)).scalars().first():
+        raise HTTPException(status_code=409, detail="an area with that name already exists")
+    row = LoadingArea(name=body.name)
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    return AreaOut.model_validate(row)
+
+
+@router.put("/areas/{area_id}/mode", response_model=AreaOut)
+def set_area_mode(area_id: int, body: AreaModeIn, db: Session = DbSession) -> AreaOut:
+    """FS-405 per-area AUTO/MANUAL. Stored on the area's open session if any."""
+    area = db.get(LoadingArea, area_id)
+    if area is None:
+        raise HTTPException(status_code=404, detail="area not found")
+    open_session = (
+        db.execute(
+            select(SessionRow).where(
+                SessionRow.area_id == area_id,
+                SessionRow.status.in_(("ACTIVE", "DEPARTING")),
+            )
+        )
+        .scalars()
+        .first()
+    )
+    if open_session is not None:
+        open_session.mode = body.mode
+        open_session.notes = [
+            *(open_session.notes or []),
+            {
+                "kind": "MODE_CHANGED",
+                "message": f"area mode changed to {body.mode}",
+                "at": datetime.now(UTC).isoformat(),
+            },
+        ]
+    db.commit()
+    return AreaOut.model_validate(area)
+
+
+# ── Cameras ────────────────────────────────────────────────────────────────
+
+
+@router.get("/cameras", response_model=list[CameraOut])
+def list_cameras(db: Session = DbSession) -> list[CameraOut]:
+    rows = db.execute(select(Camera).order_by(Camera.id)).scalars().all()
+    return [CameraOut.model_validate(row) for row in rows]
+
+
+@router.post("/cameras", response_model=CameraOut, status_code=201)
+def create_camera(body: CameraIn, db: Session = DbSession) -> CameraOut:
+    """FS-101: probe before accepting. A camera that cannot be opened is a 422 with
+    the reason, not a row that silently never produces frames."""
+    from app.vision.stream import probe_stream
+
+    if db.get(LoadingArea, body.area_id) is None:
+        raise HTTPException(status_code=422, detail="area_id does not exist")
+    probe = probe_stream(body.stream_url)
+    if not probe.get("ok"):
+        raise HTTPException(
+            status_code=422,
+            detail={"error": "the stream could not be opened", "probe": probe},
+        )
+    row = Camera(
+        name=body.name,
+        area_id=body.area_id,
+        stream_url=body.stream_url,
+        is_primary=body.is_primary,
+        status="OK",
+        probe=probe,
+        below_floor=bool(probe.get("below_floor")),
+    )
+    db.add(row)
+    if body.is_primary:
+        db.flush()
+        db.execute(
+            update(Camera)
+            .where(Camera.area_id == body.area_id, Camera.id != row.id)
+            .values(is_primary=False)
+        )
+    db.commit()
+    db.refresh(row)
+    return CameraOut.model_validate(row)
+
+
+@router.put("/cameras/{camera_id}", response_model=CameraOut)
+def update_camera(camera_id: int, body: CameraPatch, db: Session = DbSession) -> CameraOut:
+    row = db.get(Camera, camera_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="camera not found")
+    if body.name is not None:
+        row.name = body.name
+    if body.stream_url is not None:
+        row.stream_url = body.stream_url
+    if body.is_primary is not None:
+        row.is_primary = body.is_primary
+        if body.is_primary:
+            # FS-501 is a data invariant: two primaries double-count every sack.
+            db.execute(
+                update(Camera)
+                .where(Camera.area_id == row.area_id, Camera.id != row.id)
+                .values(is_primary=False)
+            )
+    db.commit()
+    db.refresh(row)
+    return CameraOut.model_validate(row)
+
+
+@router.put("/cameras/{camera_id}/calibration", response_model=CameraOut)
+def set_calibration(camera_id: int, body: CalibrationIn, db: Session = DbSession) -> CameraOut:
+    """FS-103. Versioned in JSONB, and validated before it can silence a camera."""
+    from app.vision.pipeline import Calibration
+
+    row = db.get(Camera, camera_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="camera not found")
+    try:
+        Calibration(
+            loading_zone=[(float(x), float(y)) for x, y in body.loading_zone],
+            bed_band=(body.bed_band.y1, body.bed_band.y2),
+        )
+    except ValueError as exc:
+        # A half-drawn polygon or an inverted bed band makes the camera count zero
+        # and raise nothing, so it is refused here rather than stored.
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    history = list((row.calibration or {}).get("history", []))
+    current = (row.calibration or {}).get("current")
+    if current:
+        history.append(current)
+    row.calibration = {
+        "current": {
+            "loading_zone": [list(point) for point in body.loading_zone],
+            "bed_band": {"y1": body.bed_band.y1, "y2": body.bed_band.y2},
+            "ref_frame": body.ref_frame,
+            "saved_at": datetime.now(UTC).isoformat(),
+        },
+        "history": history[-20:],
+    }
+    db.commit()
+    db.refresh(row)
+    return CameraOut.model_validate(row)
+
+
+@router.post("/cameras/{camera_id}/recording", response_model=CameraOut)
+def set_recording(camera_id: int, body: RecordingIn, db: Session = DbSession) -> CameraOut:
+    row = db.get(Camera, camera_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="camera not found")
+    row.recording_policy = body.policy
+    row.recording_retention_days = body.retention_days
+    db.commit()
+    db.refresh(row)
+    return CameraOut.model_validate(row)
+
+
+# ── Alerts ─────────────────────────────────────────────────────────────────
+
+
+alerts_router = APIRouter(prefix="/api/alerts", tags=["alerts"])
+
+
+@alerts_router.get("", response_model=list[AlertOut])
+def list_alerts(
+    db: Session = DbSession,
+    unreviewed: bool | None = None,
+    severity: str | None = None,
+    code: str | None = None,
+    session_id: int | None = None,
+    camera_id: int | None = None,
+    limit: int = Query(200, ge=1, le=1000),
+) -> list[AlertOut]:
+    query = select(Alert)
+    if unreviewed:
+        query = query.where(Alert.reviewed_at.is_(None))
+    if severity:
+        query = query.where(Alert.severity == severity)
+    if code:
+        query = query.where(Alert.code == code)
+    if session_id is not None:
+        query = query.where(Alert.session_id == session_id)
+    if camera_id is not None:
+        query = query.where(Alert.camera_id == camera_id)
+    rows = db.execute(query.order_by(Alert.started_at.desc()).limit(limit)).scalars().all()
+    return [AlertOut.model_validate(row) for row in rows]
+
+
+@alerts_router.post("/{alert_id}/review", response_model=AlertOut)
+def review_alert(alert_id: int, db: Session = DbSession) -> AlertOut:
+    row = db.get(Alert, alert_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="alert not found")
+    if row.reviewed_at is None:
+        row.reviewed_at = datetime.now(UTC)
+        db.commit()
+        db.refresh(row)
+    return AlertOut.model_validate(row)
+
+
+# ── Media ──────────────────────────────────────────────────────────────────
+
+
+media_router = APIRouter(prefix="/api/media", tags=["media"])
+DELETABLE_KINDS = {"UPLOAD_SRC", "UPLOAD_ANNOTATED", "FULL_VIDEO", "IMAGE_FIRST", "IMAGE_FINAL"}
+
+
+def _resolved_path(asset: MediaAsset, settings: Settings) -> Path:
+    root = Path(settings.media_root).resolve()
+    path = Path(asset.path)
+    resolved = (path if path.is_absolute() else root / path).resolve()
+    if not resolved.is_relative_to(root):
+        # Only this system writes these rows, but a stored path outside the media
+        # root is still refused: the check is free and a tampered row is exactly
+        # when it matters.
+        raise HTTPException(status_code=409, detail="stored media path is outside the media root")
+    if not resolved.is_file():
+        raise HTTPException(status_code=410, detail="the media file is no longer on disk")
+    return resolved
+
+
+@media_router.get("/{asset_id}")
+def get_media(
+    asset_id: int, db: Session = DbSession, settings: Settings = AppSettings
+) -> FileResponse:
+    """Served by id, never by path. FileResponse handles HTTP Range for MP4 seek."""
+    asset = db.get(MediaAsset, asset_id)
+    if asset is None:
+        raise HTTPException(status_code=404, detail="media not found")
+    return FileResponse(_resolved_path(asset, settings))
+
+
+@media_router.get("/{asset_id}/download")
+def download_media(
+    asset_id: int, db: Session = DbSession, settings: Settings = AppSettings
+) -> FileResponse:
+    asset = db.get(MediaAsset, asset_id)
+    if asset is None:
+        raise HTTPException(status_code=404, detail="media not found")
+    path = _resolved_path(asset, settings)
+    return FileResponse(path, filename=path.name, media_type="application/octet-stream")
+
+
+@media_router.delete("/{asset_id}", status_code=204)
+def delete_media(
+    asset_id: int, db: Session = DbSession, settings: Settings = AppSettings
+) -> Response:
+    """FR-1308: uploads, full videos and images only.
+
+    Evidence clips attached to an alert are NOT deletable here — deleting the proof
+    behind an uncertainty flag would leave the flag unanswerable.
+    """
+    asset = db.get(MediaAsset, asset_id)
+    if asset is None:
+        raise HTTPException(status_code=404, detail="media not found")
+    if asset.kind not in DELETABLE_KINDS:
+        raise HTTPException(
+            status_code=409,
+            detail=f"{asset.kind} is evidence for an alert or session and cannot be deleted here",
+        )
+    try:
+        _resolved_path(asset, settings).unlink(missing_ok=True)
+    except HTTPException:
+        pass  # already gone from disk; still drop the row
+    db.delete(asset)
+    db.commit()
+    return Response(status_code=204)
+
+
+# ── System ─────────────────────────────────────────────────────────────────
+
+
+@router.get("/health", response_model=HealthOut)
+def health(db: Session = DbSession, settings: Settings = AppSettings) -> HealthOut:
+    cameras = [
+        CameraHealthOut(
+            id=row.id,
+            name=row.name,
+            status=row.status,  # type: ignore[arg-type]
+            below_floor=row.below_floor,
+            fps=(row.probe or {}).get("fps"),
+            banners=_banners_for(row),
+        )
+        for row in db.execute(select(Camera).order_by(Camera.id)).scalars()
+    ]
+    try:
+        db.execute(text("SELECT 1"))
+        db_ok = True
+    except Exception:  # noqa: BLE001 - health must report, not raise
+        db_ok = False
+    model = active_model(db)
+    return HealthOut(
+        cameras=cameras,
+        db=db_ok,
+        redis=_redis_ok(settings),
+        model_version_name=model.name if model else None,
+        bring_up_model=is_bring_up(model),
+    )
+
+
+def _banners_for(camera: Camera) -> list[str]:
+    from app.vision.health import BANNER_BELOW_FLOOR, BANNER_OFFLINE, BANNER_POOR_VIEW
+
+    out: list[str] = []
+    if camera.status in ("OFFLINE", "UNREACHABLE"):
+        out.append(BANNER_OFFLINE)
+    elif camera.status == "POOR_VIEW":
+        out.append(BANNER_POOR_VIEW)
+    if camera.below_floor:
+        out.append(BANNER_BELOW_FLOOR)
+    return out
+
+
+def _redis_ok(settings: Settings) -> bool:
+    try:
+        import redis
+
+        redis.Redis.from_url(settings.redis_url, socket_connect_timeout=1).ping()
+        return True
+    except Exception:  # noqa: BLE001 - health must report, not raise
+        return False
+
+
+@router.get("/storage", response_model=StorageOut)
+def storage(db: Session = DbSession, settings: Settings = AppSettings) -> StorageOut:
+    usage = shutil.disk_usage(settings.media_root)
+    used_pct = usage.used / usage.total * 100 if usage.total else 0.0
+    by_kind = {
+        str(kind): int(total or 0)
+        for kind, total in db.execute(
+            select(MediaAsset.kind, func.sum(MediaAsset.size_bytes)).group_by(MediaAsset.kind)
+        ).all()
+    }
+    thresholds = settings.storage
+    level = "OK"
+    if used_pct >= thresholds.stop_pct:
+        level = "STOP"
+    elif used_pct >= thresholds.alert_pct:
+        level = "ALERT"
+    elif used_pct >= thresholds.warn_pct:
+        level = "WARN"
+    return StorageOut(
+        used_pct=round(used_pct, 2),
+        total_bytes=usage.total,
+        free_bytes=usage.free,
+        by_kind=by_kind,
+        level=level,  # type: ignore[arg-type]
+    )
