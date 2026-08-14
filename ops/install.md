@@ -47,6 +47,65 @@ Then open the dashboard → add cameras → calibrate zones (loading-zone polygo
 + vehicle-bed band per camera) → verify the live overlay. The bring-up model
 is auto-active with its banner; schedule TDD §14 training to replace it.
 
+## 3a. First-run configuration, in order
+
+The order matters: a camera with no calibration counts nothing, and a bay with no
+Primary commits nothing.
+
+1. **Settings → Loading areas → Add area**, one per loading bay.
+2. **Settings → Cameras → Add camera.** The RTSP URL is probed *before* the row is
+   created; a failure returns the reason verbatim (`401 Unauthorized`, `connection
+   refused`) so a wrong password is a 30-second fix.
+3. **Mark one camera Primary per area.** Only the Primary commits counts — a second
+   Primary would double-count every sack, so assigning one demotes the others in the
+   same transaction.
+4. **Calibrate every camera**: click the frame to trace the loading-zone polygon, then
+   drag the two orange lines to the top and bottom of the vehicle bed. A zone with
+   fewer than 3 points or a bed band thinner than 2% of the frame is refused, because
+   both make the camera count zero while reporting healthy.
+5. **Set the recording policy per camera.** ⚠️ **Recording currently writes no file**
+   (FS-902 deviation, TDD §2.2) — the policy is stored and the retention honoured, but
+   nothing produces the MP4. Leave it Off until that is built.
+6. **Check Settings → System.** Every camera should show fps and lag; the model
+   versions table should show the active model marked *not validated*, which is
+   correct until NFR-204 is met on real footage.
+
+## 3b. Model bring-up and replacement (TDD §14)
+
+The shipped detector is trained on synthetic scenes. Replacing it with one trained on
+this mill's footage is the only thing that clears the bring-up banner.
+
+```bash
+# 1. Train. Resumes from the last checkpoint if a previous run was interrupted,
+#    so re-running after a reboot never loses completed epochs.
+training/run_bringup.sh 40          # or: DATA=path/to/real/data.yaml training/run_bringup.sh 60
+
+# 2. Evaluate. Returns PASS only for a dataset that is NOT synthetic; a synthetic
+#    set returns BRING_UP however good the numbers are.
+python3 training/evaluate.py --weights training/artifacts/best.pt --data <data.yaml>
+
+# 3. Export to ONNX and VERIFY the export agrees with the PyTorch model. This step
+#    fails the build if they disagree beyond tolerance — a silently changed export
+#    produces a detector that runs, returns plausible boxes, and counts wrongly.
+python3 training/export.py --weights training/artifacts/best.pt
+
+# 4. Build the TensorRT engine on the deployment GPU (not portable between GPUs).
+trtexec --onnx=training/artifacts/best.onnx --saveEngine=/data/models/sack.engine --fp16
+
+# 5. Register it. `metrics` must include the evaluate.py verdict verbatim: the API
+#    reads it to decide whether the bring-up banner comes down, and a PASS written
+#    by hand for a model that did not earn it is the one lie this system cannot
+#    detect.
+psql -c "INSERT INTO model_versions (name, engine_path, metrics, is_active)
+         VALUES ('sack-2026-09-mill-a', '/data/models/sack.engine',
+                 '$(cat training/artifacts/eval.json)'::jsonb, true)"
+psql -c "UPDATE model_versions SET is_active = false WHERE name <> 'sack-2026-09-mill-a'"
+```
+
+After step 5, reload the dashboard: if the banner is gone, the metrics recorded a
+`PASS` on a non-synthetic dataset. If it is still there, check
+`GET /api/models` — the `validated` column explains why.
+
 ## 4. Logs, upgrades, backups
 
 - Logs: JSON to `/data/logs/<service>/`, 14-day rotation.
@@ -58,3 +117,26 @@ is auto-active with its banner; schedule TDD §14 training to replace it.
 ```cron
 30 1 * * * /srv/sackdetection/ops/backup.sh >> /data/logs/backup.log 2>&1
 ```
+
+**A backup nobody has restored is not a backup.** Rehearse it once before go-live:
+
+```bash
+ops/backup.sh
+createdb sackcount_restore_test
+gunzip -c /data/backups/$(ls -t /data/backups | head -1) | psql sackcount_restore_test
+psql sackcount_restore_test -c "SELECT count(*) FROM count_events"   # non-zero
+dropdb sackcount_restore_test
+```
+
+## 5. Troubleshooting
+
+| Symptom | Most likely cause | Check |
+|---|---|---|
+| Counts stay at 0 with every camera green | A camera with no calibration, or a loading-zone polygon that excludes the bed | Settings → Cameras: each should read "calibrated". An uncalibrated camera monitors the whole frame; a *wrongly* calibrated one monitors nothing. |
+| Live screen says no truck is loading while one is | The area has no Primary camera, so nothing commits | Settings → Cameras → "make primary" |
+| The bring-up banner will not go away | The active model's metrics do not record a `PASS` on a non-synthetic dataset | `GET /api/models` → the `validated` column |
+| A session shows "Unverified / Missing Video" | The worker was down for that window and no NVR is configured | Expected behaviour, not a fault. The count for that session is genuinely incomplete. |
+| Uploads return 429 | The concurrency (3) or hourly (10) bound | Wait, or raise `uploads.max_concurrent` in `config/config.yaml` |
+| An upload sits at PREEMPTED | Live cameras are busy; uploads yield to them (NFR-105) | Expected. It resumes when the bay is idle. |
+| Storage at 95%: recording and uploads refused | FS-905 guard | Counting continues by design. Free space or shorten retention. |
+| A camera shows POOR_VIEW after being cleaned | The lens was moved; the view no longer matches the calibration reference | Recalibrate — the Settings screen shows a "recalibration recommended" notice |

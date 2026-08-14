@@ -1,0 +1,142 @@
+# Release notes — v1.0.0-pilot
+
+| Field | Value |
+|---|---|
+| Version | `1.0.0-pilot` |
+| Date | 14 August 2026 |
+| Branch | `feature/SAC-13` |
+| Intended use | **Pilot installation in bring-up mode.** Not a replacement for manual tally counting. |
+| Gates | G0, G1, G3 approved. G5 conditional pass (`docs/security-verdict.md`). G6 is this document. G7 needs a person. |
+
+---
+
+## What this release is
+
+A complete AI sack-counting system: cameras in, counts and evidence out, with a web
+dashboard. Everything in the FSD is built except the four items in §5, and the whole
+thing runs from one `docker compose up`.
+
+**It ships knowing it is not yet accurate enough to trust.** The detector was trained
+on synthetically generated loading scenes because no mill footage exists yet, so every
+screen carries a non-dismissible banner reading *"Bring-up model — counts not
+production-valid"*. That banner disappears only when a model trained on this mill's
+own footage measures ≥ 0.97 precision and recall (NFR-204). Until then the system is a
+working instrument being calibrated, not a source of record.
+
+---
+
+## What an operator gets
+
+| Capability | Notes |
+|---|---|
+| Live counting per loading bay | Net / loaded / removed per truck, pushed to the browser in under 10 ms of server time. Net is the largest number on screen. |
+| Automatic session lifecycle | A truck arriving and being loaded opens a session; parking alone does not. Leaving and returning within 30 minutes continues the *same* session. Trucks are labelled Vehicle 1, 2, 3… per day. |
+| Multi-camera bays with failover | Several cameras may watch one bay; exactly one commits counts, so a sack seen three times is counted once. If it goes unhealthy another is promoted and the handover is recorded as an alert. |
+| Seven dashboard screens | Live, camera grid, session detail, searchable history, alert review queue, uploads, settings (including a click-to-draw loading-zone editor). |
+| Uploaded video analysis | Drag in a recording and the *same* counting code analyses it. Live cameras always preempt. An upload result can never alter a live count — only a person can, through the correction form. |
+| Alerts with evidence clips | Ten alert types from the FS-601 catalogue, each an incident with a start and end and a 20-second clip. |
+| Manual corrections with audit trail | The AI's figure is never overwritten. Both numbers, the actor, the time and the reason are kept. |
+| Crash recovery | Counts rebuilt from the durable event log; the blind window recorded, marked and alerted. |
+| Retention and disk protection | Clips expire at 90 days; vehicle images and uploads never auto-expire. At 95% disk, recording and uploads stop — counting never does. |
+
+---
+
+## Design decisions worth knowing before you install
+
+These are the choices that will surprise someone if they are not stated.
+
+1. **A count is never presented as more certain than it is.** Every unwatched window,
+   partial evidence clip, poor camera view and unvalidated model appears next to the
+   figure it affects. If the system was blind for 40 seconds during a load, the
+   session says so permanently — including after a successful catch-up of a *different*
+   window.
+
+2. **The event log is the truth; the counter columns are a cache.** On restart the
+   counters are recomputed from events rather than trusted, because a crash between
+   the insert and the counter update leaves the cache wrong.
+
+3. **Only the primary camera commits.** This is structural, not a rule the code
+   remembers to follow: non-primary cameras get a sink that cannot write.
+
+4. **The system never assumes zero movement in a gap** (BR-19). No NVR configured
+   means gaps are marked "Unverified / Missing Video" — never silently skipped.
+
+5. **Corrections are append-only.** There is no code path that overwrites
+   `loaded_count` or `removed_count`.
+
+6. **No authentication** (BRD C6). The network segment is the security boundary. See
+   §6.
+
+---
+
+## What is deliberately not built
+
+Each is a decision with a reason, recorded in the TDD deviation register (§2.2).
+
+| Not built | Consequence | Why |
+|---|---|---|
+| **NVR catch-up fetching** | A gap after a crash is marked unverified rather than recovered from the recorder. | Every recorder brand exports differently and the mill's is unknown. The seam (`FootageSource`) exists; an unconfigured NVR produces an honest unverified gap. |
+| **Full-session video recording (FS-902)** | Turning the recording policy On produces **no file**. | The policy, retention and download all exist; the recorder does not. Defaults to Off (BRD OQ-14), so no configured deployment depends on it. **This is the deviation most likely to surprise someone.** |
+| **Annotated upload download (FS-806/807)** | "Download annotated" has nothing to serve for an upload. Source download works. | The overlay renderer exists and drives the live view; a second file-writing pass is unbuilt work. |
+| **FS-303's occlusion trigger** | A person standing in the truck bed can produce a possibly-wrong count with no alert covering it. | Needs a per-zone foreground model. **This is the one deviation that costs an accuracy metric** (BRD M3). |
+| **Authentication** | Anyone on the network can view footage and post corrections. | BRD C6, decided at project start. Risk R-06. |
+
+---
+
+## Requirement verification summary
+
+From `docs/test-exit-report.md` and `docs/acceptance-report.json`:
+
+- **788 automated tests**, all passing (758 backend, 30 frontend).
+- Static analysis clean: ruff, ruff-format, mypy (46 modules), TypeScript; bandit
+  clean apart from one informational finding on the intentional ffmpeg subprocess.
+- Non-functional requirements: **8 met, 11 not verifiable on the build host, 0
+  failed.** Each unverifiable one names why and what would settle it.
+- Measured: a confirmed count reaches the publish point in **3.9 ms median / 8.8 ms
+  worst** against a 1–2 second requirement.
+
+**Not verified, and needed before this can replace manual counting:**
+
+1. Detector accuracy on real footage (NFR-201–204). *The blocking item.*
+2. Throughput with the MVP camera set on the deployment GPU (NFR-102/105).
+3. LAN-only reachability, by port scan from outside the operator subnet (NFR-501).
+4. Legal review of indefinite image retention (NFR-601).
+
+---
+
+## Upgrade / rollback
+
+This is the first release, so there is nothing to upgrade from. For future releases:
+
+- **Migrations** are Alembic, forward and backward. Current head `b1c4e77a2f18`.
+  `alembic downgrade -1` reverses it cleanly.
+- **Rollback** is `docker compose down && git checkout <previous tag> && docker
+  compose up -d --build`, then `alembic downgrade` to that tag's head if the newer
+  release added migrations.
+- **Counts are safe across a rollback** because they live in `count_events`, which no
+  migration rewrites.
+
+---
+
+## Known issues
+
+| Issue | Impact | Workaround |
+|---|---|---|
+| The retry queue for failed event writes is in-process and not durable | A worker killed while the database is down loses the queued counts. The loss is reported (`retries_dropped`) and raises a SYSTEM alert — it is visible, not silent. | Keep the database available; investigate any SYSTEM alert naming dropped retries. |
+| Camera-movement detection needs a calibrated loading zone leaving ≥ 16 static grid cells | With no calibration the check reports itself *unavailable* rather than "unmoved". | Calibrate every camera before relying on movement detection. |
+| POOR_VIEW cannot distinguish a covered lens from a dark night | The period is correct; the diagnosis is ambiguous. | Read the snapshot attached to the alert. |
+| `alembic` must run before the first API start | The compose file orders this, but a manual start out of order fails on missing tables. | Use the documented `docker compose up` sequence. |
+
+---
+
+## Handover checklist for G7
+
+- [ ] R-06 (no authentication) accepted in writing by a named person.
+- [ ] Port scan from outside the operator subnet confirms 8080 and 5432 unreachable.
+- [ ] Legal review of NFR-601 complete; image retention policy decided.
+- [ ] `ops/backup.sh` scheduled and a restore rehearsed.
+- [ ] Every camera calibrated (loading zone + bed band) and a Primary assigned per bay.
+- [ ] Recording policy per camera set deliberately — **remembering that On currently
+      produces no file**.
+- [ ] A pilot plan exists for collecting labelled footage, since that is the only
+      thing blocking NFR-204.
