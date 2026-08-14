@@ -400,13 +400,51 @@ def health(db: Session = DbSession, settings: Settings = AppSettings) -> HealthO
     except Exception:  # noqa: BLE001 - health must report, not raise
         db_ok = False
     model = active_model(db)
+    workers = _worker_liveness(settings, [row.id for row in cameras])
+    # A camera whose worker is not running is not being watched, whatever the row
+    # says. Reported here rather than trusted from `Camera.status`, because a stale
+    # OK on a stopped worker is exactly the failure this field exists to catch.
+    for entry in cameras:
+        if not workers.get(f"camera-worker:{entry.id}", False):
+            entry.status = "OFFLINE"
+            if BANNER_NO_WORKER not in entry.banners:
+                entry.banners = [*entry.banners, BANNER_NO_WORKER]
     return HealthOut(
         cameras=cameras,
         db=db_ok,
         redis=_redis_ok(settings),
+        workers=workers,
         model_version_name=model.name if model else None,
         bring_up_model=is_bring_up(model),
     )
+
+
+#: Shown when no process is decoding a camera. Distinct from CAMERA_OFFLINE (the
+#: stream is down) because the fix is different: one is a cable, the other a service.
+BANNER_NO_WORKER = "No worker is processing this camera — nothing is being counted"
+
+
+def _worker_liveness(settings: Settings, camera_ids: list[int]) -> dict[str, bool]:
+    """Which services have beaten recently. Unknown is reported as down."""
+    from app.core.heartbeat import check
+    from app.core.redisbus import make_redis
+
+    names: list[tuple[str, int | None]] = [
+        ("session-manager", None),
+        ("camera-supervisor", None),
+        *[("camera-worker", camera_id) for camera_id in camera_ids],
+    ]
+    try:
+        client = make_redis(settings.redis_url)
+    except Exception:  # noqa: BLE001 - no Redis means nothing can be confirmed alive
+        return {
+            f"{service}:{instance}" if instance else service: False for service, instance in names
+        }
+    out: dict[str, bool] = {}
+    for service, instance in names:
+        key = f"{service}:{instance}" if instance is not None else service
+        out[key] = check(client, service, instance).alive
+    return out
 
 
 @router.get("/models", response_model=list[ModelVersionOut])

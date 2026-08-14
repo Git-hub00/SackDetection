@@ -67,6 +67,15 @@ These are the choices that will surprise someone if they are not stated.
 6. **No authentication** (BRD C6). The network segment is the security boundary. See
    §6.
 
+7. **Worker liveness is reported, not assumed.** Every service beats into Redis on a
+   timer with a short TTL, and `GET /api/health` reports each one. A camera whose
+   worker is not running is reported **OFFLINE with the banner "No worker is
+   processing this camera — nothing is being counted"**, regardless of what its
+   database row says. This exists because of a real defect found in review: the
+   deployed stack ran an idle stub, no camera was ever decoded, and health reported
+   every camera OK with green dots. A count of zero and a system that is not counting
+   must never look the same.
+
 ---
 
 ## What is deliberately not built
@@ -76,6 +85,7 @@ Each is a decision with a reason, recorded in the TDD deviation register (§2.2)
 | Not built | Consequence | Why |
 |---|---|---|
 | **NVR catch-up fetching** | A gap after a crash is marked unverified rather than recovered from the recorder. | Every recorder brand exports differently and the mill's is unknown. The seam (`FootageSource`) exists; an unconfigured NVR produces an honest unverified gap. |
+| **A soak test of the live path** | The live loop (camera worker → observations → session manager → counts) is wired and its parts are individually tested, but it has never been run against real RTSP cameras for a shift. | No cameras are available to this build. `GET /api/health` reports per-service liveness precisely so a stopped worker cannot look like a running one — see "Worker liveness" below. |
 | **Full-session video recording (FS-902)** | Turning the recording policy On produces **no file**. | The policy, retention and download all exist; the recorder does not. Defaults to Off (BRD OQ-14), so no configured deployment depends on it. **This is the deviation most likely to surprise someone.** |
 | **Annotated upload download (FS-806/807)** | "Download annotated" has nothing to serve for an upload. Source download works. | The overlay renderer exists and drives the live view; a second file-writing pass is unbuilt work. |
 | **FS-303's occlusion trigger** | A person standing in the truck bed can produce a possibly-wrong count with no alert covering it. | Needs a per-zone foreground model. **This is the one deviation that costs an accuracy metric** (BRD M3). |

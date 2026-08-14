@@ -509,6 +509,15 @@ function SystemHealth({
           <div className="flex flex-wrap gap-4 text-xs">
             <Chip label="Database" ok={health.db} />
             <Chip label="Redis" ok={health.redis} />
+            {/* A stopped worker means nothing is being counted. Shown next to the
+                database and Redis chips rather than buried, because a green camera
+                dot on a system with no workers is the most misleading thing this
+                dashboard could display. */}
+            {Object.entries(health.workers ?? {})
+              .filter(([name]) => !name.startsWith('camera-worker:'))
+              .map(([name, ok]) => (
+                <Chip key={name} label={name} ok={ok} />
+              ))}
             <span className="text-slate-400">
               Active model:{' '}
               <span className="text-slate-200">{health.model_version_name ?? 'none'}</span>

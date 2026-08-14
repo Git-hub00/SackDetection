@@ -141,6 +141,9 @@ export interface Health {
   cameras: CameraHealth[]
   db: boolean
   redis: boolean
+  /** Per-service liveness from the heartbeat keys. False = not running, or unknown.
+   *  A service that is down must not be able to look like one that is up. */
+  workers: Record<string, boolean>
   gpu: Record<string, unknown> | null
   model_version_name: string | null
   bring_up_model: boolean

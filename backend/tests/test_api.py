@@ -1013,6 +1013,31 @@ class TestSystem:
         assert body["bring_up_model"] is True
         assert body["model_version_name"] is None
 
+    def test_a_camera_with_no_worker_is_reported_offline_not_ok(self, client: Any) -> None:
+        """The archetype this field exists for: green dots while nothing is counting.
+
+        `Camera.status` is written by the worker. If no worker is running, the row
+        keeps whatever it last said — "OK" from the registration probe — and the
+        dashboard shows a healthy camera that nobody is decoding. Health reports the
+        heartbeat, and no heartbeat means OFFLINE.
+        """
+        _, camera_id, _ = make_session(client.factory)
+        body = client.get("/api/health").json()
+        entry = next(row for row in body["cameras"] if row["id"] == camera_id)
+
+        # No worker has beaten in this test environment, so:
+        assert entry["status"] == "OFFLINE"
+        assert any("nothing is being counted" in banner for banner in entry["banners"])
+        assert body["workers"][f"camera-worker:{camera_id}"] is False
+        assert body["workers"]["session-manager"] is False
+
+    def test_worker_liveness_is_reported_per_service(self, client: Any) -> None:
+        body = client.get("/api/health").json()
+        # Every service the operator needs to know about is named, so a missing one
+        # cannot be an absence nobody notices.
+        assert "session-manager" in body["workers"]
+        assert "camera-supervisor" in body["workers"]
+
     def test_health_lists_cameras_with_their_banners(self, client: Any) -> None:
         _, camera_id, _ = make_session(client.factory)
         with client.factory() as db:

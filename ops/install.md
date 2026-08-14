@@ -66,9 +66,16 @@ Primary commits nothing.
 5. **Set the recording policy per camera.** ⚠️ **Recording currently writes no file**
    (FS-902 deviation, TDD §2.2) — the policy is stored and the retention honoured, but
    nothing produces the MP4. Leave it Off until that is built.
-6. **Check Settings → System.** Every camera should show fps and lag; the model
-   versions table should show the active model marked *not validated*, which is
-   correct until NFR-204 is met on real footage.
+6. **Check Settings → System.** Every service chip (`session-manager`,
+   `camera-supervisor`) must be green, every camera should show fps and lag, and the
+   model versions table should show the active model marked *not validated* — which
+   is correct until NFR-204 is met on real footage.
+
+   If a service chip is red, **nothing is being counted**, and every camera will read
+   OFFLINE with "No worker is processing this camera". Check
+   `docker compose logs session-manager camera-workers`. This is deliberately loud:
+   green camera dots on a stack with no workers is the most misleading thing this
+   dashboard could show.
 
 ## 3b. Model bring-up and replacement (TDD §14)
 

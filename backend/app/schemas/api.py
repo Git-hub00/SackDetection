@@ -259,6 +259,10 @@ class HealthOut(Model):
     cameras: list[CameraHealthOut]
     db: bool
     redis: bool
+    #: Per-service liveness from the heartbeat keys. A service that is not running —
+    #: or one that is an idle stub — reads False here, so the dashboard cannot show
+    #: green for a system that is not counting.
+    workers: dict[str, bool] = Field(default_factory=dict)
     gpu: dict | None = None
     #: The active model and whether it has been validated. A dashboard that shows a
     #: count without this cannot honestly render the bring-up banner.
