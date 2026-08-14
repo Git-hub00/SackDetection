@@ -1,0 +1,265 @@
+"""TDD §5 schema, table for table. Naming and constraints follow the DDL;
+the UNIQUE on count_events IS the FS-304 duplicate-suppression rule — a
+platform constraint, not application politeness.
+
+Status/type/kind columns are TEXT (not native enums) exactly as the DDL
+specifies; the legal values are documented per column and enforced by the
+services that write them.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime
+
+from sqlalchemy import (
+    BigInteger,
+    Boolean,
+    Computed,
+    DateTime,
+    Float,
+    ForeignKey,
+    Index,
+    Integer,
+    Text,
+    UniqueConstraint,
+    func,
+    text,
+)
+from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.orm import Mapped, mapped_column
+
+from app.models.base import Base
+
+
+class LoadingArea(Base):
+    __tablename__ = "loading_areas"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    name: Mapped[str] = mapped_column(Text, nullable=False, unique=True)
+
+
+class Camera(Base):
+    __tablename__ = "cameras"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    name: Mapped[str] = mapped_column(Text, nullable=False)
+    area_id: Mapped[int] = mapped_column(ForeignKey("loading_areas.id"), nullable=False)
+    stream_url: Mapped[str] = mapped_column(Text, nullable=False)
+    is_primary: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    # OK | OFFLINE | POOR_VIEW | UNREACHABLE  (FS-101/FS-104)
+    status: Mapped[str] = mapped_column(
+        Text, nullable=False, default="UNREACHABLE", server_default=text("'UNREACHABLE'")
+    )
+    below_floor: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )  # FS-102
+    probe: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    calibration: Mapped[dict | None] = mapped_column(JSONB, nullable=True)  # FS-103, versioned
+    # OFF | ON | ASK  (FS-902)
+    recording_policy: Mapped[str] = mapped_column(
+        Text, nullable=False, default="OFF", server_default=text("'OFF'")
+    )
+    recording_retention_days: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    nvr: Mapped[dict | None] = mapped_column(JSONB, nullable=True)  # catch-up source cfg (§11)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class ModelVersion(Base):
+    __tablename__ = "model_versions"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    name: Mapped[str] = mapped_column(Text, nullable=False)
+    engine_path: Mapped[str] = mapped_column(Text, nullable=False)
+    metrics: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    is_active: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class SessionRow(Base):
+    """A loading session (LIVE) or an upload analysis (UPLOAD).
+
+    Named SessionRow to avoid colliding with sqlalchemy.orm.Session.
+    """
+
+    __tablename__ = "sessions"
+    __table_args__ = (
+        Index("ix_sessions_started_at_desc", "started_at", postgresql_using="btree"),
+        Index("ix_sessions_status", "status"),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    type: Mapped[str] = mapped_column(Text, nullable=False)  # LIVE | UPLOAD
+    area_id: Mapped[int | None] = mapped_column(
+        ForeignKey("loading_areas.id"), nullable=True
+    )  # NULL for UPLOAD
+    vehicle_label: Mapped[str] = mapped_column(Text, nullable=False)  # 'Vehicle 1' (FS-401)
+    # ACTIVE | DEPARTING | COMPLETED | PROCESSING | FAILED
+    status: Mapped[str] = mapped_column(Text, nullable=False)
+    mode: Mapped[str] = mapped_column(
+        Text, nullable=False, default="AUTO", server_default=text("'AUTO'")
+    )  # AUTO | MANUAL
+    preexisting_sacks: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    loaded_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    removed_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    net_count: Mapped[int] = mapped_column(
+        Integer, Computed("loaded_count - removed_count", persisted=True)
+    )
+    # Latest correction for display; the original AI counts above never change (BR-23).
+    corrected_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    model_version_id: Mapped[int | None] = mapped_column(
+        ForeignKey("model_versions.id"), nullable=True
+    )
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    finalized_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    upload_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    # returned-vehicle, failover, restart notes (FS-403/502, FS-1101)
+    notes: Mapped[list] = mapped_column(
+        JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb")
+    )
+
+
+class CountEvent(Base):
+    __tablename__ = "count_events"
+    __table_args__ = (
+        # FS-304 duplicate suppression — including across catch-up replays.
+        # NULLS NOT DISTINCT: camera_id is NULL for upload/offline events and
+        # plain SQL UNIQUE would treat every NULL row as distinct, silently
+        # disabling dedup exactly where replays happen.
+        UniqueConstraint(
+            "session_id",
+            "camera_id",
+            "track_id",
+            "type",
+            name="uq_count_events_dedup",
+            postgresql_nulls_not_distinct=True,
+        ),
+        Index("ix_count_events_session_ts", "session_id", "ts"),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    session_id: Mapped[int] = mapped_column(ForeignKey("sessions.id"), nullable=False)
+    camera_id: Mapped[int | None] = mapped_column(ForeignKey("cameras.id"), nullable=True)
+    track_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    vehicle_label: Mapped[str] = mapped_column(Text, nullable=False)
+    type: Mapped[str] = mapped_column(Text, nullable=False)  # LOAD | REMOVE
+    source: Mapped[str] = mapped_column(
+        Text, nullable=False, default="LIVE", server_default=text("'LIVE'")
+    )  # LIVE|CATCHUP|UPLOAD
+    # System-clock time base (DR-104); uploads carry video-relative time in extra.video_ts.
+    ts: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    confidence: Mapped[float] = mapped_column(Float, nullable=False)
+    evidence_asset_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    extra: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+
+
+class Alert(Base):
+    __tablename__ = "alerts"
+    __table_args__ = (
+        # The review queue (FS-604) is exactly this partial index.
+        Index("ix_alerts_unreviewed", "reviewed_at", postgresql_where=text("reviewed_at IS NULL")),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    session_id: Mapped[int | None] = mapped_column(ForeignKey("sessions.id"), nullable=True)
+    camera_id: Mapped[int | None] = mapped_column(ForeignKey("cameras.id"), nullable=True)
+    code: Mapped[str] = mapped_column(Text, nullable=False)  # FS-601 catalogue
+    severity: Mapped[str] = mapped_column(Text, nullable=False)
+    message: Mapped[str] = mapped_column(Text, nullable=False)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    evidence_asset_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class MediaAsset(Base):
+    __tablename__ = "media_assets"
+    __table_args__ = (
+        Index(
+            "ix_media_assets_retention",
+            "retention_until",
+            postgresql_where=text("retention_until IS NOT NULL"),
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    # IMAGE_FIRST|IMAGE_FINAL|CLIP|FULL_VIDEO|ANNOTATED|UPLOAD_SRC|UPLOAD_ANNOTATED|REF_FRAME
+    kind: Mapped[str] = mapped_column(Text, nullable=False)
+    path: Mapped[str] = mapped_column(Text, nullable=False)
+    size_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    session_id: Mapped[int | None] = mapped_column(ForeignKey("sessions.id"), nullable=True)
+    camera_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    ts_start: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    ts_end: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # NULL = keep until manual delete (FR-1308)
+    retention_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class Correction(Base):
+    __tablename__ = "corrections"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    session_id: Mapped[int] = mapped_column(ForeignKey("sessions.id"), nullable=False)
+    original_net: Mapped[int] = mapped_column(Integer, nullable=False)
+    corrected_net: Mapped[int] = mapped_column(Integer, nullable=False)
+    reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    evidence_ref: Mapped[str | None] = mapped_column(Text, nullable=True)
+    actor: Mapped[str] = mapped_column(
+        Text, nullable=False, default="Operator", server_default=text("'Operator'")
+    )  # BR-24
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class Upload(Base):
+    __tablename__ = "uploads"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    filename: Mapped[str] = mapped_column(Text, nullable=False)
+    size_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    # QUEUED | PROCESSING | COMPLETED | FAILED | CANCELLED
+    status: Mapped[str] = mapped_column(
+        Text, nullable=False, default="QUEUED", server_default=text("'QUEUED'")
+    )
+    progress: Mapped[float] = mapped_column(
+        Float, nullable=False, default=0.0, server_default=text("0")
+    )
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    total_frames: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    session_id: Mapped[int | None] = mapped_column(ForeignKey("sessions.id"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class Gap(Base):
+    """FS-1101/FS-1103 — downtime windows per camera."""
+
+    __tablename__ = "gaps"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    camera_id: Mapped[int] = mapped_column(ForeignKey("cameras.id"), nullable=False)
+    session_id: Mapped[int | None] = mapped_column(ForeignKey("sessions.id"), nullable=True)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    ended_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    status: Mapped[str] = mapped_column(
+        Text, nullable=False, default="PENDING", server_default=text("'PENDING'")
+    )  # PENDING | RECOVERED | UNVERIFIED
+
+
+class SystemState(Base):
+    """keys: last_frame_ts:<camera_id>, restart_marker, vehicle_label_counter:<date>."""
+
+    __tablename__ = "system_state"
+
+    key: Mapped[str] = mapped_column(Text, primary_key=True)
+    value: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
