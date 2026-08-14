@@ -30,6 +30,7 @@ from app.schemas.api import (
     SessionStartIn,
     SessionSummary,
 )
+from app.services.recovery import NOT_VERIFIED
 
 router = APIRouter(prefix="/api/sessions", tags=["sessions"])
 
@@ -132,11 +133,15 @@ def _unverified_sessions(db: Session, session_ids: list[int]) -> set[int]:
     """
     if not session_ids:
         return set()
+    # `NOT_VERIFIED`, not `== "UNVERIFIED"`. A gap starts life PENDING, and only the
+    # opt-in catch-up worker ever promotes it — so an equality test here meant that on
+    # the shipped stack no history row was EVER flagged, while Session detail showed
+    # the same gap as an interruption. See recovery.NOT_VERIFIED.
     return {
         int(session_id)
         for session_id in db.execute(
             select(Gap.session_id)
-            .where(Gap.session_id.in_(session_ids), Gap.status == "UNVERIFIED")
+            .where(Gap.session_id.in_(session_ids), Gap.status.in_(NOT_VERIFIED))
             .distinct()
         ).scalars()
         if session_id
@@ -212,7 +217,13 @@ def get_session(session_id: int, db: Session = DbSession) -> SessionDetail:
 
 @router.post("/{session_id}/corrections", response_model=CorrectionOut, status_code=201)
 def add_correction(session_id: int, body: CorrectionIn, db: Session = DbSession) -> CorrectionOut:
-    """BR-23/BR-24: append a correction; the AI's own counts are never touched."""
+    """FS-1001 correction flow (FR-1401/FR-1402, BR-23/BR-24).
+
+    Append a correction; the AI's own counts are never touched. Corrections stack
+    chronologically rather than replacing one another, so the whole sequence of what
+    was decided and when survives — that is FR-1402's audit trail, and it is the
+    reason `corrections` is a table and not a column.
+    """
     row = db.get(SessionRow, session_id)
     if row is None:
         raise HTTPException(status_code=404, detail="session not found")

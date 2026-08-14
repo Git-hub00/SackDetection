@@ -1,4 +1,8 @@
-"""Camera worker supervisor — one isolated process per camera (TDD §1).
+"""Camera worker supervisor — one isolated process per camera (TDD §1, FR-701).
+
+This is FR-701's concurrent multi-camera processing: the MVP reference capacity of
+four 1080p streams is met by four independent processes rather than one loop over
+four cameras, so a slow or broken stream cannot steal another camera's frame budget.
 
 A decoder crash, a corrupt frame or an ONNX fault takes down one camera, not all of
 them (NFR-302). The supervisor restarts a dead child with backoff and — importantly

@@ -46,6 +46,12 @@ def main() -> int:
         "--card", type=Path, default=None, help="optional model_card.json"
     )
     parser.add_argument(
+        "--parity",
+        type=Path,
+        default=None,
+        help="export parity report (default: export.json beside --report)",
+    )
+    parser.add_argument(
         "--activate", action="store_true", help="make this the active model"
     )
     parser.add_argument("--database-url", default=os.environ.get("DATABASE_URL"))
@@ -64,6 +70,15 @@ def main() -> int:
         )
         return 2
 
+    if not args.engine.is_file():
+        print(
+            f"no engine file at {args.engine}. Refusing to register: the row would name "
+            "a model nobody can load, every camera would fail to start, and the registry "
+            "would still show it as the active version.",
+            file=sys.stderr,
+        )
+        return 2
+
     metrics = json.loads(args.report.read_text(encoding="utf-8"))
     verdict = metrics.get("verdict")
     if verdict not in ("PASS", "FAIL", "BRING_UP"):
@@ -71,6 +86,52 @@ def main() -> int:
             f"the report at {args.report} records verdict {verdict!r}, which is not one "
             "evaluate.py produces. Refusing to register: the API reads this field to "
             "decide whether the bring-up banner comes down.",
+            file=sys.stderr,
+        )
+        return 2
+
+    # The report must be about THIS engine. `ops/install.md` writes `evaluation.json`
+    # in one step and this reads `eval.json` in another, so a stale report from the
+    # previous model registered cleanly against a new engine — the numbers on the
+    # Settings page, and the bring-up decision, described a model that was no longer
+    # deployed. Nobody has to lie for that to happen; the filenames did it.
+    weights = str(metrics.get("weights") or "")
+    if weights and Path(weights).stem != args.engine.stem:
+        print(
+            f"the report at {args.report} evaluated {weights!r}, which is not "
+            f"{args.engine}. Refusing to register a model against another model's "
+            "numbers — that is how a validated verdict ends up attached to an "
+            "unvalidated engine.",
+            file=sys.stderr,
+        )
+        return 2
+
+    # And the export must have passed parity. An ONNX file that decodes differently
+    # from the weights that were measured makes the whole evaluation irrelevant: the
+    # numbers describe one model and the mill runs another.
+    parity = args.parity if args.parity else args.report.with_name("export.json")
+    if parity.is_file():
+        report = json.loads(parity.read_text(encoding="utf-8"))
+        if not report.get("parity_ok"):
+            print(
+                f"{parity} records parity_ok={report.get('parity_ok')!r}. Refusing to "
+                "register: the deployed engine does not reproduce the weights these "
+                f"metrics were measured on (agreement {report.get('agreement')}, "
+                f"as served {report.get('served_agreement')}).",
+                file=sys.stderr,
+            )
+            return 2
+        metrics["export_parity"] = {
+            "agreement": report.get("agreement"),
+            "served_agreement": report.get("served_agreement"),
+        }
+    elif verdict == "PASS":
+        # A BRING_UP model may legitimately predate the parity check; a PASS may not,
+        # because PASS is the verdict that clears the banner.
+        print(
+            f"no export parity report at {parity}, and this report claims PASS. "
+            "Refusing to clear the bring-up banner for an engine whose fidelity to the "
+            "measured weights has never been checked.",
             file=sys.stderr,
         )
         return 2

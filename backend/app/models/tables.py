@@ -131,6 +131,15 @@ class SessionRow(Base):
 
 
 class CountEvent(Base):
+    """DR-103's event data model — the row a session count is reconstructed from.
+
+    Every field DR-103 names is here and NOT NULL where it can be: timestamp, camera,
+    track, vehicle, type, confidence, evidence link. That completeness is the whole
+    point — the counters on `sessions` are a cache, and if a single one of these
+    columns were optional there would be sessions whose count could not be re-derived
+    from its own event log, which is the one thing a disputed count needs.
+    """
+
     __tablename__ = "count_events"
     __table_args__ = (
         # FS-304 duplicate suppression — including across catch-up replays.
@@ -214,6 +223,10 @@ class MediaAsset(Base):
     # NULL = keep until manual delete (FR-1308)
     retention_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    #: Why this asset is the one that was kept. For FS-901's vehicle stills that is the
+    #: score and its components; a still chosen by an algorithm nobody can interrogate
+    #: is hard to defend when the picture is the thing under dispute.
+    meta: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
 
 
 class Correction(Base):

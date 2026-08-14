@@ -208,6 +208,11 @@ class _Track:
     last_alert_ts: float | None = None
     exit_frozen_since: float | None = None  # owner zone unobservable (see _step_track)
     exit_frozen_alerted: bool = False  # one alert per freeze EPISODE, not per cooldown
+    #: Ever observed clear of every vehicle zone. FS-404 turns on this and not on the
+    #: current state: a pre-existing sack that has been visible for a few frames is
+    #: CROSSING exactly like the sack that just arrived, so "is it inside now" cannot
+    #: separate them — "did we watch it get there" can.
+    seen_outside: bool = False
     committed: set[tuple[str, str]] = field(default_factory=set)  # (vehicle, kind) — FS-304
 
 
@@ -237,6 +242,45 @@ class CountingFsm:
             state=GHOST_INSIDE, is_ghost=True, vehicle_key=vehicle_key, last_seen_ts=ts
         )
         return True
+
+    def adopt_preexisting(self, inside: dict[int, str], ts: float) -> list[int]:
+        """FS-404. Register sacks already on the bed when a session opens.
+
+        `inside` maps track id → vehicle key for every sack currently within a vehicle
+        interior zone. Returns the ids actually adopted.
+
+        A track that has ever been seen **outside** every vehicle zone is skipped: we
+        watched it get onto the bed, so it is a load, and the one that just crossed is
+        the sack whose entry opened the session. Adopting that one would suppress the
+        very count that started the load, leaving the truck one short for its whole
+        session with nothing on the record to explain it.
+
+        Current state cannot make this distinction — a pre-existing sack visible for a
+        few frames sits in CROSSING exactly like a newly arrived one — which is why
+        `_Track.seen_outside` exists.
+
+        Nothing called this before, so FS-404 did not exist in the running system: a
+        truck arriving with sacks already aboard had each of them counted again the
+        first time it shifted, and the session's `preexisting_sacks` badge — which is
+        the operator's warning that the number needs a second look — was never set.
+        """
+        adopted: list[int] = []
+        for track_id, vehicle_key in inside.items():
+            existing = self.tracks.get(track_id)
+            if existing is not None and (existing.seen_outside or existing.is_ghost):
+                continue
+            committed = existing.committed if existing is not None else set()
+            self.tracks[track_id] = _Track(
+                state=GHOST_INSIDE,
+                is_ghost=True,
+                vehicle_key=vehicle_key,
+                last_seen_ts=ts,
+                # Carried, not dropped: FS-304's dedup set is what stops a sack being
+                # counted twice, and a fresh empty set would re-arm that possibility.
+                committed=set(committed),
+            )
+            adopted.append(track_id)
+        return adopted
 
     def reset_timeline(self) -> None:
         """Forget the last step time after the source's clock jumped.
@@ -388,6 +432,13 @@ class CountingFsm:
             if not vz.zone.is_degenerate() and vz.zone.contains(center(obs.bbox))
         ]
         inside_any = bool(containing)
+        if not inside_any:
+            # The FS-404 discriminator. A sack that was ever observed OUTSIDE every
+            # vehicle zone got onto the bed while we were watching, so it is a load.
+            # One that has only ever been seen inside was already there — and once a
+            # pre-existing sack has been visible for a few frames it is CROSSING like
+            # any other, so the current state cannot tell the two apart.
+            track.seen_outside = True
 
         if track.is_ghost:
             self._step_ghost(track, obs, frame.ts, dt, inside_any, result)

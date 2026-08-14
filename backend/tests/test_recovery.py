@@ -137,6 +137,91 @@ class Alerts:
         return None
 
 
+class TestDefaultInstallHasNoCatchup:
+    """The shipped stack, where FS-1103 has to work on its own.
+
+    This class exists because the whole chain was inert in exactly this
+    configuration and every test missed it. `recover_on_start` wrote gaps as PENDING;
+    the only code that ever promoted PENDING to UNVERIFIED was `catch_up_gap`; and
+    that runs in the `catchup` compose profile, which is opt-in and off by default.
+    Every reader asked `status == "UNVERIFIED"`. So on a real install: no red flag in
+    History, no MISSING_VIDEO in the review queue, `gap_total_seconds` = 0.0 — and
+    Session detail showing the very same gap as an interruption. A count with an
+    unwatched window in it read as clean everywhere an operator would look.
+
+    The tests below are written against the DEFAULT arguments on purpose. Every other
+    recovery test passes `catchup_available=True` because it is exercising the
+    catch-up path, and that is precisely how the default path went unexercised.
+    """
+
+    def test_a_gap_nobody_will_ever_look_at_is_unverified_immediately(self, factory: Any) -> None:
+        camera_id, session_id = seed(factory, last_frame=T0)
+        alerts = Alerts()
+
+        recover_on_start(factory, now=T0 + timedelta(minutes=10), alert_service=alerts)
+
+        with factory() as db:
+            statuses = [gap.status for gap in db.execute(sa.select(Gap)).scalars()]
+            assert statuses == ["UNVERIFIED"], "PENDING waits for a worker that is not running"
+            assert session_is_unverified(db, session_id) is True
+            assert gap_total_seconds(db, session_id) == pytest.approx(600.0)
+        assert "MISSING_VIDEO" in [code for code, _ in alerts.opened]
+
+    def test_the_history_row_is_flagged_on_a_default_install(self, factory: Any) -> None:
+        """The API's own predicate, not a re-implementation of it.
+
+        `_unverified_sessions` is what the History list actually calls, so testing a
+        copy of its WHERE clause would have passed against the broken version too.
+        """
+        from app.api.routers.sessions import _unverified_sessions
+
+        _, session_id = seed(factory, last_frame=T0)
+        recover_on_start(factory, now=T0 + timedelta(minutes=10))
+
+        with factory() as db:
+            assert _unverified_sessions(db, [session_id]) == {session_id}
+
+    def test_a_recovered_gap_is_the_only_thing_that_clears_the_mark(self, factory: Any) -> None:
+        """RECOVERED means somebody watched the footage. Nothing else does."""
+        from app.api.routers.sessions import _unverified_sessions
+
+        _, session_id = seed(factory, last_frame=T0)
+        recover_on_start(factory, now=T0 + timedelta(minutes=10))
+        with factory() as db:
+            for gap in db.execute(sa.select(Gap)).scalars():
+                gap.status = "RECOVERED"
+            db.commit()
+
+        with factory() as db:
+            assert session_is_unverified(db, session_id) is False
+            assert gap_total_seconds(db, session_id) == 0.0
+            assert _unverified_sessions(db, [session_id]) == set()
+
+    def test_the_alert_spans_the_blind_window_not_the_instant_it_ended(self, factory: Any) -> None:
+        """A 10-minute outage recorded as an instant sends the reviewer to the wrong time.
+
+        Opening and closing at `end` stamped started_at == ended_at, so the queue's
+        "check the footage around this time" pointed at the moment the camera came
+        back — past everything that was missed.
+        """
+        from app.models import Alert
+        from app.services.alerts import AlertService
+
+        seed(factory, last_frame=T0)
+        end = T0 + timedelta(minutes=10)
+        # The real service, not the recorder: the timestamps are the thing under test
+        # and a fake that ignores `at=` would prove nothing about them.
+        recover_on_start(factory, now=end, alert_service=AlertService(factory, None))
+
+        with factory() as db:
+            alert = (
+                db.execute(sa.select(Alert).where(Alert.code == "MISSING_VIDEO")).scalars().one()
+            )
+            assert alert.started_at.replace(tzinfo=UTC) == T0
+            assert alert.ended_at is not None, "a past window must not pin a live banner"
+            assert alert.ended_at.replace(tzinfo=UTC) == end
+
+
 # ── FS-1101 restart ────────────────────────────────────────────────────────
 
 
@@ -153,7 +238,7 @@ class TestRestart:
             db.get(SessionRow, session_id).loaded_count = 3  # a stale cache
             db.commit()
 
-        report = recover_on_start(factory, now=T0 + timedelta(minutes=1))
+        report = recover_on_start(factory, catchup_available=True, now=T0 + timedelta(minutes=1))
 
         with factory() as db:
             row = db.get(SessionRow, session_id)
@@ -178,7 +263,7 @@ class TestRestart:
             db.get(SessionRow, session_id).loaded_count = 5
             db.commit()
 
-        recover_on_start(factory, now=T0 + timedelta(minutes=1))
+        recover_on_start(factory, catchup_available=True, now=T0 + timedelta(minutes=1))
 
         with factory() as db:
             assert db.get(SessionRow, session_id).loaded_count == 5
@@ -187,7 +272,7 @@ class TestRestart:
         camera_id, session_id = seed(factory, last_frame=T0)
         recovered_at = T0 + timedelta(minutes=12)
 
-        report = recover_on_start(factory, now=recovered_at)
+        report = recover_on_start(factory, catchup_available=True, now=recovered_at)
 
         assert report.gaps_opened == 1
         with factory() as db:
@@ -226,7 +311,7 @@ class TestRestart:
         seed(factory, last_frame=T0)
         recovered_at = T0 + timedelta(minutes=30)
 
-        recover_on_start(factory, now=recovered_at)
+        recover_on_start(factory, catchup_available=True, now=recovered_at)
 
         with factory() as db:
             marker = db.get(SystemState, RESTART_MARKER_KEY)
@@ -236,8 +321,8 @@ class TestRestart:
 
     def test_recovery_is_idempotent_on_the_marker(self, factory: Any) -> None:
         seed(factory, last_frame=T0)
-        recover_on_start(factory, now=T0 + timedelta(minutes=5))
-        recover_on_start(factory, now=T0 + timedelta(minutes=6))
+        recover_on_start(factory, catchup_available=True, now=T0 + timedelta(minutes=5))
+        recover_on_start(factory, catchup_available=True, now=T0 + timedelta(minutes=6))
         with factory() as db:
             markers = db.execute(
                 sa.select(sa.func.count())
@@ -294,7 +379,7 @@ class TestCatchup:
 
     def test_recovered_events_are_committed_and_the_gap_closes(self, factory: Any) -> None:
         camera_id, session_id = seed(factory, last_frame=T0)
-        recover_on_start(factory, now=T0 + timedelta(minutes=10))
+        recover_on_start(factory, catchup_available=True, now=T0 + timedelta(minutes=10))
         gap_id = self._gap(factory, camera_id)
         sink, alerts = RecordingSink(), Alerts()
         drafts = [
@@ -327,7 +412,7 @@ class TestCatchup:
         catch them: without this clamp every sack in the overlap is counted twice.
         """
         camera_id, session_id = seed(factory, last_frame=T0)
-        recover_on_start(factory, now=T0 + timedelta(minutes=10))
+        recover_on_start(factory, catchup_available=True, now=T0 + timedelta(minutes=10))
         gap_id = self._gap(factory, camera_id)
         sink = RecordingSink()
         drafts = [
@@ -351,7 +436,7 @@ class TestCatchup:
     def test_the_window_boundaries_are_inclusive(self, factory: Any) -> None:
         camera_id, session_id = seed(factory, last_frame=T0)
         end = T0 + timedelta(minutes=10)
-        recover_on_start(factory, now=end)
+        recover_on_start(factory, catchup_available=True, now=end)
         gap_id = self._gap(factory, camera_id)
         sink = RecordingSink()
 
@@ -370,7 +455,7 @@ class TestCatchup:
 
     def test_an_already_resolved_gap_is_not_reprocessed(self, factory: Any) -> None:
         camera_id, session_id = seed(factory, last_frame=T0)
-        recover_on_start(factory, now=T0 + timedelta(minutes=10))
+        recover_on_start(factory, catchup_available=True, now=T0 + timedelta(minutes=10))
         gap_id = self._gap(factory, camera_id)
         sink = RecordingSink()
         drafts = [a_draft(session_id, camera_id, T0 + timedelta(minutes=1), 800)]
@@ -392,7 +477,7 @@ class TestCatchup:
 class TestUnverified:
     def _prepare(self, factory: Any) -> tuple[int, int, int]:
         camera_id, session_id = seed(factory, last_frame=T0)
-        recover_on_start(factory, now=T0 + timedelta(minutes=10))
+        recover_on_start(factory, catchup_available=True, now=T0 + timedelta(minutes=10))
         with factory() as db:
             gap_id = db.execute(sa.select(Gap.id).where(Gap.camera_id == camera_id)).scalar_one()
         return camera_id, session_id, int(gap_id)
@@ -442,7 +527,7 @@ class TestUnverified:
 
     def test_a_very_long_gap_is_recorded_rather_than_chased(self, factory: Any) -> None:
         camera_id, session_id = seed(factory, last_frame=T0)
-        recover_on_start(factory, now=T0 + timedelta(hours=9))
+        recover_on_start(factory, catchup_available=True, now=T0 + timedelta(hours=9))
         with factory() as db:
             gap_id = int(
                 db.execute(sa.select(Gap.id).where(Gap.camera_id == camera_id)).scalar_one()
@@ -462,7 +547,7 @@ class TestUnverified:
     def test_footage_with_no_open_session_is_still_recorded(self, factory: Any) -> None:
         """Something moved and nothing counted it; that fact must survive."""
         camera_id, _ = seed(factory, last_frame=T0, session_status="COMPLETED")
-        recover_on_start(factory, now=T0 + timedelta(minutes=10))
+        recover_on_start(factory, catchup_available=True, now=T0 + timedelta(minutes=10))
         with factory() as db:
             gap_id = int(
                 db.execute(sa.select(Gap.id).where(Gap.camera_id == camera_id)).scalar_one()

@@ -56,6 +56,25 @@ MIN_GAP_S = 5.0
 #: which would ask for hours of footage and stall the queue.
 MAX_CATCHUP_S = 4 * 60 * 60
 
+#: `gaps.status` vocabulary. RECOVERED is the ONLY value that means "somebody has
+#: since watched this window".
+GAP_PENDING = "PENDING"
+GAP_RECOVERED = "RECOVERED"
+GAP_UNVERIFIED = "UNVERIFIED"
+
+#: Every status that is not RECOVERED, and therefore carries the red mark.
+#:
+#: This set exists because splitting "nobody has watched it" across two values broke
+#: the feature outright. `recover_on_start` wrote PENDING; only `catch_up_gap` ever
+#: wrote UNVERIFIED; and `catch_up_gap` lives in the `catchup` compose profile, which
+#: is opt-in and off in the shipped stack. Every reader asked `status == "UNVERIFIED"`,
+#: so on a default install *no* gap ever satisfied it: no red flag in History, no
+#: MISSING_VIDEO in the FS-604 review queue, and `gap_total_seconds` returning 0.0 —
+#: while Session detail displayed the very same gap as an interruption. BR-19 says
+#: never assume zero movement in a gap, and "we have not looked yet" is not a
+#: verification, so PENDING belongs here with UNVERIFIED.
+NOT_VERIFIED = (GAP_PENDING, GAP_UNVERIFIED)
+
 
 @dataclass
 class RecoveryReport:
@@ -108,8 +127,19 @@ def recover_on_start(
     *,
     now: datetime | None = None,
     min_gap_s: float = MIN_GAP_S,
+    catchup_available: bool = False,
+    alert_service=None,  # noqa: ANN001
 ) -> RecoveryReport:
-    """FS-1101. Rebuild counters from events and open a gap per camera downtime."""
+    """FS-1101. Rebuild counters from events and open a gap per camera downtime.
+
+    `catchup_available` decides the status a new gap is born with, and it defaults to
+    False because that is the shipped truth: no NVR adapter exists in this build and
+    the catch-up worker sits behind an opt-in compose profile. A gap nothing will ever
+    look at must be UNVERIFIED and must raise MISSING_VIDEO *now* — leaving it PENDING
+    in the hope of a worker that is not running is how the whole FS-1103 chain came to
+    be dead on a default install. Pass True only when something will actually process
+    the queue; then the gap starts PENDING and `catch_up_gap` resolves it.
+    """
     moment = now or datetime.now(UTC)
     report = RecoveryReport(recovered_at=moment)
 
@@ -137,6 +167,10 @@ def recover_on_start(
                 )
 
         earliest: datetime | None = None
+        #: (gap_id, camera_id, session_id, start, end) for gaps nothing will recover.
+        #: Collected here and marked after the commit, so the alert service sees rows
+        #: that exist.
+        unrecoverable: list[tuple[int, int, int | None, datetime, datetime]] = []
         for camera in db.execute(select(Camera)).scalars().all():
             last_seen = _last_frame_ts(db, camera.id)
             if last_seen is None:
@@ -145,22 +179,27 @@ def recover_on_start(
             if downtime < min_gap_s:
                 continue
             session_id = _open_session_for_area(db, camera.area_id)
-            db.add(
-                Gap(
-                    camera_id=camera.id,
-                    session_id=session_id,
-                    started_at=last_seen,
-                    ended_at=moment,
-                    status="PENDING",
-                )
+            gap = Gap(
+                camera_id=camera.id,
+                session_id=session_id,
+                started_at=last_seen,
+                ended_at=moment,
+                status=GAP_PENDING if catchup_available else GAP_UNVERIFIED,
             )
+            db.add(gap)
+            db.flush()
             report.gaps_opened += 1
             report.gap_windows.append((camera.id, downtime))
+            if not catchup_available:
+                # Nothing is going to fetch this footage, so the verdict is already
+                # known and FS-1103's mark, note and queue entry are owed immediately.
+                unrecoverable.append((gap.id, camera.id, session_id, last_seen, moment))
             earliest = last_seen if earliest is None else min(earliest, last_seen)
             log.warning(
                 "gap_opened",
                 camera_id=camera.id,
                 session_id=session_id,
+                status=gap.status,
                 downtime_s=round(downtime, 1),
             )
 
@@ -168,11 +207,25 @@ def recover_on_start(
         _write_marker(db, report)
         db.commit()
 
+    # After the commit, so the note and the alert attach to rows that exist.
+    for gap_id, camera_id, session_id, start, end in unrecoverable:
+        _mark_unverified(
+            session_factory,
+            gap_id,
+            camera_id,
+            session_id,
+            start,
+            end,
+            alert_service,
+            reason="no recorded-footage source is configured for this camera",
+        )
+
     log.info(
         "recovery_complete",
         sessions=report.sessions_reloaded,
         counters_corrected=report.counters_corrected,
         gaps=report.gaps_opened,
+        unverified=len(unrecoverable),
     )
     return report
 
@@ -406,7 +459,12 @@ def _mark_unverified(
             ),
             session_id=session_id,
             camera_id=camera_id,
-            at=end,
+            # `start`, not `end`. Opening at `end` and closing at `end` stamped
+            # started_at == ended_at, so a 40-second blind window was recorded as an
+            # instant — and the review queue's "check the footage around this time"
+            # pointed at the moment the camera came BACK, past everything that was
+            # missed. The alert's own window must be the gap's window.
+            at=start,
         )
         # Closed immediately, because the window it describes has ALREADY ended. The
         # banner strip now shows conditions with `ended_at IS NULL`, so leaving this
@@ -449,7 +507,9 @@ def session_is_unverified(db: Session, session_id: int) -> bool:
     """
     return (
         db.execute(
-            select(Gap.id).where(Gap.session_id == session_id, Gap.status == "UNVERIFIED").limit(1)
+            select(Gap.id)
+            .where(Gap.session_id == session_id, Gap.status.in_(NOT_VERIFIED))
+            .limit(1)
         ).scalar_one_or_none()
         is not None
     )
@@ -465,7 +525,7 @@ def gap_total_seconds(db: Session, session_id: int) -> float:
     windows = [
         (gap.started_at, gap.ended_at)
         for gap in db.execute(
-            select(Gap).where(Gap.session_id == session_id, Gap.status == "UNVERIFIED")
+            select(Gap).where(Gap.session_id == session_id, Gap.status.in_(NOT_VERIFIED))
         ).scalars()
     ]
     if not windows:

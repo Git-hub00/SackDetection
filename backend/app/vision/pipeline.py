@@ -297,6 +297,17 @@ class CameraPipeline:
     on_frame: Callable[[FrameObservation, object], None] | None = None
     #: (code, message, wall_ts) for every SYSTEM condition the loop detects.
     on_alert: Callable[[str, str, float], None] | None = None
+    #: (code, track_id, detail, wall_ts) for every FS-601 counting uncertainty the FSM
+    #: decides. Separate from `on_alert` because the two are different things — "the
+    #: detector died" and "this crossing was ambiguous" belong in different queues —
+    #: and because collapsing them would put a worker failure on a session's record.
+    #:
+    #: Without this hook the FSM's alerts went into `result.alerts` and were read by
+    #: nothing: six of the ten catalogue codes had no producer, the `alerts` table
+    #: stayed empty on the live path, no evidence clip was ever cut, and BRD metric M3
+    #: (flagged-error coverage) was structurally zero. A possibly-wrong count with no
+    #: flag on it is the exact outcome the whole alert catalogue exists to prevent.
+    on_uncertainty: Callable[[str, int, str, float], None] | None = None
     overlay_style: OverlayStyle | None = None
     #: Default ON: with it off, FR-1003's poor-view detection never runs at all
     #: while camera health still reports OK — a degraded view with a green dot.
@@ -305,6 +316,13 @@ class CameraPipeline:
     last_frame_ts_interval_s: float = 1.0
     #: Durable counters at start-up, so the burned-in NET is not 0 until this
     #: process happens to commit something (FS-1101 restarts mid-session).
+    #:
+    #: **Read once, in `__post_init__`.** Assigning to it on a live pipeline changes
+    #: nothing and looks like it worked — which is exactly what happened: the worker
+    #: set it after `build_pipeline` returned, the overlay kept drawing NET 0 over a
+    #: half-loaded truck, and three tests passed because they exercised the helper
+    #: that produces the value rather than the pipeline that consumes it. Use
+    #: `seed_counters()` after construction.
     opening_counters: tuple[int, int] = (0, 0)
     session_status: str = ""
     #: Consecutive failing frames tolerated before the worker gives up and alerts.
@@ -512,6 +530,21 @@ class CameraPipeline:
         self.drain_health_periods()
         return out
 
+    def seed_counters(self, loaded: int, removed: int) -> None:
+        """Set the running tally a restart resumes from (FS-1101).
+
+        This exists because assigning `opening_counters` after construction does
+        nothing — the field is consumed once, in `__post_init__`. The overlay is drawn
+        from `_counters`, so the visible symptom of that no-op was "NET 0" burned into
+        the evidence video of a truck with 57 sacks already on it: the count itself was
+        safe in `count_events`, but the artefact used to settle a dispute was wrong.
+
+        Both fields are set so the pipeline cannot end up in a state where the value it
+        reports having started from and the value it is counting from disagree.
+        """
+        self.opening_counters = (int(loaded), int(removed))
+        self._counters = self.opening_counters
+
     def _process(self, frame: Frame, result: PipelineResult, flashes: list[FlashEvent]) -> None:
         """Everything that happens to one frame. Raises on failure; the caller classifies."""
         loaded, removed = self._counters
@@ -590,6 +623,17 @@ class CameraPipeline:
         result.events.extend(step.events)
         result.alerts.extend(step.alerts)
         result.notes.extend(step.notes)
+        for uncertainty in step.alerts:
+            # `frame.ts` (wall clock), not the FSM's media time: the consumer cuts a
+            # 20-second evidence clip around this moment out of the ring buffer, and
+            # the ring is indexed by the real world (DR-104).
+            self._safe_call(
+                self.on_uncertainty,
+                uncertainty.code,
+                uncertainty.track_id,
+                uncertainty.detail,
+                frame.ts,
+            )
 
         loaded, removed = self._drain_retry_queue(result, frame, loaded, removed)
 

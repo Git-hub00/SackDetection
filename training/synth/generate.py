@@ -63,6 +63,13 @@ def build(
         "val": "images/val",
         "test": "images/test",
         "names": dict(enumerate(CLASS_NAMES)),
+        # The generator STAMPS its own output. `evaluate.py` refuses a PASS verdict on
+        # synthetic data (NFR-204 is about this mill's real footage), and it used to
+        # decide that by looking for "synth" in the path — so `--out dataset/v2` made
+        # computer-generated scenes eligible to clear the bring-up banner. A dataset
+        # should declare what it is rather than be guessed at by its filename.
+        "synthetic": True,
+        "generator": "training/synth/generate.py",
     }
     (root / "data.yaml").write_text(
         yaml.safe_dump(data, sort_keys=False), encoding="utf-8"

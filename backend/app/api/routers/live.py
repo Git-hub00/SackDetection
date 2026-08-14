@@ -28,16 +28,20 @@ from fastapi.responses import StreamingResponse
 from sqlalchemy import select
 
 from app.api.deps import _session_factory, active_model, get_settings, is_bring_up
+from app.core.redisbus import frames_key
 from app.models import Camera
 
 log = structlog.get_logger("api.live")
 
 router = APIRouter(tags=["live"])
 
-FRAME_CHANNEL = "frames:{camera_id}"
 EVENT_CHANNELS = ("ws:events", "ws:sessions", "ws:alerts", "ws:cameras", "ws:uploads")
 BOUNDARY = "sackcountframe"
-#: How long the relay waits for a new frame before sending a keep-alive part.
+#: No new frame for this long and the relay ends the response. The worker refreshes
+#: the frame key every tick with a 10 s TTL, so an empty read means it has stopped —
+#: and ending the stream is what makes the browser's `onerror` fire, which is what
+#: puts the tile into its frozen-frame state. Holding the connection open would show
+#: a still picture that looks live instead.
 FRAME_TIMEOUT_S = 5.0
 
 
@@ -49,7 +53,12 @@ def _redis():  # noqa: ANN202 - the redis client type is not worth importing her
 
 @router.get("/stream/{camera_id}.mjpeg")
 async def mjpeg_stream(camera_id: int) -> StreamingResponse:
-    """multipart/x-mixed-replace at ``stream_out.mjpeg_fps`` (FS-703)."""
+    """multipart/x-mixed-replace at ``stream_out.mjpeg_fps`` (FS-703).
+
+    This is also FS-105's live preview and FS-704's grid tile: all three are the
+    same relay pointed at a different camera, which is why there is one endpoint
+    rather than three.
+    """
     factory = _session_factory()
     with factory() as db:
         if db.get(Camera, camera_id) is None:
@@ -58,40 +67,55 @@ async def mjpeg_stream(camera_id: int) -> StreamingResponse:
     interval = 1.0 / max(1, settings.stream_out.mjpeg_fps)
 
     async def frames():
+        """Relay the newest frame the worker published, at `mjpeg_fps`.
+
+        This **reads the frame key**. It used to SUBSCRIBE to a channel of the same
+        name — `frames:{id}` — while `LiveReporter._publish_frame` writes it with
+        `SET`. A key and a channel are different namespaces in Redis, so a subscriber
+        receives nothing from a SET no matter how many frames are written: the browser
+        got a 200 that streamed zero bytes until the proxy timed it out, under a green
+        status dot, and the entire live view was blank with nothing reporting a fault.
+        The two constants are now one (`frames_key`, from redisbus, which exists
+        precisely so producer and consumer cannot drift apart).
+
+        Polling the key rather than subscribing is also the better fit: a client that
+        connects between frames gets the current picture immediately instead of
+        waiting for the next one, and the key's own TTL is what tells us the worker
+        has stopped.
+        """
         client = _redis()
-        pubsub = client.pubsub()
-        await pubsub.subscribe(FRAME_CHANNEL.format(camera_id=camera_id))
+        key = frames_key(camera_id)
+        last: bytes | None = None
+        idle_since: float | None = None
         try:
             while True:
-                newest: bytes | None = None
-                deadline = asyncio.get_running_loop().time() + interval
-                # Drain to the NEWEST frame each tick. Queuing them would make the
-                # live view drift further behind the longer the client lags.
-                while True:
-                    remaining = deadline - asyncio.get_running_loop().time()
-                    if remaining <= 0:
-                        break
-                    message = await pubsub.get_message(
-                        ignore_subscribe_messages=True, timeout=min(remaining, FRAME_TIMEOUT_S)
+                newest = await client.get(key)
+                now = asyncio.get_running_loop().time()
+                if isinstance(newest, bytes) and newest != last:
+                    last, idle_since = newest, None
+                    yield (
+                        b"--" + BOUNDARY.encode() + b"\r\n"
+                        b"Content-Type: image/jpeg\r\n"
+                        b"Content-Length: "
+                        + str(len(newest)).encode()
+                        + b"\r\n\r\n"
+                        + newest
+                        + b"\r\n"
                     )
-                    if message is None:
-                        break
-                    data = message.get("data")
-                    if isinstance(data, bytes):
-                        newest = data
-                if newest is None:
-                    continue
-                yield (
-                    b"--" + BOUNDARY.encode() + b"\r\n"
-                    b"Content-Type: image/jpeg\r\n"
-                    b"Content-Length: " + str(len(newest)).encode() + b"\r\n\r\n" + newest + b"\r\n"
-                )
+                else:
+                    # No new frame. The key expires ~10 s after the last write, so a
+                    # sustained silence means the worker is gone — end the response so
+                    # the tile can say the picture is frozen instead of showing a
+                    # motionless image that looks live.
+                    idle_since = now if idle_since is None else idle_since
+                    if now - idle_since >= FRAME_TIMEOUT_S:
+                        log.info("mjpeg_stream_idle", camera_id=camera_id)
+                        return
+                await asyncio.sleep(interval)
         except asyncio.CancelledError:  # pragma: no cover - client disconnected
             raise
         finally:
             with contextlib.suppress(Exception):
-                await pubsub.unsubscribe()
-                await pubsub.close()
                 await client.close()
 
     return StreamingResponse(

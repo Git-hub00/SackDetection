@@ -452,6 +452,80 @@ def test_exit_overlap_pauses_removal() -> None:
 # ── FS-404: ghosts (pre-existing sacks) ───────────────────────────────────
 
 
+def test_adopting_preexisting_sacks_registers_them_as_ghosts() -> None:
+    """FS-404's entry point, which had no production caller at all.
+
+    `register_ghost` existed and was tested; nothing ever called it, so a truck
+    arriving with sacks already aboard had every one of them counted again the first
+    time it shifted. This is the method the worker calls when a session opens.
+    """
+    h = Harness()
+    assert h.fsm.adopt_preexisting({9: "Vehicle A", 10: "Vehicle A"}, ts=0.0) == [9, 10]
+    assert h.state(9) == GHOST_INSIDE and h.state(10) == GHOST_INSIDE
+
+    for point in [(120.0, 120.0), (180.0, 180.0)]:
+        h.step([sack(9, point), sack(10, point)])
+    assert h.events == [], "sacks already on the bed contribute zero (FS-404)"
+
+
+def test_a_sack_mid_crossing_is_not_adopted_as_preexisting() -> None:
+    """The sack whose entry OPENED the session must still be counted.
+
+    Adopting it would suppress the very load that started the session — the count
+    would begin at zero and stay one short for the whole truck, with nothing on the
+    record to explain the discrepancy.
+    """
+    h = Harness()
+    h.step([sack(1, OUT)])
+    h.step([sack(1, IN_A)])  # now CROSSING, not OUTSIDE
+    assert h.state(1) == CROSSING
+
+    assert h.fsm.adopt_preexisting({1: "Vehicle A"}, ts=1.0) == []
+    assert h.state(1) == CROSSING
+
+    for _ in range(17):  # finish the dwell it was already part-way through
+        h.step([sack(1, IN_A)])
+    assert len(h.loads()) == 1, "the sack that opened the session is still counted"
+
+
+def test_a_sack_visible_on_the_bed_for_a_while_is_still_adopted() -> None:
+    """The realistic case, and the one a state check gets wrong.
+
+    A truck parks with sacks aboard. The camera sees them for several seconds before
+    the session opens, so by then they are CROSSING or INSIDE_PENDING — exactly like a
+    sack that just arrived. Skipping on state would count every one of them.
+    """
+    h = Harness()
+    for _ in range(6):
+        h.step([sack(9, IN_A)])  # only ever seen inside
+    assert h.state(9) in (CROSSING, INSIDE_PENDING)
+
+    assert h.fsm.adopt_preexisting({9: "Vehicle A"}, ts=1.0) == [9]
+    for _ in range(20):
+        h.step([sack(9, IN_A)])
+    assert h.loads() == [], "it was already on the bed; it is not a load"
+
+
+def test_adopting_an_already_counted_sack_does_not_erase_its_history() -> None:
+    """A second session opening on the same camera must not rewrite counted tracks.
+
+    Overwriting a COUNTED_INSIDE track with a ghost would also wipe its FS-304
+    committed set, so the same sack could be counted a second time on any later
+    re-entry.
+    """
+    h = Harness()
+    drive_to_counted(h)
+    counted_state = h.state(1)
+
+    assert h.fsm.adopt_preexisting({1: "Vehicle A"}, ts=99.0) == []
+    assert h.state(1) == counted_state
+
+
+def test_adopting_an_empty_bed_adopts_nothing() -> None:
+    h = Harness()
+    assert h.fsm.adopt_preexisting({}, ts=0.0) == []
+
+
 def test_ghost_movement_inside_is_ignored() -> None:
     h = Harness()
     h.fsm.register_ghost(9, "Vehicle A", ts=0.0)

@@ -61,13 +61,13 @@ class TestAgreementHasTeeth:
         reference = [[SACK, VEHICLE]]
         # Sub-pixel differences, which is what two runtimes actually produce.
         candidate = [[box(0, 100.4, 99.6, 200.3, 200.2), box(1, 300.2, 300.1, 599.8, 500.4)]]
-        agreement, ious = _agreement(reference, candidate)
+        agreement, ious, _ = _agreement(reference, candidate)
         assert agreement == pytest.approx(1.0)
         assert min(ious) > MIN_IOU
 
     def test_an_export_that_produces_nothing_fails(self) -> None:
         """A lost head, a wrong input layout: no boxes at all."""
-        agreement, _ = _agreement([[SACK, VEHICLE]], [[]])
+        agreement, _, _ = _agreement([[SACK, VEHICLE]], [[]])
         assert agreement == 0.0
         assert agreement < MIN_AGREEMENT
 
@@ -77,26 +77,48 @@ class TestAgreementHasTeeth:
         swapped_sack = box(0, 100.0, 100.0, 200.0, 200.0)
         assert swapped_sack in transposed[0]  # the sack happens to be square
         # The vehicle is not, and that is the one that reveals the transpose.
-        agreement, _ = _agreement([[VEHICLE]], [[box(1, 300.0, 300.0, 500.0, 600.0)]])
+        agreement, _, _ = _agreement([[VEHICLE]], [[box(1, 300.0, 300.0, 500.0, 600.0)]])
         assert agreement < MIN_AGREEMENT
 
     def test_an_export_that_lost_its_normalisation_fails(self) -> None:
         """Boxes in 0-1 space instead of pixels — the units bug, in the detector."""
         normalised = [[box(0, 0.1, 0.1, 0.2, 0.2), box(1, 0.3, 0.3, 0.6, 0.5)]]
-        agreement, _ = _agreement([[SACK, VEHICLE]], normalised)
+        agreement, _, _ = _agreement([[SACK, VEHICLE]], normalised)
         assert agreement == 0.0
 
-    def test_an_export_that_lost_its_nms_fails_on_the_missing_ones(self) -> None:
-        """Duplicates cannot pad out the score: each candidate matches at most once."""
-        duplicated = [[SACK, SACK, SACK, SACK]]
-        agreement, _ = _agreement([[SACK, VEHICLE]], duplicated)
-        assert agreement == pytest.approx(0.5), "the vehicle is still missing"
+    def test_an_export_that_lost_its_nms_fails_on_the_duplicates_alone(self) -> None:
+        """The case a recall-only score could not see, and the worst one to miss.
+
+        A lost NMS emits the same box several times. Nothing is *missing*, so every
+        reference box finds a partner and recall is a perfect 1.000 — which is what
+        the old check reported. In production that export triples every sack count
+        while parity certifies it as faithful.
+
+        The reference here is reproduced completely and correctly. The ONLY defect is
+        duplication, so this test fails if the score is not measured in both
+        directions. The earlier version of this test hid the problem by also dropping
+        the vehicle: it failed on the missing box and never exercised duplication at
+        all.
+        """
+        perfectly_reproduced_plus_duplicates = [[SACK, SACK, SACK, VEHICLE, VEHICLE, VEHICLE]]
+        agreement, _, breakdown = _agreement(
+            [[SACK, VEHICLE]], perfectly_reproduced_plus_duplicates
+        )
+        assert breakdown["recall"] == pytest.approx(1.0), "nothing is missing"
+        assert breakdown["unmatched_candidates"] == 4, "four boxes were invented"
+        assert agreement < MIN_AGREEMENT, "3x every count must not certify as faithful"
+
+    def test_invented_detections_fail_even_with_perfect_recall(self) -> None:
+        """The same failure by another route: a numeric regression adding boxes."""
+        noise = [box(0, 700.0 + i, 700.0, 780.0 + i, 780.0) for i in range(0, 50, 5)]
+        agreement, _, breakdown = _agreement([[SACK, VEHICLE]], [[SACK, VEHICLE, *noise]])
+        assert breakdown["recall"] == pytest.approx(1.0)
         assert agreement < MIN_AGREEMENT
 
     def test_a_class_swap_fails(self) -> None:
         """Sack and vehicle exchanged — every count would be wrong."""
         swapped = [[box(1, *SACK[1:]), box(0, *VEHICLE[1:])]]
-        agreement, _ = _agreement([[SACK, VEHICLE]], swapped)
+        agreement, _, _ = _agreement([[SACK, VEHICLE]], swapped)
         assert agreement == 0.0
 
     def test_a_shift_large_relative_to_the_box_fails(self) -> None:
@@ -105,26 +127,40 @@ class TestAgreementHasTeeth:
         A 60 px shift on a 100 px sack is a different object and must fail, even
         though the same 60 px on a 600 px vehicle would not.
         """
-        agreement, _ = _agreement([[SACK]], [[box(0, 160.0, 100.0, 260.0, 200.0)]])
+        agreement, _, _ = _agreement([[SACK]], [[box(0, 160.0, 100.0, 260.0, 200.0)]])
         assert agreement == 0.0
 
     def test_a_shift_small_relative_to_the_box_passes(self) -> None:
         """And the measured reality: ~4% of a box's size is runtime noise, not a bug."""
         big = box(1, 300.0, 300.0, 600.0, 500.0)
         nudged = box(1, 312.0, 308.0, 612.0, 508.0)  # 12 px on a 300 px box
-        agreement, _ = _agreement([[big]], [[nudged]])
+        agreement, _, _ = _agreement([[big]], [[nudged]])
         assert agreement == pytest.approx(1.0)
 
-    def test_extra_candidate_boxes_do_not_raise_the_score(self) -> None:
-        """Agreement is over the REFERENCE set, so noise cannot inflate it."""
-        agreement, _ = _agreement([[SACK]], [[SACK, VEHICLE, box(0, 700.0, 700.0, 800.0, 800.0)]])
-        assert agreement == pytest.approx(1.0)
+    def test_extra_candidate_boxes_lower_the_score(self) -> None:
+        """Noise cannot inflate the score, and it is not free either.
 
-    def test_an_empty_reference_is_vacuously_perfect(self) -> None:
-        # Nothing to reproduce. The caller separately refuses to certify with no
-        # sample images, so this cannot become an accidental pass.
-        agreement, _ = _agreement([[]], [[SACK]])
-        assert agreement == 1.0
+        Two extra boxes out of three is a third of what this export reports being
+        invented. Scoring that as perfect agreement was the hole.
+        """
+        agreement, _, breakdown = _agreement(
+            [[SACK]], [[SACK, VEHICLE, box(0, 700.0, 700.0, 800.0, 800.0)]]
+        )
+        assert breakdown["recall"] == pytest.approx(1.0)
+        assert agreement == pytest.approx(1 / 3)
+
+    def test_an_empty_reference_scores_zero_rather_than_perfect(self) -> None:
+        """ "We compared nothing" must never read as "the export is faithful".
+
+        This test previously asserted 1.0 and called it vacuously perfect. It is not
+        vacuous: an empty reference means the check did not run — no images cleared the
+        threshold, or the model emitted nothing — and a `parity_ok: true` on that basis
+        certifies an export nobody looked at.
+        """
+        agreement, _, breakdown = _agreement([[]], [[SACK]])
+        assert agreement == 0.0
+        assert agreement < MIN_AGREEMENT
+        assert "nothing was compared" in str(breakdown["reason"])
 
     def test_mismatched_frame_counts_raise_rather_than_silently_truncate(self) -> None:
         """`strict=True` on the zip: comparing 12 frames against 8 would report a

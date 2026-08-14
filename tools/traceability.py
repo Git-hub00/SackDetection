@@ -13,6 +13,40 @@ Usage:
     python3 tools/traceability.py --markdown   # write docs/traceability.md
     python3 tools/traceability.py --check      # exit 1 if any IMPLEMENTED id is untested
 
+Two layers of evidence, kept apart on purpose
+---------------------------------------------
+
+The BRD states business rules (BR) and functional requirements (FR). The FSD
+*decomposes* those into implementable behaviours (FS) and cites its sources
+inline: ``**FS-301 · Track state machine (FR-401…FR-404, BR-01…BR-06).**`` The
+code, in turn, annotates itself against the FS ids it implements — which is the
+right level for a docstring, because FS-301 is a behaviour a module can have and
+FR-401 is a sentence in a requirements document.
+
+So a direct id scan answers "does anything mention FR-401" with *no*, while the
+truth is that FR-401 is implemented and tested through FS-301. Reporting that as
+a GAP is not conservative, it is wrong in the more dangerous direction: 51 false
+gaps in one family teach a gate reader to skim past the column, and then the real
+gap in the list goes unread too. This tool therefore follows the FSD's own
+decomposition and distinguishes:
+
+* ``COVERED`` / ``UNTESTED`` — the requirement id itself appears in code/tests.
+* ``COVERED-VIA`` / ``UNTESTED-VIA`` — no direct mention, but an FS behaviour the
+  FSD says implements it is covered. The report names which FS, so the chain is
+  auditable rather than asserted.
+* ``TEST-ONLY`` — a test asserts it but no module names it. For a performance or
+  reliability budget that is the *correct* shape: NFR-101's latency ceiling lives
+  in the acceptance harness, not in a docstring on the module it constrains.
+  Calling that a gap would be the same false alarm in a different family.
+* ``GAP`` — nothing references it and no FS claims to implement it. This is now a
+  signal worth acting on.
+
+Open questions (OQ) are not requirements and are not scored like them. They are
+decisions, and the place a decision is recorded is ``program.yaml``'s
+``assumptions_adopted`` (approved by the human at Gate 0). They are reported as
+``ANSWERED`` or ``OPEN`` against that file, because "no code mentions OQ-11" says
+nothing at all about whether OQ-11 was settled.
+
 Deliberate limitations, so nobody mistakes this for a coverage guarantee:
 
 * It cannot tell a correct implementation from a mention in a comment. A "code"
@@ -24,6 +58,9 @@ Deliberate limitations, so nobody mistakes this for a coverage guarantee:
   the docstring is where this codebase records which rule a module serves — but
   it means the report tracks *stated* intent, and only the tests column tracks
   demonstrated behaviour.
+* A ``-VIA`` status is one link weaker than a direct one: it trusts the FSD's
+  citation. It is never upgraded to a direct status, so the two can always be
+  told apart.
 """
 
 from __future__ import annotations
@@ -38,6 +75,8 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[1]
 DOCS = REPO / "docs"
 BRD = REPO / "programs" / "sack-detection" / "brd.md"
+#: Where a Gate-0-approved working assumption for an open question is recorded.
+PROGRAM = REPO / "programs" / "sack-detection" / "program.yaml"
 CODE_ROOTS = [REPO / "backend" / "app", REPO / "frontend" / "src", REPO / "training"]
 TEST_ROOTS = [REPO / "backend" / "tests", REPO / "frontend" / "src"]
 TEST_NAME_HINTS = ("test_", ".test.", ".spec.")
@@ -52,20 +91,143 @@ ID_PATTERN = re.compile(r"\b(BR|FR|NFR|FS|DR|OQ)-(\d{2,4})\b")
 METRIC_PATTERN = re.compile(r"\bM([1-5])\b")
 
 
+#: An FSD heading and the requirements it cites, e.g.
+#: ``**FS-301 · Track state machine (FR-401…FR-404, BR-01…BR-06).**``
+FS_HEADING = re.compile(r"^\*\*(FS-\d{2,4})\s*·[^(\n]*\(([^)]*)\)", re.MULTILINE)
+#: The three forms the controlled documents use to *define* an id, as opposed to
+#: citing it in prose. The distinction matters: an id that is only ever cited is a
+#: dangling cross-reference, and this repository's BRD has one.
+#:
+#: 1. ``**FR-102 · Additional dedicated cameras · Should · Q13.**`` — FR/NFR/FS/DR
+#: 2. ``1. **BR-01** Sack confirmed entering …``                    — BR (rule list)
+#: 3. ``| OQ-01 | Exact CCTV inventory | … |``                      — OQ (table)
+DEFINITION = re.compile(
+    r"""
+      \*\*(?P<heading>(?:BR|FR|NFR|FS|DR|OQ)-\d{2,4})\s*(?:·|\*\*)
+    | ^\|\s*(?P<row>(?:BR|FR|NFR|FS|DR|OQ)-\d{2,4})\s*\|
+    """,
+    re.MULTILINE | re.VERBOSE,
+)
+
+
+def definitions_in(text: str) -> set[str]:
+    return {
+        match.group("heading") or match.group("row")
+        for match in DEFINITION.finditer(text)
+    }
+
+
+#: ``FR-401…FR-404`` and ``BR-01...BR-06`` both mean "everything between".
+RANGE = re.compile(
+    r"\b(BR|FR|NFR|FS|DR|OQ)-(\d{2,4})\s*(?:…|\.\.\.)\s*(?:\1-)?(\d{2,4})\b"
+)
+
+
 @dataclass
 class Requirement:
     rid: str
     sources: set[str] = field(default_factory=set)  # documents that define it
     code: set[str] = field(default_factory=set)
     tests: set[str] = field(default_factory=set)
+    #: FS ids the FSD says implement this requirement, and their own status. Only
+    #: consulted when nothing references this id directly.
+    via_covered: set[str] = field(default_factory=set)
+    via_untested: set[str] = field(default_factory=set)
+
+    #: For OQ ids only: the working assumption recorded in program.yaml.
+    decided_in: set[str] = field(default_factory=set)
+    #: Documents that DEFINE this id with a heading, as opposed to merely citing it
+    #: in another requirement's prose. An id nothing defines is a dangling
+    #: cross-reference — usually a typo, and it silently invents a requirement.
+    defined_in: set[str] = field(default_factory=set)
+
+    @property
+    def dangling(self) -> bool:
+        return not self.defined_in and bool(self.sources)
 
     @property
     def status(self) -> str:
+        if family_of(self.rid) == "OQ":
+            # An open question is a decision, not a behaviour. Scoring it by code
+            # references says nothing about whether it was settled.
+            return "ANSWERED" if self.decided_in else "OPEN"
         if self.code and self.tests:
             return "COVERED"
         if self.code:
             return "UNTESTED"
+        if self.via_covered:
+            return "COVERED-VIA"
+        if self.via_untested:
+            return "UNTESTED-VIA"
+        if self.tests:
+            # Asserted by a test, named by no module. Correct for a budget or a
+            # constraint; suspicious for a behaviour. Either way, not a gap.
+            return "TEST-ONLY"
         return "GAP"
+
+    @property
+    def evidence(self) -> str:
+        """Where the coverage claim comes from, for the report's Code column."""
+        if self.code:
+            return ", ".join(sorted(self.code))
+        via = sorted(self.via_covered or self.via_untested)
+        return f"via {', '.join(via)}" if via else "—"
+
+
+def expand_ranges(text: str) -> set[str]:
+    """`FR-401…FR-404` -> the four ids, keeping the digit width of the first."""
+    out: set[str] = set()
+    for family, start, end in RANGE.findall(text):
+        first, last = int(start), int(end)
+        if last < first or last - first > 200:  # a malformed range, not a run
+            continue
+        width = len(start)
+        out.update(f"{family}-{value:0{width}d}" for value in range(first, last + 1))
+    return out
+
+
+def fsd_decomposition() -> dict[str, set[str]]:
+    """FS id -> the BR/FR/NFR ids the FSD says it implements.
+
+    This is the link that makes an FR traceable at all: the code annotates FS ids,
+    because those are behaviours a module can have. Without this mapping the audit
+    reports every FR as missing.
+    """
+    document = DOCS / "fsd.md"
+    if not document.is_file():
+        return {}
+    mapping: dict[str, set[str]] = {}
+    for fs_id, citation in FS_HEADING.findall(document.read_text(encoding="utf-8")):
+        cited = ids_in(citation) | expand_ranges(citation)
+        cited.discard(fs_id)
+        if cited:
+            mapping.setdefault(fs_id, set()).update(cited)
+    return mapping
+
+
+def apply_decomposition(
+    requirements: dict[str, Requirement], mapping: dict[str, set[str]]
+) -> None:
+    """Propagate FS coverage to the requirements the FSD says each FS implements."""
+    for fs_id, cited in mapping.items():
+        fs = requirements.get(fs_id)
+        if fs is None:
+            continue
+        # Read the FS's OWN status before anything is propagated, so coverage can
+        # never travel two hops (FR -> FS -> another FR) and inflate itself.
+        fs_status = (
+            "COVERED" if (fs.code and fs.tests) else "UNTESTED" if fs.code else "GAP"
+        )
+        if fs_status == "GAP":
+            continue
+        for rid in cited:
+            requirement = requirements.get(rid)
+            if requirement is None:
+                continue
+            if fs_status == "COVERED":
+                requirement.via_covered.add(fs_id)
+            else:
+                requirement.via_untested.add(fs_id)
 
 
 def iter_files(roots: list[Path], suffixes: tuple[str, ...]) -> list[Path]:
@@ -98,7 +260,24 @@ def collect() -> dict[str, Requirement]:
         text = document.read_text(encoding="utf-8")
         for rid in ids_in(text):
             requirements.setdefault(rid, Requirement(rid)).sources.add(document.name)
+        for rid in definitions_in(text):
+            requirements.setdefault(rid, Requirement(rid)).defined_in.add(document.name)
     return requirements
+
+
+def scan_decisions(requirements: dict[str, Requirement]) -> None:
+    """Which open questions have a recorded working assumption (Gate 0).
+
+    An OQ is settled by a decision, not by code. `program.yaml` is where this program
+    records the assumption it proceeds on, and it is the only source scanned: the BRD
+    and TDD merely *restate* the question, so counting a mention there as an answer
+    would mark all twenty settled and defeat the point of asking.
+    """
+    if not PROGRAM.is_file():
+        return
+    for rid in ids_in(PROGRAM.read_text(encoding="utf-8")):
+        if family_of(rid) == "OQ" and rid in requirements:
+            requirements[rid].decided_in.add(PROGRAM.name)
 
 
 def scan_references(requirements: dict[str, Requirement]) -> None:
@@ -150,31 +329,55 @@ def render_markdown(requirements: dict[str, Requirement]) -> str:
         "**A reference is a claim, not proof.** `COVERED` means some module names the",
         "requirement and some test names it too; it does not mean the behaviour is correct.",
         "Only the review record and the test bodies establish that. `GAP` is the reliable",
-        "signal: nothing in the codebase mentions the requirement at all.",
+        "signal: nothing in the codebase mentions the requirement and no FSD behaviour",
+        "claims to implement it.",
+        "",
+        "A `-VIA` status means the requirement is served through the FSD's own",
+        "decomposition — the code annotates `FS-301`, and the FSD says FS-301 implements",
+        "`FR-401`. That is one link weaker than a direct reference, so it is reported",
+        "separately and never merged into the direct count. The `Code` column names the",
+        "FS providing the chain.",
         "",
         "## Summary by family",
         "",
-        "| Family | Total | Covered | Untested | Gap |",
-        "|---|---|---|---|---|",
+        "| Family | Total | Covered | Covered via FS | Untested | Untested via FS "
+        "| Test-only | Gap |",
+        "|---|---|---|---|---|---|---|---|",
     ]
-    for family in FAMILIES:
+    for family in [*FAMILIES, *sorted(f for f in counts if f not in FAMILIES)]:
         row = counts.get(family)
-        if not row:
+        if not row or family == "OQ":
             continue
+        label = family if family in FAMILIES else f"{family} (unrecognised)"
         lines.append(
-            f"| {family} | {row['TOTAL']} | {row.get('COVERED', 0)} | "
-            f"{row.get('UNTESTED', 0)} | {row.get('GAP', 0)} |"
-        )
-    unknown = [f for f in counts if f not in FAMILIES]
-    for family in sorted(unknown):
-        row = counts[family]
-        lines.append(
-            f"| {family} (unrecognised) | {row['TOTAL']} | {row.get('COVERED', 0)} | "
-            f"{row.get('UNTESTED', 0)} | {row.get('GAP', 0)} |"
+            f"| {label} | {row['TOTAL']} | {row.get('COVERED', 0)} | "
+            f"{row.get('COVERED-VIA', 0)} | {row.get('UNTESTED', 0)} | "
+            f"{row.get('UNTESTED-VIA', 0)} | {row.get('TEST-ONLY', 0)} | "
+            f"{row.get('GAP', 0)} |"
         )
 
+    oq = counts.get("OQ")
+    if oq:
+        lines += [
+            "",
+            "## Open questions (OQ) — decisions, not behaviours",
+            "",
+            f"{oq.get('ANSWERED', 0)} of {oq['TOTAL']} have a working assumption recorded in",
+            "`programs/sack-detection/program.yaml`, approved by the human at Gate 0. The rest",
+            "are still open, and each one is a question the mill has to answer — not a defect.",
+            "",
+            "| Question | State | Recorded in |",
+            "|---|---|---|",
+        ]
+        for requirement in sorted(
+            (r for r in requirements.values() if family_of(r.rid) == "OQ"),
+            key=lambda r: sort_key(r.rid),
+        ):
+            where = ", ".join(sorted(requirement.decided_in)) or "—"
+            lines.append(f"| {requirement.rid} | {requirement.status} | {where} |")
+
     untested = sorted(
-        (r for r in requirements.values() if r.status == "UNTESTED"),
+        (r for r in requirements.values() if r.status in ("UNTESTED", "UNTESTED-VIA")),
         key=lambda r: sort_key(r.rid),
     )
     if untested:
@@ -189,8 +392,69 @@ def render_markdown(requirements: dict[str, Requirement]) -> str:
             "|---|---|",
         ]
         for requirement in untested:
+            lines.append(f"| {requirement.rid} | {requirement.evidence} |")
+
+    dangling = sorted(
+        (r for r in requirements.values() if r.dangling), key=lambda r: sort_key(r.rid)
+    )
+    if dangling:
+        lines += [
+            "",
+            "## Dangling ids — cited in prose, defined by no heading",
+            "",
+            "These are almost always a mistyped cross-reference, and they are worse than",
+            "harmless: the id looks like a requirement, gets counted as one, and then shows",
+            "as an unmet gap for ever. Fix the citation in the document rather than writing",
+            "code to satisfy a requirement nobody wrote.",
+            "",
+            "| Id | Cited in |",
+            "|---|---|",
+        ]
+        for requirement in dangling:
             lines.append(
-                f"| {requirement.rid} | {', '.join(sorted(requirement.code))} |"
+                f"| {requirement.rid} | {', '.join(sorted(requirement.sources))} |"
+            )
+
+    gaps = sorted(
+        (r for r in requirements.values() if r.status == "GAP" and not r.dangling),
+        key=lambda r: sort_key(r.rid),
+    )
+    if gaps:
+        lines += [
+            "",
+            "## Gaps — nothing implements these, directly or through an FS",
+            "",
+            "This is the list a gate acts on. Each is either genuinely unbuilt (and must",
+            "appear in the deferred-scope section of the release notes) or an id the FSD",
+            "never decomposed, which is a documentation gap rather than a code one.",
+            "",
+            "| Requirement | Defined in |",
+            "|---|---|",
+        ]
+        for requirement in gaps:
+            sources = ", ".join(sorted(requirement.defined_in)) or "—"
+            lines.append(f"| {requirement.rid} | {sources} |")
+
+    test_only = sorted(
+        (r for r in requirements.values() if r.status == "TEST-ONLY"),
+        key=lambda r: sort_key(r.rid),
+    )
+    if test_only:
+        lines += [
+            "",
+            "## Asserted by a test, named by no module",
+            "",
+            "For a performance, reliability or security budget this is the right shape —",
+            "NFR-101's latency ceiling belongs in the acceptance harness, not in a docstring",
+            "on the module it constrains. For anything describing *behaviour* it is worth a",
+            "second look: a test naming a rule no module claims may be testing its own fake.",
+            "",
+            "| Requirement | Asserted by |",
+            "|---|---|",
+        ]
+        for requirement in test_only:
+            lines.append(
+                f"| {requirement.rid} | {', '.join(sorted(requirement.tests))} |"
             )
 
     invented = sorted(
@@ -220,9 +484,10 @@ def render_markdown(requirements: dict[str, Requirement]) -> str:
         "|---|---|---|---|",
     ]
     for requirement in sorted(requirements.values(), key=lambda r: sort_key(r.rid)):
-        code = ", ".join(sorted(requirement.code)) or "—"
         tests = ", ".join(sorted(requirement.tests)) or "—"
-        lines.append(f"| {requirement.rid} | {requirement.status} | {code} | {tests} |")
+        lines.append(
+            f"| {requirement.rid} | {requirement.status} | {requirement.evidence} | {tests} |"
+        )
     lines.append("")
     return "\n".join(lines)
 
@@ -248,34 +513,71 @@ def main() -> int:
         )
         return 2
     scan_references(requirements)
+    scan_decisions(requirements)
+    apply_decomposition(requirements, fsd_decomposition())
 
     counts = summarise(requirements)
     total = sum(row["TOTAL"] for row in counts.values())
     covered = sum(row.get("COVERED", 0) for row in counts.values())
+    covered_via = sum(row.get("COVERED-VIA", 0) for row in counts.values())
     untested = sum(row.get("UNTESTED", 0) for row in counts.values())
+    untested_via = sum(row.get("UNTESTED-VIA", 0) for row in counts.values())
+    test_only = sum(row.get("TEST-ONLY", 0) for row in counts.values())
     gaps = sum(row.get("GAP", 0) for row in counts.values())
+    oq = counts.get("OQ", {})
 
     print(f"{total} requirement ids across {len(counts)} families")
-    print(f"  covered  (code + test) : {covered}")
-    print(f"  untested (code only)   : {untested}")
-    print(f"  gap      (no reference): {gaps}")
+    print(f"  covered  (code + test)     : {covered}")
+    print(f"  covered  (via an FSD FS)   : {covered_via}")
+    print(f"  untested (code only)       : {untested}")
+    print(f"  untested (via an FSD FS)   : {untested_via}")
+    print(f"  test-only (no module)      : {test_only}")
+    print(f"  gap      (nothing at all)  : {gaps}")
+    if oq:
+        print(
+            f"  open questions             : {oq.get('ANSWERED', 0)} answered, "
+            f"{oq.get('OPEN', 0)} open (decisions, not code)"
+        )
     print()
     for family in [*FAMILIES, *sorted(f for f in counts if f not in FAMILIES)]:
         row = counts.get(family)
         if not row:
             continue
         print(
-            f"  {family:<4} total {row['TOTAL']:>4}  covered {row.get('COVERED', 0):>4}  "
-            f"untested {row.get('UNTESTED', 0):>4}  gap {row.get('GAP', 0):>4}"
+            f"  {family:<4} total {row['TOTAL']:>4}  covered {row.get('COVERED', 0):>4}"
+            f" (+{row.get('COVERED-VIA', 0):>3} via)  untested {row.get('UNTESTED', 0):>4}"
+            f" (+{row.get('UNTESTED-VIA', 0):>3} via)  gap {row.get('GAP', 0):>4}"
         )
 
-    if untested:
+    if untested or untested_via:
         print("\nImplemented but named by no test:")
         for requirement in sorted(
-            (r for r in requirements.values() if r.status == "UNTESTED"),
+            (
+                r
+                for r in requirements.values()
+                if r.status in ("UNTESTED", "UNTESTED-VIA")
+            ),
             key=lambda r: sort_key(r.rid),
         ):
-            print(f"  {requirement.rid:<10} {', '.join(sorted(requirement.code))}")
+            print(f"  {requirement.rid:<10} {requirement.evidence}")
+
+    dangling = [r for r in requirements.values() if r.dangling]
+    if dangling:
+        print("\nDangling ids — cited in prose, defined by no heading (likely a typo):")
+        for requirement in sorted(dangling, key=lambda r: sort_key(r.rid)):
+            print(
+                f"  {requirement.rid:<10} cited in {', '.join(sorted(requirement.sources))}"
+            )
+
+    real_gaps = [
+        r for r in requirements.values() if r.status == "GAP" and not r.dangling
+    ]
+    if real_gaps:
+        print("\nGaps — nothing implements these, directly or through an FS:")
+        for requirement in sorted(real_gaps, key=lambda r: sort_key(r.rid)):
+            print(
+                f"  {requirement.rid:<10} defined in {', '.join(sorted(requirement.defined_in))}"
+            )
 
     invented = [
         r for r in requirements.values() if "(not in any document)" in r.sources

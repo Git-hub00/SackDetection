@@ -27,6 +27,7 @@ from app.core.heartbeat import BEAT_INTERVAL_S, beat
 from app.core.logging import configure_logging
 from app.core.redisbus import make_redis
 from app.core.settings import load_settings
+from app.services.alerts import AlertService
 from app.services.recovery import recover_on_start
 from app.services.session_manager import (
     OBSERVATION_CHANNEL,
@@ -49,7 +50,12 @@ def main() -> None:  # pragma: no cover - the loop is a process entry point
     factory = make_session_factory(make_engine(settings.database_url))
     client = make_redis(settings.redis_url)
 
-    report = recover_on_start(factory)
+    # No `catchup_available`: the catch-up worker is an opt-in compose profile and is
+    # off in the shipped stack, so any gap this finds is one nobody will ever look at.
+    # It is marked UNVERIFIED and raises MISSING_VIDEO here rather than waiting in a
+    # PENDING queue no process is draining — which is how FS-1103 came to be inert on
+    # every default install. `alert_service` is what puts it in the review queue.
+    report = recover_on_start(factory, alert_service=AlertService(factory, client))
     log.info(
         "startup_recovery",
         sessions=report.sessions_reloaded,

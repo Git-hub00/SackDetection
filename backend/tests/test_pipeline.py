@@ -777,6 +777,40 @@ class TestOpeningCounters:
         assert _durable_counts(factory, session_id) == (1, 0)
         assert pipeline._counters == (1, 0), "the database, not the opening guess"
 
+    def test_seeding_after_construction_reaches_the_overlay(
+        self, tmp_path: Path, factory: Any
+    ) -> None:
+        """The worker seeds an ALREADY-BUILT pipeline, so that path must work.
+
+        This is the assertion whose absence hid the real defect. The worker could only
+        look the counters up after `build_pipeline` returned, and assigning
+        `opening_counters` at that point is a no-op — the field is consumed in
+        `__post_init__`. Three tests covered the helper that produced the number and
+        none covered the pipeline that had to receive it, so a green suite reported a
+        fix that changed nothing on screen.
+        """
+        import hashlib
+
+        rendered: dict[tuple[int, int], str] = {}
+        for opening in ((0, 0), (57, 2)):
+            seen: list = []
+            pipeline, _, _ = _build(
+                scenarios.CLEAN_LOAD, tmp_path, factory, on_frame=_collect(seen)
+            )
+            assert pipeline._counters == (0, 0), "built with nothing carried"
+            pipeline.seed_counters(*opening)
+            # Both must move: reporting one opening value while counting from another
+            # is how a plausible-looking overlay disagrees with the session record.
+            assert pipeline._counters == opening
+            assert pipeline.opening_counters == opening
+            pipeline.run()
+            assert seen, "no frames rendered"
+            rendered[opening] = hashlib.sha256(seen[0].tobytes()).hexdigest()
+
+        assert rendered[(0, 0)] != rendered[(57, 2)], (
+            "the seeded NET must be visible in the burned-in overlay"
+        )
+
 
 class TestRetention:
     def test_per_frame_records_are_bounded_when_asked(self, tmp_path: Path, factory: Any) -> None:

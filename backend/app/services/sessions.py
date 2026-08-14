@@ -31,6 +31,11 @@ alternative loses counts silently — the one failure this product cannot have:
    match below ``reassoc_match_min`` therefore opens a new session and raises
    UNCERTAIN_ASSIGNMENT rather than guessing (FR-302/BR-16 principle).
 4. **Some camera is always Primary.** FS-501 makes the Primary the only committer,
+   which is also how FR-303 (cross-camera identity) is satisfied: rather than trying
+   to match one physical sack across three views — which no 2D tracker does reliably
+   — only one camera per area may commit, so three cameras seeing one sack still
+   produce one count. FR-503's simultaneous vehicles are kept apart by area and by
+   vehicle track, so two trucks loading at once hold two independent live counts.
    so an area with no Primary counts nothing at all. If configuration leaves one
    unset, this coordinator elects the first healthy camera and says so, rather
    than sitting silent.

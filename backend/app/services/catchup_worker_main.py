@@ -63,7 +63,9 @@ def main() -> None:  # pragma: no cover - the logic is exercised via recovery.py
     sink = EventCommitter(factory, publisher)
     footage = NvrFootage(settings)
 
-    report = recover_on_start(factory)
+    # This worker IS the queue processor, so a new gap can legitimately start life
+    # PENDING here and be resolved by the loop below.
+    report = recover_on_start(factory, catchup_available=True, alert_service=alerts)
     log.info(
         "startup_recovery",
         sessions=report.sessions_reloaded,

@@ -495,6 +495,104 @@ class TestCancelRace:
         with factory() as db:
             assert db.get(Upload, upload_id).status == "CANCELLED"
 
+    def test_a_cancel_landing_inside_the_checkpoint_is_not_overwritten(
+        self, factory: Any, tmp_path: Path
+    ) -> None:
+        """The race the test above does NOT reach — and the one that actually bit.
+
+        Cancelling between frames only exercises the check at the top of the
+        checkpoint, which was never the broken part. The real window opened *inside*
+        the checkpoint: the status was read, `LiveDemand.busy()` made a round trip,
+        and the status test then used the value from before that trip. A cancel
+        committing during the trip was written straight over.
+
+        `busy()` is the injection point because it is the round trip. If this test
+        passes while the checkpoint tests a stale attribute, the test is wrong — so
+        it also asserts the run did not go on to COMPLETED, which is the symptom an
+        operator would actually see after being told the upload had stopped.
+        """
+        upload_id = make_upload(factory, tmp_path, total_frames=200)
+
+        class CancelDuringBusy:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def busy(self) -> bool:
+                self.calls += 1
+                if self.calls == 3:
+                    with factory() as db:
+                        db.get(Upload, upload_id).status = "CANCELLED"
+                        db.commit()
+                return False
+
+        live = CancelDuringBusy()
+        runner(factory, FakePipeline(200), live_demand=live).run(upload_id)
+
+        assert live.calls >= 3, "the injection point was never reached"
+        with factory() as db:
+            row = db.get(Upload, upload_id)
+        assert row.status == "CANCELLED", "the operator's decision was overwritten"
+        assert row.status != "COMPLETED"
+
+    def test_progress_time_advances_even_when_the_frame_count_is_unknown(
+        self, factory: Any, tmp_path: Path
+    ) -> None:
+        """`updated_at` is what tells a live upload from an abandoned one.
+
+        On the documented unknown-total path there is no percentage to write, so the
+        row had no changed attribute, so SQLAlchemy emitted no UPDATE, so the column's
+        `onupdate` never fired and the timestamp froze at claim time. Fifteen minutes
+        later `reclaim_stale` handed a perfectly healthy upload to a second worker —
+        the exact failure the reclaim was added to prevent, caused by the reclaim.
+        """
+        upload_id = make_upload(factory, tmp_path, total_frames=None)
+        with factory() as db:
+            row = db.get(Upload, upload_id)
+            row.status = "PROCESSING"
+            row.updated_at = datetime(2020, 1, 1, tzinfo=UTC)
+            db.commit()
+            frozen = row.updated_at
+
+        UploadRunner(factory, pipeline_factory=lambda **_: FakePipeline(50))._checkpoint(
+            upload_id, done=10, total_frames=None
+        )
+
+        with factory() as db:
+            assert db.get(Upload, upload_id).updated_at > frozen
+
+    def test_an_abandoned_analysis_is_closed_rather_than_left_looking_live(
+        self, factory: Any, tmp_path: Path
+    ) -> None:
+        """Two sessions for one file, both plausible, is worse than one plus a reason.
+
+        The reclaim re-queues the file and the retry opens a NEW session. Without
+        closing the first, History shows two UPLOAD sessions for one video — one stuck
+        at PROCESSING with a partial count — and nothing says which is the answer.
+        """
+        upload_id = make_upload(factory, tmp_path, total_frames=200)
+        with factory() as db:
+            session = SessionRow(type="UPLOAD", vehicle_label="Vehicle 1", status="PROCESSING")
+            db.add(session)
+            db.flush()
+            row = db.get(Upload, upload_id)
+            row.status, row.session_id = "PROCESSING", session.id
+            row.updated_at = datetime(2020, 1, 1, tzinfo=UTC)
+            db.commit()
+            session_id = int(session.id)
+
+        assert UploadRunner(
+            factory, pipeline_factory=lambda **_: FakePipeline()
+        ).reclaim_stale() == [upload_id]
+
+        with factory() as db:
+            abandoned = db.get(SessionRow, session_id)
+            assert abandoned.status == "FAILED"
+            assert [note["kind"] for note in abandoned.notes] == ["UPLOAD_ABANDONED"]
+            assert "incomplete" in abandoned.notes[0]["message"]
+            # The upload no longer points at the dead run, so the Uploads screen does
+            # not deep-link an operator into a failed partial analysis.
+            assert db.get(Upload, upload_id).session_id is None
+
 
 # ── Claiming ───────────────────────────────────────────────────────────────
 

@@ -12,6 +12,8 @@ offline run does not:
 3. **Write `Camera.status`** so the dashboard's dot and banners reflect reality.
    Nothing else writes it, so without this every camera reads OK forever — including
    one that has been unplugged since Tuesday.
+4. **Capture the FS-901 vehicle stills.** Only the live path sees the truck arrive
+   and leave, so this is the only place FR-1303's first/final images can be taken.
 
 Only the **primary** camera commits counts (FS-501). A secondary runs the identical
 pipeline into a `ShadowSink`, so it is warm and correct for failover but cannot
@@ -32,9 +34,11 @@ from app.core.logging import configure_logging
 from app.core.redisbus import frames_key, live_lag_key, make_redis, observations_channel
 from app.core.settings import Settings, load_settings
 from app.models import Camera, SystemState
+from app.services.alerts import AlertService
 from app.services.events import CommitSink, EventCommitter
 from app.services.recovery import LAST_FRAME_KEY
 from app.services.session_manager import ASSIGNMENT_CHANNEL, OBSERVATION_CHANNEL
+from app.services.vehicle_images import VehicleImageCapture
 
 log = structlog.get_logger("camera-worker")
 
@@ -128,6 +132,41 @@ def _durable_counters(factory, session_id: int) -> tuple[int, int]:  # noqa: ANN
         log.warning("opening_counters_read_failed", session_id=session_id, error=str(exc))
         return (0, 0)
     return (int(row.loaded_count), int(row.removed_count)) if row else (0, 0)
+
+
+def _adopt_preexisting(pipeline, factory, observation, session_id: int) -> None:  # noqa: ANN001
+    """FS-404 at the moment a session opens: sacks already on the bed count for zero.
+
+    Nothing did this, so `register_ghost` had no production caller and the behaviour
+    was absent from the running system. A truck arriving with sacks already aboard had
+    each of them counted as a fresh load the first time it moved — an over-count with
+    a clean-looking session record, since the `preexisting_sacks` badge that warns an
+    operator to check was also never set.
+    """
+    inside = {
+        sack.track_id: key
+        for sack in observation.sacks
+        for key, is_inside in sack.zones.items()
+        if is_inside and key != LOADING_ZONE_KEY
+    }
+    if not inside:
+        return
+    adopted = pipeline.fsm.adopt_preexisting(inside, observation.video_ts)
+    if not adopted:
+        return
+    log.info("preexisting_sacks_adopted", session_id=session_id, tracks=adopted)
+    try:
+        from app.models import SessionRow
+
+        with factory() as db:
+            row = db.get(SessionRow, session_id)
+            if row is not None and not row.preexisting_sacks:
+                # FS-306/FS-404: the badge is the operator's cue that the net is
+                # "loaded during this session", not "sacks on the truck".
+                row.preexisting_sacks = True
+                db.commit()
+    except Exception as exc:  # noqa: BLE001 - the ghosts are registered either way
+        log.warning("preexisting_flag_failed", session_id=session_id, error=str(exc))
 
 
 def _detector(settings: Settings):  # noqa: ANN202
@@ -264,6 +303,18 @@ class AssignmentListener:
         except Exception as exc:  # noqa: BLE001 - a bad frame must not stop counting
             log.warning("assignment_poll_failed", error=str(exc))
         return newest
+
+
+#: FS-601 message text per counting-uncertainty code. Written out rather than
+#: generated from the code so an operator reads a sentence, not an enum.
+UNCERTAINTY_MESSAGES = {
+    "UNCERTAIN_CROSSING": "A sack crossing could not be judged with confidence",
+    "UNCERTAIN_ASSIGNMENT": "A sack could not be assigned to one vehicle with confidence",
+    "UNCERTAIN_HANDOVER": "Counting moved to another camera; track identities do not carry across",
+    "OCCLUSION": "The loading area was blocked for long enough to lose sight of a sack",
+    "LOW_CONFIDENCE": "Detection confidence stayed below the counting threshold",
+    "TIE_BREAK": "Two sacks overlapped too closely to separate",
+}
 
 
 class LiveReporter:
@@ -427,21 +478,44 @@ def run(camera_id: int) -> None:  # pragma: no cover - the loop is a process ent
         db.expunge(camera)
 
     reporter = LiveReporter(settings, factory, camera)
+    alerts = AlertService(
+        factory,
+        make_redis(settings.redis_url),
+        media_root=Path(settings.media_root),
+        clip_pre_s=settings.clips.pre_s,
+        clip_post_s=settings.clips.post_s,
+        clip_retention_days=settings.clips.retention_days,
+    )
     pipeline = build_pipeline(settings, factory, camera, session_id=NO_SESSION)
     gate = pipeline.sink if isinstance(pipeline.sink, SessionGatedSink) else None
     assignments = AssignmentListener(make_redis(settings.redis_url), camera.area_id)
+    # FS-901 stills are taken by the PRIMARY only. A secondary would write a second
+    # pair of "first sighting" images for the same truck, and Session detail shows the
+    # first match of each kind — so which camera's view an operator saw would depend
+    # on insertion order.
+    images = (
+        VehicleImageCapture(factory, settings.media_root, camera.id) if camera.is_primary else None
+    )
     # Adopt whatever is already open BEFORE the first frame, so a restart mid-load
     # keeps counting instead of waiting for the next transition.
     opening = assignments.current(factory)
     pipeline.session_id = opening
     if gate is not None:
         gate.session_id = opening
+    if images is not None and opening != NO_SESSION:
+        # A restart mid-load has already missed the arrival window, so the first
+        # sighting is genuinely gone. Opening the capture anyway is still right: the
+        # final image is the one that shows the loaded truck, and that is still ahead.
+        images.session_opened(opening, time.time())
     if opening != NO_SESSION:
         # Seed the burned-in NET from the durable counters. `opening_counters` exists
         # for exactly this and was unset, so a worker restarted mid-load drew NET 0
         # over the video until it happened to commit something — and that video is
         # the evidence an operator shows at the gate.
-        pipeline.opening_counters = _durable_counters(factory, opening)
+        # `seed_counters`, not `opening_counters = ...`: the field is read once in
+        # __post_init__, so assigning it here changed nothing and the overlay kept
+        # drawing NET 0. See CameraPipeline.seed_counters.
+        pipeline.seed_counters(*_durable_counters(factory, opening))
         log.info(
             "adopted_open_session",
             camera_id=camera_id,
@@ -449,25 +523,78 @@ def run(camera_id: int) -> None:  # pragma: no cover - the loop is a process ent
             opening_counters=pipeline.opening_counters,
         )
 
+    def on_uncertainty(code: str, track_id: int, detail: str, wall_ts: float) -> None:
+        """Put an FS-601 counting uncertainty into the review queue (FS-604).
+
+        This is the consumer that did not exist. The FSM decided these, the pipeline
+        collected them into `result.alerts`, and nothing read the list — so six of the
+        ten catalogue codes had no producer, the live path never wrote an alert row,
+        and BRD metric M3 (flagged-error coverage) was zero by construction. A count
+        the system itself judged doubtful reached the operator looking as sound as any
+        other.
+
+        Declined when no session is open: an uncertainty about a crossing that belongs
+        to no load has nothing to attach to, and `alerts.session_id` is a foreign key.
+        """
+        session = pipeline.session_id
+        if session == NO_SESSION:
+            return
+        message = UNCERTAINTY_MESSAGES.get(code, "The system was not confident about a crossing")
+        if detail:
+            message = f"{message} — {detail}"
+        try:
+            alerts.raise_uncertainty(
+                code,
+                session_id=session,
+                camera_id=camera_id,
+                message=f"{message} (track {track_id})",
+                trigger_ts=wall_ts,
+            )
+        except Exception as exc:  # noqa: BLE001 - a flag failing must not stop counting
+            log.error("uncertainty_alert_failed", code=code, session_id=session, error=str(exc))
+
     def on_frame(observation, image) -> None:  # noqa: ANN001
         assigned = assignments.poll()
         if assigned is not None:
+            previous = pipeline.session_id
             pipeline.session_id = assigned
             if gate is not None:
                 gate.session_id = assigned
+            if assigned != NO_SESSION and assigned != previous:
+                _adopt_preexisting(pipeline, factory, observation, assigned)
+            if images is not None and assigned != previous:
+                # The transition IS the trigger. A session that closes writes its
+                # stills now, because the frames they are cut from are in memory and
+                # will not be a moment later.
+                if previous != NO_SESSION:
+                    images.session_closed(observation.ts)
+                if assigned != NO_SESSION:
+                    images.session_opened(assigned, observation.ts)
             log.info("session_assigned", camera_id=camera_id, session_id=assigned)
+        if images is not None:
+            images.offer(observation.ts, image, observation.vehicles)
         reporter.on_frame(observation, image)
 
     pipeline.on_frame = on_frame
     pipeline.persist_last_frame_ts = reporter.persist_last_frame_ts
     pipeline.last_frame_ts_interval_s = LAST_FRAME_INTERVAL_S
     pipeline.on_alert = reporter.on_alert
+    # Only the primary raises counting uncertainties. A secondary runs the same FSM
+    # for failover warmth (FS-501), so leaving this wired on both would file two
+    # alerts per ambiguous crossing and double the review queue.
+    if camera.is_primary:
+        pipeline.on_uncertainty = on_uncertainty
 
     log.info("camera_worker_started", camera_id=camera_id, primary=camera.is_primary)
     reporter.set_status("OK")
     try:
         pipeline.run()
     finally:
+        # A worker stopping mid-session still holds the best frames it saw. Writing
+        # them is better than discarding them: a session that ends because the process
+        # died is exactly the one somebody will want a picture of.
+        if images is not None:
+            images.session_closed()
         # The worker is stopping, so the camera is no longer being watched. Saying so
         # is the whole point: a stale OK is what this module exists to prevent.
         reporter.set_status("OFFLINE")

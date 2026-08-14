@@ -35,7 +35,7 @@ from pathlib import Path
 from typing import Protocol
 
 import structlog
-from sqlalchemy import select
+from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.models import MediaAsset, SessionRow, Upload
@@ -143,12 +143,51 @@ class UploadRunner:
                     "The worker analysing this file stopped responding; it was returned "
                     "to the queue."
                 )
+                row.updated_at = moment
+                # The abandoned run left a half-finished UPLOAD session behind. Left
+                # alone it sits at PROCESSING with a partial count for ever, and the
+                # re-analysis creates a SECOND session for the same file — two rows,
+                # both looking like the answer, with nothing to say which. Marking the
+                # first FAILED with a note is what makes the pair explainable.
+                self._abandon_session(db, row)
                 reclaimed.append(row.id)
             db.commit()
         for upload_id in reclaimed:
             log.warning("upload_reclaimed", upload_id=upload_id)
             self._publish(UploadProgress(upload_id, "QUEUED", 0, None))
         return reclaimed
+
+    @staticmethod
+    def _abandon_session(db: Session, upload: Upload) -> None:
+        """Close out the session a dead worker left mid-analysis.
+
+        Its counts are whatever the worker had reached when it died, which is not the
+        answer to anything. FAILED plus a note is honest; PROCESSING for ever next to
+        a second COMPLETED session for the same file is not.
+        """
+        if upload.session_id is None:
+            return
+        row = db.get(SessionRow, upload.session_id)
+        if row is None or row.status in ("COMPLETED", "FAILED"):
+            return
+        row.status = "FAILED"
+        row.ended_at = row.ended_at or datetime.now(UTC)
+        row.notes = [
+            *(row.notes or []),
+            {
+                "kind": "UPLOAD_ABANDONED",
+                "message": (
+                    "the worker analysing this file stopped responding, so this "
+                    f"analysis is incomplete and its counts ({row.loaded_count} loaded, "
+                    f"{row.removed_count} removed) are partial; the file was re-queued "
+                    "and the complete result is in a later session"
+                ),
+                "at": datetime.now(UTC).isoformat(),
+            },
+        ]
+        # The re-analysis makes its own session, so this row must not keep the claim
+        # on the upload — otherwise the Uploads screen deep-links to the failed one.
+        upload.session_id = None
 
     def claim_next(self) -> int | None:
         """Take the oldest QUEUED upload, marking it PROCESSING atomically.
@@ -304,6 +343,10 @@ class UploadRunner:
                 db.commit()
         return done
 
+    #: The statuses a checkpoint is allowed to move between. Anything else — CANCELLED
+    #: above all — is a decision made elsewhere that this worker must not overwrite.
+    RUNNING = ("QUEUED", "PROCESSING", "PREEMPTED")
+
     def _checkpoint(
         self, upload_id: int, done: int, total_frames: int | None, *, force: bool = False
     ) -> None:
@@ -311,28 +354,60 @@ class UploadRunner:
 
         Cancellation is read from the database rather than a flag in memory: the
         operator clicks Cancel in the API process, not this one.
+
+        The write is **one conditional UPDATE**, and that is the whole point. The
+        previous version read the row, then called `self._live.busy()` — a round trip
+        that can take milliseconds — then tested the status it had read *before* that
+        round trip. A cancel committing inside that window left the in-session
+        attribute stale, so the guard passed, PROCESSING was written back over
+        CANCELLED, and an upload the API had already answered 200 CANCELLED ran to
+        COMPLETED. Putting the status test in the WHERE clause means the database
+        decides, at write time, with no window to lose the race in.
+
+        `updated_at` is set explicitly rather than left to the column's `onupdate`,
+        which only fires when some *other* attribute changed. On the documented
+        unknown-frame-count path `fraction` is None and nothing else moves, so the
+        timestamp froze — and `reclaim_stale` then handed a perfectly healthy upload
+        to a second worker fifteen minutes in.
         """
+        # Outside the transaction on purpose: it is an external read, and holding a
+        # row across it is what created the race in the first place.
+        yielding = bool(self._live and self._live.busy())
+        next_status = "PREEMPTED" if yielding else "PROCESSING"
+
         with self._factory() as db:
-            row = db.get(Upload, upload_id)
-            if row is None:
-                raise CancelledUpload("the upload row disappeared")
-            if row.status == "CANCELLED":
-                raise CancelledUpload("cancelled by the operator")
-            progress = UploadProgress(upload_id, row.status, done, total_frames or row.total_frames)
-            fraction = progress.fraction
+            total = total_frames
+            if total is None:
+                total = db.execute(
+                    select(Upload.total_frames).where(Upload.id == upload_id)
+                ).scalar_one_or_none()
+            fraction = UploadProgress(upload_id, next_status, done, total).fraction
+            values: dict[str, object] = {
+                "status": next_status,
+                "updated_at": func.now(),
+            }
             if fraction is not None:
-                row.progress = fraction
-            yielding = bool(self._live and self._live.busy())
-            # Only ever move between the two RUNNING statuses. Writing one
-            # unconditionally overwrote a CANCELLED that landed between the read
-            # above and this line, so the operator's click was silently undone and
-            # the file kept processing.
-            if row.status in ("QUEUED", "PROCESSING", "PREEMPTED"):
-                row.status = "PREEMPTED" if yielding else "PROCESSING"
+                values["progress"] = fraction
+            # `rowcount` is what makes this a race-free test-and-set: zero rows updated
+            # means the WHERE no longer matched, i.e. somebody cancelled.
+            claimed: int = db.execute(
+                update(Upload)
+                .where(Upload.id == upload_id, Upload.status.in_(self.RUNNING))
+                .values(**values)
+            ).rowcount  # type: ignore[attr-defined]
             db.commit()
-            status = row.status
+            if claimed == 0:
+                # Either cancelled or gone. Both end this run; the message says which,
+                # because "cancelled" and "the row vanished" call for different
+                # follow-up from whoever reads the log.
+                status = db.execute(
+                    select(Upload.status).where(Upload.id == upload_id)
+                ).scalar_one_or_none()
+                if status is None:
+                    raise CancelledUpload("the upload row disappeared")
+                raise CancelledUpload(f"stopped by {status.lower()}")
         if force or yielding or done % self._progress_every == 0:
-            self._publish(UploadProgress(upload_id, status, done, total_frames))
+            self._publish(UploadProgress(upload_id, next_status, done, total_frames))
 
     def _finish_session(self, session_id: int, *, status: str) -> None:
         with self._factory() as db:

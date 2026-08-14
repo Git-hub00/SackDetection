@@ -29,13 +29,38 @@ RECALL_FLOOR = 0.97
 
 
 def looks_synthetic(data: Path) -> bool:
+    """Whether this dataset may NOT be used to clear the bring-up banner.
+
+    NFR-204 is a claim about real footage from this mill, so a PASS verdict on
+    generated scenes must be impossible. That makes this function a gate, and a gate
+    has to fail **closed**.
+
+    It used to fail open: the test was "does the path contain 'synth'", so
+    `--out training/dataset/v2` made generated data eligible for PASS. The name of a
+    directory is not evidence about what is in it.
+
+    Now the generator stamps `synthetic: true` into `data.yaml`, and anything that
+    cannot be read as an explicit `synthetic: false` is treated as synthetic. That is
+    the conservative direction: mislabelling real data as synthetic costs a banner
+    that stays up until someone corrects the file, while the other mistake ships an
+    unvalidated model reported as production-valid.
+    """
     if "synth" in str(data).lower():
         return True
     try:
         raw = yaml.safe_load(data.read_text(encoding="utf-8")) or {}
-    except OSError:
-        return False
-    return bool(raw.get("synthetic")) or "synth" in str(raw.get("path", "")).lower()
+    except (OSError, yaml.YAMLError):
+        # Unreadable dataset descriptor: we cannot establish that this is real mill
+        # footage, so we do not let it clear the banner.
+        return True
+    if "synth" in str(raw.get("path", "")).lower():
+        return True
+    declared = raw.get("synthetic")
+    if declared is None:
+        # Undeclared. Real mill datasets are assembled deliberately (DR-101) and can
+        # carry one line saying so; silence is not a claim of authenticity.
+        return True
+    return bool(declared)
 
 
 def evaluate(weights: Path, data: Path, split: str, imgsz: int) -> dict:
