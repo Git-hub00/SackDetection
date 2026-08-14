@@ -99,19 +99,26 @@ python3 training/export.py --weights training/artifacts/best.pt
 # 4. Build the TensorRT engine on the deployment GPU (not portable between GPUs).
 trtexec --onnx=training/artifacts/best.onnx --saveEngine=/data/models/sack.engine --fp16
 
-# 5. Register it. `metrics` must include the evaluate.py verdict verbatim: the API
-#    reads it to decide whether the bring-up banner comes down, and a PASS written
-#    by hand for a model that did not earn it is the one lie this system cannot
-#    detect.
-psql -c "INSERT INTO model_versions (name, engine_path, metrics, is_active)
-         VALUES ('sack-2026-09-mill-a', '/data/models/sack.engine',
-                 '$(cat training/artifacts/eval.json)'::jsonb, true)"
-psql -c "UPDATE model_versions SET is_active = false WHERE name <> 'sack-2026-09-mill-a'"
+# 5. Register it. Use the script, NOT a hand-written INSERT: it copies the verdict
+#    from evaluate.py's own report and refuses to take one from the command line.
+#    A `PASS` typed by hand for a model that never earned it is the one lie this
+#    system cannot detect, because every downstream check trusts that field.
+python3 training/register.py \
+  --name sack-2026-09-mill-a \
+  --engine /data/models/sack.engine \
+  --report training/artifacts/eval.json \
+  --card training/artifacts/model_card.json \
+  --activate
 ```
 
-After step 5, reload the dashboard: if the banner is gone, the metrics recorded a
-`PASS` on a non-synthetic dataset. If it is still there, check
-`GET /api/models` — the `validated` column explains why.
+The script prints, in plain words, whether the bring-up banner will stay up. It
+refuses to register a model with no evaluation report at all, because that would be
+indistinguishable from a validated one. Activating also demotes every other row:
+two active models make "which model produced this count" unanswerable for every
+session recorded while both were set.
+
+Reload the dashboard to confirm. If the banner is still there, `GET /api/models` →
+the `validated` column explains why.
 
 ## 4. Logs, upgrades, backups
 

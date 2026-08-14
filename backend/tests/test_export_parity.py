@@ -1,0 +1,143 @@
+"""Tests for the ONNX export parity check (`training/export.py`).
+
+The check guards a production artifact: it is the only thing standing between "the
+export silently changed the model" and a detector that runs, returns plausible
+boxes, and counts wrongly. It was retuned once — from a fixed 6-pixel centre
+tolerance to IoU matching against confident detections — after the fixed tolerance
+failed a faithful export at 0.81.
+
+A retuned check has to be shown to still have teeth, which is what these tests are
+for. Every case below asserts the check REJECTS a specific way an export can break.
+"""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "training"))
+
+from export import MIN_AGREEMENT, MIN_IOU, _agreement, _iou  # noqa: E402
+
+
+def box(cls: int, x1: float, y1: float, x2: float, y2: float) -> tuple:
+    return (cls, x1, y1, x2, y2)
+
+
+SACK = box(0, 100.0, 100.0, 200.0, 200.0)
+VEHICLE = box(1, 300.0, 300.0, 600.0, 500.0)
+
+
+class TestIou:
+    def test_identical_boxes(self) -> None:
+        assert _iou(SACK, SACK) == pytest.approx(1.0)
+
+    def test_different_classes_never_match(self) -> None:
+        """A sack counted as a vehicle is not the same detection."""
+        same_place = box(1, *SACK[1:])
+        assert _iou(SACK, same_place) == 0.0
+
+    def test_disjoint_boxes(self) -> None:
+        assert _iou(SACK, box(0, 900.0, 900.0, 950.0, 950.0)) == 0.0
+
+    def test_touching_edges_do_not_overlap(self) -> None:
+        assert _iou(SACK, box(0, 200.0, 100.0, 300.0, 200.0)) == 0.0
+
+    def test_half_overlap(self) -> None:
+        shifted = box(0, 150.0, 100.0, 250.0, 200.0)
+        # intersection 50x100, union 2*10000 - 5000
+        assert _iou(SACK, shifted) == pytest.approx(5000 / 15000)
+
+    def test_a_degenerate_box_does_not_divide_by_zero(self) -> None:
+        assert _iou(SACK, box(0, 150.0, 150.0, 150.0, 150.0)) == 0.0
+
+
+class TestAgreementHasTeeth:
+    """Each case is a way an export really breaks. The check must catch all of them."""
+
+    def test_a_faithful_export_agrees(self) -> None:
+        reference = [[SACK, VEHICLE]]
+        # Sub-pixel differences, which is what two runtimes actually produce.
+        candidate = [[box(0, 100.4, 99.6, 200.3, 200.2), box(1, 300.2, 300.1, 599.8, 500.4)]]
+        agreement, ious = _agreement(reference, candidate)
+        assert agreement == pytest.approx(1.0)
+        assert min(ious) > MIN_IOU
+
+    def test_an_export_that_produces_nothing_fails(self) -> None:
+        """A lost head, a wrong input layout: no boxes at all."""
+        agreement, _ = _agreement([[SACK, VEHICLE]], [[]])
+        assert agreement == 0.0
+        assert agreement < MIN_AGREEMENT
+
+    def test_an_export_that_transposed_its_output_fails(self) -> None:
+        """x and y swapped — plausible-looking boxes in the wrong places."""
+        transposed = [[box(0, 100.0, 100.0, 200.0, 200.0), box(1, 300.0, 300.0, 500.0, 600.0)]]
+        swapped_sack = box(0, 100.0, 100.0, 200.0, 200.0)
+        assert swapped_sack in transposed[0]  # the sack happens to be square
+        # The vehicle is not, and that is the one that reveals the transpose.
+        agreement, _ = _agreement([[VEHICLE]], [[box(1, 300.0, 300.0, 500.0, 600.0)]])
+        assert agreement < MIN_AGREEMENT
+
+    def test_an_export_that_lost_its_normalisation_fails(self) -> None:
+        """Boxes in 0-1 space instead of pixels — the units bug, in the detector."""
+        normalised = [[box(0, 0.1, 0.1, 0.2, 0.2), box(1, 0.3, 0.3, 0.6, 0.5)]]
+        agreement, _ = _agreement([[SACK, VEHICLE]], normalised)
+        assert agreement == 0.0
+
+    def test_an_export_that_lost_its_nms_fails_on_the_missing_ones(self) -> None:
+        """Duplicates cannot pad out the score: each candidate matches at most once."""
+        duplicated = [[SACK, SACK, SACK, SACK]]
+        agreement, _ = _agreement([[SACK, VEHICLE]], duplicated)
+        assert agreement == pytest.approx(0.5), "the vehicle is still missing"
+        assert agreement < MIN_AGREEMENT
+
+    def test_a_class_swap_fails(self) -> None:
+        """Sack and vehicle exchanged — every count would be wrong."""
+        swapped = [[box(1, *SACK[1:]), box(0, *VEHICLE[1:])]]
+        agreement, _ = _agreement([[SACK, VEHICLE]], swapped)
+        assert agreement == 0.0
+
+    def test_a_shift_large_relative_to_the_box_fails(self) -> None:
+        """The property the fixed-pixel tolerance got wrong, in the other direction.
+
+        A 60 px shift on a 100 px sack is a different object and must fail, even
+        though the same 60 px on a 600 px vehicle would not.
+        """
+        agreement, _ = _agreement([[SACK]], [[box(0, 160.0, 100.0, 260.0, 200.0)]])
+        assert agreement == 0.0
+
+    def test_a_shift_small_relative_to_the_box_passes(self) -> None:
+        """And the measured reality: ~4% of a box's size is runtime noise, not a bug."""
+        big = box(1, 300.0, 300.0, 600.0, 500.0)
+        nudged = box(1, 312.0, 308.0, 612.0, 508.0)  # 12 px on a 300 px box
+        agreement, _ = _agreement([[big]], [[nudged]])
+        assert agreement == pytest.approx(1.0)
+
+    def test_extra_candidate_boxes_do_not_raise_the_score(self) -> None:
+        """Agreement is over the REFERENCE set, so noise cannot inflate it."""
+        agreement, _ = _agreement([[SACK]], [[SACK, VEHICLE, box(0, 700.0, 700.0, 800.0, 800.0)]])
+        assert agreement == pytest.approx(1.0)
+
+    def test_an_empty_reference_is_vacuously_perfect(self) -> None:
+        # Nothing to reproduce. The caller separately refuses to certify with no
+        # sample images, so this cannot become an accidental pass.
+        agreement, _ = _agreement([[]], [[SACK]])
+        assert agreement == 1.0
+
+    def test_mismatched_frame_counts_raise_rather_than_silently_truncate(self) -> None:
+        """`strict=True` on the zip: comparing 12 frames against 8 would report a
+        pass on the 8 it happened to look at."""
+        with pytest.raises(ValueError):
+            _agreement([[SACK], [VEHICLE]], [[SACK]])
+
+
+class TestThresholds:
+    def test_the_thresholds_are_the_documented_ones(self) -> None:
+        # Pinned so a future "make it pass" edit is a visible change to a test.
+        assert MIN_IOU == 0.7
+        assert MIN_AGREEMENT == 0.95
+
+    def test_min_iou_is_stricter_than_coco_same_object(self) -> None:
+        assert MIN_IOU > 0.5
