@@ -12,6 +12,7 @@ from app.vision.geometry import (
     iou,
     overlap_area,
     point_in_polygon,
+    polygon_area,
 )
 
 SQUARE = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)]
@@ -104,3 +105,56 @@ class TestInteriorZone:
         assert Box(5, 5, 5, 9).is_degenerate()
         assert Box(5, 5, 9, 5).is_degenerate()
         assert Box(5, 5, 4, 9).area == 0.0
+
+
+class TestPolygonArea:
+    """`polygon_area` gates the calibration API (FS-103).
+
+    It is the check that refuses a zone too small to contain a sack, so a wrong
+    answer here re-opens the silent-zero-count failure it exists to prevent: a
+    camera that accepts its calibration, reports healthy, and counts nothing.
+    """
+
+    def test_a_square_measures_its_side_squared(self) -> None:
+        assert polygon_area([(0, 0), (10, 0), (10, 10), (0, 10)]) == pytest.approx(100.0)
+
+    def test_a_triangle_measures_half_the_bounding_box(self) -> None:
+        assert polygon_area([(0, 0), (10, 0), (0, 10)]) == pytest.approx(50.0)
+
+    def test_winding_direction_does_not_change_the_area(self) -> None:
+        """The editor's points arrive in whichever order the operator clicked.
+
+        Without the absolute value a clockwise polygon measures NEGATIVE, sails
+        under any minimum-area check, and the camera is calibrated blind.
+        """
+        clockwise = [(0, 0), (0, 10), (10, 10), (10, 0)]
+        anticlockwise = list(reversed(clockwise))
+        assert polygon_area(clockwise) == pytest.approx(polygon_area(anticlockwise))
+        assert polygon_area(clockwise) > 0
+
+    def test_fewer_than_three_points_has_no_area(self) -> None:
+        # A half-drawn polygon must measure zero so the caller refuses it, rather
+        # than raising from an index the loop never reaches.
+        assert polygon_area([]) == 0.0
+        assert polygon_area([(1, 1)]) == 0.0
+        assert polygon_area([(0, 0), (10, 10)]) == 0.0
+
+    def test_a_collinear_polygon_has_no_area(self) -> None:
+        """Three points on a line pass the vertex count and enclose nothing."""
+        assert polygon_area([(0, 0), (5, 5), (10, 10)]) == pytest.approx(0.0)
+
+    def test_a_concave_polygon_is_measured_correctly(self) -> None:
+        """An L-shaped bay is a normal thing to draw, and the shoelace formula
+        handles it — a bounding-box approximation would not."""
+        l_shape = [(0, 0), (10, 0), (10, 4), (4, 4), (4, 10), (0, 10)]
+        assert polygon_area(l_shape) == pytest.approx(10 * 4 + 4 * 6)
+
+    def test_the_normalised_editor_output_scales_to_a_usable_zone(self) -> None:
+        """The units contract, end to end: what the editor draws must be big enough.
+
+        0.8 x 0.7 of a 1080p frame is ~1.16 Mpx — comfortably past the API's
+        10 000 px² floor, which is what makes a normal calibration acceptable.
+        """
+        drawn = [(0.1, 0.2), (0.9, 0.2), (0.9, 0.9), (0.1, 0.9)]
+        pixels = [(x * 1920, y * 1080) for x, y in drawn]
+        assert polygon_area(pixels) == pytest.approx(0.8 * 1920 * 0.7 * 1080)

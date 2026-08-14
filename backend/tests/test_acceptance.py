@@ -620,9 +620,22 @@ ALL_NFRS = [
 
 
 def acceptance_report() -> dict:
+    """The report, and whether it is complete enough to be gate evidence.
+
+    `complete` is not decoration. A verdict is recorded by the test that measures it,
+    so anything that stops those tests running — a database that went down mid-run,
+    a `-k` filter, a collection error — produces a report with gaps. Written without
+    saying so, that file looks exactly like a full one, and it is the artefact a gate
+    reader trusts. So the report states its own completeness and names what is
+    missing, for the same reason a count on this dashboard never appears without its
+    caveats.
+    """
     by_requirement = {verdict.requirement: verdict for verdict in _VERDICTS}
+    missing = [nfr for nfr in ALL_NFRS if nfr not in by_requirement]
     return {
         "generated_from": "backend/tests/test_acceptance.py",
+        "complete": not missing,
+        "missing_verdicts": missing,
         "counts": {
             status: sum(1 for v in by_requirement.values() if v.status == status)
             for status in (MET, NOT_MET, CANNOT_VERIFY)
@@ -643,7 +656,12 @@ class TestTheReportItself:
         """
         covered = {verdict.requirement for verdict in _VERDICTS}
         missing = [nfr for nfr in ALL_NFRS if nfr not in covered]
-        assert not missing, f"no verdict recorded for: {missing}"
+        assert not missing, (
+            f"no verdict recorded for: {missing}. Each verdict is recorded by the test "
+            "that measures it, so this usually means those tests did not run — check "
+            "for collection errors or a database that was unavailable — rather than "
+            "that the harness is missing a requirement."
+        )
 
     def test_no_cannot_verify_entry_is_left_without_a_route_to_evidence(self) -> None:
         """CANNOT_VERIFY must never be a shrug.
@@ -662,10 +680,19 @@ class TestTheReportItself:
         failures = [verdict.requirement for verdict in _VERDICTS if verdict.status == NOT_MET]
         assert not failures, f"requirements measured and failed: {failures}"
 
+    def test_the_report_declares_its_own_completeness(self) -> None:
+        """An incomplete report must not read like a full one."""
+        report = acceptance_report()
+        assert "complete" in report and "missing_verdicts" in report
+        assert report["complete"] is (report["missing_verdicts"] == [])
+
     def test_the_report_is_written_for_the_gate(self, tmp_path: Path) -> None:
         report = acceptance_report()
         assert report["counts"][MET] >= 1
         assert report["counts"][CANNOT_VERIFY] >= 1
+        assert report["complete"] is True, (
+            f"refusing to publish a partial report; missing {report['missing_verdicts']}"
+        )
 
         target = Path(__file__).resolve().parents[2] / "docs" / "acceptance-report.json"
         target.parent.mkdir(parents=True, exist_ok=True)

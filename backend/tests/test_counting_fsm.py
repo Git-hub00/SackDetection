@@ -1170,3 +1170,55 @@ def test_freeze_latch_rearms_after_a_track_loss() -> None:
     for _ in range(80):  # re-identified, vehicle STILL undetected
         h.step([sack(1, IN_A)], [])
     assert h.alert_codes().count("UNCERTAIN_EXIT") == 2
+
+
+class TestResetTimeline:
+    """A clock discontinuity clears the monotonicity bound and nothing else.
+
+    Covered in the gated suite because it is a counting-core decision: dropping
+    track state here would forget which sacks are already inside a vehicle and
+    which have already been committed, so the next frame would re-count them.
+    """
+
+    def test_the_bound_is_cleared_but_track_state_survives(self) -> None:
+        fsm = CountingFsm(FsmParams())
+        zone = VehicleZone(vehicle_key="v1", zone=Box(100.0, 100.0, 300.0, 200.0))
+        for step in range(6):
+            fsm.step(
+                FrameInput(
+                    ts=100.0 + step * 0.25,
+                    sacks=[
+                        SackObservation(
+                            track_id=1, bbox=(180.0, 130.0, 220.0, 170.0), confidence=0.9
+                        )
+                    ],
+                    vehicles=[zone],
+                )
+            )
+        before = dict(fsm.tracks)
+        assert before, "the track must exist for this test to mean anything"
+
+        fsm.reset_timeline()
+
+        assert fsm.tracks.keys() == before.keys(), "a clock jump is not evidence of exit"
+        assert fsm._last_step_ts is None  # noqa: SLF001
+
+    def test_a_step_after_reset_is_accepted_however_far_the_clock_moved(self) -> None:
+        """The point of clearing the bound: the next frame must not be rejected as
+        out of order, which would stop this camera counting permanently."""
+        fsm = CountingFsm(FsmParams())
+        zone = VehicleZone(vehicle_key="v1", zone=Box(100.0, 100.0, 300.0, 200.0))
+        fsm.step(FrameInput(ts=5_000.0, sacks=[], vehicles=[zone]))
+        fsm.reset_timeline()
+
+        # A timestamp far in the past — exactly what an NTP step backwards produces.
+        result = fsm.step(FrameInput(ts=10.0, sacks=[], vehicles=[zone]))
+
+        assert result is not None
+        assert fsm._last_step_ts == 10.0  # noqa: SLF001
+
+    def test_reset_on_a_fresh_fsm_is_harmless(self) -> None:
+        fsm = CountingFsm(FsmParams())
+        fsm.reset_timeline()
+        assert fsm._last_step_ts is None  # noqa: SLF001
+        assert fsm.tracks == {}
