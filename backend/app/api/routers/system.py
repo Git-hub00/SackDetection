@@ -47,6 +47,9 @@ router = APIRouter(prefix="/api", tags=["system"])
 #: A loading zone smaller than this cannot contain a sack, so a camera calibrated
 #: with one counts nothing while reporting healthy. Roughly a 100x100 px region.
 MIN_ZONE_AREA_PX = 10_000.0
+#: And the bed band must be tall enough to hold one. A band thinner than this makes
+#: every interior zone degenerate, which is the same silent zero by another route.
+MIN_BAND_PX = 40.0
 
 
 # ── Areas ──────────────────────────────────────────────────────────────────
@@ -124,9 +127,23 @@ def set_area_mode(area_id: int, body: AreaModeIn, db: Session = DbSession) -> Ar
 
 
 @router.get("/cameras", response_model=list[CameraOut])
-def list_cameras(db: Session = DbSession) -> list[CameraOut]:
+def list_cameras(db: Session = DbSession, settings: Settings = AppSettings) -> list[CameraOut]:
+    """The camera list, with `status` corrected for whether a worker is running.
+
+    The Live and Grid screens read *this*, not `/api/health`, so applying the
+    no-worker override only there left those two screens showing a green dot and a
+    live-looking tile for a camera nobody is decoding — the exact display the
+    override exists to prevent.
+    """
     rows = db.execute(select(Camera).order_by(Camera.id)).scalars().all()
-    return [CameraOut.model_validate(row) for row in rows]
+    workers = _worker_liveness(settings, [row.id for row in rows])
+    out = []
+    for row in rows:
+        camera = CameraOut.model_validate(row)
+        if not workers.get(f"camera-worker:{row.id}", False):
+            camera.status = "OFFLINE"
+        out.append(camera)
+    return out
 
 
 @router.post("/cameras", response_model=CameraOut, status_code=201)
@@ -219,6 +236,19 @@ def set_calibration(camera_id: int, body: CalibrationIn, db: Session = DbSession
         # A half-drawn polygon or an inverted bed band makes the camera count zero
         # and raise nothing, so it is refused here rather than stored.
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    band_px = pixels.bed_band[1] - pixels.bed_band[0]
+    if band_px < MIN_BAND_PX:
+        # The neighbouring guard to the polygon one, and it was missing: a band of
+        # y1=0, y2=0.0005 is 0.54 px on a 1080p frame, passes 0-1 validation, and
+        # makes `interior_zone` degenerate for every vehicle — the identical silent
+        # zero, through the field nobody checked.
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"the vehicle-bed band is {band_px:.1f} px tall on a {width}x{height} "
+                "frame — too thin to contain a sack, so the camera would count nothing"
+            ),
+        )
     if pixels.loading_zone and polygon_area(pixels.loading_zone) < MIN_ZONE_AREA_PX:
         raise HTTPException(
             status_code=422,

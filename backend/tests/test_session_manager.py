@@ -80,6 +80,30 @@ class MemoryStore:
     def record_gap(self, camera_id: int, window: Any, session_id: int | None) -> None:
         self.gaps.append((camera_id, window, session_id))
 
+    def load_area(self, area_id: int) -> Any:
+        """What the real SqlSessionStore returns — the state a restart must adopt."""
+        from app.services.session_store import AreaBootstrap
+
+        open_id = next(
+            (
+                sid
+                for sid, row in self.sessions.items()
+                if row.get("status") in ("ACTIVE", "DEPARTING")
+                and getattr(row.get("spec"), "area_id", None) == area_id
+            ),
+            None,
+        )
+        return AreaBootstrap(
+            area_id=area_id,
+            camera_ids=(),
+            primary_camera_id=self.primary.get(area_id),
+            open_session_id=open_id,
+            open_session_status=self.sessions[open_id]["status"] if open_id else None,
+            open_session_label=getattr(self.sessions[open_id]["spec"], "vehicle_label", None)
+            if open_id
+            else None,
+        )
+
 
 class Spy:
     def __init__(self) -> None:
@@ -298,6 +322,44 @@ class TestLoop:
         store = MemoryStore()
         instance = SessionManager(params=SessionParams(), store_factory=lambda _area: store)
         assert instance.observe(1, report(ts=T0, vehicles=True, load=True)).opened is True
+
+    def test_a_restart_adopts_the_open_session_instead_of_opening_a_second(self) -> None:
+        """Two ACTIVE rows for one truck, two partial counts, neither flagged.
+
+        A manager restart mid-load starts from MONITORING. Without adopting the
+        durable row it sees a truck being loaded and opens a NEW session for it.
+        """
+        store = MemoryStore()
+        first = SessionManager(
+            params=SessionParams(), store_factory=lambda _area: store, publisher=Spy()
+        )
+        opened = first.observe(1, report(ts=T0, vehicles=True, load=True))
+        assert opened.session_id is not None
+
+        # A fresh manager over the same database — i.e. the process restarted.
+        second = SessionManager(
+            params=SessionParams(), store_factory=lambda _area: store, publisher=Spy()
+        )
+        after = second.observe(1, report(ts=T0 + 2.0, vehicles=True, load=True))
+
+        assert after.session_id == opened.session_id, "the open session must be adopted"
+        assert after.opened is False, "no second session for the same truck"
+        assert len(store.sessions) == 1
+
+    def test_a_restart_with_nothing_open_starts_clean(self) -> None:
+        store = MemoryStore()
+        SessionManager(params=SessionParams(), store_factory=lambda _area: store).coordinator(1)
+        assert store.sessions == {}
+
+    def test_a_bootstrap_failure_does_not_block_start_up(self) -> None:
+        """A database hiccup at start-up must not stop the lifecycle entirely."""
+
+        class Broken(MemoryStore):
+            def load_area(self, area_id: int) -> Any:
+                raise RuntimeError("database unavailable")
+
+        instance = SessionManager(params=SessionParams(), store_factory=lambda _area: Broken())
+        assert instance.coordinator(1) is not None
 
     def test_the_coordinator_is_reused_per_area(self, manager: Any) -> None:
         instance, _, _ = manager

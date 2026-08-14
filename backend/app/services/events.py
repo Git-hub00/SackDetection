@@ -76,12 +76,21 @@ class CommitSink:
     so the real committer only satisfied the interface by duck typing, and nothing
     would have caught a signature drift between them.
 
-    ``commits_events`` tells the pipeline whether a "not stored" answer is news.
-    Without it a shadow camera's deliberate suppression (FS-501) would be
-    indistinguishable from a real FS-304 duplicate.
+    ``commits_events`` tells the pipeline whether a "not stored" answer is news, and
+    whether the burned-in "count not durable" banner applies. Without it a shadow
+    camera's deliberate suppression (FS-501) would be indistinguishable from a real
+    FS-304 duplicate.
+
+    It is a **property** rather than a plain attribute so a sink whose behaviour
+    changes at run time (one gated on having an assigned session, say) can answer for
+    *now* instead of pinning one value forever.
     """
 
-    commits_events: bool = True
+    _commits_events: bool = True
+
+    @property
+    def commits_events(self) -> bool:
+        return self._commits_events
 
     def commit(self, draft: EventDraft) -> CommitResult:  # pragma: no cover - interface
         raise NotImplementedError
@@ -101,7 +110,7 @@ def _is_dedup_violation(exc: IntegrityError) -> bool:
 class EventCommitter(CommitSink):
     #: This sink does persist events, so a "duplicate" answer from it is a real
     #: FS-304 suppression and a caller may act on it (see CommitSink above).
-    commits_events = True
+    _commits_events = True
 
     def __init__(self, session_factory: sessionmaker[Session], publisher: Publisher) -> None:
         self._factory = session_factory

@@ -258,7 +258,7 @@ class ShadowSink(CommitSink):
     would never commit that load at all (FS-502).
     """
 
-    commits_events = False
+    _commits_events = False
 
     def __init__(self) -> None:
         self.suppressed: list[EventDraft] = []

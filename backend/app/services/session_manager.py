@@ -141,14 +141,50 @@ class SessionManager:
         existing = self._coordinators.get(area_id)
         if existing is not None:
             return existing
+        store = self._store_factory(area_id)
         created = SessionCoordinator(
             area_id=area_id,
-            store=self._store_factory(area_id),
+            store=store,
             params=self._params,
             timezone=self._timezone,
         )
+        self._adopt_open_session(created, store)
         self._coordinators[area_id] = created
         return created
+
+    @staticmethod
+    def _adopt_open_session(coordinator: SessionCoordinator, store) -> None:  # noqa: ANN001
+        """Rebuild in-memory state from the session already open for this area.
+
+        Without this, a manager restart mid-load starts from MONITORING, sees a truck
+        being loaded, and opens a SECOND session for it: two ACTIVE rows for one
+        vehicle, two partial counts, and nothing flagging either as incomplete. The
+        durable row is the truth, so the coordinator adopts it.
+
+        `load_area` is optional on the store protocol — an in-memory test store need
+        not provide it — so its absence is tolerated rather than required.
+        """
+        loader = getattr(store, "load_area", None)
+        if loader is None:
+            return
+        try:
+            state = loader(coordinator.area_id)
+        except Exception as exc:  # noqa: BLE001 - a failed read must not block start-up
+            log.error("area_bootstrap_failed", area_id=coordinator.area_id, error=str(exc))
+            return
+        if state.primary_camera_id is not None:
+            coordinator.primary_camera_id = state.primary_camera_id
+        if state.open_session_id is None:
+            return
+        coordinator.session_id = state.open_session_id
+        coordinator.vehicle_label = state.open_session_label
+        coordinator.status = state.open_session_status or coordinator.status
+        log.warning(
+            "adopted_open_session",
+            area_id=coordinator.area_id,
+            session_id=state.open_session_id,
+            status=coordinator.status,
+        )
 
     def observe(self, area_id: int, report: CameraReport) -> TickResult:
         result = self.coordinator(area_id).observe(report)

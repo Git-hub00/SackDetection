@@ -41,6 +41,8 @@ log = structlog.get_logger("camera-worker")
 SERVICE = "camera-worker"
 #: No session assigned yet. Sessions are BIGSERIAL from 1, so 0 is never valid.
 NO_SESSION = 0
+#: The one `TrackedObject.zones` key that is not a vehicle (see `_with_zones`).
+LOADING_ZONE_KEY = "loading"
 #: How often the durable last-frame marker is written. One second bounds the gap a
 #: crash can hide to one second, at one small write per camera per second.
 LAST_FRAME_INTERVAL_S = 1.0
@@ -131,12 +133,21 @@ class SessionGatedSink(CommitSink):
     grow the retry queue with events that can never land.
     """
 
-    commits_events = False
-
     def __init__(self, inner) -> None:  # noqa: ANN001
         self._inner = inner
         self.session_id: int = NO_SESSION
         self._warned = False
+
+    @property
+    def commits_events(self) -> bool:
+        """Whether this sink is committing *now*.
+
+        A pinned class attribute was wrong in both directions: the pipeline reads
+        this to decide whether the burned-in "count not durable" banner applies, so
+        a constant False on a committing primary camera suppressed the one on-video
+        warning that a displayed count is not stored.
+        """
+        return self.session_id != NO_SESSION
 
     def commit(self, draft):  # noqa: ANN001, ANN201
         from dataclasses import replace as _replace
@@ -160,10 +171,6 @@ class SessionGatedSink(CommitSink):
         # field can never outvote the assignment.
         return self._inner.commit(_replace(draft, session_id=self.session_id))
 
-    @property
-    def commits(self) -> bool:
-        return self.session_id != NO_SESSION
-
 
 class AssignmentListener:
     """Follows `session:assign` so the worker commits against the right session.
@@ -184,6 +191,38 @@ class AssignmentListener:
         except Exception as exc:  # noqa: BLE001 - no assignments means no commits
             log.error("assignment_subscribe_failed", area_id=area_id, error=str(exc))
             self._pubsub = None
+
+    def current(self, factory) -> int:  # noqa: ANN001
+        """The session open for this area right now, read from the database.
+
+        Pub/sub has no replay and the manager only publishes on *change*, so a worker
+        restarted mid-load would otherwise wait for the next transition — silently
+        counting nothing for the rest of that truck while its FSM advanced, spending
+        those tracks forever. Supervisor restarts are routine, so this is the normal
+        case rather than an edge one.
+        """
+        if self._area_id is None:
+            return NO_SESSION
+        from sqlalchemy import select
+
+        from app.models import SessionRow
+
+        try:
+            with factory() as db:
+                found = db.execute(
+                    select(SessionRow.id)
+                    .where(
+                        SessionRow.area_id == self._area_id,
+                        SessionRow.type == "LIVE",
+                        SessionRow.status.in_(("ACTIVE", "DEPARTING")),
+                    )
+                    .order_by(SessionRow.started_at.desc())
+                    .limit(1)
+                ).scalar_one_or_none()
+        except Exception as exc:  # noqa: BLE001 - unknown means decline, which is safe
+            log.error("assignment_read_failed", area_id=self._area_id, error=str(exc))
+            return NO_SESSION
+        return int(found) if found else NO_SESSION
 
     def poll(self) -> int | None:
         """The newest session id for this area, or None if nothing changed."""
@@ -221,7 +260,14 @@ class LiveReporter:
         self._status = camera.status
 
     def on_frame(self, observation, frame_image) -> None:  # noqa: ANN001
-        """Publish the annotated frame, the observation, and the heartbeat."""
+        """Publish the annotated frame, the observation, and the heartbeat.
+
+        A delivered frame is also the evidence that clears a transient bad status.
+        Without this there is no path from POOR_VIEW/OFFLINE back to OK, so one bad
+        moment marks the camera degraded for the rest of the process's life.
+        """
+        if self._status != "OK":
+            self.set_status("OK")
         self._publish_frame(frame_image)
         self._publish_observation(observation)
         now = time.time()
@@ -242,12 +288,20 @@ class LiveReporter:
         if self._area_id is None:
             return
         vehicles = [
-            {
-                "track_id": vehicle.track_id,
-                "bbox": list(vehicle.bbox),
-            }
+            {"track_id": vehicle.track_id, "bbox": list(vehicle.bbox)}
             for vehicle in observation.vehicles
         ]
+        # `TrackedObject.zones` — NOT `flags`. An earlier version read a `flags`
+        # attribute that does not exist, so `load_activity` was always False, no
+        # session ever opened, no assignment was ever published, and the gate declined
+        # every commit: cameras decoded, dots were green, `count_events` stayed empty.
+        # Every key except "loading" is a vehicle_key (see `_with_zones`).
+        inside = {
+            sack.track_id: key
+            for sack in observation.sacks
+            for key, is_inside in sack.zones.items()
+            if is_inside and key != LOADING_ZONE_KEY
+        }
         payload = json.dumps(
             {
                 "camera_id": self._camera_id,
@@ -255,16 +309,10 @@ class LiveReporter:
                 "healthy": self._status == "OK",
                 "vehicles": vehicles,
                 # BR-11: a sack actually inside a vehicle is what starts a session.
-                # Parking alone must not, so this is the FSM's own membership flag
-                # rather than "a vehicle is present".
-                "load_activity": any(
-                    getattr(sack, "flags", {}).get("inside") for sack in observation.sacks
-                ),
-                "sacks_inside": {
-                    str(sack.track_id): str(getattr(sack, "vehicle_key", "") or "")
-                    for sack in observation.sacks
-                    if getattr(sack, "flags", {}).get("inside")
-                },
+                # Parking alone must not, which is why this is zone membership rather
+                # than "a vehicle is present".
+                "load_activity": bool(inside),
+                "sacks_inside": {str(track): key for track, key in inside.items()},
             }
         )
         self._safe(
@@ -288,6 +336,30 @@ class LiveReporter:
                 db.commit()
         except Exception as exc:  # noqa: BLE001 - a marker write must not stop counting
             log.warning("last_frame_ts_write_failed", camera_id=camera_id, error=str(exc))
+
+    #: Worker-level alert codes that describe the CAMERA's state, and the status each
+    #: implies. Anything else — SYSTEM in particular — says nothing about the view.
+    STATUS_FROM_ALERT = {"CAMERA_OFFLINE": "OFFLINE", "POOR_VIEW": "POOR_VIEW"}
+
+    def on_alert(self, code: str, message: str, ts: float) -> None:
+        """Map a worker alert to a camera status, and only when it means one.
+
+        An earlier version mapped *everything* that was not CAMERA_OFFLINE to
+        POOR_VIEW with no path back. A declined commit raises SYSTEM, so the first
+        frame before a session opened pinned a healthy camera to POOR_VIEW
+        permanently: a false banner, the live tile replaced by a frozen-frame box,
+        `healthy: False` in every observation, and — because the coordinator stops
+        believing an unhealthy camera's reports — sessions that never finalise.
+        """
+        status = self.STATUS_FROM_ALERT.get(code)
+        if status is None:
+            log.warning("worker_alert", code=code, message=message, camera_id=self._camera_id)
+            return
+        self.set_status(status)
+
+    def clear_status(self) -> None:
+        """Back to OK once frames are flowing again — the path that did not exist."""
+        self.set_status("OK")
 
     def set_status(self, status: str) -> None:
         """Write `Camera.status`, which nothing else writes.
@@ -339,6 +411,14 @@ def run(camera_id: int) -> None:  # pragma: no cover - the loop is a process ent
     pipeline = build_pipeline(settings, factory, camera, session_id=NO_SESSION)
     gate = pipeline.sink if isinstance(pipeline.sink, SessionGatedSink) else None
     assignments = AssignmentListener(make_redis(settings.redis_url), camera.area_id)
+    # Adopt whatever is already open BEFORE the first frame, so a restart mid-load
+    # keeps counting instead of waiting for the next transition.
+    opening = assignments.current(factory)
+    pipeline.session_id = opening
+    if gate is not None:
+        gate.session_id = opening
+    if opening != NO_SESSION:
+        log.info("adopted_open_session", camera_id=camera_id, session_id=opening)
 
     def on_frame(observation, image) -> None:  # noqa: ANN001
         assigned = assignments.poll()
@@ -352,9 +432,7 @@ def run(camera_id: int) -> None:  # pragma: no cover - the loop is a process ent
     pipeline.on_frame = on_frame
     pipeline.persist_last_frame_ts = reporter.persist_last_frame_ts
     pipeline.last_frame_ts_interval_s = LAST_FRAME_INTERVAL_S
-    pipeline.on_alert = lambda code, message, ts: reporter.set_status(
-        "OFFLINE" if code == "CAMERA_OFFLINE" else "POOR_VIEW"
-    )
+    pipeline.on_alert = reporter.on_alert
 
     log.info("camera_worker_started", camera_id=camera_id, primary=camera.is_primary)
     reporter.set_status("OK")

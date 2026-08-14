@@ -355,6 +355,20 @@ class TestCameras:
         assert response.status_code == 422
         assert "at least 3" in response.json()["detail"]
 
+    def test_the_camera_list_reports_offline_when_no_worker_is_running(self, client: Any) -> None:
+        """Live and Grid read /api/cameras, not /api/health.
+
+        Applying the no-worker override only to health left those two screens showing
+        a green dot and a live-looking tile for a camera nobody is decoding.
+        """
+        _, camera_id, _ = make_session(client.factory)
+        with client.factory() as db:
+            db.get(Camera, camera_id).status = "OK"
+            db.commit()
+
+        entry = next(row for row in client.get("/api/cameras").json() if row["id"] == camera_id)
+        assert entry["status"] == "OFFLINE"
+
     def test_a_pixel_valued_calibration_is_refused(self, client: Any) -> None:
         """The wire format is normalised 0-1; pixels here are a unit error.
 
@@ -371,6 +385,37 @@ class TestCameras:
             },
         )
         assert response.status_code == 422
+
+    def test_a_bed_band_too_thin_to_hold_a_sack_is_refused(self, client: Any) -> None:
+        """The neighbour of the zone-area guard, and it was missing.
+
+        y1=0, y2=0.0005 is 0.54 px on a 1080p frame. It passes 0-1 validation and
+        makes `interior_zone` degenerate for every vehicle — the identical silent
+        zero, through the one field nobody checked.
+        """
+        _, camera_id, _ = make_session(client.factory)
+        response = client.put(
+            f"/api/cameras/{camera_id}/calibration",
+            json={
+                "loading_zone": [[0.1, 0.2], [0.9, 0.2], [0.9, 0.9], [0.1, 0.9]],
+                "bed_band": {"y1": 0.0, "y2": 0.0005},
+            },
+        )
+        assert response.status_code == 422
+        assert "count nothing" in response.json()["detail"]
+
+    def test_a_normal_bed_band_is_accepted(self, client: Any) -> None:
+        _, camera_id, _ = make_session(client.factory)
+        assert (
+            client.put(
+                f"/api/cameras/{camera_id}/calibration",
+                json={
+                    "loading_zone": [[0.1, 0.2], [0.9, 0.2], [0.9, 0.9], [0.1, 0.9]],
+                    "bed_band": {"y1": 0.30, "y2": 0.80},
+                },
+            ).status_code
+            == 200
+        )
 
     def test_a_zone_too_small_to_hold_a_sack_is_refused(self, client: Any) -> None:
         """Valid 0-1 values can still describe a zone of a few pixels."""
