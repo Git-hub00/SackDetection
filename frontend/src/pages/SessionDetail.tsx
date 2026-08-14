@@ -407,9 +407,27 @@ function Videos({ media }: { media: MediaAsset[] }) {
   const videos = media.filter((asset) =>
     ['FULL_VIDEO', 'CLIP', 'UPLOAD_SRC', 'UPLOAD_ANNOTATED'].includes(asset.kind),
   )
+  // FS-806 asks for playback, not just a download link. This is the artefact an
+  // operator opens when the system's count and their tally disagree: the boxes and
+  // the running total are drawn on the frames the count was made from, so watching
+  // it is how the disagreement gets located rather than argued about.
+  const annotated = media.find((asset) => asset.kind === 'UPLOAD_ANNOTATED')
   if (videos.length === 0) return null
   return (
     <Panel title="Saved video">
+      {annotated && (
+        <figure className="mb-3">
+          <video
+            src={mediaUrl(annotated.id)}
+            controls
+            preload="metadata"
+            className="w-full rounded border border-slate-800"
+          />
+          <figcaption className="mt-1 text-xs text-slate-500">
+            Annotated analysis — the boxes and running count this session was produced from.
+          </figcaption>
+        </figure>
+      )}
       <ul className="space-y-2 text-sm">
         {videos.map((asset) => (
           <li key={asset.id} className="flex flex-wrap items-center gap-3">

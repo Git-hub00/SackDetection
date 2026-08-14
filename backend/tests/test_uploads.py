@@ -629,3 +629,77 @@ class TestClaiming:
         instance = runner(factory, FakePipeline())
         assert instance.claim_next() is not None
         assert instance.claim_next() is None
+
+
+class TestAnnotatedOutput:
+    """FS-806/FS-807. The overlay was rendered on every frame and thrown away.
+
+    An operator uploads a video because a live count is disputed, and the numbers
+    alone do not settle it — watching the system's own boxes over the footage does.
+    Both the playback (a Must) and the download were promised by the release notes
+    and produced by nothing.
+    """
+
+    def test_an_analysed_upload_produces_a_playable_annotated_video(
+        self, factory: Any, tmp_path: Path
+    ) -> None:
+        import numpy as np
+
+        from app.services.annotated_output import AnnotatedWriter
+
+        writer = AnnotatedWriter(factory, tmp_path, session_id=_a_session(factory))
+        for _ in range(10):
+            writer.on_frame(None, np.zeros((48, 64, 3), np.uint8))
+        asset_id = writer.finish()
+
+        assert asset_id is not None
+        with factory() as db:
+            asset = db.get(MediaAsset, asset_id)
+            assert asset.kind == "UPLOAD_ANNOTATED"
+            assert asset.size_bytes > 0
+            assert Path(asset.path).is_file()
+            # FS-808: upload media is exempt from the retention sweep.
+            assert asset.retention_until is None
+            assert asset.meta["frames"] == 10
+
+    def test_a_failure_is_written_down_rather_than_leaving_a_dead_button(
+        self, factory: Any, tmp_path: Path
+    ) -> None:
+        """No row is better than a row pointing at a file that will not play.
+
+        A registered asset gives Session detail a "Download annotated video" button.
+        One that fails when clicked is worse than not offering it — and the operator
+        still needs to know whether to retry the upload.
+        """
+        import numpy as np
+
+        from app.services.annotated_output import NOTE_NO_ANNOTATED_VIDEO, AnnotatedWriter
+
+        session_id = _a_session(factory)
+        blocked = tmp_path / "wall"
+        blocked.write_text("a file, so mkdir underneath it fails")
+        writer = AnnotatedWriter(factory, blocked, session_id=session_id)
+        writer.on_frame(None, np.zeros((48, 64, 3), np.uint8))
+
+        assert writer.finish() is None
+        with factory() as db:
+            notes = db.get(SessionRow, session_id).notes or []
+        assert [note["kind"] for note in notes] == [NOTE_NO_ANNOTATED_VIDEO]
+        assert "counts and the event list are unaffected" in notes[0]["message"]
+
+    def test_an_analysis_that_rendered_nothing_says_so(self, factory: Any, tmp_path: Path) -> None:
+        from app.services.annotated_output import NOTE_NO_ANNOTATED_VIDEO, AnnotatedWriter
+
+        session_id = _a_session(factory)
+        assert AnnotatedWriter(factory, tmp_path, session_id=session_id).finish() is None
+        with factory() as db:
+            notes = db.get(SessionRow, session_id).notes or []
+        assert notes[0]["kind"] == NOTE_NO_ANNOTATED_VIDEO
+
+
+def _a_session(factory: Any) -> int:
+    with factory() as db:
+        row = SessionRow(type="UPLOAD", vehicle_label="Vehicle 1", status="PROCESSING")
+        db.add(row)
+        db.commit()
+        return int(row.id)

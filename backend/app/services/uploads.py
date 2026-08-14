@@ -32,13 +32,14 @@ import json
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 import structlog
 from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.models import MediaAsset, SessionRow, Upload
+from app.services.annotated_output import AnnotatedWriter
 from app.services.model_stamp import active_model_id
 
 log = structlog.get_logger("uploads")
@@ -317,12 +318,38 @@ class UploadRunner:
         pipeline.retain = None
         result = PipelineResult(retain=None)
 
+        # FS-806/FS-807: keep the annotated frames instead of discarding them. The
+        # overlay is rendered either way; without this the operator gets numbers and
+        # no way to see where the system and their tally disagree, which is the whole
+        # reason a disputed load gets uploaded.
+        annotated = (
+            AnnotatedWriter(self._factory, self._media_root, session_id)
+            if self._media_root is not None
+            else None
+        )
+        if annotated is not None:
+            existing = pipeline.on_frame
+
+            def tee(observation: Any, image: Any) -> None:  # noqa: ANN401
+                annotated.on_frame(observation, image)
+                if existing is not None:
+                    existing(observation, image)
+
+            pipeline.on_frame = tee
+
         done = 0
-        for _frame in pipeline.iter_frames(result):
-            done += 1
-            if done % self._progress_every == 0:
-                self._checkpoint(upload_id, done, total_frames)
-        self._checkpoint(upload_id, done, total_frames, force=True)
+        try:
+            for _frame in pipeline.iter_frames(result):
+                done += 1
+                if done % self._progress_every == 0:
+                    self._checkpoint(upload_id, done, total_frames)
+            self._checkpoint(upload_id, done, total_frames, force=True)
+        finally:
+            # In `finally` so a cancelled or failed run still keeps what it rendered:
+            # the frames up to the stop are exactly what an operator wants to look at
+            # when asking why it stopped.
+            if annotated is not None:
+                annotated.finish()
 
         with self._factory() as db:
             row = db.get(SessionRow, session_id)
