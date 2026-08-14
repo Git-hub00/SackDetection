@@ -110,12 +110,9 @@ class TestCatalogue:
         assert red == {"CAMERA_OFFLINE", "MISSING_VIDEO", "STORAGE", "SYSTEM"}
 
     def test_banner_text_matches_the_fsd_verbatim(self) -> None:
+        assert CATALOGUE["CAMERA_OFFLINE"].banner == "Camera Offline — Sack Count May Be Incomplete"
         assert (
-            CATALOGUE["CAMERA_OFFLINE"].banner == "Camera Offline — Sack Count May Be Incomplete"
-        )
-        assert (
-            CATALOGUE["POOR_VIEW"].banner
-            == "Poor Camera View — Counting Accuracy May Be Affected"
+            CATALOGUE["POOR_VIEW"].banner == "Poor Camera View — Counting Accuracy May Be Affected"
         )
         assert CATALOGUE["MISSING_VIDEO"].banner == "Unverified / Missing Video"
         assert CATALOGUE["UNCERTAIN_CROSSING"].banner == "Attention / Possible Counting Issue"
@@ -400,9 +397,7 @@ class TestRetention:
     ) -> None:
         clip = tmp_path / "old.mp4"
         clip.write_bytes(b"a" * 1024)
-        asset_id = self._asset(
-            factory, "CLIP", clip, retention=datetime(2020, 1, 1, tzinfo=UTC)
-        )
+        asset_id = self._asset(factory, "CLIP", clip, retention=datetime(2020, 1, 1, tzinfo=UTC))
 
         report = purge_expired(factory)
 
@@ -491,7 +486,9 @@ class TestStorageGuard:
 
         def usage(pct: float):
             total = 1000
-            return sh._ntuple_diskusage(total, int(total * pct / 100), total - int(total * pct / 100))  # type: ignore[attr-defined]
+            return sh._ntuple_diskusage(
+                total, int(total * pct / 100), total - int(total * pct / 100)
+            )  # type: ignore[attr-defined]
 
         cases = {50.0: "OK", 80.0: "WARN", 85.0: "WARN", 90.0: "ALERT", 94.9: "ALERT", 95.0: "STOP"}
         for pct, expected in cases.items():
@@ -518,9 +515,7 @@ class TestStorageGuard:
         assert "Counting continues" in verdict.message
         assert not hasattr(verdict, "stop_counting")
 
-    def test_purge_runs_before_the_threshold_is_judged(
-        self, factory: Any, tmp_path: Path
-    ) -> None:
+    def test_purge_runs_before_the_threshold_is_judged(self, factory: Any, tmp_path: Path) -> None:
         """FS-905's ordering. A disk at 96% with expired clips on it needs the clips
         deleted, not recording stopped."""
         order: list[str] = []

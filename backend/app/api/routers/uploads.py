@@ -96,16 +96,21 @@ async def create_upload(
         total_frames=probe.get("frames"),
     )
     db.add(row)
-    db.flush()
-    db.add(
-        MediaAsset(
-            kind="UPLOAD_SRC",
-            path=str(target),
-            size_bytes=written,
-            ts_start=datetime.now(UTC),
-            retention_until=None,
-        )
+    asset = MediaAsset(
+        kind="UPLOAD_SRC",
+        path=str(target),
+        size_bytes=written,
+        ts_start=datetime.now(UTC),
+        # NULL retention: FS-808 exempts upload media, which persists until the
+        # operator deletes it.
+        retention_until=None,
     )
+    db.add(asset)
+    db.flush()
+    # The link, not an inference. The worker must know exactly which file this row
+    # refers to; matching on size would analyse the wrong video whenever two
+    # uploads happened to be the same length.
+    row.source_asset_id = asset.id
     db.commit()
     db.refresh(row)
     return _with_eta(row)

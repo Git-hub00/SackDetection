@@ -247,6 +247,12 @@ class Upload(Base):
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
     total_frames: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     session_id: Mapped[int | None] = mapped_column(ForeignKey("sessions.id"), nullable=True)
+    #: The stored UPLOAD_SRC file. Without this link the worker had to guess which
+    #: file an upload row referred to, and two uploads of the same size would have
+    #: had a count attributed to footage it did not come from.
+    source_asset_id: Mapped[int | None] = mapped_column(
+        ForeignKey("media_assets.id", ondelete="SET NULL"), nullable=True
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 

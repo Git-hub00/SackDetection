@@ -43,7 +43,7 @@ import numpy as np
 import structlog
 
 from app.core.timebase import utc_from_ts
-from app.services.events import CommitResult, EventDraft
+from app.services.events import CommitResult, CommitSink, EventDraft
 from app.vision.counting_fsm import (
     CountingFsm,
     FrameInput,
@@ -193,23 +193,6 @@ class PipelineAlert:
     message: str
     ts: float  # wall clock (DR-104) — this is a real-world event
     media_ts: float
-
-
-class CommitSink:
-    """Where committed events go. The live worker uses EventCommitter; the
-    upload/catch-up runner uses the same interface with a different source
-    tag; shadow (non-primary) cameras use ``ShadowSink`` and commit nothing
-    (FS-501 — primary-only commit, enforced structurally).
-
-    ``commits_events`` tells the pipeline whether a "not stored" answer is
-    news. Without it a shadow camera's deliberate suppression is
-    indistinguishable from a real duplicate-suppression event.
-    """
-
-    commits_events: bool = True
-
-    def commit(self, draft: EventDraft) -> CommitResult:  # pragma: no cover - interface
-        raise NotImplementedError
 
 
 class ShadowSink(CommitSink):

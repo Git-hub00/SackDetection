@@ -1,4 +1,4 @@
-"""alerts.extra for evidence provenance
+"""alerts.extra, evidence FK, and uploads.source_asset_id
 
 Revision ID: b1c4e77a2f18
 Revises: 9da8f9030fd9
@@ -19,6 +19,11 @@ Also adds the FK from `alerts.evidence_asset_id` to `media_assets.id`, which the
 initial DDL declared as a bare BigInteger. Without it, deleting a media row leaves
 an alert pointing at an id that no longer exists, and the UI shows a broken player
 instead of "no evidence clip was saved".
+
+And `uploads.source_asset_id`, without which nothing linked an upload row to the
+file it was stored as. The worker had to guess by matching size, so two uploads of
+the same byte length would have analysed the same file twice and reported the
+result against the wrong one — a count attributed to footage it did not come from.
 """
 
 from __future__ import annotations
@@ -51,7 +56,21 @@ def upgrade() -> None:
         ondelete="SET NULL",
     )
 
+    op.add_column("uploads", sa.Column("source_asset_id", sa.BigInteger(), nullable=True))
+    # SET NULL rather than CASCADE here too: FS-808 lets an operator delete the
+    # source file, and doing so must not erase the analysis it produced.
+    op.create_foreign_key(
+        "fk_uploads_source_asset",
+        "uploads",
+        "media_assets",
+        ["source_asset_id"],
+        ["id"],
+        ondelete="SET NULL",
+    )
+
 
 def downgrade() -> None:
+    op.drop_constraint("fk_uploads_source_asset", "uploads", type_="foreignkey")
+    op.drop_column("uploads", "source_asset_id")
     op.drop_constraint("fk_alerts_evidence_asset", "alerts", type_="foreignkey")
     op.drop_column("alerts", "extra")

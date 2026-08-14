@@ -99,6 +99,12 @@ def purge_expired(
         )
         for asset in rows:
             scanned += 1
+            # The query filters `retention_until IS NOT NULL`, but the column is
+            # Optional; bound to a local so the log lines below cannot be reached
+            # with a None the type checker warned about.
+            expiry = asset.retention_until
+            if expiry is None:  # pragma: no cover - excluded by the query
+                continue
             if asset.kind in PROTECTED_KINDS or asset.kind not in EXPIRABLE_KINDS:
                 # A retention date on a protected kind is not an instruction to
                 # delete it; it is a bug upstream. Counted and left alone.
@@ -107,7 +113,7 @@ def purge_expired(
                     "retention_skipped_protected",
                     asset_id=asset.id,
                     kind=asset.kind,
-                    retention_until=asset.retention_until.isoformat(),
+                    retention_until=expiry.isoformat(),
                 )
                 continue
             path = Path(asset.path)
@@ -134,7 +140,7 @@ def purge_expired(
                 path=str(path),
                 size_bytes=size,
                 session_id=asset.session_id,
-                retention_until=asset.retention_until.isoformat(),
+                retention_until=expiry.isoformat(),
             )
             db.delete(asset)
             deleted += 1

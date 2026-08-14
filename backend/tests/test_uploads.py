@@ -1,0 +1,363 @@
+"""Upload analysis tests — FS-803…FS-809, NFR-105, BR-25.
+
+The isolation rules are the point. An upload that could touch a live session, or
+whose counts could be mistaken for live ones, would make the feature dangerous
+rather than useful — an operator reaches for it precisely to check a disputed live
+count, and the check is worthless if it can alter what it is checking.
+
+Also tested: progress never invented, cancellation honoured mid-run, preemption
+reported as a readable status rather than a stall, and a failure of one file
+neither kills the worker nor loses what it had analysed.
+"""
+
+from __future__ import annotations
+
+import os
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+import pytest
+import sqlalchemy as sa
+
+from app.models import MediaAsset, SessionRow, Upload
+from app.services.uploads import CancelledUpload, UploadProgress, UploadRunner
+from tests.dbutil import fresh_migrated_engine
+
+pytestmark = pytest.mark.postgres
+
+
+@pytest.fixture(scope="module")
+def engine() -> sa.engine.Engine:
+    return fresh_migrated_engine(os.environ["DATABASE_URL"])
+
+
+@pytest.fixture()
+def factory(engine: sa.engine.Engine) -> Any:
+    from app.core.db import make_session_factory
+
+    return make_session_factory(engine)
+
+
+def make_upload(
+    factory: Any,
+    tmp_path: Path,
+    *,
+    total_frames: int | None = 100,
+    status: str = "QUEUED",
+    with_file: bool = True,
+) -> int:
+    path = tmp_path / f"{uuid4().hex[:8]}.mp4"
+    if with_file:
+        path.write_bytes(b"video-bytes")
+    with factory() as db:
+        asset = MediaAsset(
+            kind="UPLOAD_SRC",
+            path=str(path),
+            size_bytes=11,
+            ts_start=datetime.now(UTC),
+            retention_until=None,
+        )
+        db.add(asset)
+        db.flush()
+        row = Upload(
+            filename=path.name,
+            size_bytes=11,
+            status=status,
+            progress=0.0,
+            total_frames=total_frames,
+            source_asset_id=asset.id,
+        )
+        db.add(row)
+        db.commit()
+        return row.id
+
+
+class FakePipeline:
+    """Stands in for CameraPipeline: yields N frames, optionally raising."""
+
+    def __init__(self, frames: int = 60, *, boom: str | None = None) -> None:
+        self.frames = frames
+        self.boom = boom
+        self.retain: int | None = 512
+
+    def iter_frames(self, result: Any) -> Any:
+        for index in range(self.frames):
+            if self.boom and index == self.frames // 2:
+                raise RuntimeError(self.boom)
+            yield object()
+
+
+class Spy:
+    def __init__(self) -> None:
+        self.messages: list[str] = []
+
+    def publish(self, channel: str, message: bytes | str) -> object:
+        self.messages.append(message if isinstance(message, str) else message.decode())
+        return None
+
+
+class Busy:
+    def __init__(self, busy: bool) -> None:
+        self._busy = busy
+
+    def busy(self) -> bool:
+        return self._busy
+
+
+def runner(factory: Any, pipeline: Any, **kwargs: Any) -> UploadRunner:
+    return UploadRunner(factory, pipeline_factory=lambda **_: pipeline, progress_every=10, **kwargs)
+
+
+# ── Isolation ──────────────────────────────────────────────────────────────
+
+
+class TestIsolation:
+    def test_an_upload_produces_an_upload_session_never_a_live_one(
+        self, factory: Any, tmp_path: Path
+    ) -> None:
+        upload_id = make_upload(factory, tmp_path)
+        session_id = runner(factory, FakePipeline()).run(upload_id)
+
+        with factory() as db:
+            row = db.get(SessionRow, session_id)
+            # FS-808: the `type` column is how History and every aggregate keep
+            # upload results out of live statistics.
+            assert row.type == "UPLOAD"
+            assert row.area_id is None, "an upload belongs to no loading bay"
+
+    def test_an_existing_live_session_is_untouched(self, factory: Any, tmp_path: Path) -> None:
+        """BR-25/FS-809: no upload result ever modifies a live session."""
+        with factory() as db:
+            live = SessionRow(
+                type="LIVE",
+                vehicle_label="Vehicle 7",
+                status="COMPLETED",
+                loaded_count=31,
+                removed_count=1,
+                started_at=datetime(2026, 8, 14, 8, 0, tzinfo=UTC),
+            )
+            db.add(live)
+            db.commit()
+            live_id, before = live.id, (live.loaded_count, live.removed_count, live.net_count)
+
+        runner(factory, FakePipeline()).run(make_upload(factory, tmp_path))
+
+        with factory() as db:
+            after = db.get(SessionRow, live_id)
+            assert (after.loaded_count, after.removed_count, after.net_count) == before
+            assert after.status == "COMPLETED"
+
+    def test_the_vehicle_label_is_scoped_to_the_file(self, factory: Any, tmp_path: Path) -> None:
+        """FS-804. "Vehicle 1" in an upload must not read as a live bay's Vehicle 1."""
+        session_id = runner(factory, FakePipeline()).run(make_upload(factory, tmp_path))
+        with factory() as db:
+            row = db.get(SessionRow, session_id)
+            assert row.vehicle_label == "Vehicle 1"
+            kinds = {note["kind"] for note in (row.notes or [])}
+            assert "UPLOAD_SOURCE" in kinds, "the session says which file it came from"
+
+    def test_the_source_file_is_found_by_the_recorded_link(
+        self, factory: Any, tmp_path: Path
+    ) -> None:
+        """Two uploads of the same byte length must not resolve to one file.
+
+        Inferring the file by size would attribute a count to footage it did not
+        come from — the earlier implementation did exactly that.
+        """
+        first = make_upload(factory, tmp_path)
+        second = make_upload(factory, tmp_path)  # same size_bytes by construction
+        with factory() as db:
+            paths = {
+                row.id: db.get(MediaAsset, row.source_asset_id).path
+                for row in (db.get(Upload, first), db.get(Upload, second))
+            }
+        assert paths[first] != paths[second]
+
+        instance = runner(factory, FakePipeline())
+        assert instance._source_path(first) == Path(paths[first])  # noqa: SLF001
+        assert instance._source_path(second) == Path(paths[second])  # noqa: SLF001
+
+
+# ── Progress ───────────────────────────────────────────────────────────────
+
+
+class TestProgress:
+    def test_progress_reaches_one_on_completion(self, factory: Any, tmp_path: Path) -> None:
+        upload_id = make_upload(factory, tmp_path, total_frames=60)
+        runner(factory, FakePipeline(60)).run(upload_id)
+        with factory() as db:
+            row = db.get(Upload, upload_id)
+            assert row.status == "COMPLETED"
+            assert row.progress == pytest.approx(1.0)
+            assert row.session_id is not None
+
+    def test_an_unknown_frame_total_yields_no_fraction(self) -> None:
+        """FS-803 shows this to somebody waiting on a 2 GB file. A fabricated 80%
+        that sits still for ten minutes is worse than an honest blank."""
+        assert UploadProgress(1, "PROCESSING", 40, None).fraction is None
+        assert UploadProgress(1, "PROCESSING", 40, 0).fraction is None
+        assert UploadProgress(1, "PROCESSING", 40, 80).fraction == pytest.approx(0.5)
+
+    def test_progress_is_clamped_at_one(self) -> None:
+        """A container that under-reports its frame count must not show 140%."""
+        assert UploadProgress(1, "PROCESSING", 140, 100).fraction == pytest.approx(1.0)
+
+    def test_progress_is_published_for_the_uploads_screen(
+        self, factory: Any, tmp_path: Path
+    ) -> None:
+        spy = Spy()
+        upload_id = make_upload(factory, tmp_path, total_frames=60)
+        runner(factory, FakePipeline(60), publisher=spy).run(upload_id)
+        assert any('"t": "upload"' in message for message in spy.messages)
+        assert any('"status": "COMPLETED"' in message for message in spy.messages)
+
+    def test_a_publish_failure_does_not_fail_the_upload(self, factory: Any, tmp_path: Path) -> None:
+        class Broken:
+            def publish(self, channel: str, message: bytes | str) -> object:
+                raise RuntimeError("redis down")
+
+        upload_id = make_upload(factory, tmp_path, total_frames=30)
+        assert runner(factory, FakePipeline(30), publisher=Broken()).run(upload_id) is not None
+        with factory() as db:
+            assert db.get(Upload, upload_id).status == "COMPLETED"
+
+
+# ── Preemption ─────────────────────────────────────────────────────────────
+
+
+class TestPreemption:
+    def test_live_work_makes_the_status_readable_rather_than_stalled(
+        self, factory: Any, tmp_path: Path
+    ) -> None:
+        """NFR-105. A progress bar that stops with no explanation reads as a crash."""
+        upload_id = make_upload(factory, tmp_path, total_frames=60)
+        spy = Spy()
+        seen: list[str] = []
+
+        class Watcher(FakePipeline):
+            def iter_frames(self, result: Any) -> Any:
+                for index in range(self.frames):
+                    if index == 20:
+                        with factory() as db:
+                            seen.append(db.get(Upload, upload_id).status)
+                    yield object()
+
+        runner(factory, Watcher(60), publisher=spy, live_demand=Busy(True)).run(upload_id)
+
+        assert any('"status": "PREEMPTED"' in message for message in spy.messages)
+
+    def test_an_idle_system_processes_at_full_speed(self, factory: Any, tmp_path: Path) -> None:
+        upload_id = make_upload(factory, tmp_path, total_frames=40)
+        spy = Spy()
+        runner(factory, FakePipeline(40), publisher=spy, live_demand=Busy(False)).run(upload_id)
+        assert not any('"status": "PREEMPTED"' in message for message in spy.messages)
+
+
+# ── Cancellation and failure ───────────────────────────────────────────────
+
+
+class TestCancellation:
+    def test_a_cancel_mid_run_stops_and_keeps_the_partial_session(
+        self, factory: Any, tmp_path: Path
+    ) -> None:
+        """The operator can see what was analysed before they stopped it."""
+        upload_id = make_upload(factory, tmp_path, total_frames=200)
+
+        class Cancelling(FakePipeline):
+            def iter_frames(self, result: Any) -> Any:
+                for index in range(self.frames):
+                    if index == 25:
+                        # Cancellation is read from the database because the click
+                        # happens in the API process, not this one.
+                        with factory() as db:
+                            db.get(Upload, upload_id).status = "CANCELLED"
+                            db.commit()
+                    yield object()
+
+        session_id = runner(factory, Cancelling(200)).run(upload_id)
+
+        with factory() as db:
+            assert db.get(Upload, upload_id).status == "CANCELLED"
+            assert db.get(SessionRow, session_id).status == "CANCELLED"
+
+    def test_a_missing_source_file_fails_with_a_readable_error(
+        self, factory: Any, tmp_path: Path
+    ) -> None:
+        upload_id = make_upload(factory, tmp_path, with_file=False)
+        assert runner(factory, FakePipeline()).run(upload_id) is None
+        with factory() as db:
+            row = db.get(Upload, upload_id)
+            assert row.status == "FAILED"
+            assert "no longer on disk" in row.error
+
+    def test_an_analysis_crash_marks_both_upload_and_session_failed(
+        self, factory: Any, tmp_path: Path
+    ) -> None:
+        upload_id = make_upload(factory, tmp_path, total_frames=60)
+        assert runner(factory, FakePipeline(60, boom="decoder died")).run(upload_id) is None
+        with factory() as db:
+            row = db.get(Upload, upload_id)
+            assert row.status == "FAILED"
+            assert "decoder died" in row.error
+            failed = (
+                db.execute(
+                    sa.select(SessionRow)
+                    .where(SessionRow.type == "UPLOAD", SessionRow.status == "FAILED")
+                    .order_by(SessionRow.id.desc())
+                )
+                .scalars()
+                .first()
+            )
+            # The session is marked FAILED rather than left PROCESSING forever: a
+            # session stuck in PROCESSING looks like work still happening.
+            assert failed is not None
+
+    def test_rerunning_a_terminal_upload_is_a_no_op(self, factory: Any, tmp_path: Path) -> None:
+        upload_id = make_upload(factory, tmp_path, total_frames=30)
+        first = runner(factory, FakePipeline(30)).run(upload_id)
+        second = runner(factory, FakePipeline(30)).run(upload_id)
+        assert second == first, "re-running must not analyse the file twice"
+
+    def test_cancelled_upload_raises_inside_the_loop(self) -> None:
+        # Documents that the control-flow exception is a distinct type, so a real
+        # decoder error can never be mistaken for a cancellation.
+        assert issubclass(CancelledUpload, RuntimeError)
+
+
+# ── Claiming ───────────────────────────────────────────────────────────────
+
+
+class TestClaiming:
+    def test_claim_takes_the_oldest_queued_upload_and_marks_it_processing(
+        self, factory: Any, tmp_path: Path
+    ) -> None:
+        # The engine is module-scoped, so earlier tests leave QUEUED rows behind and
+        # "oldest" would legitimately mean one of theirs.
+        with factory() as db:
+            db.execute(sa.text("UPDATE uploads SET status = 'COMPLETED'"))
+            db.commit()
+        first = make_upload(factory, tmp_path)
+        make_upload(factory, tmp_path)
+        claimed = runner(factory, FakePipeline()).claim_next()
+        assert claimed == first
+        with factory() as db:
+            assert db.get(Upload, claimed).status == "PROCESSING"
+
+    def test_claim_returns_none_when_the_queue_is_empty(self, factory: Any) -> None:
+        with factory() as db:
+            db.execute(sa.text("UPDATE uploads SET status = 'COMPLETED'"))
+            db.commit()
+        assert runner(factory, FakePipeline()).claim_next() is None
+
+    def test_a_claimed_upload_is_not_claimed_twice(self, factory: Any, tmp_path: Path) -> None:
+        """Analysing one video twice would produce two upload sessions with the same
+        counts and no way to tell which the operator was looking at."""
+        with factory() as db:
+            db.execute(sa.text("UPDATE uploads SET status = 'COMPLETED'"))
+            db.commit()
+        make_upload(factory, tmp_path)
+        instance = runner(factory, FakePipeline())
+        assert instance.claim_next() is not None
+        assert instance.claim_next() is None

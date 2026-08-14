@@ -68,9 +68,7 @@ CATALOGUE: dict[str, AlertSpec] = {
     "UNCERTAIN_ASSIGNMENT": AlertSpec("orange", "Attention / Possible Counting Issue", True),
     "UNCERTAIN_HANDOVER": AlertSpec("orange", "Attention / Possible Counting Issue", True),
     "CAMERA_OFFLINE": AlertSpec("red", "Camera Offline — Sack Count May Be Incomplete", False),
-    "POOR_VIEW": AlertSpec(
-        "orange", "Poor Camera View — Counting Accuracy May Be Affected", False
-    ),
+    "POOR_VIEW": AlertSpec("orange", "Poor Camera View — Counting Accuracy May Be Affected", False),
     "MISSING_VIDEO": AlertSpec("red", "Unverified / Missing Video", False),
     "BELOW_FLOOR": AlertSpec("orange", "Below recommended quality — accuracy not warranted", False),
     "STORAGE": AlertSpec("red", "Storage nearly full", False),

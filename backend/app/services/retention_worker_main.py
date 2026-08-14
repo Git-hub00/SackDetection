@@ -9,8 +9,6 @@ from __future__ import annotations
 
 import time
 
-import structlog
-
 from app.core.db import make_engine, make_session_factory
 from app.core.logging import configure_logging
 from app.core.settings import load_settings
@@ -23,7 +21,7 @@ INTERVAL_S = 6 * 60 * 60
 
 
 def main() -> None:  # pragma: no cover - the loop is exercised via run_once
-    log: structlog.BoundLogger = configure_logging("retention-worker")
+    log = configure_logging("retention-worker")
     settings = load_settings()
     factory = make_session_factory(make_engine(settings.database_url))
     alerts = AlertService(factory)

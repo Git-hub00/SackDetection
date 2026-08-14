@@ -67,6 +67,26 @@ WS_EVENTS_CHANNEL = "ws:events"
 DEDUP_CONSTRAINT = "uq_count_events_dedup"
 
 
+class CommitSink:
+    """Where committed events go.
+
+    Declared here rather than in the pipeline because it is the counterpart of
+    `EventDraft`/`CommitResult`, which live here — and because `EventCommitter`
+    must be able to *be* one. It was previously declared in `app.vision.pipeline`,
+    so the real committer only satisfied the interface by duck typing, and nothing
+    would have caught a signature drift between them.
+
+    ``commits_events`` tells the pipeline whether a "not stored" answer is news.
+    Without it a shadow camera's deliberate suppression (FS-501) would be
+    indistinguishable from a real FS-304 duplicate.
+    """
+
+    commits_events: bool = True
+
+    def commit(self, draft: EventDraft) -> CommitResult:  # pragma: no cover - interface
+        raise NotImplementedError
+
+
 def _is_dedup_violation(exc: IntegrityError) -> bool:
     """True only for a UNIQUE violation on the FS-304 dedup constraint."""
     orig = exc.orig
@@ -78,10 +98,9 @@ def _is_dedup_violation(exc: IntegrityError) -> bool:
     return DEDUP_CONSTRAINT in str(orig)
 
 
-class EventCommitter:
+class EventCommitter(CommitSink):
     #: This sink does persist events, so a "duplicate" answer from it is a real
-    #: FS-304 suppression and a caller may act on it (see CommitSink in
-    #: app/vision/pipeline.py).
+    #: FS-304 suppression and a caller may act on it (see CommitSink above).
     commits_events = True
 
     def __init__(self, session_factory: sessionmaker[Session], publisher: Publisher) -> None:
