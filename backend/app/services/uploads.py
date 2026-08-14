@@ -30,7 +30,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Protocol
 
@@ -105,6 +105,50 @@ class UploadRunner:
         self._progress_every = max(1, progress_every)
 
     # ── Public API ─────────────────────────────────────────────────────────
+
+    #: An upload with no progress update for this long has lost its worker. The
+    #: bound is generous: a 2 GB file on a busy host can legitimately go quiet while
+    #: preempted, and reclaiming a live upload would analyse it twice.
+    STALE_AFTER_S = 900.0
+
+    def reclaim_stale(self, *, now: datetime | None = None) -> list[int]:
+        """Return abandoned PROCESSING rows to the queue (FS-803).
+
+        A worker killed mid-analysis leaves its row PROCESSING forever. With
+        `max_concurrent` counting those rows, three deaths wedge the queue
+        permanently: every new upload gets 429 and nothing explains why.
+
+        The row goes back to QUEUED rather than FAILED, because the file is intact
+        and re-analysing it is the correct outcome. A note records that it happened,
+        so a session with two analyses is explainable.
+        """
+        moment = now or datetime.now(UTC)
+        cutoff = moment - timedelta(seconds=self.STALE_AFTER_S)
+        reclaimed: list[int] = []
+        with self._factory() as db:
+            rows = (
+                db.execute(
+                    select(Upload).where(
+                        Upload.status.in_(("PROCESSING", "PREEMPTED")),
+                        Upload.updated_at < cutoff,
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            for row in rows:
+                row.status = "QUEUED"
+                row.progress = 0.0
+                row.error = (
+                    "The worker analysing this file stopped responding; it was returned "
+                    "to the queue."
+                )
+                reclaimed.append(row.id)
+            db.commit()
+        for upload_id in reclaimed:
+            log.warning("upload_reclaimed", upload_id=upload_id)
+            self._publish(UploadProgress(upload_id, "QUEUED", 0, None))
+        return reclaimed
 
     def claim_next(self) -> int | None:
         """Take the oldest QUEUED upload, marking it PROCESSING atomically.
@@ -279,8 +323,12 @@ class UploadRunner:
             if fraction is not None:
                 row.progress = fraction
             yielding = bool(self._live and self._live.busy())
-            # PREEMPTED is a status an operator can read, not a silent stall.
-            row.status = "PREEMPTED" if yielding else "PROCESSING"
+            # Only ever move between the two RUNNING statuses. Writing one
+            # unconditionally overwrote a CANCELLED that landed between the read
+            # above and this line, so the operator's click was silently undone and
+            # the file kept processing.
+            if row.status in ("QUEUED", "PROCESSING", "PREEMPTED"):
+                row.status = "PREEMPTED" if yielding else "PROCESSING"
             db.commit()
             status = row.status
         if force or yielding or done % self._progress_every == 0:

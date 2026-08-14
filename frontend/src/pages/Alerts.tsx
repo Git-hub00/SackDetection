@@ -215,11 +215,27 @@ function Row({
               period around {formatTime(alert.started_at)}.
             </p>
           ) : (
-            <video
-              src={mediaUrl(alert.evidence_asset_id)}
-              controls
-              className="max-h-80 w-full rounded bg-black"
-            />
+            <>
+              {/* The caveat belongs HERE above all — this is the screen where a
+                  reviewer watches the clip and decides whether the count was wrong.
+                  A 40%-covered clip that plays without comment leads them to
+                  conclude the sack never crossed, when the frames that show it were
+                  never recorded (BR-19). */}
+              {alert.extra?.clip === 'partial' && (
+                <p
+                  className="mb-2 rounded border border-warn/50 bg-warn/15 px-2 py-1 text-xs font-medium text-warn"
+                  role="alert"
+                >
+                  Partial evidence — only {Math.round((alert.extra.clip_coverage ?? 0) * 100)}% of
+                  this window was recorded. What is missing is not shown below.
+                </p>
+              )}
+              <video
+                src={mediaUrl(alert.evidence_asset_id)}
+                controls
+                className="max-h-80 w-full rounded bg-black"
+              />
+            </>
           )}
           <dl className="mt-2 grid grid-cols-2 gap-x-4 gap-y-1 text-xs sm:grid-cols-4">
             <dt className="text-slate-500">Started</dt>

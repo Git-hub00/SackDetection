@@ -408,6 +408,15 @@ def _mark_unverified(
             camera_id=camera_id,
             at=end,
         )
+        # Closed immediately, because the window it describes has ALREADY ended. The
+        # banner strip now shows conditions with `ended_at IS NULL`, so leaving this
+        # open pinned a red "Unverified / Missing Video" to every screen forever from
+        # the first restart — a banner nothing could clear. The record persists and
+        # stays in the review queue (`reviewed_at` is untouched), which is where a
+        # past gap belongs; the session's own red band is what marks the count.
+        alert_service.close_alert(
+            "MISSING_VIDEO", session_id=session_id, camera_id=camera_id, at=end
+        )
     log.warning("gap_unverified", gap_id=gap_id, camera_id=camera_id, reason=reason)
     return CatchupReport(gap_id, "UNVERIFIED", reason=reason)
 

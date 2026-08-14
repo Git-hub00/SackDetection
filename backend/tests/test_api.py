@@ -217,6 +217,87 @@ class TestSessions:
         ]
         assert session_id in ids
 
+    def test_the_range_filter_measures_the_same_figure_as_the_exact_one(self, client: Any) -> None:
+        """FS-706's "exact or range" is one filter, so it must mean one number.
+
+        The earlier version compared `count` against the corrected figure and
+        `count_min`/`count_max` against the raw net. A corrected session then
+        appeared under "count = 12" and vanished under "12 to 12" — two answers to
+        the same question from adjacent boxes in one filter bar, with nothing to
+        tell the operator which one to believe.
+        """
+        _, _, session_id = make_session(client.factory, loaded=10, removed=1)  # net 9
+        assert (
+            client.post(
+                f"/api/sessions/{session_id}/corrections", json={"corrected_net": 12}
+            ).status_code
+            == 201
+        )
+
+        def ids(**params: int) -> list[int]:
+            return [row["id"] for row in client.get("/api/sessions", params=params).json()["items"]]
+
+        # The band around the corrected figure finds it; the band around the AI's
+        # own net does not — exactly as the exact filter behaves.
+        assert session_id in ids(count_min=12, count_max=12)
+        assert session_id in ids(count_min=10)
+        assert session_id not in ids(count_min=9, count_max=9)
+        assert session_id not in ids(count_max=11)
+
+    def test_the_history_list_flags_a_session_with_an_unverified_gap(self, client: Any) -> None:
+        """FS-1103/BR-19 on the LIST payload, not just the detail one.
+
+        An operator scanning a day of loads will not open each row to find out which
+        counts are incomplete. With the flag only on the detail response, a session
+        that went unwatched for part of its load rendered identically to a clean
+        one, and "9" read as verified when nothing had verified it.
+        """
+        from app.models import Gap
+
+        _, camera_id, session_id = make_session(client.factory)
+        _, _, clean_id = make_session(client.factory)
+        with client.factory() as db:
+            db.add(
+                Gap(
+                    camera_id=camera_id,
+                    session_id=session_id,
+                    started_at=datetime(2026, 8, 14, 9, 10, tzinfo=UTC),
+                    ended_at=datetime(2026, 8, 14, 9, 12, tzinfo=UTC),
+                    status="UNVERIFIED",
+                )
+            )
+            db.commit()
+
+        rows = {row["id"]: row for row in client.get("/api/sessions").json()["items"]}
+        assert rows[session_id]["has_unverified_gap"] is True
+        assert rows[clean_id]["has_unverified_gap"] is False
+
+    def test_a_recovered_gap_does_not_flag_the_row(self, client: Any) -> None:
+        """A gap the NVR catch-up filled in is not an unverified window.
+
+        Flagging it would train operators to ignore the flag, which costs more than
+        never having shown it.
+        """
+        from app.models import Gap
+
+        _, camera_id, session_id = make_session(client.factory)
+        with client.factory() as db:
+            db.add(
+                Gap(
+                    camera_id=camera_id,
+                    session_id=session_id,
+                    started_at=datetime(2026, 8, 14, 9, 10, tzinfo=UTC),
+                    ended_at=datetime(2026, 8, 14, 9, 12, tzinfo=UTC),
+                    status="RECOVERED",
+                )
+            )
+            db.commit()
+
+        row = next(
+            item for item in client.get("/api/sessions").json()["items"] if item["id"] == session_id
+        )
+        assert row["has_unverified_gap"] is False
+
     def test_has_unreviewed_alerts_filter_tracks_the_review_stamp(self, client: Any) -> None:
         _, _, session_id = make_session(client.factory)  # seeded with one unreviewed alert
 
@@ -490,6 +571,80 @@ class TestCameras:
 
         zone = interior_zone((600.0, 400.0, 1500.0, 900.0), pixels.bed_band, pixels.bed_inset)
         assert not zone.is_degenerate()
+
+    def test_repointing_a_camera_reprobes_and_asks_for_reconfirmation(
+        self, client: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A URL change re-probes, because the stored probe is the calibration's ruler.
+
+        Every normalised zone is converted against `probe.width/height`. Repointing a
+        camera at a different stream — or the same one re-encoded at another
+        resolution — while keeping the old probe converts the operator's 0-1 zone
+        against a frame size that no longer exists. The zone lands somewhere else in
+        the picture and the camera counts the wrong region with a green dot.
+        """
+        from app.vision import stream
+
+        _, camera_id, _ = make_session(client.factory)
+        assert (
+            client.put(
+                f"/api/cameras/{camera_id}/calibration",
+                json={
+                    "loading_zone": [[0.1, 0.2], [0.9, 0.2], [0.9, 0.9], [0.1, 0.9]],
+                    "bed_band": {"y1": 0.3, "y2": 0.8},
+                },
+            ).status_code
+            == 200
+        )
+
+        monkeypatch.setattr(
+            stream,
+            "probe_stream",
+            lambda url, **kwargs: {"ok": True, "width": 3840, "height": 2160, "fps": 25.0},
+        )
+        body = client.put(
+            f"/api/cameras/{camera_id}", json={"stream_url": "rtsp://fixture/relocated"}
+        )
+        assert body.status_code == 200
+        camera = body.json()
+        assert camera["probe"]["width"] == 3840, "the stored ruler follows the new stream"
+        assert camera["calibration"]["recalibration_recommended"]
+        # The zone itself is normalised, so it survives — it is the confirmation that
+        # is being asked for, not a redraw from scratch.
+        assert camera["calibration"]["current"]["bed_band"]["y1"] == 0.3
+
+    def test_a_repointed_camera_that_cannot_be_opened_keeps_its_old_stream(
+        self, client: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Refusing the write is the point: a stored dead URL is a silent zero-counter."""
+        from app.vision import stream
+
+        _, camera_id, _ = make_session(client.factory)
+        monkeypatch.setattr(
+            stream, "probe_stream", lambda url, **kwargs: {"ok": False, "error": "timeout"}
+        )
+        assert (
+            client.put(
+                f"/api/cameras/{camera_id}", json={"stream_url": "rtsp://gone/1"}
+            ).status_code
+            == 422
+        )
+        with client.factory() as db:
+            assert db.get(Camera, camera_id).stream_url == "rtsp://fixture/1"
+
+    def test_renaming_a_camera_does_not_reprobe(
+        self, client: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A rename must not be able to fail because the stream is momentarily down."""
+        from app.vision import stream
+
+        _, camera_id, _ = make_session(client.factory)
+
+        def refuse(url: str, **kwargs: Any) -> dict:
+            raise AssertionError("a rename must not touch the stream")
+
+        monkeypatch.setattr(stream, "probe_stream", refuse)
+        assert client.put(f"/api/cameras/{camera_id}", json={"name": "Chute 2"}).status_code == 200
 
     def test_promoting_a_camera_demotes_its_siblings(self, client: Any) -> None:
         """FS-501 is a data invariant: two primaries double-count every sack."""

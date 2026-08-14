@@ -254,6 +254,15 @@ class Upload(Base):
         ForeignKey("media_assets.id", ondelete="SET NULL"), nullable=True
     )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    #: Touched on every write, database-side. This is what distinguishes an upload
+    #: being analysed slowly from one whose worker died — both read PROCESSING, and
+    #: the second kind wedges the concurrency limit until it is reclaimed.
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now(),
+    )
 
 
 class Gap(Base):

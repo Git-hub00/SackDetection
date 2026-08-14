@@ -111,6 +111,25 @@ def _calibration(camera: Camera, width: int, height: int):  # noqa: ANN202
     )
 
 
+def _durable_counters(factory, session_id: int) -> tuple[int, int]:  # noqa: ANN001
+    """(loaded, removed) as stored, so the overlay does not restart from zero."""
+    from sqlalchemy import select
+
+    from app.models import SessionRow
+
+    try:
+        with factory() as db:
+            row = db.execute(
+                select(SessionRow.loaded_count, SessionRow.removed_count).where(
+                    SessionRow.id == session_id
+                )
+            ).one_or_none()
+    except Exception as exc:  # noqa: BLE001 - a display detail must not stop counting
+        log.warning("opening_counters_read_failed", session_id=session_id, error=str(exc))
+        return (0, 0)
+    return (int(row.loaded_count), int(row.removed_count)) if row else (0, 0)
+
+
 def _detector(settings: Settings):  # noqa: ANN202
     from app.vision.detect import YoloOnnxDetector
 
@@ -418,7 +437,17 @@ def run(camera_id: int) -> None:  # pragma: no cover - the loop is a process ent
     if gate is not None:
         gate.session_id = opening
     if opening != NO_SESSION:
-        log.info("adopted_open_session", camera_id=camera_id, session_id=opening)
+        # Seed the burned-in NET from the durable counters. `opening_counters` exists
+        # for exactly this and was unset, so a worker restarted mid-load drew NET 0
+        # over the video until it happened to commit something — and that video is
+        # the evidence an operator shows at the gate.
+        pipeline.opening_counters = _durable_counters(factory, opening)
+        log.info(
+            "adopted_open_session",
+            camera_id=camera_id,
+            session_id=opening,
+            opening_counters=pipeline.opening_counters,
+        )
 
     def on_frame(observation, image) -> None:  # noqa: ANN001
         assigned = assignments.poll()

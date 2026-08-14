@@ -395,6 +395,107 @@ class TestWorkerPipeline:
             return row.id
 
 
+# ── Reclaiming abandoned work ──────────────────────────────────────────────
+
+
+class TestReclaim:
+    """A worker killed mid-analysis leaves its row PROCESSING forever.
+
+    `max_concurrent` counts those rows, so three deaths wedge the queue
+    permanently: every new upload is refused with 429 and nothing explains why.
+    """
+
+    def _age(self, factory: Any, upload_id: int, seconds: float) -> None:
+        with factory() as db:
+            db.execute(
+                sa.text(
+                    "UPDATE uploads SET updated_at = now() - make_interval(secs => :s) "
+                    "WHERE id = :id"
+                ),
+                {"s": seconds, "id": upload_id},
+            )
+            db.commit()
+
+    def test_an_abandoned_upload_returns_to_the_queue(self, factory: Any, tmp_path: Path) -> None:
+        upload_id = make_upload(factory, tmp_path, status="PROCESSING")
+        self._age(factory, upload_id, UploadRunner.STALE_AFTER_S + 60)
+
+        assert upload_id in runner(factory, FakePipeline()).reclaim_stale()
+
+        with factory() as db:
+            row = db.get(Upload, upload_id)
+            # QUEUED, not FAILED: the file is intact and re-analysing it is correct.
+            assert row.status == "QUEUED"
+            assert "stopped responding" in (row.error or "")
+
+    def test_an_upload_that_is_still_moving_is_left_alone(
+        self, factory: Any, tmp_path: Path
+    ) -> None:
+        """Reclaiming a live upload would analyse the same file twice."""
+        upload_id = make_upload(factory, tmp_path, status="PROCESSING")
+        self._age(factory, upload_id, 30)
+        assert upload_id not in runner(factory, FakePipeline()).reclaim_stale()
+
+    def test_a_preempted_upload_is_reclaimed_too(self, factory: Any, tmp_path: Path) -> None:
+        upload_id = make_upload(factory, tmp_path, status="PREEMPTED")
+        self._age(factory, upload_id, UploadRunner.STALE_AFTER_S + 60)
+        assert upload_id in runner(factory, FakePipeline()).reclaim_stale()
+
+    def test_terminal_uploads_are_never_reclaimed(self, factory: Any, tmp_path: Path) -> None:
+        ids = [
+            make_upload(factory, tmp_path, status=status)
+            for status in ("COMPLETED", "FAILED", "CANCELLED")
+        ]
+        for upload_id in ids:
+            self._age(factory, upload_id, UploadRunner.STALE_AFTER_S + 600)
+        reclaimed = runner(factory, FakePipeline()).reclaim_stale()
+        assert not set(ids) & set(reclaimed)
+
+    def test_reclaiming_frees_the_concurrency_limit(self, factory: Any, tmp_path: Path) -> None:
+        """The consequence that made this a queue-wedging bug rather than a cosmetic
+        one: the abandoned rows counted against `max_concurrent`."""
+        stuck = [make_upload(factory, tmp_path, status="PROCESSING") for _ in range(3)]
+        for upload_id in stuck:
+            self._age(factory, upload_id, UploadRunner.STALE_AFTER_S + 60)
+
+        runner(factory, FakePipeline()).reclaim_stale()
+
+        with factory() as db:
+            still_active = db.execute(
+                sa.select(sa.func.count())
+                .select_from(Upload)
+                .where(Upload.id.in_(stuck), Upload.status.in_(("PROCESSING", "PREEMPTED")))
+            ).scalar_one()
+        assert still_active == 0
+
+
+class TestCancelRace:
+    def test_a_cancel_landing_during_a_checkpoint_is_not_overwritten(
+        self, factory: Any, tmp_path: Path
+    ) -> None:
+        """The operator clicked Cancel; the worker must not undo it.
+
+        The checkpoint wrote PROCESSING unconditionally, so a cancel that landed
+        between the status read and that write was silently reverted and the file
+        kept processing.
+        """
+        upload_id = make_upload(factory, tmp_path, total_frames=200)
+
+        class Cancelling(FakePipeline):
+            def iter_frames(self, result: Any) -> Any:
+                for index in range(self.frames):
+                    if index == 30:
+                        with factory() as db:
+                            db.get(Upload, upload_id).status = "CANCELLED"
+                            db.commit()
+                    yield object()
+
+        runner(factory, Cancelling(200)).run(upload_id)
+
+        with factory() as db:
+            assert db.get(Upload, upload_id).status == "CANCELLED"
+
+
 # ── Claiming ───────────────────────────────────────────────────────────────
 
 

@@ -39,6 +39,7 @@ NO_VIDEO_STREAM = "No video stream found"
 #: to do rather than what is wrong with the file.
 TOO_MANY_ACTIVE = "Too many uploads are already being processed. Wait for one to finish."
 TOO_MANY_RECENT = "Upload limit reached for this hour. Try again later."
+DISK_FULL = "Storage is full — uploads are stopped until space is freed. Counting continues."
 CHUNK = 1024 * 1024
 
 
@@ -46,6 +47,40 @@ def _upload_dir(settings: Settings) -> Path:
     path = Path(settings.media_root) / "uploads"
     path.mkdir(parents=True, exist_ok=True)
     return path
+
+
+def _enforce_storage(settings: Settings) -> None:
+    """FS-905: refuse uploads at the STOP threshold.
+
+    The guard already computed this verdict and nothing read it, so a 95%-full disk
+    kept accepting 2 GB files — the one thing FS-905 says must stop while counting
+    continues.
+
+    It measures **`media_root`, where the file will actually be written**, not
+    `storage.root`. Those are separate settings and may be separate volumes: checking
+    the wrong one passes happily while the volume the upload lands on is full.
+
+    An unreadable root refuses rather than allows. That direction is deliberate: if
+    the path cannot be measured, the upload has nowhere to go anyway, and the message
+    says the root is unreadable rather than blaming a full disk.
+    """
+    from app.services.retention import storage_verdict
+
+    root = Path(settings.media_root)
+    try:
+        verdict = storage_verdict(
+            root,
+            warn_pct=settings.storage.warn_pct,
+            alert_pct=settings.storage.alert_pct,
+            stop_pct=settings.storage.stop_pct,
+        )
+    except OSError as exc:
+        raise HTTPException(
+            status_code=507,
+            detail={"error": f"the media directory {root} cannot be read: {exc}"},
+        ) from exc
+    if verdict.stop_uploads:
+        raise HTTPException(status_code=507, detail={"error": DISK_FULL, "level": verdict.level})
 
 
 def _enforce_rate(db: Session, settings: Settings) -> None:
@@ -78,6 +113,7 @@ def _enforce_rate(db: Session, settings: Settings) -> None:
 async def create_upload(
     file: UploadFile, db: Session = DbSession, settings: Settings = AppSettings
 ) -> UploadOut:
+    _enforce_storage(settings)
     _enforce_rate(db, settings)
     original = Path(file.filename or "upload").name
     suffix = Path(original).suffix.lower().lstrip(".")

@@ -334,6 +334,26 @@ describe('a count never appears without its caveats', () => {
     expect(netCell.textContent).toContain('38')
   })
 
+  it('flags an incomplete count in the history list, not only on the detail page', async () => {
+    // FS-1103/BR-19 in the place it is actually read. History is scanned, not
+    // opened row by row, so a session that went unwatched mid-load must not render
+    // identically to one that was watched end to end — otherwise the number reads
+    // as verified when nothing verified it.
+    routes['/api/sessions'] = {
+      items: [
+        { ...SESSION, id: 7, has_unverified_gap: true },
+        { ...SESSION, id: 8, vehicle_label: 'Vehicle 4', has_unverified_gap: false },
+      ],
+      page: { total: 2, page: 1, per_page: 25 },
+    }
+    mount(<History />, '/history')
+
+    const flagged = (await screen.findByText('Vehicle 3')).closest('tr')!
+    expect(within(flagged).getByText(/unverified \/ missing video/i)).toBeInTheDocument()
+    const clean = screen.getByText('Vehicle 4').closest('tr')!
+    expect(within(clean).queryByText(/unverified \/ missing video/i)).toBeNull()
+  })
+
   it('keeps the bring-up banner up when the model is not validated', async () => {
     const { socket, connect } = fakeSocket()
     render(
@@ -497,6 +517,23 @@ describe('alert review', () => {
     mount(<Alerts />, '/alerts')
     await userEvent.click(await screen.findByRole('button', { name: 'Evidence' }))
     expect(screen.getByText(/No evidence clip was saved/)).toBeInTheDocument()
+  })
+
+  it('warns that a clip is partial before the reviewer draws a conclusion from it', async () => {
+    // The review queue is where "the clip shows nothing" becomes "nothing
+    // happened". A 40%-covered clip that plays like any other invites that
+    // inference, so the coverage is stated next to the player rather than left in
+    // the payload.
+    routes['/api/alerts'] = [
+      {
+        ...DETAIL.alerts[0],
+        evidence_asset_id: 3,
+        extra: { clip: 'partial', clip_coverage: 0.4 },
+      },
+    ]
+    mount(<Alerts />, '/alerts')
+    await userEvent.click(await screen.findByRole('button', { name: 'Evidence' }))
+    expect(screen.getByText(/Partial evidence — only 40%/)).toBeInTheDocument()
   })
 
   it('shows the all-clear only when the queue is genuinely empty', async () => {

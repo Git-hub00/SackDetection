@@ -34,6 +34,8 @@ export interface SessionSummary {
   finalized_at: string | null
   alert_count: number
   unreviewed_alert_count: number
+  /** Some window of this session went unwatched — the count may be incomplete. */
+  has_unverified_gap: boolean
 }
 
 export interface SessionNote {

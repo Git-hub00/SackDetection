@@ -78,18 +78,18 @@ def list_sessions(
         query = query.where(SessionRow.started_at >= date_from)
     if date_to is not None:
         query = query.where(SessionRow.started_at <= date_to)
+    # FS-706's "final count (exact or range)". All three compare the SAME figure —
+    # the one an operator would quote, i.e. the correction when one exists and the
+    # AI's net otherwise. An earlier version matched the corrected figure for `count`
+    # and the raw net for the range, so "final count" meant two different things in
+    # one filter bar and a corrected session appeared under one and not the other.
+    final_count = func.coalesce(SessionRow.corrected_count, SessionRow.net_count)
     if count is not None:
-        # FS-706 asks for "exact or range". Exact is compared against the figure the
-        # operator would quote — the correction when one exists, otherwise the AI's
-        # net — because searching for the number on the weighbridge docket and being
-        # told "no sessions" is the failure this filter exists to prevent.
-        query = query.where(
-            func.coalesce(SessionRow.corrected_count, SessionRow.net_count) == count
-        )
+        query = query.where(final_count == count)
     if count_min is not None:
-        query = query.where(SessionRow.net_count >= count_min)
+        query = query.where(final_count >= count_min)
     if count_max is not None:
-        query = query.where(SessionRow.net_count <= count_max)
+        query = query.where(final_count <= count_max)
     if has_alerts is not None:
         exists = select(Alert.id).where(Alert.session_id == SessionRow.id).exists()
         query = query.where(exists if has_alerts else ~exists)
@@ -111,13 +111,36 @@ def list_sessions(
         .scalars()
         .all()
     )
-    counts = _alert_counts(db, [row.id for row in rows])
+    ids = [row.id for row in rows]
+    counts = _alert_counts(db, ids)
+    unverified = _unverified_sessions(db, ids)
     items = []
     for row in rows:
         summary = SessionSummary.model_validate(row)
         summary.alert_count, summary.unreviewed_alert_count = counts.get(row.id, (0, 0))
+        summary.has_unverified_gap = row.id in unverified
         items.append(summary)
     return SessionPage(items=items, page=Page(total=int(total), page=page, per_page=per_page))
+
+
+def _unverified_sessions(db: Session, session_ids: list[int]) -> set[int]:
+    """Which of these sessions have an unwatched window (FS-1103/BR-19).
+
+    One query for the page, like the alert counts: an operator scanning a day of
+    loads must be able to see which counts are incomplete without opening each row,
+    and a per-row query would make the History screen unusable on a year of data.
+    """
+    if not session_ids:
+        return set()
+    return {
+        int(session_id)
+        for session_id in db.execute(
+            select(Gap.session_id)
+            .where(Gap.session_id.in_(session_ids), Gap.status == "UNVERIFIED")
+            .distinct()
+        ).scalars()
+        if session_id
+    }
 
 
 def _alert_counts(db: Session, session_ids: list[int]) -> dict[int, tuple[int, int]]:

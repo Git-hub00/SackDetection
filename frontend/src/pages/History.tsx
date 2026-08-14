@@ -291,8 +291,15 @@ function Row({ session }: { session: SessionSummary }) {
         {session.alert_count}
         {session.unreviewed_alert_count > 0 && ` (${session.unreviewed_alert_count} new)`}
       </td>
-      <td className="py-2 pr-3 text-[11px] text-slate-400">
-        {session.preexisting_sacks ? 'pre-existing sacks' : ''}
+      <td className="py-2 pr-3 text-[11px]">
+        {/* An incomplete count must not look identical to a clean one in a list an
+            operator scans rather than reads (FS-1103/BR-19). */}
+        {session.has_unverified_gap && (
+          <span className="block font-semibold text-critical">unverified / missing video</span>
+        )}
+        {session.preexisting_sacks && (
+          <span className="block text-slate-400">pre-existing sacks</span>
+        )}
       </td>
       <td className="py-2">
         <SessionBadge status={session.status as SessionSummary['status']} />

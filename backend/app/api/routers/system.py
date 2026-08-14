@@ -189,8 +189,31 @@ def update_camera(camera_id: int, body: CameraPatch, db: Session = DbSession) ->
         raise HTTPException(status_code=404, detail="camera not found")
     if body.name is not None:
         row.name = body.name
-    if body.stream_url is not None:
+    if body.stream_url is not None and body.stream_url != row.stream_url:
+        # Re-probe on a URL change. The stored probe is what every calibration is
+        # scaled against, so a camera repointed at a different stream (or the same
+        # one re-encoded at another resolution) would otherwise keep converting the
+        # operator's 0-1 zone against a frame size that no longer exists.
+        from app.vision.stream import probe_stream
+
+        probe = probe_stream(body.stream_url)
+        if not probe.get("ok"):
+            raise HTTPException(
+                status_code=422,
+                detail={"error": "the stream could not be opened", "probe": probe},
+            )
         row.stream_url = body.stream_url
+        row.probe = probe
+        row.below_floor = bool(probe.get("below_floor"))
+        old = (row.calibration or {}).get("current") or {}
+        if old:
+            # The zone is normalised, so it still MEANS the same thing — but the
+            # operator should confirm it against the new view rather than be told
+            # nothing changed.
+            row.calibration = {
+                **(row.calibration or {}),
+                "recalibration_recommended": "the stream changed; confirm the zone",
+            }
     if body.is_primary is not None:
         row.is_primary = body.is_primary
         if body.is_primary:

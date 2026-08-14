@@ -184,6 +184,10 @@ def main() -> None:  # pragma: no cover - the loop is exercised via UploadRunner
     log.info("service_started", idle_sleep_s=IDLE_SLEEP_S)
     while True:
         try:
+            # Before claiming: return anything a dead worker abandoned. Without
+            # this, three worker deaths permanently exhaust `max_concurrent` and
+            # every new upload is refused with no explanation.
+            runner.reclaim_stale()
             upload_id = runner.claim_next()
             if upload_id is None:
                 time.sleep(IDLE_SLEEP_S)

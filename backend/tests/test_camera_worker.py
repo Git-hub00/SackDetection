@@ -403,3 +403,63 @@ class TestGateReportsCommitState:
         assert sink.commits_events is True
         sink.session_id = NO_SESSION
         assert sink.commits_events is False
+
+
+class TestOpeningCounters:
+    """A restart mid-load must not burn NET 0 into the evidence video.
+
+    `count_events` is the truth and survives the restart, so the count itself is
+    safe — but the overlay is rendered from the pipeline's own tally, and a fresh
+    worker starting that tally at zero writes "NET 0" over a truck with 57 sacks
+    already on it. The evidence clip is the artefact a dispute is settled with, so
+    it is the one place the display being wrong costs something real.
+    """
+
+    def test_the_stored_counters_seed_the_overlay(self) -> None:
+        from app.vision.camera_worker import _durable_counters
+
+        class Row:
+            loaded_count = 57
+            removed_count = 2
+
+        assert _durable_counters(_factory_returning(Row()), 12) == (57, 2)
+
+    def test_a_session_with_no_row_starts_from_zero(self) -> None:
+        from app.vision.camera_worker import _durable_counters
+
+        assert _durable_counters(_factory_returning(None), 999) == (0, 0)
+
+    def test_an_unreadable_database_does_not_stop_the_worker_counting(self) -> None:
+        """A display detail must never be the thing that takes the camera down.
+
+        Returning (0, 0) here is wrong on the overlay for one clip; raising would
+        stop the worker, and then nothing is counted at all.
+        """
+        from app.vision.camera_worker import _durable_counters
+
+        class Broken:
+            def __enter__(self) -> Any:
+                raise RuntimeError("connection refused")
+
+            def __exit__(self, *args: Any) -> None:
+                return None
+
+        assert _durable_counters(lambda: Broken(), 12) == (0, 0)
+
+
+def _factory_returning(row: Any):  # noqa: ANN202
+    class Result:
+        def one_or_none(self) -> Any:
+            return row
+
+    class Db:
+        def execute(self, *args: Any, **kwargs: Any) -> Result:
+            return Result()
+
+        def __enter__(self) -> Any:
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            return None
+
+    return Db

@@ -195,6 +195,11 @@ class SessionSummary(Model):
     #: without a second request per session (FS-706).
     alert_count: int = 0
     unreviewed_alert_count: int = 0
+    #: Whether any window of this session went unwatched (FS-1103/BR-19). A history
+    #: row for an incomplete count must not look identical to a clean one, and the
+    #: flag has to travel with the LIST payload — an operator scanning a day of loads
+    #: will not open each row to find out.
+    has_unverified_gap: bool = False
 
 
 class SessionDetail(SessionSummary):
