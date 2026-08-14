@@ -7,14 +7,18 @@ runs on half a config is exactly the kind of hidden uncertainty the BRD
 forbids (NFR-701 in spirit).
 
 Connection/environment values (``DATABASE_URL``, ``REDIS_URL``, ``MEDIA_ROOT``,
-``TZ``) come from environment variables, never from the YAML (TDD §13).
+``TZ``) come from environment variables, never from the YAML (TDD §13). The
+YAML is validated against a schema containing ONLY the §13 sections, so a
+YAML file that tries to carry ``database_url`` (or any other non-§13 key) is
+rejected loudly instead of being silently ignored. ``DATABASE_URL`` and
+``REDIS_URL`` are required and non-empty — there are no silent fallback
+credentials.
 """
 
 from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Literal
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
@@ -23,9 +27,6 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 # In containers the same relative shape holds: /srv/backend/app + /srv/config.
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_CONFIG_PATH = _REPO_ROOT / "config" / "config.yaml"
-
-DEFAULT_DATABASE_URL = "postgresql+psycopg://sackcount:sackcount@localhost:5432/sackcount"
-DEFAULT_REDIS_URL = "redis://localhost:6379/0"
 
 
 class SettingsError(RuntimeError):
@@ -113,8 +114,13 @@ class ServerCfg(_Section):
     lan_only: bool
 
 
-class Settings(_Section):
-    """Typed view of config.yaml plus environment-provided connections."""
+class FileConfig(_Section):
+    """The complete, closed schema of config.yaml — exactly the TDD §13 sections.
+
+    Environment-sourced values are deliberately NOT part of this model, so a
+    YAML file carrying ``database_url``/``redis_url``/``media_root``/``tz`` (or
+    anything else) is an unknown-key error, never a silent no-op.
+    """
 
     pipeline: PipelineCfg
     fsm: FsmCfg
@@ -128,17 +134,47 @@ class Settings(_Section):
     model: ModelCfg
     server: ServerCfg
 
-    # Environment-sourced (TDD §13 env vars) — filled by load_settings().
-    database_url: str = DEFAULT_DATABASE_URL
-    redis_url: str = DEFAULT_REDIS_URL
-    media_root: str = ""
-    tz: str = "UTC"
 
-    mode: Literal["live", "test"] = "live"
+class Settings(_Section):
+    """Runtime view: validated file config + required environment connections."""
+
+    pipeline: PipelineCfg
+    fsm: FsmCfg
+    sessions: SessionsCfg
+    health: HealthCfg
+    quality_floor: QualityFloorCfg
+    clips: ClipsCfg
+    uploads: UploadsCfg
+    storage: StorageCfg
+    stream_out: StreamOutCfg
+    model: ModelCfg
+    server: ServerCfg
+
+    database_url: str
+    redis_url: str
+    media_root: str
+    tz: str
+
+
+def _env(name: str) -> str | None:
+    """Read an env var treating empty/whitespace as unset (compose substitutes
+    '' for anything missing from .env — that must fail loudly, not parse)."""
+    value = os.environ.get(name, "").strip()
+    return value or None
+
+
+def _required_env(name: str) -> str:
+    value = _env(name)
+    if value is None:
+        raise SettingsError(
+            f"{name} must be set in the environment (see .env.example); "
+            "it is never read from config.yaml and has no default"
+        )
+    return value
 
 
 def load_settings(path: str | os.PathLike[str] | None = None) -> Settings:
-    """Load, validate, and env-override the configuration. Fails loudly."""
+    """Load, validate, and env-resolve the configuration. Fails loudly."""
     if path is None:
         path = os.environ.get("SACKCOUNT_CONFIG") or DEFAULT_CONFIG_PATH
     cfg_path = Path(path)
@@ -152,16 +188,14 @@ def load_settings(path: str | os.PathLike[str] | None = None) -> Settings:
         raise SettingsError(f"config root must be a mapping: {cfg_path}")
 
     try:
-        settings = Settings.model_validate(raw)
+        file_cfg = FileConfig.model_validate(raw)
     except ValidationError as exc:
         raise SettingsError(f"config invalid ({cfg_path}):\n{exc}") from exc
 
-    media_root = os.environ.get("MEDIA_ROOT", settings.storage.root)
-    return settings.model_copy(
-        update={
-            "database_url": os.environ.get("DATABASE_URL", DEFAULT_DATABASE_URL),
-            "redis_url": os.environ.get("REDIS_URL", DEFAULT_REDIS_URL),
-            "media_root": media_root,
-            "tz": os.environ.get("TZ", "UTC"),
-        }
+    return Settings(
+        **{name: getattr(file_cfg, name) for name in FileConfig.model_fields},
+        database_url=_required_env("DATABASE_URL"),
+        redis_url=_required_env("REDIS_URL"),
+        media_root=_env("MEDIA_ROOT") or file_cfg.storage.root,
+        tz=_env("TZ") or "UTC",
     )

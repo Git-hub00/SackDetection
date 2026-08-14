@@ -41,7 +41,7 @@ jobs:
       - name: Install ffmpeg (decode/probe in tests)
         run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
       - name: Install backend
-        run: pip install -e "./backend[dev,onnx]"
+        run: pip install --upgrade pip setuptools && pip install -e "./backend[dev,onnx]"
       - name: Lint (ruff)
         run: ruff check backend
       - name: Format check (ruff)
@@ -62,7 +62,9 @@ jobs:
           python-version: "3.11"
           cache: pip
       - name: Install backend (for dependency audit)
-        run: pip install -e "./backend[onnx]" && pip install bandit pip-audit
+        # setuptools upgraded first: the runner's preinstalled copy trips
+        # pip-audit (env-wide scan) independent of our pins.
+        run: pip install --upgrade pip setuptools && pip install -e "./backend[onnx]" && pip install bandit pip-audit
       - name: Static security scan (bandit)
         run: bandit -r backend/app -ll
       - name: Dependency audit (pip-audit)

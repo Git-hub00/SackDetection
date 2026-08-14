@@ -2,6 +2,18 @@
 # Nightly backup (TDD §12): pg_dump + config snapshot to /data/backups, 7-day rotation.
 set -euo pipefail
 
+# Cron runs with an arbitrary cwd; docker compose discovers its file from cwd
+# and the tar paths below are relative — anchor to the repo root and load the
+# site's .env so POSTGRES_* match reality instead of falling back to defaults.
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+cd "${SCRIPT_DIR}/.."
+if [ -f .env ]; then
+  set -a
+  # shellcheck disable=SC1091
+  . ./.env
+  set +a
+fi
+
 BACKUP_DIR="${BACKUP_DIR:-/data/backups}"
 STAMP="$(date +%Y%m%d-%H%M%S)"
 KEEP_DAYS=7

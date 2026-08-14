@@ -65,6 +65,42 @@ def test_env_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
     assert s.tz == "Asia/Kolkata"
 
 
+def test_missing_database_url_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    with pytest.raises(SettingsError, match="DATABASE_URL"):
+        load_settings(REPO_CONFIG)
+
+
+def test_empty_env_treated_as_unset(monkeypatch: pytest.MonkeyPatch) -> None:
+    # docker compose substitutes "" for vars missing from .env; that must fail
+    # loudly at load, not crash-loop later with a parse error far from the cause.
+    monkeypatch.setenv("DATABASE_URL", "   ")
+    with pytest.raises(SettingsError, match="DATABASE_URL"):
+        load_settings(REPO_CONFIG)
+    monkeypatch.setenv("DATABASE_URL", "postgresql+psycopg://u:p@host:5/db")
+    monkeypatch.setenv("REDIS_URL", "")
+    with pytest.raises(SettingsError, match="REDIS_URL"):
+        load_settings(REPO_CONFIG)
+
+
+def test_yaml_may_not_carry_env_only_keys(tmp_path: Path) -> None:
+    # database_url/redis_url/media_root/tz come from env, never YAML; a YAML
+    # that tries must be rejected, not silently ignored.
+    for key in ("database_url", "redis_url", "media_root", "tz"):
+        data = _repo_config_dict()
+        data[key] = "sneaky"
+        with pytest.raises(SettingsError, match=key):
+            load_settings(_write(tmp_path, data))
+
+
+def test_yaml_mode_key_rejected(tmp_path: Path) -> None:
+    # No undocumented behavior toggles: 'mode' is not a TDD §13 key.
+    data = _repo_config_dict()
+    data["mode"] = "test"
+    with pytest.raises(SettingsError, match="mode"):
+        load_settings(_write(tmp_path, data))
+
+
 def test_media_root_defaults_to_storage_root(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("MEDIA_ROOT", raising=False)
     s = load_settings(REPO_CONFIG)
