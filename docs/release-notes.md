@@ -90,6 +90,7 @@ From `docs/test-exit-report.md` and `docs/acceptance-report.json`:
 - **788 automated tests**, all passing (758 backend, 30 frontend).
 - Static analysis clean: ruff, ruff-format, mypy (46 modules), TypeScript; bandit
   clean apart from one informational finding on the intentional ffmpeg subprocess.
+- `npm audit`: **0 vulnerabilities** at any severity. `pip-audit`: clean.
 - Non-functional requirements: **8 met, 11 not verifiable on the build host, 0
   failed.** Each unverifiable one names why and what would settle it.
 - Measured: a confirmed count reaches the publish point in **3.9 ms median / 8.8 ms
