@@ -32,13 +32,15 @@ from app.core.logging import configure_logging
 from app.core.redisbus import frames_key, live_lag_key, make_redis, observations_channel
 from app.core.settings import Settings, load_settings
 from app.models import Camera, SystemState
-from app.services.events import EventCommitter
+from app.services.events import CommitSink, EventCommitter
 from app.services.recovery import LAST_FRAME_KEY
-from app.services.session_manager import OBSERVATION_CHANNEL
+from app.services.session_manager import ASSIGNMENT_CHANNEL, OBSERVATION_CHANNEL
 
 log = structlog.get_logger("camera-worker")
 
 SERVICE = "camera-worker"
+#: No session assigned yet. Sessions are BIGSERIAL from 1, so 0 is never valid.
+NO_SESSION = 0
 #: How often the durable last-frame marker is written. One second bounds the gap a
 #: crash can hide to one second, at one small write per camera per second.
 LAST_FRAME_INTERVAL_S = 1.0
@@ -77,9 +79,8 @@ def build_pipeline(settings: Settings, factory, camera: Camera, session_id: int)
         ),
         fsm=CountingFsm(FsmParams.from_config(settings.fsm, settings.pipeline)),
         calibration=_calibration(camera, width, height),
-        # FS-501 enforced structurally: a secondary is handed a sink that cannot
-        # write, so a promotion bug cannot turn into a double count.
-        sink=EventCommitter(factory, make_redis(settings.redis_url))
+        # FS-501 enforced structurally, and gated on having a session to commit to.
+        sink=SessionGatedSink(EventCommitter(factory, make_redis(settings.redis_url)))
         if camera.is_primary
         else ShadowSink(),
         health=CameraHealth(),
@@ -114,6 +115,97 @@ def _detector(settings: Settings):  # noqa: ANN202
     return YoloOnnxDetector(
         settings.model.active, model_version_name=Path(settings.model.active).stem
     )
+
+
+class SessionGatedSink(CommitSink):
+    """Commits only while a session is actually assigned to this camera's area.
+
+    The worker starts before the session manager has told it anything, and
+    `count_events.session_id` is a foreign key — so a placeholder id would make every
+    commit fail with a ForeignKeyViolation, exactly as `camera_id = 0` did. Declining
+    is the correct answer: no session means no load is in progress, and FS-404's
+    ghost registration covers sacks already inside when one opens.
+
+    Answers ``shadow`` rather than ``failed``: nothing durable happened and nothing
+    should be retried, which is precisely what that status means. ``failed`` would
+    grow the retry queue with events that can never land.
+    """
+
+    commits_events = False
+
+    def __init__(self, inner) -> None:  # noqa: ANN001
+        self._inner = inner
+        self.session_id: int = NO_SESSION
+        self._warned = False
+
+    def commit(self, draft):  # noqa: ANN001, ANN201
+        from dataclasses import replace as _replace
+
+        from app.services.events import CommitResult
+
+        if self.session_id == NO_SESSION:
+            if not self._warned:
+                self._warned = True
+                # Once, loudly: a camera counting into nowhere is worth a log line,
+                # but not one per frame.
+                log.warning(
+                    "commit_declined_no_session",
+                    camera_id=draft.camera_id,
+                    reason="no session assigned to this area yet",
+                )
+            return CommitResult(status="shadow")
+        self._warned = False
+        # The draft is built by the pipeline from its own session_id, which the
+        # assignment listener keeps in step; re-stamping here means a stale pipeline
+        # field can never outvote the assignment.
+        return self._inner.commit(_replace(draft, session_id=self.session_id))
+
+    @property
+    def commits(self) -> bool:
+        return self.session_id != NO_SESSION
+
+
+class AssignmentListener:
+    """Follows `session:assign` so the worker commits against the right session.
+
+    Polled from the frame loop rather than run on its own thread: the pipeline is
+    single-threaded by design, and a session id changing underneath a commit is the
+    kind of race that produces a count on the wrong session.
+    """
+
+    def __init__(self, client, area_id: int | None) -> None:  # noqa: ANN001
+        self._area_id = area_id
+        self._pubsub = None
+        if area_id is None:
+            return
+        try:
+            self._pubsub = client.pubsub(ignore_subscribe_messages=True)
+            self._pubsub.subscribe(ASSIGNMENT_CHANNEL)
+        except Exception as exc:  # noqa: BLE001 - no assignments means no commits
+            log.error("assignment_subscribe_failed", area_id=area_id, error=str(exc))
+            self._pubsub = None
+
+    def poll(self) -> int | None:
+        """The newest session id for this area, or None if nothing changed."""
+        if self._pubsub is None:
+            return None
+        newest: int | None = None
+        try:
+            while True:
+                message = self._pubsub.get_message(timeout=0)
+                if not message:
+                    break
+                if message.get("type") != "message":
+                    continue
+                payload = json.loads(message["data"])
+                if int(payload.get("area_id", -1)) != self._area_id:
+                    continue
+                # None (no open session) is meaningful and must reach the sink, so it
+                # is mapped to NO_SESSION rather than ignored.
+                newest = int(payload.get("session_id") or NO_SESSION)
+        except Exception as exc:  # noqa: BLE001 - a bad frame must not stop counting
+            log.warning("assignment_poll_failed", error=str(exc))
+        return newest
 
 
 class LiveReporter:
@@ -244,8 +336,20 @@ def run(camera_id: int) -> None:  # pragma: no cover - the loop is a process ent
         db.expunge(camera)
 
     reporter = LiveReporter(settings, factory, camera)
-    pipeline = build_pipeline(settings, factory, camera, session_id=0)
-    pipeline.on_frame = reporter.on_frame
+    pipeline = build_pipeline(settings, factory, camera, session_id=NO_SESSION)
+    gate = pipeline.sink if isinstance(pipeline.sink, SessionGatedSink) else None
+    assignments = AssignmentListener(make_redis(settings.redis_url), camera.area_id)
+
+    def on_frame(observation, image) -> None:  # noqa: ANN001
+        assigned = assignments.poll()
+        if assigned is not None:
+            pipeline.session_id = assigned
+            if gate is not None:
+                gate.session_id = assigned
+            log.info("session_assigned", camera_id=camera_id, session_id=assigned)
+        reporter.on_frame(observation, image)
+
+    pipeline.on_frame = on_frame
     pipeline.persist_last_frame_ts = reporter.persist_last_frame_ts
     pipeline.last_frame_ts_interval_s = LAST_FRAME_INTERVAL_S
     pipeline.on_alert = lambda code, message, ts: reporter.set_status(
