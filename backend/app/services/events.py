@@ -234,6 +234,11 @@ class EventCommitter(CommitSink):
                         severity="red",
                         message=f"Event write failed — count unchanged: {exc}",
                         started_at=draft.ts,
+                        # Closed as written: the write failed at this instant and is
+                        # not an ongoing condition. Left open, every transient blip
+                        # added a red banner that nothing could ever clear, and a run
+                        # of them buried the conditions that were still true.
+                        ended_at=draft.ts,
                     )
                 )
                 session.commit()

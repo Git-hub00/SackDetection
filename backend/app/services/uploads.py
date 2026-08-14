@@ -39,6 +39,7 @@ from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.models import MediaAsset, SessionRow, Upload
+from app.services.model_stamp import active_model_id
 
 log = structlog.get_logger("uploads")
 
@@ -288,6 +289,10 @@ class UploadRunner:
                 vehicle_label="Vehicle 1",
                 status="PROCESSING",
                 started_at=datetime.now(UTC),
+                # OQ-19, and it matters more here than for a live session: an upload is
+                # usually run to check a disputed live count, so which model produced
+                # each of the two numbers is the first thing anyone will ask.
+                model_version_id=active_model_id(db),
                 notes=[
                     {
                         "kind": "UPLOAD_SOURCE",

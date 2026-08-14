@@ -43,6 +43,10 @@ BOUNDARY = "sackcountframe"
 #: puts the tile into its frozen-frame state. Holding the connection open would show
 #: a still picture that looks live instead.
 FRAME_TIMEOUT_S = 5.0
+#: How long the WebSocket pump waits for a bus message before sending a ping. Also
+#: the unit of its hang detector (2x this) — the client's watchdog is sized against
+#: it, so the two must be changed together.
+PUMP_POLL_S = 10.0
 
 
 def _redis():  # noqa: ANN202 - the redis client type is not worth importing here
@@ -175,11 +179,41 @@ async def websocket(socket: WebSocket) -> None:
 
 
 async def _pump(socket: WebSocket, pubsub) -> None:  # noqa: ANN001
+    """Relay bus messages to one client, and never go quietly silent.
+
+    Two things here are defensive rather than incidental, and both come from the same
+    failure: a Redis restart left every open socket alive and mute. Thirteen counts
+    were published, none arrived, no ping followed, no close frame, nothing logged —
+    and the dashboard went on rendering the last number it had as the current one.
+
+    * **`get_message` is wrapped in `wait_for`.** Its own `timeout=` did not fire on a
+      dropped connection; the call simply hung, so the "no message, send a ping" path
+      below was unreachable exactly when it was needed.
+    * **A timeout closes the socket** instead of looping forever. The client
+      reconnects and resyncs (FS-707), which is the only way back to a state we know
+      is true. Silence is reported as a fault, never waited out.
+    """
     while True:
-        message = await pubsub.get_message(ignore_subscribe_messages=True, timeout=30.0)
+        try:
+            message = await asyncio.wait_for(
+                pubsub.get_message(ignore_subscribe_messages=True, timeout=PUMP_POLL_S),
+                timeout=PUMP_POLL_S * 2,
+            )
+        except TimeoutError:
+            log.warning("ws_bus_unresponsive", timeout_s=PUMP_POLL_S * 2)
+            return
+        except Exception as exc:  # noqa: BLE001 - the bus went away
+            log.warning("ws_bus_error", error=str(exc))
+            return
         if message is None:
-            with contextlib.suppress(Exception):
-                await socket.send_text(json.dumps({"t": "ping"}))
+            # A ping every poll, so the client can tell "nothing is happening" from
+            # "nothing is reaching me". Its watchdog is armed by any message at all.
+            try:
+                await socket.send_text(
+                    json.dumps({"t": "ping", "ts": datetime.now(UTC).isoformat()})
+                )
+            except Exception:  # noqa: BLE001 - the client went away
+                return
             continue
         data = message.get("data")
         if isinstance(data, bytes):

@@ -58,6 +58,16 @@ class AlertSpec:
     #: badge, CAMERA_OFFLINE has no footage by definition) must not be reported as
     #: "clip missing" — there was never going to be one.
     clip: bool
+    #: True when the code describes a CONDITION that lasts until something ends it
+    #: (the camera is offline, the view is poor, the disk is full). False when it
+    #: describes a MOMENT that has already passed by the time it is written (an
+    #: ambiguous crossing, a handover, a failed write).
+    #:
+    #: The banner strip renders `ended_at IS NULL`, so a moment left open pins a
+    #: banner to the top of every screen that nothing can ever clear — and fifty of
+    #: them push the one still-happening red condition off the page. Writers that
+    #: bypass `open_alert` must consult this rather than deciding for themselves.
+    lasting: bool = False
 
 
 #: The FS-601 catalogue, verbatim. Banner strings are the operator-facing text and
@@ -67,11 +77,21 @@ CATALOGUE: dict[str, AlertSpec] = {
     "UNCERTAIN_EXIT": AlertSpec("orange", "Attention / Possible Counting Issue", True),
     "UNCERTAIN_ASSIGNMENT": AlertSpec("orange", "Attention / Possible Counting Issue", True),
     "UNCERTAIN_HANDOVER": AlertSpec("orange", "Attention / Possible Counting Issue", True),
-    "CAMERA_OFFLINE": AlertSpec("red", "Camera Offline — Sack Count May Be Incomplete", False),
-    "POOR_VIEW": AlertSpec("orange", "Poor Camera View — Counting Accuracy May Be Affected", False),
+    # Conditions: they persist until something ends them, so they belong on a banner.
+    "CAMERA_OFFLINE": AlertSpec(
+        "red", "Camera Offline — Sack Count May Be Incomplete", False, lasting=True
+    ),
+    "POOR_VIEW": AlertSpec(
+        "orange", "Poor Camera View — Counting Accuracy May Be Affected", False, lasting=True
+    ),
+    "BELOW_FLOOR": AlertSpec(
+        "orange", "Below recommended quality — accuracy not warranted", False, lasting=True
+    ),
+    "STORAGE": AlertSpec("red", "Storage nearly full", False, lasting=True),
+    # MISSING_VIDEO is deliberately NOT lasting: the window it names has, by
+    # definition, already ended by the time the record is written. It stays in the
+    # review queue and marks the session; it does not sit on the banner strip.
     "MISSING_VIDEO": AlertSpec("red", "Unverified / Missing Video", False),
-    "BELOW_FLOOR": AlertSpec("orange", "Below recommended quality — accuracy not warranted", False),
-    "STORAGE": AlertSpec("red", "Storage nearly full", False),
     "SYSTEM": AlertSpec("red", "System error — counts may be affected", False),
 }
 

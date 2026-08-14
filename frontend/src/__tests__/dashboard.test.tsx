@@ -14,12 +14,12 @@
  * * a degraded camera tile says the picture is frozen and when.
  */
 
-import { render, screen, waitFor, within } from '@testing-library/react'
+import { act, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { ReactElement } from 'react'
-import { LiveProvider } from '../ws/LiveContext'
+import { LiveProvider, SILENCE_TIMEOUT_MS } from '../ws/LiveContext'
 import type { ConnectionState, LiveHandlers, LiveMessage } from '../api/client'
 import { BRING_UP_TEXT } from '../components/common'
 import { CameraTile } from '../components/CameraTile'
@@ -244,6 +244,60 @@ describe('honesty about staleness', () => {
     await screen.findByText('Vehicle 3 · Bay 1')
     socket.setState('connecting')
     expect(await screen.findByText(/Reconnecting — figures may be stale/)).toBeInTheDocument()
+  })
+
+  it('says figures are stale when the socket is open but has gone quiet', async () => {
+    // The case `readyState` cannot see, and the one that actually happened: the
+    // message bus restarted, thirteen counts were published, none arrived, and every
+    // dashboard kept rendering its last number as current with no badge at all. An
+    // open socket delivering nothing is indistinguishable from a healthy one until
+    // something measures the silence.
+    vi.useFakeTimers()
+    try {
+      const socket = mount(<Live />, '/live')
+      await vi.advanceTimersByTimeAsync(0)
+      expect(screen.queryByText(/stale/)).not.toBeInTheDocument()
+
+      // The socket never closes and never errors. It simply stops.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(SILENCE_TIMEOUT_MS + 1_000)
+      })
+      expect(screen.getByText('No updates received — figures are stale')).toBeInTheDocument()
+
+      // And it clears again the moment anything arrives, including a bare ping.
+      await act(async () => {
+        socket.emit({ t: 'ping', ts: '2026-08-14T12:00:00Z' })
+      })
+      expect(screen.queryByText(/No updates received/)).not.toBeInTheDocument()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('re-reads the cameras on a timer so a dead worker cannot stay green', async () => {
+    // Live is the default screen and was the only one without this. A worker that
+    // dies publishes no `camera` message, so nothing pushed — the dot stayed green
+    // and the count stayed frozen indefinitely. `/api/cameras` reports OFFLINE when
+    // no worker has beaten recently, so re-reading it is the whole fix.
+    vi.useFakeTimers()
+    try {
+      mount(<Live />, '/live')
+      await vi.advanceTimersByTimeAsync(0)
+      const before = (fetch as unknown as { mock: { calls: unknown[][] } }).mock.calls.filter(
+        (call) => String(call[0]).includes('/api/cameras'),
+      ).length
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(16_000)
+      })
+
+      const after = (fetch as unknown as { mock: { calls: unknown[][] } }).mock.calls.filter(
+        (call) => String(call[0]).includes('/api/cameras'),
+      ).length
+      expect(after).toBeGreaterThan(before)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('refetches on reconnect rather than resuming deltas (FS-707)', async () => {

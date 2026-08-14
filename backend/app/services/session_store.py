@@ -29,6 +29,8 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.timebase import utc_from_ts
 from app.models import Alert, Camera, Gap, SessionRow
+from app.services.alerts import CATALOGUE
+from app.services.model_stamp import active_model_id
 from app.services.sessions import (
     ACTIVE,
     DEPARTING,
@@ -104,6 +106,11 @@ class SqlSessionStore:
                 mode=spec.mode,
                 preexisting_sacks=spec.preexisting_sacks,
                 started_at=spec.started_at,
+                # OQ-19: stamp the model that is counting, now. Left NULL, the detail
+                # endpoint falls back to whatever is active when the page is opened —
+                # so a session counted by a bring-up model loses its banner the moment
+                # a validated model is activated, and names that model as its producer.
+                model_version_id=active_model_id(session),
                 notes=[],
             )
             session.add(row)
@@ -156,6 +163,17 @@ class SqlSessionStore:
     # ---------------------------------------------------------------- FS-601
 
     def raise_alert(self, alert: SessionAlert, session_id: int | None) -> None:
+        """Write one FS-601 alert row.
+
+        `ended_at` is set from the catalogue, not left to the caller. The codes that
+        arrive here — handover, tie-break, assignment ambiguity — describe a moment
+        that has already passed by the time the row is written, and the banner strip
+        renders `ended_at IS NULL`. Leaving them open pinned an unclearable banner per
+        occurrence; fifty of them pushed the one condition that WAS still happening
+        off the top of the screen, which is the opposite of what the strip is for.
+        """
+        at = utc_from_ts(alert.ts)
+        spec = CATALOGUE.get(alert.code)
         with self._factory() as session:
             session.add(
                 Alert(
@@ -164,7 +182,10 @@ class SqlSessionStore:
                     code=alert.code,
                     severity=alert.severity,
                     message=alert.message,
-                    started_at=utc_from_ts(alert.ts),
+                    started_at=at,
+                    # An unknown code is treated as a moment: a stray banner nobody can
+                    # clear is worse than a record that is merely in the review queue.
+                    ended_at=None if (spec and spec.lasting) else at,
                 )
             )
             session.commit()

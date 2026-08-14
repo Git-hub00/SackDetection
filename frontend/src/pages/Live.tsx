@@ -21,7 +21,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { api, type Camera, type SessionSummary } from '../api/client'
-import { useFetch } from '../hooks/useFetch'
+import { useFetch, useInterval } from '../hooks/useFetch'
 import { useLive, useLiveMessages } from '../ws/LiveContext'
 import { CameraTile } from '../components/CameraTile'
 import {
@@ -98,6 +98,17 @@ export function Live() {
       [known, reload, cameras.reload],
     ),
   )
+
+  // Live was the ONLY screen without this, and it is the default screen — so the one
+  // an operator is most likely to be looking at was the one that could not notice a
+  // camera going quiet. A worker that dies publishes no `camera` message, so nothing
+  // above fires: the dot stayed green and the count stayed frozen, indefinitely.
+  // `/api/cameras` reports OFFLINE when no worker has beaten recently, so a plain
+  // re-read is all that is needed — the same belt-and-braces Grid already had.
+  useInterval(() => {
+    cameras.reload()
+    sessions.reload()
+  }, 15_000)
 
   const areaOf = (id: number | null) => areas.data?.find((area) => area.id === id)
 

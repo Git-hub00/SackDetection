@@ -340,7 +340,16 @@ export type LiveMessage =
   | { t: 'camera'; camera_id: number; status: CameraStatus }
   | { t: 'upload'; upload_id: number; status: string; progress: number; eta_seconds: number | null }
 
-export type ConnectionState = 'connecting' | 'open' | 'closed'
+/**
+ * What the live feed is doing.
+ *
+ * `connecting` / `open` / `closed` are the socket's own states. `silent` is not: it
+ * is an OPEN socket that has stopped delivering, which `LiveContext` detects with a
+ * watchdog. It exists as a separate value because it needs different words on
+ * screen — "reconnecting" would tell an operator the client is doing something about
+ * it, and in this state nothing is.
+ */
+export type ConnectionState = 'connecting' | 'open' | 'closed' | 'silent'
 
 export interface LiveHandlers {
   onMessage: (message: LiveMessage) => void

@@ -80,6 +80,15 @@ export function BringUpBanner({ active }: { active: boolean }) {
 }
 
 /** The live socket's own state. A screen that has lost its feed must look like it. */
+/** One sentence per state, because "stale" alone does not say what to do next. */
+const STALE_TEXT: Record<Exclude<ConnectionState, 'open'>, string> = {
+  connecting: 'Reconnecting — figures may be stale',
+  closed: 'Disconnected — figures are stale',
+  // The feed is connected and delivering nothing. Said plainly, because it looks
+  // exactly like a working feed on a quiet minute and it is not one.
+  silent: 'No updates received — figures are stale',
+}
+
 export function StaleBadge({ state }: { state: ConnectionState }) {
   if (state === 'open') return null
   return (
@@ -87,7 +96,7 @@ export function StaleBadge({ state }: { state: ConnectionState }) {
       className="rounded bg-critical px-2 py-0.5 text-xs font-semibold text-white"
       role="status"
     >
-      {state === 'connecting' ? 'Reconnecting — figures may be stale' : 'Disconnected — figures are stale'}
+      {STALE_TEXT[state]}
     </span>
   )
 }
