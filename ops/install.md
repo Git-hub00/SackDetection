@@ -37,8 +37,9 @@ Verification from a non-operator subnet is a release checklist item (TDD §19.6)
 cp .env.example .env         # set POSTGRES_PASSWORD etc.
 # Pre-create the media root OWNED BY uid 10001 (containers are non-root); a
 # root-owned bind mount auto-created by Docker breaks all media writes:
-mkdir -p "$(grep ^MEDIA_ROOT .env | cut -d= -f2)" 2>/dev/null || mkdir -p data
-sudo chown 10001:10001 "$(grep ^MEDIA_ROOT .env | cut -d= -f2 || echo data)"
+media_root="$(grep ^MEDIA_ROOT .env | cut -d= -f2)"
+mkdir -p "${media_root:-data}"
+sudo chown 10001:10001 "${media_root:-data}"
 docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d --build
 ```
 
