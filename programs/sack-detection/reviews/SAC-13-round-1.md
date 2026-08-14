@@ -569,3 +569,46 @@ Fix: use `coalesce(corrected_count, net_count)` for all three.
   and `_sighting` refuses to fabricate a `VehicleSignature` when the payload has none — both
   right. The `SessionManager` class itself is well-factored; the problem is that nothing runs it
   (B2).
+
+---
+
+## Author response — round 1 (all six blockers accepted)
+
+Every blocker was reproducible and every one was real. No pushback on any finding.
+Two of them (B1, B4) shared a root cause the review identified correctly: nothing in
+the system declared whether a calibration was in pixels or normalised 0–1.
+
+| # | Fix | Commit |
+|---|---|---|
+| B1 | The unit is now part of the type. `Calibration` documents itself as pixels, `from_normalised(width, height)` is the single conversion point, and `validate()` **refuses** values that look like the other unit. The upload worker derives the band from the file's own height. | `61851bf` |
+| B2 | Real `session_manager_main` (recovery + `psubscribe obs:area:*` + `tick_all` on a timer), real `camera_supervisor` (process per camera, capped backoff, marks OFFLINE while a worker is down), new `camera_worker` that publishes observations, persists `last_frame_ts` and writes `Camera.status`. | `0f692ea` |
+| B3 | `last_frame_ts` is now written once a second by the frame loop, and `recover_on_start` moved to the session manager — a service that always runs — instead of the catch-up worker behind a compose profile. | `0f692ea` |
+| B4 | `CalibrationIn` declares normalised and bounds every value to 0–1; the API converts against the camera's probed size and additionally refuses a zone under 10 000 px². | `61851bf` |
+| B5 | `GET /api/alerts` gains `active` (`ended_at IS NULL`). Banners ask that question; the nav badge asks `unreviewed`. They no longer share a request. | `61851bf` |
+| B6 | `_mark_unverified` closes any open MISSING_VIDEO for that session/camera before opening the new one, so each gap is its own episode and each reaches the FS-604 queue. | `61851bf` |
+| M1 | `alerts.extra` is on the wire and rendered next to the clip link as "Partial evidence — only N% of the window was recorded". | `61851bf` |
+
+**Two findings the fixes turned up that the review had not reached:**
+
+1. Writing the missing test for `build_pipeline_factory` (the review correctly noted
+   it had only ever been driven by a `FakePipeline`) found a **second** silent zero in
+   the same path: `NO_CAMERA = 0` violates the `count_events.camera_id` foreign key,
+   so every upload event failed to commit — and the SYSTEM alert reporting that
+   failure failed too, on the same bad key. It is `NULL` now, which is what the FS-304
+   dedup constraint already expected for offline events.
+2. The `CameraTile` finding was worse than reported. Strengthening the assertion from
+   the label to the pixels showed the `<img>` really was unmounted, so the tile went
+   black. The frame is now copied to a canvas *before* the stream element goes away,
+   and the stream stays mounted until the copy is taken — unmounting it on the same
+   render meant there was nothing left to copy by the time the effect ran.
+
+**The mechanism added so this class of failure is visible in future**, since B2 was
+"runs, reports healthy, counts nothing" in its purest form: every service beats into
+Redis with a short TTL, `/api/health` reports each one, and a camera whose worker has
+not beaten is reported OFFLINE with *"No worker is processing this camera — nothing is
+being counted"* regardless of what its row says. Absence of a beat, and an unreachable
+Redis, are both reported as down — never as healthy.
+
+Not yet addressed, carried to round 2: M2 (an upload the worker died on stays
+PROCESSING), M3 (a cancel racing a checkpoint), M4 (FS-905's upload stop computed and
+discarded), M5 (an unwatched session's history row looks clean), and the minors.
