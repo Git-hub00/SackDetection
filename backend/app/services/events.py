@@ -1,0 +1,232 @@
+"""Event commit — FS-305, FS-304, FR-1202.
+
+Committing an event is ONE database transaction: the ``count_events`` insert
+and the ``sessions`` counter update land together or not at all. Only after
+the transaction commits is the live push published — the dashboard can never
+show a number that is not durably stored.
+
+Duplicate suppression (FS-304) is the table's UNIQUE constraint, so it holds
+across process restarts and catch-up replays, not just within one worker's
+memory.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Literal, Protocol
+
+import structlog
+from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session, sessionmaker
+
+from app.models import Alert, CountEvent, SessionRow
+
+log = structlog.get_logger("events")
+
+EventType = Literal["LOAD", "REMOVE"]
+EventSource = Literal["LIVE", "CATCHUP", "UPLOAD"]
+
+
+class Publisher(Protocol):
+    """Anything with redis-like publish (real redis, fakeredis, or a spy)."""
+
+    def publish(self, channel: str, message: bytes | str) -> object: ...
+
+
+@dataclass(frozen=True)
+class EventDraft:
+    session_id: int
+    camera_id: int | None
+    track_id: int
+    vehicle_label: str
+    type: EventType
+    ts: datetime
+    confidence: float
+    source: EventSource = "LIVE"
+    evidence_asset_id: int | None = None
+    extra: dict | None = None
+
+
+@dataclass(frozen=True)
+class CommitResult:
+    status: Literal["committed", "duplicate", "failed"]
+    event_id: int | None = None
+    loaded: int | None = None
+    removed: int | None = None
+    net: int | None = None
+
+
+WS_EVENTS_CHANNEL = "ws:events"
+
+DEDUP_CONSTRAINT = "uq_count_events_dedup"
+
+
+def _is_dedup_violation(exc: IntegrityError) -> bool:
+    """True only for a UNIQUE violation on the FS-304 dedup constraint."""
+    orig = exc.orig
+    diag = getattr(orig, "diag", None)
+    constraint = getattr(diag, "constraint_name", None)
+    if constraint is not None:
+        return constraint == DEDUP_CONSTRAINT
+    # Fallback for drivers without diag: match the constraint name in the text.
+    return DEDUP_CONSTRAINT in str(orig)
+
+
+class EventCommitter:
+    def __init__(self, session_factory: sessionmaker[Session], publisher: Publisher) -> None:
+        self._factory = session_factory
+        self._publisher = publisher
+
+    def commit(self, draft: EventDraft) -> CommitResult:
+        """Atomically persist one count event and update session counters.
+
+        Returns ``duplicate`` (idempotent no-op) when the (session, camera,
+        track, type) quadruple was already committed — the FS-304 guarantee.
+        On any other failure the count is unchanged, a SYSTEM alert row is
+        written (best effort, separate transaction), and ``failed`` returns;
+        the caller must not advance its own state past the failure.
+        """
+        # Runtime guard, not just typing: CATCHUP/UPLOAD parsers feed this
+        # choke point with untrusted data, and an unknown type would silently
+        # break the counters == event-log invariant (FS-1101).
+        if draft.type not in ("LOAD", "REMOVE"):
+            error = ValueError(f"invalid event type {draft.type!r} — only LOAD/REMOVE count")
+            log.error("event_type_invalid", type=str(draft.type), session_id=draft.session_id)
+            self._raise_system_alert(draft, error)
+            return CommitResult(status="failed")
+
+        session = self._factory()
+        try:
+            event = CountEvent(
+                session_id=draft.session_id,
+                camera_id=draft.camera_id,
+                track_id=draft.track_id,
+                vehicle_label=draft.vehicle_label,
+                type=draft.type,
+                source=draft.source,
+                ts=draft.ts,
+                confidence=draft.confidence,
+                evidence_asset_id=draft.evidence_asset_id,
+                extra=draft.extra,
+            )
+            session.add(event)
+            column = SessionRow.loaded_count if draft.type == "LOAD" else SessionRow.removed_count
+            session.execute(
+                update(SessionRow)
+                .where(SessionRow.id == draft.session_id)
+                .values({column: column + 1})
+            )
+            session.commit()
+            # Captured before close(): the committed path must not depend on
+            # the factory's expire_on_commit configuration.
+            event_id = event.id
+        except IntegrityError as exc:
+            session.rollback()
+            if not _is_dedup_violation(exc):
+                # FK/NOT NULL violations are real failures, not duplicates —
+                # misclassifying them would silently drop count events.
+                log.error("event_commit_failed", error=str(exc), session_id=draft.session_id)
+                self._raise_system_alert(draft, exc)
+                return CommitResult(status="failed")
+            log.info(
+                "event_duplicate_suppressed",
+                session_id=draft.session_id,
+                camera_id=draft.camera_id,
+                track_id=draft.track_id,
+                type=draft.type,
+            )
+            return CommitResult(status="duplicate")
+        except Exception as exc:
+            session.rollback()
+            log.error("event_commit_failed", error=str(exc), session_id=draft.session_id)
+            self._raise_system_alert(draft, exc)
+            return CommitResult(status="failed")
+        finally:
+            session.close()
+
+        counters = self._read_counters(draft.session_id)
+        self._publish(draft, counters)
+        return CommitResult(
+            status="committed",
+            event_id=event_id,
+            loaded=counters[0],
+            removed=counters[1],
+            net=counters[2],
+        )
+
+    def _read_counters(self, session_id: int) -> tuple[int, int, int]:
+        with self._factory() as session:
+            row = session.execute(
+                select(
+                    SessionRow.loaded_count, SessionRow.removed_count, SessionRow.net_count
+                ).where(SessionRow.id == session_id)
+            ).one()
+            return (row.loaded_count, row.removed_count, row.net_count)
+
+    def _publish(self, draft: EventDraft, counters: tuple[int, int, int]) -> None:
+        loaded, removed, net = counters
+        message = json.dumps(
+            {
+                "t": "count",
+                "session_id": draft.session_id,
+                "vehicle": draft.vehicle_label,
+                "loaded": loaded,
+                "removed": removed,
+                "net": net,
+                "event": draft.type,
+                "ts": draft.ts.isoformat(),
+            }
+        )
+        try:
+            self._publisher.publish(WS_EVENTS_CHANNEL, message)
+        except Exception as exc:
+            # The count is durable; only the live push failed. Log — the
+            # dashboard resyncs on reconnect (FS-707).
+            log.warning("event_publish_failed", error=str(exc), session_id=draft.session_id)
+
+    def _raise_system_alert(self, draft: EventDraft, exc: Exception) -> None:
+        try:
+            with self._factory() as session:
+                session.add(
+                    Alert(
+                        session_id=draft.session_id,
+                        camera_id=draft.camera_id,
+                        code="SYSTEM",
+                        severity="red",
+                        message=f"Event write failed — count unchanged: {exc}",
+                        started_at=draft.ts,
+                    )
+                )
+                session.commit()
+        except Exception:
+            # DB fully down: the failure is already in the structured log;
+            # recovery (FS-1101) reconciles from durable events on restart.
+            log.error("system_alert_write_failed", session_id=draft.session_id)
+
+
+def recompute_counters(session: Session, session_id: int) -> tuple[int, int]:
+    """Loaded/removed derived purely from the event log (FS-1101 source of truth)."""
+    events = session.execute(
+        select(CountEvent.type).where(CountEvent.session_id == session_id)
+    ).scalars()
+    loaded = removed = 0
+    for event_type in events:
+        if event_type == "LOAD":
+            loaded += 1
+        elif event_type == "REMOVE":
+            removed += 1
+    return loaded, removed
+
+
+def restore_counters_from_events(session: Session, session_id: int) -> tuple[int, int]:
+    """Overwrite stored counters with event-derived truth; returns the pair."""
+    loaded, removed = recompute_counters(session, session_id)
+    session.execute(
+        update(SessionRow)
+        .where(SessionRow.id == session_id)
+        .values(loaded_count=loaded, removed_count=removed)
+    )
+    return loaded, removed
