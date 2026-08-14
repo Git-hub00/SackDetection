@@ -1,0 +1,1172 @@
+"""SAC-9 golden scenario table — every BR-01…BR-16 counting case is a test.
+
+Pure FSM tests: scripted clock, synthetic observations, no video, no model,
+no database. Frame cadence is 0.1 s. CI enforces 100% branch coverage on
+app/vision/counting_fsm.py against exactly this file (plus geometry).
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from app.vision.counting_fsm import (
+    COUNTED_INSIDE,
+    CROSSING,
+    EXIT_PENDING,
+    GHOST_INSIDE,
+    GHOST_OUTSIDE,
+    INSIDE_PENDING,
+    OUTSIDE,
+    CountingFsm,
+    FrameInput,
+    FsmEvent,
+    FsmParams,
+    SackObservation,
+    StepResult,
+    VehicleZone,
+)
+from app.vision.geometry import Box
+
+DT = 0.1
+# Vehicle zones: A on the left, B overlapping A's right edge.
+ZONE_A = Box(100.0, 100.0, 200.0, 200.0)
+ZONE_B = Box(180.0, 100.0, 300.0, 200.0)
+DEGENERATE = Box(150.0, 150.0, 150.0, 150.0)
+
+OUT = (50.0, 50.0)  # a point in no zone
+IN_A = (150.0, 150.0)
+IN_B = (250.0, 150.0)
+IN_BOTH = (190.0, 150.0)
+
+
+def sack(track_id: int, at: tuple[float, float], conf: float = 0.9, size: float = 20.0):
+    x, y = at
+    half = size / 2
+    bbox = (x - half, y - half, x + half, y + half)
+    return SackObservation(track_id=track_id, bbox=bbox, confidence=conf)
+
+
+def sack_bbox(track_id: int, bbox: tuple[float, float, float, float], conf: float = 0.9):
+    return SackObservation(track_id=track_id, bbox=bbox, confidence=conf)
+
+
+class Harness:
+    """Drives the FSM with a scripted clock and collects outputs."""
+
+    def __init__(self, params: FsmParams | None = None) -> None:
+        self.fsm = CountingFsm(params or FsmParams())
+        self.t = 0.0
+        self.events: list = []
+        self.alerts: list = []
+        self.notes: list = []
+
+    def step(
+        self,
+        sacks: list[SackObservation],
+        vehicles: list[VehicleZone] | None = None,
+        dt: float = DT,
+    ) -> StepResult:
+        self.t += dt
+        if vehicles is None:
+            vehicles = [va()]
+        result = self.fsm.step(FrameInput(ts=self.t, sacks=sacks, vehicles=vehicles))
+        self.events.extend(result.events)
+        self.alerts.extend(result.alerts)
+        self.notes.extend(result.notes)
+        return result
+
+    def run(self, n: int, sacks_fn, vehicles: list[VehicleZone] | None = None) -> None:
+        for _ in range(n):
+            self.step(sacks_fn(), vehicles)
+
+    def state(self, track_id: int) -> str:
+        return self.fsm.states()[track_id]
+
+    def loads(self) -> list:
+        return [e for e in self.events if e.kind == "LOAD"]
+
+    def removes(self) -> list:
+        return [e for e in self.events if e.kind == "REMOVE"]
+
+    def alert_codes(self) -> list[str]:
+        return [a.code for a in self.alerts]
+
+
+def va(occl: float = 0.0) -> VehicleZone:
+    return VehicleZone(vehicle_key="Vehicle A", zone=ZONE_A, occlusion_frac=occl)
+
+
+def vb() -> VehicleZone:
+    return VehicleZone(vehicle_key="Vehicle B", zone=ZONE_B)
+
+
+def drive_to_counted(h: Harness, track_id: int = 1, at=IN_A, vehicles=None) -> None:
+    """One frame outside, then inside long enough to complete the dwell."""
+    h.step([sack(track_id, OUT)], vehicles)
+    for _ in range(17):  # entry frame + 1.5 s dwell + margin
+        h.step([sack(track_id, at)], vehicles)
+
+
+# ── BR-01: clean load counts exactly once ─────────────────────────────────
+
+
+def test_clean_load_counts_exactly_once() -> None:
+    h = Harness()
+    drive_to_counted(h)
+    assert len(h.loads()) == 1
+    assert h.loads()[0].vehicle_key == "Vehicle A"
+    assert h.state(1) == COUNTED_INSIDE
+    # Staying inside forever adds nothing.
+    h.run(20, lambda: [sack(1, IN_A)])
+    assert len(h.loads()) == 1
+    assert h.alerts == []
+
+
+def test_first_sighting_inside_zone_starts_crossing() -> None:
+    h = Harness()
+    h.step([sack(1, IN_A)])
+    assert h.state(1) == CROSSING
+    for _ in range(16):
+        h.step([sack(1, IN_A)])
+    assert len(h.loads()) == 1
+
+
+def test_dwell_timing_is_exact() -> None:
+    h = Harness()
+    h.step([sack(1, OUT)])
+    h.step([sack(1, IN_A)])  # CROSSING, dwell 0
+    for _ in range(14):  # dwell reaches 1.4 s — not yet
+        h.step([sack(1, IN_A)])
+    assert h.loads() == []
+    h.step([sack(1, IN_A)])  # 1.5 s — commit
+    assert len(h.loads()) == 1
+
+
+# ── BR-04: edge touch without dwell ───────────────────────────────────────
+
+
+def test_edge_touch_no_count_from_inside_pending() -> None:
+    h = Harness()
+    h.step([sack(1, OUT)])
+    for _ in range(6):  # 0.5 s inside
+        h.step([sack(1, IN_A)])
+    h.step([sack(1, OUT)])
+    assert h.state(1) == OUTSIDE
+    assert h.events == [] and h.alerts == []
+
+
+def test_touch_single_frame_abandons_from_crossing() -> None:
+    h = Harness()
+    h.step([sack(1, OUT)])
+    h.step([sack(1, IN_A)])  # CROSSING
+    assert h.state(1) == CROSSING
+    h.step([sack(1, OUT)])  # leaves before INSIDE_PENDING
+    assert h.state(1) == OUTSIDE
+    assert h.events == []
+
+
+# ── BR-05: drop outside, later loaded → one count at final loading ───────
+
+
+def test_drop_outside_then_load_counts_once_at_final_entry() -> None:
+    h = Harness()
+    h.step([sack(1, OUT)])
+    for _ in range(8):  # partial approach
+        h.step([sack(1, IN_A)])
+    for _ in range(5):  # dropped outside
+        h.step([sack(1, OUT)])
+    assert h.events == []
+    for _ in range(17):  # final loading
+        h.step([sack(1, IN_A)])
+    assert len(h.loads()) == 1
+
+
+# ── BR-02 / BR-03: removal and edge re-entry ──────────────────────────────
+
+
+def test_removal_counts_minus_one_after_dwell_out() -> None:
+    h = Harness()
+    drive_to_counted(h)
+    for _ in range(17):
+        h.step([sack(1, OUT)])
+    assert len(h.removes()) == 1
+    assert h.state(1) == "REMOVED"
+
+
+def test_exit_reentry_before_confirm_is_rearrangement() -> None:
+    h = Harness()
+    drive_to_counted(h)
+    for _ in range(6):  # out 0.5 s — below t_confirm_out
+        h.step([sack(1, OUT)])
+    assert h.state(1) == EXIT_PENDING
+    h.step([sack(1, IN_A)])  # back in
+    assert h.state(1) == COUNTED_INSIDE
+    assert h.removes() == [] and len(h.events) == 1  # only the original LOAD
+
+
+def test_movement_inside_zone_emits_nothing() -> None:
+    h = Harness()
+    drive_to_counted(h)
+    before = len(h.events)
+    for point in [(120.0, 120.0), (180.0, 190.0), (150.0, 150.0), (110.0, 180.0)]:
+        h.step([sack(1, point)])
+    assert len(h.events) == before
+
+
+# ── BR-06: N simultaneous crossings ───────────────────────────────────────
+
+
+def test_three_simultaneous_crossings_count_three() -> None:
+    h = Harness()
+    # Spread inside the zone so no pair overlaps (ambiguity is separate).
+    spots = [(120.0, 120.0), (150.0, 180.0), (185.0, 130.0)]
+    starts = [(30.0, 30.0), (50.0, 60.0), (70.0, 40.0)]
+    h.step([sack(i + 1, start) for i, start in enumerate(starts)])
+    for _ in range(17):
+        h.step([sack(i + 1, spots[i]) for i in range(3)])
+    assert len(h.loads()) == 3
+    assert {e.track_id for e in h.loads()} == {1, 2, 3}
+
+
+# ── FS-302: loss handling ─────────────────────────────────────────────────
+
+
+def test_loss_from_inside_pending_raises_uncertainty_no_count() -> None:
+    h = Harness()
+    h.step([sack(1, OUT)])
+    for _ in range(5):
+        h.step([sack(1, IN_A)])
+    for _ in range(30):  # absent > track_buffer (2.5 s)
+        h.step([])
+    assert h.alert_codes() == ["UNCERTAIN_CROSSING"]
+    assert h.loads() == []
+    assert h.state(1) == "LOST_FROM_INSIDE_PENDING"
+
+
+def test_loss_from_crossing_raises_uncertainty() -> None:
+    h = Harness()
+    h.step([sack(1, IN_A)])  # CROSSING on first sighting
+    for _ in range(30):
+        h.step([])
+    assert h.alert_codes() == ["UNCERTAIN_CROSSING"]
+    assert h.state(1) == "LOST_FROM_CROSSING"
+
+
+def test_loss_from_counted_inside_keeps_count_silently() -> None:
+    h = Harness()
+    drive_to_counted(h)
+    for _ in range(30):
+        h.step([])
+    assert h.state(1) == "LOST_FROM_COUNTED_INSIDE"
+    assert len(h.loads()) == 1
+    assert h.alerts == []
+
+
+def test_loss_from_exit_pending_raises_uncertain_exit_count_stands() -> None:
+    h = Harness()
+    drive_to_counted(h)
+    for _ in range(5):
+        h.step([sack(1, OUT)])
+    for _ in range(30):
+        h.step([])
+    assert h.alert_codes() == ["UNCERTAIN_EXIT"]
+    assert h.removes() == []  # count stands until reviewed
+    assert h.state(1) == "LOST_FROM_EXIT_PENDING"
+
+
+def test_loss_from_outside_drops_track_silently() -> None:
+    h = Harness()
+    h.step([sack(1, OUT)])
+    for _ in range(30):
+        h.step([])
+    assert 1 not in h.fsm.states()
+    assert h.events == [] and h.alerts == []
+
+
+def test_loss_from_removed_drops_track() -> None:
+    h = Harness()
+    drive_to_counted(h)
+    for _ in range(17):
+        h.step([sack(1, OUT)])
+    assert h.state(1) == "REMOVED"
+    for _ in range(30):
+        h.step([])
+    assert 1 not in h.fsm.states()
+
+
+def test_already_lost_track_stays_lost_without_new_alerts() -> None:
+    h = Harness()
+    h.step([sack(1, IN_A)])
+    for _ in range(30):
+        h.step([])
+    assert h.state(1) == "LOST_FROM_CROSSING"
+    h.run(10, lambda: [])  # further absent frames: no re-alert
+    assert h.alert_codes() == ["UNCERTAIN_CROSSING"]
+
+
+# ── FS-304: re-identification inherits history; dedup per (track, vehicle, type) ─
+
+
+def test_reid_resumes_state_and_never_double_counts() -> None:
+    h = Harness()
+    drive_to_counted(h)
+    for _ in range(30):  # lost while counted
+        h.step([])
+    assert h.state(1) == "LOST_FROM_COUNTED_INSIDE"
+    h.step([sack(1, IN_A)])  # re-identified inside
+    assert h.state(1) == COUNTED_INSIDE
+    # Exit fully, re-enter, dwell again: LOAD is deduped, REMOVE still works.
+    for _ in range(17):
+        h.step([sack(1, OUT)])
+    assert len(h.removes()) == 1
+    for _ in range(18):
+        h.step([sack(1, IN_A)])
+    assert len(h.loads()) == 1  # no second +1 for the same (track, vehicle)
+    assert h.state(1) == COUNTED_INSIDE
+    # And a second REMOVE for the same pair is suppressed too.
+    for _ in range(17):
+        h.step([sack(1, OUT)])
+    assert len(h.removes()) == 1
+
+
+def test_second_load_allowed_for_a_different_vehicle() -> None:
+    h = Harness()
+    vehicles = [va(), vb()]
+    h.step([sack(1, OUT)], vehicles)
+    for _ in range(17):
+        h.step([sack(1, IN_A)], vehicles)
+    for _ in range(17):
+        h.step([sack(1, OUT)], vehicles)
+    assert len(h.removes()) == 1
+    for _ in range(18):
+        h.step([sack(1, IN_B)], vehicles)
+    assert len(h.loads()) == 2
+    assert h.loads()[1].vehicle_key == "Vehicle B"
+
+
+# ── BR-16 / FS-303: confidence gating at decision time ────────────────────
+
+
+def test_low_confidence_decision_raises_uncertainty_once_then_recovers() -> None:
+    h = Harness()
+    h.step([sack(1, OUT)])
+    for _ in range(35):  # dwell completes TWICE at conf 0.5 (two decision cycles)
+        h.step([sack(1, IN_A, conf=0.5)])
+    assert h.loads() == []
+    assert h.alert_codes() == ["UNCERTAIN_CROSSING"]  # once per attempt, not per decision
+    for _ in range(16):  # confidence recovers
+        h.step([sack(1, IN_A, conf=0.9)])
+    assert len(h.loads()) == 1
+
+
+def test_low_confidence_exit_raises_uncertain_exit_then_removes() -> None:
+    h = Harness()
+    drive_to_counted(h)
+    for _ in range(35):  # two exit-decision cycles at low confidence
+        h.step([sack(1, OUT, conf=0.5)])
+    assert h.removes() == []
+    assert "UNCERTAIN_EXIT" in h.alert_codes()
+    assert h.alert_codes().count("UNCERTAIN_EXIT") == 1
+    for _ in range(16):
+        h.step([sack(1, OUT, conf=0.9)])
+    assert len(h.removes()) == 1
+
+
+# ── FS-303: overlap and occlusion pause the dwell ─────────────────────────
+
+
+def test_overlapping_tracks_pause_dwell_and_alert_once() -> None:
+    h = Harness()
+    h.step([sack(1, OUT), sack(2, (60.0, 50.0))])
+    # Both enter; boxes near-identical → IoU > 0.6 → ambiguity for both.
+    for _ in range(16):
+        h.step([sack_bbox(1, (140, 140, 160, 160)), sack_bbox(2, (141, 141, 161, 161))])
+    assert h.loads() == []  # dwell paused the whole time
+    assert h.alert_codes().count("UNCERTAIN_CROSSING") == 2  # once per track
+    # Separate: sack 2 leaves; sack 1 completes a fresh dwell.
+    for _ in range(17):
+        h.step([sack(1, IN_A), sack(2, OUT)])
+    assert len(h.loads()) == 1
+    assert h.loads()[0].track_id == 1
+
+
+def test_zone_occlusion_pauses_dwell_until_cleared() -> None:
+    h = Harness()
+    # Arm the occlusion first: the zone is >50% person-occluded for >3 s
+    # while the sack is still outside (FS-303's trigger is "sustained").
+    for _ in range(35):
+        h.step([sack(1, OUT)], [va(occl=0.8)])
+    # The sack enters under sustained occlusion → dwell paused from the start.
+    for _ in range(20):
+        h.step([sack(1, IN_A)], [va(occl=0.8)])
+    assert h.loads() == []
+    assert h.alert_codes().count("UNCERTAIN_CROSSING") == 1
+    # Occlusion clears → a fresh dwell completes and the count commits.
+    for _ in range(17):
+        h.step([sack(1, IN_A)], [va(occl=0.0)])
+    assert len(h.loads()) == 1
+
+
+def test_ambiguity_beyond_track_buffer_resets_dwell() -> None:
+    h = Harness()
+    h.step([sack(1, OUT), sack(2, (60.0, 50.0))])
+    for _ in range(10):  # 1.0 s clean dwell
+        h.step([sack(1, IN_A), sack(2, OUT)])
+    # Overlap ambiguity for > track_buffer (2.5 s → 26 frames).
+    for _ in range(30):
+        h.step([sack_bbox(1, (140, 140, 160, 160)), sack_bbox(2, (141, 141, 161, 161))])
+    assert h.loads() == []
+    # Ambiguity clears: the old 1.0 s is forfeited; needs a fresh full dwell.
+    for _ in range(14):  # 1.4 s — not enough if dwell was reset
+        h.step([sack(1, IN_A), sack(2, OUT)])
+    assert h.loads() == []
+    for _ in range(3):
+        h.step([sack(1, IN_A), sack(2, OUT)])
+    assert len(h.loads()) == 1
+
+
+def test_ambiguity_from_first_frame_with_zero_dwell() -> None:
+    # Covers the persist-beyond-buffer path when there is no dwell to reset.
+    h = Harness()
+    h.step([sack_bbox(1, (140, 140, 160, 160)), sack_bbox(2, (141, 141, 161, 161))])
+    for _ in range(30):
+        h.step([sack_bbox(1, (140, 140, 160, 160)), sack_bbox(2, (141, 141, 161, 161))])
+    assert h.loads() == []
+    assert h.alert_codes().count("UNCERTAIN_CROSSING") == 2
+
+
+def test_exit_overlap_pauses_removal() -> None:
+    h = Harness()
+    drive_to_counted(h)
+    # Exits, but overlapped by another sack outside the zone.
+    h.step([sack(2, (52.0, 50.0))])  # second track appears outside
+    for _ in range(20):
+        h.step([sack_bbox(1, (40, 40, 60, 60)), sack_bbox(2, (41, 41, 61, 61))])
+    assert h.removes() == []
+    assert "UNCERTAIN_EXIT" in h.alert_codes()
+    for _ in range(17):
+        h.step([sack(1, OUT), sack(2, (52.0, 250.0))])
+    assert len(h.removes()) == 1
+
+
+# ── FS-404: ghosts (pre-existing sacks) ───────────────────────────────────
+
+
+def test_ghost_movement_inside_is_ignored() -> None:
+    h = Harness()
+    h.fsm.register_ghost(9, "Vehicle A", ts=0.0)
+    for point in [(120.0, 120.0), (180.0, 180.0), (150.0, 150.0)]:
+        h.step([sack(9, point)])
+    assert h.events == [] and h.alerts == [] and h.notes == []
+    assert h.state(9) == GHOST_INSIDE
+
+
+def test_ghost_full_exit_emits_info_note_never_minus_one() -> None:
+    h = Harness()
+    h.fsm.register_ghost(9, "Vehicle A", ts=0.0)
+    h.step([sack(9, IN_A)])
+    for _ in range(17):
+        h.step([sack(9, OUT)])
+    assert h.removes() == []
+    assert [n.kind for n in h.notes] == ["GHOST_EXIT"]
+    assert h.state(9) == GHOST_OUTSIDE
+
+
+def test_ghost_brief_exit_and_return_is_silent() -> None:
+    h = Harness()
+    h.fsm.register_ghost(9, "Vehicle A", ts=0.0)
+    h.step([sack(9, IN_A)])
+    for _ in range(5):  # below t_confirm_out
+        h.step([sack(9, OUT)])
+    h.step([sack(9, IN_A)])
+    assert h.state(9) == GHOST_INSIDE
+    assert h.notes == []
+
+
+def test_ghost_outside_can_return_and_stay_uncounted() -> None:
+    h = Harness()
+    h.fsm.register_ghost(9, "Vehicle A", ts=0.0)
+    h.step([sack(9, IN_A)])
+    for _ in range(17):
+        h.step([sack(9, OUT)])
+    assert h.state(9) == GHOST_OUTSIDE
+    h.step([sack(9, OUT)])  # stays outside: no-op branch
+    assert h.state(9) == GHOST_OUTSIDE
+    h.step([sack(9, IN_A)])  # returns
+    assert h.state(9) == GHOST_INSIDE
+    assert h.events == []
+
+
+def test_ghost_loss_retains_ghost_identity() -> None:
+    # A DELETED ghost is rebuilt as a fresh normal track on re-identification
+    # and then counted — a phantom +1 for pre-existing cargo. It must be
+    # retained as LOST_FROM_GHOST_* instead (FS-404).
+    h = Harness()
+    h.fsm.register_ghost(9, "Vehicle A", ts=0.0)
+    h.step([sack(9, IN_A)])
+    for _ in range(30):
+        h.step([])
+    assert h.state(9) == "LOST_FROM_GHOST_INSIDE"
+    assert h.alerts == [] and h.notes == []
+
+
+def test_reidentified_ghost_is_never_counted() -> None:
+    # The regression the blocker described: ghost occluded by cargo for longer
+    # than track_buffer, then seen again still sitting in the bed.
+    h = Harness()
+    h.fsm.register_ghost(9, "Vehicle A", ts=0.0)
+    h.step([sack(9, IN_A)])
+    for _ in range(30):  # 3 s of occlusion
+        h.step([])
+    assert h.state(9) == "LOST_FROM_GHOST_INSIDE"
+    for _ in range(40):  # re-detected, dwelling well past t_confirm_in
+        h.step([sack(9, IN_A)])
+    assert h.loads() == []
+    assert h.state(9) == GHOST_INSIDE
+
+
+def test_register_ghost_refuses_to_clobber_a_live_track() -> None:
+    h = Harness()
+    drive_to_counted(h, track_id=1)
+    assert h.fsm.register_ghost(1, "Vehicle A", ts=h.t) is False
+    assert h.state(1) == COUNTED_INSIDE  # history intact
+    assert h.fsm.register_ghost(77, "Vehicle A", ts=h.t) is True
+
+
+# ── FS-307: vehicle attribution at commit ─────────────────────────────────
+
+
+def test_overlapping_zones_tiebreak_by_bbox_overlap_with_alert() -> None:
+    h = Harness()
+    vehicles = [va(), vb()]
+    h.step([sack(1, OUT)], vehicles)
+    # Center in both zones; bbox reaches further right → more overlap with B.
+    for _ in range(17):
+        h.step([sack_bbox(1, (185, 140, 215, 160))], vehicles)
+    assert len(h.loads()) == 1
+    assert h.loads()[0].vehicle_key == "Vehicle B"
+    assert h.alert_codes().count("UNCERTAIN_ASSIGNMENT") == 1
+
+
+def test_two_vehicles_independent_attribution() -> None:
+    h = Harness()
+    vehicles = [va(), vb()]
+    h.step([sack(1, OUT), sack(2, (60.0, 250.0))], vehicles)
+    for _ in range(17):
+        h.step([sack(1, IN_A), sack(2, IN_B)], vehicles)
+    assert len(h.loads()) == 2
+    by_track = {e.track_id: e.vehicle_key for e in h.loads()}
+    assert by_track == {1: "Vehicle A", 2: "Vehicle B"}
+
+
+# ── Degenerate zones (vehicle not reaching the bed band) ──────────────────
+
+
+def test_degenerate_zone_never_contains() -> None:
+    h = Harness()
+    vehicles = [VehicleZone(vehicle_key="Vehicle A", zone=DEGENERATE)]
+    h.step([sack(1, IN_A)], vehicles)
+    for _ in range(17):
+        h.step([sack(1, IN_A)], vehicles)
+    assert h.events == []
+    assert h.state(1) == OUTSIDE
+
+
+def test_degenerate_owner_zone_is_not_evidence_of_exit() -> None:
+    # A vehicle whose zone collapses this frame tells us NOTHING about the
+    # sack; reading it as an exit would commit −1 on a detection dropout.
+    h = Harness()
+    drive_to_counted(h)
+    degenerate = [VehicleZone(vehicle_key="Vehicle A", zone=DEGENERATE)]
+    for _ in range(5):
+        h.step([sack(1, IN_A)], degenerate)
+    assert h.state(1) == COUNTED_INSIDE
+    assert h.removes() == []
+
+
+def test_missing_owner_zone_freezes_instead_of_removing() -> None:
+    h = Harness()
+    drive_to_counted(h)
+    for _ in range(5):  # Vehicle A not detected for half a second
+        h.step([sack(1, IN_A)], [vb()])
+    assert h.state(1) == COUNTED_INSIDE  # count stands, no guess either way
+    assert h.removes() == []
+    h.step([sack(1, IN_A)], [va()])  # vehicle detected again
+    assert h.state(1) == COUNTED_INSIDE
+    assert len(h.events) == 1
+
+
+def test_vehicle_dropout_never_removes_multiple_counted_sacks() -> None:
+    # The blocker scenario: three counted sacks, vehicle bbox missed for 2 s.
+    h = Harness()
+    spots = [(120.0, 120.0), (150.0, 180.0), (185.0, 130.0)]
+    starts = [(30.0, 30.0), (50.0, 60.0), (70.0, 40.0)]
+    h.step([sack(i + 1, start) for i, start in enumerate(starts)])
+    for _ in range(20):
+        h.step([sack(i + 1, spots[i]) for i in range(3)])
+    assert len(h.loads()) == 3
+    for _ in range(20):  # 2 s with no vehicle detection at all
+        h.step([sack(i + 1, spots[i]) for i in range(3)], [])
+    assert h.removes() == []
+
+
+def test_prolonged_unobservable_zone_raises_uncertain_exit() -> None:
+    # Freezing is not silence: if the vehicle stays unobservable beyond
+    # track_buffer the operator is told the count is unverified.
+    h = Harness()
+    drive_to_counted(h)
+    for _ in range(40):  # 4 s > track_buffer
+        h.step([sack(1, IN_A)], [])
+    assert "UNCERTAIN_EXIT" in h.alert_codes()
+    assert h.removes() == []
+    assert h.state(1) == COUNTED_INSIDE
+
+
+def test_exit_requires_the_owner_zone_to_be_observable() -> None:
+    h = Harness()
+    drive_to_counted(h)
+    # Sack is outside, but the owner vehicle is not detected: the removal
+    # cannot be verified, so it must not commit.
+    for _ in range(17):
+        h.step([sack(1, OUT)], [vb()])
+    assert h.removes() == []
+    # With the vehicle observable again, the exit completes normally.
+    for _ in range(17):
+        h.step([sack(1, OUT)], [va()])
+    assert len(h.removes()) == 1
+
+
+# ── State snapshot ────────────────────────────────────────────────────────
+
+
+def test_states_snapshot_reflects_lifecycle() -> None:
+    h = Harness()
+    h.step([sack(1, OUT)])
+    assert h.state(1) == OUTSIDE
+    h.step([sack(1, IN_A)])
+    assert h.state(1) == CROSSING
+    h.step([sack(1, IN_A)])
+    assert h.state(1) == INSIDE_PENDING
+
+
+# ── Threshold boundaries (mutation-resistant: each pins an exact edge) ─────
+
+
+def test_dwell_boundary_is_inclusive_at_t_confirm_in() -> None:
+    # AC1: the commit happens at exactly t_confirm_in, not one frame later.
+    h = Harness(FsmParams(t_confirm_in_s=1.0))
+    h.step([sack(1, OUT)])
+    h.step([sack(1, IN_A)])  # CROSSING, dwell 0
+    for _ in range(9):  # dwell 0.9
+        h.step([sack(1, IN_A)])
+    assert h.loads() == []
+    h.step([sack(1, IN_A)])  # dwell exactly 1.0 → commit
+    assert len(h.loads()) == 1
+
+
+def test_confidence_exactly_at_commit_threshold_counts() -> None:
+    # AC8's band is half-open [conf_display, conf_commit): AT conf_commit the
+    # event MUST commit, so the boundary cannot be flipped to <=.
+    h = Harness()
+    h.step([sack(1, OUT, conf=0.65)])
+    for _ in range(20):
+        h.step([sack(1, IN_A, conf=0.65)])
+    assert len(h.loads()) == 1
+    assert h.alerts == []
+
+
+def test_confidence_just_below_commit_threshold_does_not_count() -> None:
+    h = Harness()
+    h.step([sack(1, OUT, conf=0.6499)])
+    for _ in range(20):
+        h.step([sack(1, IN_A, conf=0.6499)])
+    assert h.loads() == []
+    assert h.alert_codes() == ["UNCERTAIN_CROSSING"]
+
+
+def test_iou_exactly_at_ambiguity_threshold_is_not_ambiguous() -> None:
+    # FS-303 says IoU > 0.6; at exactly 0.6 counting proceeds. Two 20x20 boxes
+    # sharing 15 px of width have IoU 300/(400+400-300) = 0.6 exactly.
+    h = Harness()
+    a = (140.0, 140.0, 160.0, 160.0)
+    b = (145.0, 140.0, 165.0, 160.0)
+    assert abs(_iou_of(a, b) - 0.6) < 1e-9
+    h.step([sack_bbox(1, a), sack_bbox(2, b)])
+    for _ in range(20):
+        h.step([sack_bbox(1, a), sack_bbox(2, b)])
+    assert len(h.loads()) == 2
+    assert h.alerts == []
+
+
+def test_track_buffer_boundary_for_loss() -> None:
+    # FS-302: loss is declared only AFTER track_buffer has been exceeded.
+    h = Harness(FsmParams(track_buffer_s=1.0))
+    h.step([sack(1, IN_A)])
+    for _ in range(10):  # exactly 1.0 s absent — not yet lost
+        h.step([])
+    assert h.alerts == []
+    h.step([])  # 1.1 s — now lost
+    assert h.alert_codes() == ["UNCERTAIN_CROSSING"]
+
+
+def test_repeated_sub_dwell_touches_never_accumulate_into_a_count() -> None:
+    # BR-04's real content: five separate half-second touches are still zero.
+    h = Harness()
+    for _ in range(5):
+        h.step([sack(1, OUT)])
+        for _ in range(5):  # 0.5 s inside
+            h.step([sack(1, IN_A)])
+    assert h.loads() == []
+
+
+def test_dwell_resumes_after_ambiguity_clears_within_buffer() -> None:
+    # AC9's second half: 1.0 s clean + 1.0 s ambiguity + 0.5 s clean = commit,
+    # because only real presence counts and none of it was forfeited.
+    h = Harness()
+    h.step([sack(1, OUT), sack(2, (60.0, 50.0))])
+    for _ in range(10):  # 1.0 s clean dwell
+        h.step([sack(1, IN_A), sack(2, OUT)])
+    for _ in range(10):  # 1.0 s ambiguity (< track_buffer 2.5 s)
+        h.step([sack_bbox(1, (140, 140, 160, 160)), sack_bbox(2, (141, 141, 161, 161))])
+    assert h.loads() == []
+    for _ in range(6):  # clean again — total real dwell reaches 1.5 s
+        h.step([sack(1, IN_A), sack(2, OUT)])
+    assert len(h.loads()) == 1
+
+
+# ── An absence is never credited as presence (blocker 2) ───────────────────
+
+
+def test_absence_is_not_credited_as_dwell() -> None:
+    h = Harness()
+    h.step([sack(1, OUT)])
+    h.step([sack(1, IN_A)])  # CROSSING
+    h.step([sack(1, IN_A)])  # INSIDE_PENDING, ~0.1 s dwell
+    for _ in range(40):  # 4 s absent → lost + uncertainty
+        h.step([])
+    assert h.alert_codes() == ["UNCERTAIN_CROSSING"]
+    h.step([sack(1, IN_A)])  # one re-identified frame must NOT commit
+    assert h.loads() == []
+    for _ in range(16):  # it has to re-earn the full dwell
+        h.step([sack(1, IN_A)])
+    assert len(h.loads()) == 1
+
+
+def test_long_gap_between_frames_cannot_buy_a_removal() -> None:
+    h = Harness()
+    drive_to_counted(h)
+    for _ in range(5):
+        h.step([sack(1, OUT)])  # EXIT_PENDING with ~0.4 s
+    h.step([sack(1, OUT)], dt=10.0)  # a 10 s jump must not complete the exit
+    assert h.removes() == []
+
+
+# ── Failed durable commits can be retried (major 6) ───────────────────────
+
+
+def test_rollback_allows_a_failed_commit_to_be_re_earned() -> None:
+    h = Harness()
+    drive_to_counted(h)
+    event = h.loads()[0]
+    h.fsm.rollback(event)  # the durable write failed
+    assert h.state(1) == INSIDE_PENDING
+    for _ in range(17):
+        h.step([sack(1, IN_A)])
+    assert len(h.loads()) == 2  # emitted again, so nothing is silently lost
+
+
+def test_rollback_of_an_unknown_track_is_a_noop() -> None:
+    h = Harness()
+    h.fsm.rollback(
+        FsmEvent(kind="LOAD", track_id=999, vehicle_key="Vehicle A", ts=0.0, confidence=0.9)
+    )
+
+
+def test_rollback_of_a_removal_returns_to_exit_pending() -> None:
+    h = Harness()
+    drive_to_counted(h)
+    for _ in range(17):
+        h.step([sack(1, OUT)])
+    removal = h.removes()[0]
+    h.fsm.rollback(removal)
+    assert h.state(1) == EXIT_PENDING
+    for _ in range(17):
+        h.step([sack(1, OUT)])
+    assert len(h.removes()) == 2
+
+
+# ── Reload suppression is visible, not silent (major 4) ────────────────────
+
+
+def test_suppressed_reload_emits_a_note() -> None:
+    h = Harness()
+    drive_to_counted(h)
+    for _ in range(17):
+        h.step([sack(1, OUT)])
+    assert len(h.removes()) == 1
+    for _ in range(20):  # physically reloaded under the same track id
+        h.step([sack(1, IN_A)])
+    assert len(h.loads()) == 1  # FS-304 suppression, per spec
+    assert "RELOAD_SUPPRESSED" in [n.kind for n in h.notes]  # but never silent
+
+
+# ── Alert flooding (major 7) ───────────────────────────────────────────────
+
+
+def test_flickering_ambiguity_does_not_flood_alerts() -> None:
+    # 3 s of IoU oscillating across the threshold used to raise ~28 alerts.
+    h = Harness()
+    close = (141.0, 141.0, 161.0, 161.0)
+    far = (200.0, 141.0, 220.0, 161.0)
+    h.step([sack_bbox(1, (140, 140, 160, 160)), sack_bbox(2, far)])
+    for index in range(30):
+        second = close if index % 2 == 0 else far
+        h.step([sack_bbox(1, (140, 140, 160, 160)), sack_bbox(2, second)])
+    assert h.alert_codes().count("UNCERTAIN_CROSSING") <= 2
+
+
+# ── Input validation at the choke point (minor 10) ─────────────────────────
+
+
+def test_non_monotonic_timestamp_is_rejected() -> None:
+    h = Harness()
+    h.step([sack(1, OUT)])
+    with pytest.raises(ValueError, match="non-decreasing"):
+        h.fsm.step(FrameInput(ts=h.t - 5.0, sacks=[], vehicles=[va()]))
+
+
+def test_duplicate_vehicle_keys_are_rejected() -> None:
+    h = Harness()
+    with pytest.raises(ValueError, match="duplicate vehicle keys"):
+        h.fsm.step(FrameInput(ts=1.0, sacks=[], vehicles=[va(), va()]))
+
+
+def test_sub_display_confidence_is_rejected() -> None:
+    h = Harness()
+    with pytest.raises(ValueError, match="conf_display"):
+        h.fsm.step(FrameInput(ts=1.0, sacks=[sack(1, IN_A, conf=0.05)], vehicles=[va()]))
+
+
+# ── Unreachable-state guards are real, not coverage filler (minor 9) ──────
+
+
+def test_unknown_track_state_raises_instead_of_being_reinterpreted() -> None:
+    h = Harness()
+    h.step([sack(1, OUT)])
+    h.fsm.tracks[1].state = "SOMETHING_NEW"
+    with pytest.raises(AssertionError, match="unreachable track state"):
+        h.step([sack(1, IN_A)])
+
+
+def test_unknown_ghost_state_raises() -> None:
+    h = Harness()
+    h.fsm.register_ghost(9, "Vehicle A", ts=0.0)
+    h.fsm.tracks[9].state = "GHOST_SOMETHING"
+    with pytest.raises(AssertionError, match="unreachable ghost state"):
+        h.step([sack(9, IN_A)])
+
+
+# ── Track table is bounded (minor 11) ─────────────────────────────────────
+
+
+def test_lost_tracks_are_evicted_after_the_retention_horizon() -> None:
+    h = Harness(FsmParams(lost_retention_s=10.0))
+    h.step([sack(1, IN_A)])
+    for _ in range(30):
+        h.step([])
+    assert h.state(1) == "LOST_FROM_CROSSING"
+    h.step([], dt=11.0)
+    assert 1 not in h.fsm.states()
+
+
+def _iou_of(a, b) -> float:
+    from app.vision.geometry import iou
+
+    return iou(a, b)
+
+
+def test_owner_zone_vanishing_mid_exit_freezes_the_removal() -> None:
+    # EXIT_PENDING with the owner vehicle observable, then the vehicle is
+    # missed: the countdown must freeze rather than complete on no evidence.
+    h = Harness()
+    drive_to_counted(h)
+    for _ in range(5):  # exit begins with the vehicle visible
+        h.step([sack(1, OUT)], [va()])
+    assert h.state(1) == EXIT_PENDING
+    for _ in range(20):  # vehicle no longer detected
+        h.step([sack(1, OUT)], [vb()])
+    assert h.removes() == []
+    assert h.state(1) == EXIT_PENDING
+
+
+# ── Round-2 regressions: the fixes must not create new silent paths ────────
+
+
+def test_dwell_credit_scales_with_the_sampling_rate() -> None:
+    # An absolute credit cap inflates dwell once the pipeline sheds to a lower
+    # fps, so short visits stop counting exactly when the system is degraded.
+    def time_to_commit(fps: float) -> float:
+        interval = 1.0 / fps
+        params = FsmParams(nominal_interval_s=interval, t_confirm_in_s=1.5)
+        h = Harness(params)
+        h.step([sack(1, OUT)], dt=interval)
+        for _ in range(200):
+            h.step([sack(1, IN_A)], dt=interval)
+            if h.loads():
+                return h.loads()[0].ts
+        raise AssertionError(f"never committed at {fps} fps")
+
+    at_12 = time_to_commit(12.0)
+    at_2 = time_to_commit(2.0)
+    assert at_12 < 1.7
+    # At 2 fps the irreducible floor is one entry frame plus t_confirm_in
+    # rounded up to a frame boundary = 2.5 s. An absolute 0.25 s cap gave 3.5 s,
+    # i.e. it silently added a whole second of required presence.
+    assert at_2 <= 2.5
+
+
+def test_absence_guard_still_holds_at_the_nominal_rate() -> None:
+    h = Harness(FsmParams(nominal_interval_s=1.0 / 12))
+    h.step([sack(1, OUT)])
+    h.step([sack(1, IN_A)])
+    h.step([sack(1, IN_A)])
+    h.step([sack(1, IN_A)], dt=4.0)  # a 4 s stall must buy nothing
+    assert h.loads() == []
+
+
+def test_prolonged_dropout_alerts_once_not_once_per_cooldown() -> None:
+    # 30 counted sacks × a 5-minute vehicle-detector outage used to produce
+    # 1800 clip-bearing alerts (hours of burned-in video).
+    h = Harness()
+    drive_to_counted(h)
+    for _ in range(600):  # 60 s of dropout
+        h.step([sack(1, IN_A)], [])
+    assert h.alert_codes().count("UNCERTAIN_EXIT") == 1
+    assert h.removes() == []
+
+
+def test_freeze_alert_rearms_after_the_vehicle_returns() -> None:
+    h = Harness()
+    drive_to_counted(h)
+    for _ in range(40):
+        h.step([sack(1, IN_A)], [])
+    assert h.alert_codes().count("UNCERTAIN_EXIT") == 1
+    for _ in range(5):  # vehicle observable again — episode over
+        h.step([sack(1, IN_A)], [va()])
+    for _ in range(40):  # a NEW outage is a new episode
+        h.step([sack(1, IN_A)], [])
+    assert h.alert_codes().count("UNCERTAIN_EXIT") == 2
+
+
+def test_forfeited_dwell_is_always_recorded_even_when_the_alert_is_cooled() -> None:
+    # A second, distinct ambiguity episode inside the cooldown still destroys
+    # accumulated presence; the RECORD must not be suppressed with the alert,
+    # or a miscount can land outside every flagged period (BR-16, M3).
+    h = Harness()
+    close_a = (140.0, 140.0, 160.0, 160.0)
+    close_b = (141.0, 141.0, 161.0, 161.0)
+    h.step([sack_bbox(1, close_a), sack(2, OUT)])
+    for _ in range(4):  # episode 1 → alert
+        h.step([sack_bbox(1, close_a), sack_bbox(2, close_b)])
+
+    def alerts_for_track_one() -> int:
+        return len([a for a in h.alerts if a.track_id == 1])
+
+    assert alerts_for_track_one() == 1
+    for _ in range(8):  # clears, banks real dwell
+        h.step([sack_bbox(1, close_a), sack(2, OUT)])
+    for _ in range(30):  # episode 2, inside the cooldown, > track_buffer
+        h.step([sack_bbox(1, close_a), sack_bbox(2, close_b)])
+    assert alerts_for_track_one() == 1  # alert cooled down
+    assert "DWELL_FORFEITED" in [n.kind for n in h.notes]  # but recorded
+
+
+def test_ghosts_are_never_evicted_by_the_retention_clock() -> None:
+    # An evicted ghost is rebuilt as a normal track and counted — the phantom
+    # the blocker fix exists to prevent, returning on a 30-minute clock.
+    h = Harness(FsmParams(lost_retention_s=5.0))
+    h.fsm.register_ghost(9, "Vehicle A", ts=0.0)
+    h.step([sack(9, IN_A)])
+    for _ in range(30):
+        h.step([])
+    h.step([], dt=10.0)  # well past lost_retention_s
+    assert 9 in h.fsm.states()
+    for _ in range(40):
+        h.step([sack(9, IN_A)])
+    assert h.loads() == []
+
+
+def test_second_removal_suppression_is_recorded() -> None:
+    h = Harness()
+    drive_to_counted(h)
+    for _ in range(17):
+        h.step([sack(1, OUT)])
+    assert len(h.removes()) == 1
+    for _ in range(20):  # back in, then out again under the same track id
+        h.step([sack(1, IN_A)])
+    for _ in range(20):
+        h.step([sack(1, OUT)])
+    assert len(h.removes()) == 1
+    assert "REMOVAL_SUPPRESSED" in [n.kind for n in h.notes]
+
+
+def test_rollback_reports_whether_it_could_act() -> None:
+    h = Harness()
+    drive_to_counted(h)
+    event = h.loads()[0]
+    assert h.fsm.rollback(event) is True
+    assert h.fsm.rollback(event) is False  # already rolled back
+    unknown = FsmEvent(kind="LOAD", track_id=4242, vehicle_key="Vehicle A", ts=0.0, confidence=0.9)
+    assert h.fsm.rollback(unknown) is False  # durably lost, engine has no memory
+
+
+# ── Test-strength fixes the reviewer's mutation set exposed ────────────────
+
+
+def test_loss_boundary_with_exact_arithmetic_timestamps() -> None:
+    # Float accumulation made the previous version's "exactly 1.0 s" frame land
+    # at 0.9999999999999999, so the comparison edge was never pinned.
+    params = FsmParams(track_buffer_s=1.0)
+    fsm = CountingFsm(params)
+    fsm.step(FrameInput(ts=0.0, sacks=[sack(1, IN_A)], vehicles=[va()]))
+    at_exact = fsm.step(FrameInput(ts=1.0, sacks=[], vehicles=[va()]))
+    assert at_exact.alerts == []  # AT the buffer: not yet lost
+    beyond = fsm.step(FrameInput(ts=1.0000001, sacks=[], vehicles=[va()]))
+    assert [a.code for a in beyond.alerts] == ["UNCERTAIN_CROSSING"]
+
+
+def test_degenerate_zone_guard_is_exercised_with_the_sack_elsewhere() -> None:
+    # DEGENERATE = Box(150,150,150,150) CONTAINS (150,150), so a sack at IN_A
+    # passed this test even without the is_degenerate() guard.
+    h = Harness()
+    drive_to_counted(h)
+    degenerate = [VehicleZone(vehicle_key="Vehicle A", zone=DEGENERATE)]
+    for _ in range(5):
+        h.step([sack(1, (120.0, 120.0))], degenerate)
+    assert h.removes() == []
+    assert h.state(1) == COUNTED_INSIDE
+
+
+def test_lost_resume_resets_a_large_pre_loss_dwell() -> None:
+    # With only a 0.1 s pre-loss dwell the credit clamp alone would pass; a
+    # 1.4 s pre-loss dwell proves the reset itself is load-bearing.
+    h = Harness()
+    h.step([sack(1, OUT)])
+    for _ in range(15):  # ~1.4 s of real dwell
+        h.step([sack(1, IN_A)])
+    assert h.loads() == []
+    for _ in range(30):  # lost
+        h.step([])
+    h.step([sack(1, IN_A)])  # re-identified: must NOT commit
+    assert h.loads() == []
+
+
+def test_hysteresis_alone_prevents_flapping_with_no_cooldown() -> None:
+    # Isolate hysteresis from the cooldown: 20x20 boxes offset by dx have
+    # IoU = (20-dx)/(20+dx), so dx=4 gives 0.667 (above iou_ambig 0.6, enters)
+    # and dx=6 gives 0.538 — below the entry threshold but ABOVE the 0.5 exit
+    # mark, which is exactly the flicker hysteresis exists to absorb.
+    h = Harness(FsmParams(alert_cooldown_s=0.0))
+    a = (140.0, 140.0, 160.0, 160.0)
+    over = (144.0, 140.0, 164.0, 160.0)
+    under = (146.0, 140.0, 166.0, 160.0)
+    h.step([sack_bbox(1, a), sack_bbox(2, over)])
+    for index in range(30):
+        h.step([sack_bbox(1, a), sack_bbox(2, over if index % 2 == 0 else under)])
+    # Without hysteresis this is a new episode every other frame (15 alerts).
+    assert len([alert for alert in h.alerts if alert.track_id == 1]) <= 2
+
+
+def test_occlusion_becomes_ambiguous_only_past_occl_secs() -> None:
+    # FS-303 says "> 3 s". The implementation uses >=, i.e. it becomes
+    # ambiguous AT the threshold — the safer side (it pauses the dwell one
+    # frame sooner rather than counting through). Pinned here so the choice
+    # cannot drift silently either way.
+    params = FsmParams(occl_secs=1.0, occl_frac=0.5, alert_cooldown_s=0.0)
+    fsm = CountingFsm(params)
+    fsm.step(FrameInput(ts=0.0, sacks=[sack(1, IN_A)], vehicles=[va(occl=0.8)]))
+    just_before = fsm.step(FrameInput(ts=0.999, sacks=[sack(1, IN_A)], vehicles=[va(occl=0.8)]))
+    assert just_before.alerts == [], "not yet sustained: must not be ambiguous"
+    at_threshold = fsm.step(FrameInput(ts=1.0, sacks=[sack(1, IN_A)], vehicles=[va(occl=0.8)]))
+    assert [a.code for a in at_threshold.alerts] == ["UNCERTAIN_CROSSING"]
+
+
+def test_params_are_built_from_configuration() -> None:
+    # TDD §13: every threshold must be tunable from config.yaml without a code
+    # change, so the repo's own config has to produce working params.
+    from app.core.settings import DEFAULT_CONFIG_PATH, load_settings
+
+    settings = load_settings(DEFAULT_CONFIG_PATH)
+    params = FsmParams.from_config(settings.fsm, settings.pipeline)
+    assert params.t_confirm_in_s == settings.fsm.t_confirm_in_s
+    assert params.conf_commit == settings.pipeline.conf_commit
+    assert params.nominal_interval_s == 1.0 / settings.pipeline.fps
+    assert params.max_dwell_credit_s == (
+        settings.fsm.max_dwell_credit_frames / settings.pipeline.fps
+    )
+    assert params.lost_retention_s == settings.fsm.lost_retention_s
+    # And the engine runs on them.
+    fsm = CountingFsm(params)
+    fsm.step(FrameInput(ts=0.0, sacks=[], vehicles=[va()]))
+
+
+def test_config_mapping_is_asserted_not_coincidence() -> None:
+    # The repo config happens to be 12 fps, so comparing against it would pass
+    # even if from_config hardcoded 1/12. Use synthetic values instead.
+    class Fsm:
+        t_confirm_in_s = 2.0
+        t_confirm_out_s = 3.0
+        track_buffer_s = 4.0
+        iou_ambig = 0.7
+        occl_frac = 0.4
+        occl_secs = 2.0
+        max_dwell_credit_frames = 3.0
+        iou_ambig_exit_margin = 0.2
+        alert_cooldown_s = 9.0
+        lost_retention_s = 60.0
+
+    class Pipeline:
+        fps = 5
+        conf_display = 0.3
+        conf_commit = 0.55
+
+    params = FsmParams.from_config(Fsm(), Pipeline())
+    assert params.nominal_interval_s == pytest.approx(0.2)
+    assert params.max_dwell_credit_s == pytest.approx(0.6)
+    assert params.t_confirm_in_s == 2.0 and params.t_confirm_out_s == 3.0
+    assert params.conf_commit == 0.55 and params.conf_display == 0.3
+    assert params.iou_ambig == 0.7 and params.iou_ambig_exit_margin == 0.2
+    assert params.alert_cooldown_s == 9.0 and params.lost_retention_s == 60.0
+
+
+def test_nominal_interval_can_be_updated_when_the_sampler_sheds() -> None:
+    # The clamp must follow the ACTUAL rate: a stale value re-inflates dwell.
+    h = Harness(FsmParams(nominal_interval_s=1.0 / 12, t_confirm_in_s=1.5))
+    h.fsm.set_nominal_interval(0.5)  # the sampler shed to 2 fps
+    assert h.fsm.params.max_dwell_credit_s == pytest.approx(1.5)
+    h.step([sack(1, OUT)], dt=0.5)
+    for _ in range(4):  # 4 frames x 0.5 s of presence after the entry frame
+        h.step([sack(1, IN_A)], dt=0.5)
+    assert len(h.loads()) == 1  # counted at the quantization floor, not later
+
+
+def test_nominal_interval_rejects_nonsense() -> None:
+    h = Harness()
+    for bad in (0.0, -1.0):
+        with pytest.raises(ValueError, match="must be positive"):
+            h.fsm.set_nominal_interval(bad)
+
+
+def test_freeze_latch_rearms_after_a_track_loss() -> None:
+    # The latch cleared on the vehicle's return but NOT on a track loss, so a
+    # second unverified-exit episode went unflagged.
+    h = Harness()
+    drive_to_counted(h)
+    for _ in range(40):  # vehicle undetected -> first UNCERTAIN_EXIT
+        h.step([sack(1, IN_A)], [])
+    assert h.alert_codes().count("UNCERTAIN_EXIT") == 1
+    for _ in range(30):  # the sack is lost too
+        h.step([], [])
+    for _ in range(80):  # re-identified, vehicle STILL undetected
+        h.step([sack(1, IN_A)], [])
+    assert h.alert_codes().count("UNCERTAIN_EXIT") == 2

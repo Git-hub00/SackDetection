@@ -51,6 +51,10 @@ class FsmCfg(_Section):
     occl_frac: float = Field(ge=0.0, le=1.0)
     occl_secs: float = Field(gt=0)
     bed_inset: float = Field(ge=0.0, le=0.5)
+    max_dwell_credit_frames: float = Field(gt=0)
+    iou_ambig_exit_margin: float = Field(ge=0.0, le=1.0)
+    alert_cooldown_s: float = Field(ge=0.0)
+    lost_retention_s: float = Field(gt=0)
 
 
 class SessionsCfg(_Section):

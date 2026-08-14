@@ -16,6 +16,12 @@ fsm:
   occl_frac: 0.5
   occl_secs: 3
   bed_inset: 0.05
+  # An absence is never credited as presence. Denominated in FRAMES so a shed
+  # sampling rate cannot inflate the dwell and silently stop counting.
+  max_dwell_credit_frames: 3
+  iou_ambig_exit_margin: 0.10   # ambiguity hysteresis (enter 0.6, leave 0.5)
+  alert_cooldown_s: 5           # one clip-bearing alert per track per cooldown
+  lost_retention_s: 1800        # LOST_* tracks evicted after this (ghosts never)
 
 sessions:
   t_vehicle_absent_s: 5
