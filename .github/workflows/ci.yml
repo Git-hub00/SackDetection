@@ -52,6 +52,12 @@ jobs:
       - name: Tests (unit + integration, coverage)
         working-directory: backend
         run: pytest -q -m "not slow" --cov=app --cov-branch --cov-report=term-missing
+      - name: Counting engine 100% branch coverage gate (SAC-9 AC14)
+        working-directory: backend
+        run: >
+          pytest -q tests/test_counting_fsm.py tests/test_geometry.py
+          --cov=app.vision.counting_fsm --cov=app.vision.geometry
+          --cov-branch --cov-fail-under=100
 
   security:
     runs-on: ubuntu-latest
