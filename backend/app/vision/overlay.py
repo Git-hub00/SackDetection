@@ -64,6 +64,11 @@ COLOR_CRITICAL = bgr(HEX_CRITICAL)
 COLOR_CHROME = bgr(HEX_CHROME)
 COLOR_TEXT = (255, 255, 255)
 
+#: FS-601 severity per banner: red for an outage or missing evidence, orange for
+#: an advisory. Drawing every chip red made a critical outage indistinguishable
+#: from "accuracy may be affected", which is the whole point of the colour.
+_ORANGE_BANNER_MARKERS = ("Poor Camera View", "Below recommended quality", "Attention")
+
 BANNER_BRING_UP = "Bring-up model — counts not production-valid"
 BANNER_COUNT_NOT_DURABLE = "Count not saved — displayed total may be stale"
 #: Vertical spacing between stacked banner chips.
@@ -127,6 +132,13 @@ class OverlayInput:
     commits_enabled: bool = True
 
 
+#: States already reported. An unknown state is a persistent condition, not a
+#: transient, and `render` asks per sack per frame: 20 sacks at 12 fps on 4 cameras
+#: is 3.4 million warnings an hour, which on an appliance with a 95% storage stop
+#: can fill the disk and stop counting — worse than the mis-colouring it reports.
+_REPORTED_UNKNOWN_STATES: set[str] = set()
+
+
 def sack_color(state: str | None) -> tuple[int, int, int]:
     """UX §2 box colour for a counting state.
 
@@ -140,7 +152,9 @@ def sack_color(state: str | None) -> tuple[int, int, int]:
         return COLOR_COUNTED
     if state in _PENDING_STATES:
         return COLOR_PENDING
-    log.warning("overlay_unknown_track_state", state=state)
+    if state not in _REPORTED_UNKNOWN_STATES:
+        _REPORTED_UNKNOWN_STATES.add(state)
+        log.warning("overlay_unknown_track_state", state=state)
     return COLOR_PENDING
 
 
@@ -271,13 +285,21 @@ def render(overlay: OverlayInput, style: OverlayStyle | None = None) -> np.ndarr
     # y silently vanishes, which is the one thing a warning may not do.
     height = canvas.shape[0]
     room = max(1, (height - 12) // BANNER_PITCH_PX)
-    visible = banners if len(banners) <= room else [*banners[: room - 1], ""]
-    if len(banners) > room:
-        visible[room - 1] = f"+{len(banners) - room + 1} more warnings"
+    if len(banners) <= room:
+        visible = list(banners)
+    elif room == 1:
+        # Only one slot: show the most severe warning itself, not a bare count. A
+        # summary chip alone tells the operator a number and hides every message.
+        visible = [f"{banners[0]} (+{len(banners) - 1} more)"]
+    else:
+        visible = [*banners[: room - 1], f"+{len(banners) - room + 1} more warnings"]
     for index, text in enumerate(visible):
-        _chip(
-            canvas, text, (12, height - 12 - index * BANNER_PITCH_PX), COLOR_CRITICAL, style, font
+        colour = (
+            COLOR_PENDING
+            if any(marker in text for marker in _ORANGE_BANNER_MARKERS)
+            else COLOR_CRITICAL
         )
+        _chip(canvas, text, (12, height - 12 - index * BANNER_PITCH_PX), colour, style, font)
 
     return canvas
 

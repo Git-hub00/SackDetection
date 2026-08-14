@@ -31,7 +31,8 @@ from app.vision.health import (
     SkewMonitor,
     below_quality_floor,
     measure_quality,
-    scene_displacement_px,
+    scene_change_fraction,
+    static_cell_mask,
 )
 
 # The exact operator-facing text FR-1002/FR-1003/FS-601 require.
@@ -47,17 +48,17 @@ def quality(
     brightness: float = 120.0,
     blur: float = 500.0,
     dark: float = 0.05,
-    shift: float | None = 0.0,
+    change: float | None = 0.0,
 ) -> FrameQuality:
-    return FrameQuality(brightness=brightness, blur=blur, dark_frac=dark, scene_shift_px=shift)
+    return FrameQuality(brightness=brightness, blur=blur, dark_frac=dark, scene_change=change)
 
 
 GOOD = quality()
 DARK = quality(brightness=10.0)
 BLURRY = quality(blur=20.0)
 BLOCKED = quality(dark=0.85)
-MOVED = quality(shift=40.0)
-UNKNOWN_SHIFT = quality(shift=None)
+MOVED = quality(change=0.55)
+UNKNOWN_SHIFT = quality(change=None)
 
 
 class TestMandatedText:
@@ -106,7 +107,7 @@ class TestFailingReasons:
         assert REASON_DARK_OR_BLOCKED == "lens blocked or scene dark"
 
     def test_multiple_conditions_all_reported_in_order(self) -> None:
-        both = quality(brightness=5.0, blur=1.0, dark=0.9, shift=90.0)
+        both = quality(brightness=5.0, blur=1.0, dark=0.9, change=0.9)
         assert both.failing_reasons() == [
             REASON_LOW_BRIGHTNESS,
             REASON_BLURRED,
@@ -120,13 +121,12 @@ class TestFailingReasons:
         strict = QualityThresholds(brightness_min=200.0)
         assert GOOD.failing_reasons(strict) == [REASON_LOW_BRIGHTNESS]
 
-    def test_unknown_displacement_is_not_a_pass_but_is_not_a_movement_claim(self) -> None:
+    def test_an_unknown_signal_makes_no_claim_in_either_direction(self) -> None:
         assert UNKNOWN_SHIFT.failing_reasons() == []
-        assert UNKNOWN_SHIFT.scene_shift_known is False
-        assert MOVED.scene_shift_known is True
-
-    def test_unconfirmed_movement_is_suppressed(self) -> None:
-        assert MOVED.failing_reasons(movement_confirmed=False) == []
+        assert UNKNOWN_SHIFT.fully_measured is False
+        assert UNKNOWN_SHIFT.unknown_signals == ["camera-movement check unavailable"]
+        assert MOVED.fully_measured is True
+        assert MOVED.unknown_signals == []
 
     def test_thresholds_from_config(self) -> None:
         class Cfg:
@@ -135,13 +135,18 @@ class TestFailingReasons:
             brightness_min = 55.0
             blur_min = 90.0
             dark_max = 0.4
-            scene_shift_max_px = 20.0
+            scene_change_max = 0.22
+            scene_grid_cols = 32
+            scene_grid_rows = 18
+            scene_cell_tolerance = 0.4
 
         built = QualityThresholds.from_config(Cfg())
         assert built.brightness_min == 55.0
         assert built.blur_min == 90.0
         assert built.dark_max == 0.4
-        assert built.scene_shift_max_px == 20.0
+        assert built.scene_change_max == 0.22
+        assert built.grid == (32, 18)
+        assert built.cell_tolerance == 0.4
         health = CameraHealth.from_config(Cfg(), camera_name="bay-1")
         assert health.thresholds == built
         assert health.offline_after_s == 10.0
@@ -162,7 +167,9 @@ class TestFailingReasons:
         assert built.brightness_min == 40.0
         assert built.blur_min == 100.0
         assert built.dark_max == 0.60
-        assert built.scene_shift_max_px == 12.0
+        assert built.scene_change_max == 0.15
+        assert built.grid == (48, 27)
+        assert built.cell_tolerance == 0.35
 
 
 class TestBoundaries:
@@ -182,9 +189,9 @@ class TestBoundaries:
         assert quality(dark=LIMITS.dark_max).failing_reasons() == []
         assert quality(dark=LIMITS.dark_max + 0.001).failing_reasons() == [REASON_DARK_OR_BLOCKED]
 
-    def test_scene_shift_boundary(self) -> None:
-        assert quality(shift=LIMITS.scene_shift_max_px).failing_reasons() == []
-        assert quality(shift=LIMITS.scene_shift_max_px + 0.001).failing_reasons() == [
+    def test_scene_change_boundary(self) -> None:
+        assert quality(change=LIMITS.scene_change_max).failing_reasons() == []
+        assert quality(change=LIMITS.scene_change_max + 0.001).failing_reasons() == [
             REASON_CAMERA_MOVED
         ]
 
@@ -326,15 +333,16 @@ class TestNonMonotonicTimestamps:
         assert health.status == "OK"
         assert health.periods == [], "no 51-second outage on a healthy camera"
 
-    def test_a_period_never_ends_before_it_began(self) -> None:
+    def test_an_outage_ending_before_its_own_start_is_widened_not_collapsed(self) -> None:
+        """Clamping to started_at recorded 0.0 s for a real 20 s outage."""
         health = CameraHealth(offline_after_s=10.0, started_at=100.0)
         health.on_tick(120.0)
-        period = health.open_periods()[0]
-        assert period.started_at == 100.0
-        health.on_frame(90.0, GOOD)  # a frame older than the outage start
+        assert health.open_periods()[0].started_at == 100.0
+        health.on_frame(90.0, GOOD)  # first ever frame, older than the watch start
         stored = health.periods[0]
-        if stored.ended_at is not None:
-            assert stored.ended_at >= stored.started_at
+        assert stored.ended_at is not None
+        assert stored.ended_at >= stored.started_at
+        assert stored.started_at == 90.0, "dated from when evidence actually resumed"
 
 
 class TestPoorViewPeriods:
@@ -391,7 +399,7 @@ class TestPoorViewPeriods:
         what gates the FS-103 recalibration notice — and every later count is
         computed against a stale bed band until someone recalibrates.
         """
-        dark_and_moved = quality(brightness=10.0, shift=40.0)
+        dark_and_moved = quality(brightness=10.0, change=0.55)
         health = CameraHealth(poor_view_after_s=15.0)
         health.on_frame(0.0, DARK)  # dusk dip starts the clock
         health.on_frame(1.0, dark_and_moved)  # knocked; still dark, no gap in the fault
@@ -404,6 +412,28 @@ class TestPoorViewPeriods:
         assert period.reason == REASON_CAMERA_MOVED
         assert REASON_LOW_BRIGHTNESS not in period.reason
 
+    def test_an_open_period_is_relabelled_when_the_fault_changes(self) -> None:
+        """The in-place update path: the period exists BEFORE the reason changes."""
+        health = CameraHealth(poor_view_after_s=1.0)
+        health.on_frame(0.0, DARK)
+        health.on_frame(2.0, DARK)
+        assert health.open_periods()[0].reason == REASON_LOW_BRIGHTNESS
+        dark_and_moved = quality(brightness=10.0, change=0.55)
+        health.on_frame(3.0, dark_and_moved)
+        assert health.open_periods()[0].reason == f"{REASON_LOW_BRIGHTNESS}, {REASON_CAMERA_MOVED}"
+        health.on_frame(4.0, MOVED)
+        period = health.open_periods()[0]
+        assert period.reason == REASON_CAMERA_MOVED
+        assert period.started_at == 0.0, "still one period, relabelled in place"
+        assert len([p for p in health.periods if p.kind == "POOR_VIEW"]) == 1
+
+    def test_a_multi_reason_period_names_every_fault(self) -> None:
+        health = CameraHealth(poor_view_after_s=1.0)
+        both = quality(brightness=10.0, blur=20.0)
+        health.on_frame(0.0, both)
+        health.on_frame(2.0, both)
+        assert health.open_periods()[0].reason == f"{REASON_LOW_BRIGHTNESS}, {REASON_BLURRED}"
+
     def test_a_fault_that_genuinely_clears_restarts_the_onset(self) -> None:
         health = CameraHealth(poor_view_after_s=15.0)
         health.on_frame(0.0, DARK)
@@ -411,7 +441,7 @@ class TestPoorViewPeriods:
         for step in range(2, 40):
             health.on_frame(float(step), MOVED)
         period = health.open_periods()[0]
-        assert period.started_at == 3.0, "dated from the confirmed movement, not the dip"
+        assert period.started_at == 2.0, "dated from the new fault, not the cleared dip"
         assert period.reason == REASON_CAMERA_MOVED
 
     def test_offline_outranks_poor_view_and_closes_it_at_the_last_evidence(self) -> None:
@@ -563,97 +593,185 @@ def plant_scene(height: int = 300, width: int = 400, seed: int = 11) -> np.ndarr
     return np.dstack([base] * 3)
 
 
-class TestSceneDisplacement:
-    """M2/M3 — displacement in pixels, measured, or honestly unknown."""
+LOADING_ZONE_PX = [(540.0, 350.0), (1730.0, 350.0), (1730.0, 1080.0), (540.0, 1080.0)]
+
+
+def warp(
+    image: np.ndarray, *, angle: float = 0.0, scale: float = 1.0, dx: float = 0.0
+) -> np.ndarray:
+    height, width = image.shape[:2]
+    matrix = cv2.getRotationMatrix2D((width / 2, height / 2), angle, scale)
+    matrix[0, 2] += dx
+    return cv2.warpAffine(image, matrix, (width, height), borderMode=cv2.BORDER_REFLECT)
+
+
+def hd_scene() -> np.ndarray:
+    return plant_scene(1080, 1920, seed=11)
+
+
+def hd_mask(grid: tuple[int, int] = (48, 27)) -> np.ndarray:
+    return static_cell_mask(grid, LOADING_ZONE_PX, (1920, 1080))
+
+
+def change(current: np.ndarray, reference: np.ndarray) -> float | None:
+    return scene_change_fraction(
+        cv2.cvtColor(current, cv2.COLOR_BGR2GRAY), reference, static_mask=hd_mask()
+    )
+
+
+class TestStaticCellMask:
+    def test_cells_inside_the_loading_zone_are_excluded(self) -> None:
+        mask = hd_mask()
+        assert mask.shape == (27, 48)
+        assert 0 < int(mask.sum()) < mask.size, "some cells in, some out"
+
+    def test_an_uncalibrated_camera_has_no_static_background(self) -> None:
+        """Nothing is known to be static, so the check must report unavailable."""
+        assert static_cell_mask((48, 27), [], (1920, 1080)).sum() == 0
+
+    def test_a_degenerate_frame_size_yields_no_mask(self) -> None:
+        assert static_cell_mask((48, 27), LOADING_ZONE_PX, (0, 0)).sum() == 0
+
+
+class TestSceneChange:
+    """FS-104/FR-1003 camera movement, measured on the static background only."""
 
     def test_an_unmoved_camera_measures_zero(self) -> None:
-        scene = plant_scene()
-        assert measure_quality(scene, scene).scene_shift_px == pytest.approx(0.0, abs=0.5)
+        scene = hd_scene()
+        assert change(scene, cv2.cvtColor(scene, cv2.COLOR_BGR2GRAY)) == pytest.approx(0.0)
 
-    def test_a_pan_is_measured_in_pixels(self) -> None:
-        scene = plant_scene()
-        moved = np.roll(scene, 20, axis=1)
-        measured = measure_quality(moved, scene).scene_shift_px
-        assert measured is not None
-        assert measured == pytest.approx(20.0, abs=2.0)
-        assert REASON_CAMERA_MOVED in measure_quality(moved, scene).failing_reasons()
-
-    def test_a_vertical_tilt_is_detected(self) -> None:
-        """The old correlation metric scored a 15 px tilt 0.000 and missed it."""
-        scene = plant_scene()
-        measured = measure_quality(np.roll(scene, 15, axis=0), scene).scene_shift_px
-        assert measured is not None and measured == pytest.approx(15.0, abs=2.0)
-
-    def test_a_sub_threshold_nudge_is_not_movement(self) -> None:
-        scene = plant_scene()
-        measured = measure_quality(np.roll(scene, 3, axis=1), scene)
-        assert measured.scene_shift_px is not None
-        assert measured.scene_shift_px < LIMITS.scene_shift_max_px
-        assert measured.failing_reasons() == []
-
-    def test_a_truck_filling_the_view_is_not_camera_movement(self) -> None:
-        """The false-alarm direction: a POOR_VIEW banner up during every session."""
-        scene = plant_scene()
-        with_truck = scene.copy()
-        with_truck[120:280, 80:300] = 70
-        measured = measure_quality(with_truck, scene)
-        assert REASON_CAMERA_MOVED not in measured.failing_reasons()
-
-    def test_a_global_light_change_is_not_camera_movement(self) -> None:
-        scene = plant_scene()
+    def test_a_global_light_change_is_not_movement(self) -> None:
+        scene = hd_scene()
+        reference = cv2.cvtColor(scene, cv2.COLOR_BGR2GRAY)
         dimmed = (scene * 0.5).astype(np.uint8)
-        measured = measure_quality(dimmed, scene)
-        assert REASON_CAMERA_MOVED not in measured.failing_reasons()
+        measured = change(dimmed, reference)
+        assert measured is not None and measured <= LIMITS.scene_change_max
+
+    def test_a_truck_filling_the_bay_is_not_movement(self) -> None:
+        """The false-alarm direction: a POOR_VIEW banner up during every session."""
+        scene = hd_scene()
+        reference = cv2.cvtColor(scene, cv2.COLOR_BGR2GRAY)
+        with_truck = scene.copy()
+        with_truck[380:1060, 580:1700] = 70
+        measured = change(with_truck, reference)
+        assert measured is not None and measured <= LIMITS.scene_change_max
+
+    def test_sacks_moving_in_the_bay_are_not_movement(self) -> None:
+        scene = hd_scene()
+        reference = cv2.cvtColor(scene, cv2.COLOR_BGR2GRAY)
+        loading = scene.copy()
+        for index in range(14):
+            cv2.circle(loading, (700 + index * 60, 800), 30, (90, 90, 90), -1)
+        measured = change(loading, reference)
+        assert measured is not None and measured <= LIMITS.scene_change_max
+
+    @pytest.mark.parametrize(
+        ("name", "kwargs"),
+        [
+            ("pan 20px", {"dx": 20.0}),
+            ("pan 60px", {"dx": 60.0}),
+            ("tilt 15px", {"angle": 0.0, "scale": 1.0}),
+            ("rotate 2deg", {"angle": 2.0}),
+            ("rotate 5deg", {"angle": 5.0}),
+            ("zoom x1.02", {"scale": 1.02}),
+            ("zoom x1.05", {"scale": 1.05}),
+        ],
+    )
+    def test_every_framing_change_is_detected(self, name: str, kwargs: dict) -> None:
+        """Rotation and zoom included — phase correlation was blind to both, and a
+        twisted mount invalidates the FS-306 interior zone exactly like a pan."""
+        scene = hd_scene()
+        reference = cv2.cvtColor(scene, cv2.COLOR_BGR2GRAY)
+        if name.startswith("tilt"):
+            moved = np.roll(scene, 15, axis=0)
+        else:
+            moved = warp(scene, **kwargs)
+        measured = change(moved, reference)
+        assert measured is not None
+        assert measured > LIMITS.scene_change_max, f"{name} read as unmoved ({measured:.3f})"
 
     def test_no_reference_is_unknown_not_unmoved(self) -> None:
-        assert measure_quality(plant_scene()).scene_shift_px is None
-        assert scene_displacement_px(plant_scene()[:, :, 0], None) is None
+        assert measure_quality(hd_scene()).scene_change is None
+        assert scene_change_fraction(cv2.cvtColor(hd_scene(), cv2.COLOR_BGR2GRAY), None) is None
 
-    def test_a_differently_sized_reference_is_still_compared(self) -> None:
-        """M3 — a substream resolution must not silently disable the check."""
-        scene = plant_scene(300, 400)
-        small = cv2.resize(np.roll(scene, 40, axis=1), (200, 150))
-        measured = scene_displacement_px(cv2.cvtColor(scene, cv2.COLOR_BGR2GRAY), small)
-        assert measured is not None and measured > LIMITS.scene_shift_max_px
+    def test_a_squashed_substream_reference_still_compares(self) -> None:
+        """Same framing at another resolution is a legitimate reference."""
+        scene = hd_scene()
+        substream = cv2.resize(cv2.cvtColor(scene, cv2.COLOR_BGR2GRAY), (1280, 720))
+        measured = scene_change_fraction(
+            cv2.cvtColor(scene, cv2.COLOR_BGR2GRAY), substream, static_mask=hd_mask()
+        )
+        assert measured is not None and measured <= LIMITS.scene_change_max
+
+    def test_a_differently_framed_reference_is_refused_not_resized(self) -> None:
+        """Resizing across a mismatch produced a steady false CAMERA_MOVED."""
+        scene = hd_scene()
+        gray = cv2.cvtColor(scene, cv2.COLOR_BGR2GRAY)
+        cropped = cv2.resize(gray[100:900, :], (704, 576))
+        assert scene_change_fraction(gray, cropped, static_mask=hd_mask()) is None
+        letterboxed = np.zeros((576, 704), np.uint8)
+        letterboxed[72:504, :] = cv2.resize(gray, (704, 432))
+        assert scene_change_fraction(gray, letterboxed, static_mask=hd_mask()) is None
+
+    def test_too_few_static_cells_reports_unknown(self) -> None:
+        scene = hd_scene()
+        gray = cv2.cvtColor(scene, cv2.COLOR_BGR2GRAY)
+        whole_frame_zone = [(0.0, 0.0), (1920.0, 0.0), (1920.0, 1080.0), (0.0, 1080.0)]
+        mask = static_cell_mask((48, 27), whole_frame_zone, (1920, 1080))
+        assert scene_change_fraction(gray, gray, static_mask=mask) is None
 
     def test_featureless_frames_report_unknown(self) -> None:
-        flat = np.full((64, 64, 3), 50, np.uint8)
-        assert measure_quality(flat, flat).scene_shift_px is None
-        other = np.full((64, 64, 3), 200, np.uint8)
-        assert measure_quality(flat, other).scene_shift_px is None
+        flat = np.full((1080, 1920), 50, np.uint8)
+        assert scene_change_fraction(flat, flat, static_mask=hd_mask()) is None
 
-    def test_a_tiny_frame_reports_unknown(self) -> None:
-        tiny = np.full((4, 4, 3), 100, np.uint8)
-        assert scene_displacement_px(tiny[:, :, 0], tiny) is None
+    def test_a_mask_of_the_wrong_shape_reports_unknown(self) -> None:
+        gray = cv2.cvtColor(hd_scene(), cv2.COLOR_BGR2GRAY)
+        assert scene_change_fraction(gray, gray, static_mask=np.ones((4, 4), bool)) is None
+
+    def test_the_measurement_fits_the_frame_budget_at_1080p(self) -> None:
+        """The previous implementation cost 235 ms — 15x the whole inference budget."""
+        import time
+
+        scene = hd_scene()
+        gray = cv2.cvtColor(scene, cv2.COLOR_BGR2GRAY)
+        mask = hd_mask()
+        scene_change_fraction(gray, gray, static_mask=mask)  # warm up
+        started = time.perf_counter()
+        for _ in range(20):
+            scene_change_fraction(gray, gray, static_mask=mask)
+        per_frame_ms = (time.perf_counter() - started) / 20 * 1000
+        assert per_frame_ms < 25.0, f"{per_frame_ms:.1f} ms per 1080p frame"
 
 
-class TestMovementStability:
-    """A real move holds still; the one way phase correlation lies does not."""
-
-    def test_a_stable_offset_is_credited_as_movement(self) -> None:
+class TestMovementIsAnswerable:
+    def test_a_sustained_change_becomes_a_poor_view_period(self) -> None:
         health = CameraHealth(poor_view_after_s=1.0)
         health.on_frame(0.0, MOVED)
-        health.on_frame(0.5, MOVED)
         health.on_frame(2.0, MOVED)
         assert health.status == "POOR_VIEW"
         assert health.open_periods()[0].reason == REASON_CAMERA_MOVED
 
-    def test_a_jumping_offset_is_not_credited(self) -> None:
-        health = CameraHealth(poor_view_after_s=1.0)
-        for index, value in enumerate((40.0, 90.0, 18.0, 130.0, 35.0, 95.0)):
-            health.on_frame(float(index), quality(shift=value))
+    def test_the_check_reports_itself_inert_until_it_answers_once(self) -> None:
+        """Rule: OK must never be read as "the camera has not moved"."""
+        health = CameraHealth()
+        assert health.movement_check_active is False
+        health.on_frame(0.0, UNKNOWN_SHIFT)
         assert health.status == "OK"
-        assert health.periods == []
+        assert health.movement_check_active is False, "an unknown answer arms nothing"
+        assert health.unmeasured_signal_frames == 1
+        health.on_frame(1.0, quality(change=0.0))
+        assert health.movement_check_active is True
 
-    def test_an_unknown_estimate_breaks_the_chain(self) -> None:
-        health = CameraHealth(poor_view_after_s=1.0)
-        health.on_frame(0.0, MOVED)
-        health.on_frame(1.0, UNKNOWN_SHIFT)
-        health.on_frame(2.0, MOVED)
-        assert health.status == "OK", "one confirmed pair is needed, not one sample"
-        health.on_frame(3.0, MOVED)
-        health.on_frame(4.0, MOVED)
+    def test_an_unknown_estimate_does_not_break_a_sustained_fault(self) -> None:
+        """The failure this replaced: every unknown frame reset the 15 s clock."""
+        health = CameraHealth(poor_view_after_s=15.0)
+        step = 0.0
+        while step <= 40.0:
+            health.on_frame(step, MOVED)
+            health.on_frame(step + 0.5, UNKNOWN_SHIFT)
+            step += 1.0
         assert health.status == "POOR_VIEW"
+        assert health.open_periods()[0].reason == REASON_CAMERA_MOVED
 
 
 class TestSkewMonitor:
@@ -736,9 +854,10 @@ class TestQualityFloor:
     def test_an_unknown_frame_rate_is_below_the_floor(self) -> None:
         """MINOR-5 — NaN fails every `<`, so it would otherwise pass silently."""
         args = {"min_width": 1920, "min_height": 1080, "min_fps": 15}
-        assert below_quality_floor(1920, 1080, float("nan"), **args)
-        assert below_quality_floor(1920, 1080, float("inf"), **args) is False or True
-        assert below_quality_floor(1920, 1080, float("-inf"), **args)
+        assert below_quality_floor(1920, 1080, float("nan"), **args) is True
+        # inf is not finite either: an implausible probe result is not a warrant.
+        assert below_quality_floor(1920, 1080, float("inf"), **args) is True
+        assert below_quality_floor(1920, 1080, float("-inf"), **args) is True
 
     def test_below_floor_badge_is_always_shown(self) -> None:
         health = CameraHealth(below_floor=True)

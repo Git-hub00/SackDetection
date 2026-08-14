@@ -91,7 +91,10 @@ class HealthCfg(_Section):
     brightness_min: float = Field(ge=0, le=255)
     blur_min: float = Field(gt=0)
     dark_max: float = Field(gt=0.0, le=1.0)
-    scene_shift_max_px: float = Field(gt=0)
+    scene_change_max: float = Field(gt=0.0, le=1.0)
+    scene_grid_cols: int = Field(ge=8, le=256)
+    scene_grid_rows: int = Field(ge=8, le=256)
+    scene_cell_tolerance: float = Field(gt=0.0, le=5.0)
 
 
 class QualityFloorCfg(_Section):

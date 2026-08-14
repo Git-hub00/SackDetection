@@ -20,10 +20,15 @@ degraded camera into a silently-trusted one:
   says nothing about the view, so it must leave the poor-view state exactly as
   it was. Treating it as good lets a single unmeasured frame close an open
   POOR_VIEW period and reset its onset clock — FR-1003 then never fires at all.
-* **"Cannot compare to the reference" is not "unmoved".** An unusable reference
-  makes ``scene_shift_px`` ``None`` (unknown), never ``0.0``, because a knocked
-  camera that reads as unmoved invalidates every subsequent count via the
-  FS-306 interior zone.
+* **"Cannot compare to the reference" is not "unmoved", and it does not clear a
+  fault either.** An unusable reference makes ``scene_change`` ``None`` (unknown),
+  never ``0.0`` — a knocked camera that reads as unmoved invalidates every later
+  count through the FS-306 interior zone. Crucially, a frame with an unknown signal
+  also may not close an open POOR_VIEW period or reset its onset clock: a trailer
+  filling the view makes the movement check unanswerable on most frames of a real
+  load, and treating each one as clean kept the 15 s timer permanently at zero.
+  :attr:`CameraHealth.movement_check_active` exists so no caller can read
+  ``status == "OK"`` as "the camera has not moved" while the check is inert.
 """
 
 from __future__ import annotations
@@ -33,6 +38,8 @@ from dataclasses import dataclass, replace
 from typing import Literal, Protocol
 
 import numpy as np
+
+from app.vision.geometry import point_in_polygon
 
 CameraStatus = Literal["OK", "OFFLINE", "POOR_VIEW", "UNREACHABLE"]
 
@@ -45,19 +52,24 @@ BANNER_BELOW_FLOOR = "Below recommended quality — accuracy not warranted"
 DEFAULT_BRIGHTNESS_MIN = 40.0  # mean luma
 DEFAULT_BLUR_MIN = 100.0  # variance of Laplacian
 DEFAULT_DARK_MAX = 0.60  # fraction of the frame that is near-black
-DEFAULT_SCENE_SHIFT_MAX_PX = 12.0  # camera displacement vs the reference frame
-#: Below this phase-correlation response the displacement estimate is noise, so
-#: the answer is "unknown" rather than a number nobody should act on.
-MIN_PHASE_RESPONSE = 0.05
-#: Two consecutive displacement estimates must agree within this fraction of the
-#: threshold before movement is credited. A camera that was knocked reads the
-#: same offset frame after frame; the one way phase correlation lies — aliasing
-#: on a periodic scene such as a corrugated wall — produces an offset that jumps
-#: between stripe multiples. Requiring agreement keeps real detections and drops
-#: that false positive, which would otherwise hold a POOR_VIEW banner up for the
-#: whole session it was counting.
-SCENE_SHIFT_AGREE_FRACTION = 0.25
-SCENE_SHIFT_AGREE_MIN_PX = 3.0
+#: Coarse grid the view is compared on. Fine texture and sensor noise average
+#: out; framing changes do not.
+DEFAULT_SCENE_GRID = (48, 27)
+#: A cell counts as changed when its standardised intensity moves by more than
+#: this many standard deviations.
+DEFAULT_SCENE_CELL_TOLERANCE = 0.35
+#: Fraction of static cells that must change before the view is "moved".
+DEFAULT_SCENE_CHANGE_MAX = 0.15
+
+# Numerical-validity guards, deliberately NOT config keys: they bound whether the
+# measurement is *possible*, not where the FS-104 line sits. Retuning them cannot
+# make a camera more or less "moved", only make an unanswerable comparison return
+# a number — which is the failure they exist to prevent.
+MIN_STATIC_CELLS = 16
+#: Aspect ratios differing by more than this cannot be compared. Resizing across
+#: a mismatch produced a stable false CAMERA_MOVED on a healthy camera, and a
+#: stability gate cannot filter it: every systematic error is steadier than noise.
+MAX_ASPECT_MISMATCH = 0.05
 
 REASON_LOW_BRIGHTNESS = "low brightness"
 REASON_BLURRED = "blurred image"
@@ -75,7 +87,10 @@ class _HealthCfgLike(Protocol):
     brightness_min: float
     blur_min: float
     dark_max: float
-    scene_shift_max_px: float
+    scene_change_max: float
+    scene_grid_cols: int
+    scene_grid_rows: int
+    scene_cell_tolerance: float
 
 
 @dataclass(frozen=True)
@@ -85,7 +100,9 @@ class QualityThresholds:
     brightness_min: float = DEFAULT_BRIGHTNESS_MIN
     blur_min: float = DEFAULT_BLUR_MIN
     dark_max: float = DEFAULT_DARK_MAX
-    scene_shift_max_px: float = DEFAULT_SCENE_SHIFT_MAX_PX
+    scene_change_max: float = DEFAULT_SCENE_CHANGE_MAX
+    grid: tuple[int, int] = DEFAULT_SCENE_GRID
+    cell_tolerance: float = DEFAULT_SCENE_CELL_TOLERANCE
 
     @classmethod
     def from_config(cls, health: _HealthCfgLike) -> QualityThresholds:
@@ -93,7 +110,9 @@ class QualityThresholds:
             brightness_min=health.brightness_min,
             blur_min=health.blur_min,
             dark_max=health.dark_max,
-            scene_shift_max_px=health.scene_shift_max_px,
+            scene_change_max=health.scene_change_max,
+            grid=(health.scene_grid_cols, health.scene_grid_rows),
+            cell_tolerance=health.scene_cell_tolerance,
         )
 
 
@@ -121,31 +140,23 @@ class HealthPeriod:
         return BANNER_OFFLINE if self.kind == "OFFLINE" else BANNER_POOR_VIEW
 
 
-@dataclass
+@dataclass(frozen=True)
 class FrameQuality:
     """Measured per frame — the raw numbers behind a POOR_VIEW verdict.
 
-    ``scene_shift_px`` is ``None`` when displacement could not be estimated (no
-    reference, or a correlation too weak to trust). ``None`` is not a pass.
+    ``scene_change`` is the fraction of static grid cells that no longer match the
+    calibration reference, or ``None`` when that comparison could not be made at
+    all (no reference, an incompatible reference, or too little static area to
+    measure). ``None`` is emphatically **not** a pass: see :attr:`unknown_signals`.
     """
 
     brightness: float
     blur: float
     dark_frac: float
-    scene_shift_px: float | None
+    scene_change: float | None
 
-    def failing_reasons(
-        self,
-        thresholds: QualityThresholds | None = None,
-        *,
-        movement_confirmed: bool = True,
-    ) -> list[str]:
-        """Which FS-104 limits this frame breaks.
-
-        ``movement_confirmed=False`` suppresses the camera-movement reason when
-        the caller knows the displacement estimate has not stabilised yet; see
-        :data:`SCENE_SHIFT_AGREE_FRACTION`.
-        """
+    def failing_reasons(self, thresholds: QualityThresholds | None = None) -> list[str]:
+        """Which FS-104 limits this frame breaks. Silent about what it could not see."""
         limits = thresholds or QualityThresholds()
         reasons: list[str] = []
         if self.brightness < limits.brightness_min:
@@ -154,75 +165,147 @@ class FrameQuality:
             reasons.append(REASON_BLURRED)
         if self.dark_frac > limits.dark_max:
             reasons.append(REASON_DARK_OR_BLOCKED)
-        if (
-            movement_confirmed
-            and self.scene_shift_px is not None
-            and self.scene_shift_px > limits.scene_shift_max_px
-        ):
+        if self.scene_change is not None and self.scene_change > limits.scene_change_max:
             reasons.append(REASON_CAMERA_MOVED)
         return reasons
 
     @property
-    def scene_shift_known(self) -> bool:
-        return self.scene_shift_px is not None
+    def unknown_signals(self) -> list[str]:
+        """FS-104 signals this frame could not evaluate.
+
+        Reported separately from :meth:`failing_reasons` so a caller can never
+        confuse "measured and fine" with "not measurable" — the distinction that
+        decides whether an open POOR_VIEW period may be closed.
+        """
+        return [] if self.scene_change is not None else [REASON_SHIFT_UNKNOWN]
+
+    @property
+    def fully_measured(self) -> bool:
+        return not self.unknown_signals
 
 
-def measure_quality(frame: np.ndarray, reference: np.ndarray | None = None) -> FrameQuality:
-    """Compute the FS-104 quality signals for one frame. Thresholds are not
-    applied here — :meth:`FrameQuality.failing_reasons` owns those."""
+def _cell_grid(gray: np.ndarray, grid: tuple[int, int]) -> np.ndarray:
     import cv2
 
-    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if frame.ndim == 3 else frame
-    brightness = float(gray.mean())
-    blur = float(cv2.Laplacian(gray, cv2.CV_64F).var())
-    # Not an occlusion measure and no longer named like one: this is the fraction
-    # of near-black pixels. A tarpaulin over the lens and a dark night both raise
-    # it, so the reason string says "blocked or dark" rather than asserting an
-    # obstruction the pixels cannot distinguish.
-    dark_frac = float((gray < 25).mean())
-    return FrameQuality(
-        brightness=brightness,
-        blur=blur,
-        dark_frac=dark_frac,
-        scene_shift_px=scene_displacement_px(gray, reference),
-    )
+    return cv2.resize(gray, grid, interpolation=cv2.INTER_AREA).astype(np.float32)
 
 
-def scene_displacement_px(gray: np.ndarray, reference: np.ndarray | None) -> float | None:
-    """How far the view has moved, in pixels, or ``None`` if unknowable.
+def static_cell_mask(
+    grid: tuple[int, int], loading_zone: list[tuple[float, float]], size: tuple[int, int]
+) -> np.ndarray:
+    """Grid cells OUTSIDE the calibrated loading zone — the static background.
 
-    Phase correlation measures actual displacement. The previous
-    global-correlation score did not: its sensitivity depended entirely on the
-    scene's spatial autocorrelation, so it read a 600 px pan across a striped
-    wall as unmoved (0.02) while calling a 1 px vibration on fine texture a
-    total shift (1.00) — wrong in both directions, and the missed-pan direction
-    silently invalidates the FS-306 interior zone.
+    Movement is measured here and nowhere else. Inside the loading zone a truck
+    legitimately replaces most of the view, and no cheap comparison against a
+    stored snapshot can tell "a trailer arrived" from "the camera was knocked":
+    measured on a 1080p scene, a truck in the bay changed 94% of whole-frame cells
+    while a real 20 px pan changed 29%. Restricting the comparison to the area the
+    product itself says nothing should move in separates them completely — 0.00 for
+    the truck against 0.21–0.66 for every pan, tilt, rotation and zoom tried.
+
+    ``size`` is the frame's (width, height); ``loading_zone`` is in pixels.
+    """
+    cols, rows = grid
+    mask = np.ones((rows, cols), dtype=bool)
+    if not loading_zone:
+        # An uncalibrated camera monitors the whole frame, so there is no static
+        # background to measure and the check must report itself unavailable.
+        return np.zeros((rows, cols), dtype=bool)
+    width, height = size
+    if width <= 0 or height <= 0:
+        return np.zeros((rows, cols), dtype=bool)
+    for row in range(rows):
+        for col in range(cols):
+            point = ((col + 0.5) * width / cols, (row + 0.5) * height / rows)
+            if point_in_polygon(point, loading_zone):
+                mask[row, col] = False
+    return mask
+
+
+def scene_change_fraction(
+    gray: np.ndarray,
+    reference: np.ndarray | None,
+    *,
+    grid: tuple[int, int] = DEFAULT_SCENE_GRID,
+    cell_tolerance: float = DEFAULT_SCENE_CELL_TOLERANCE,
+    static_mask: np.ndarray | None = None,
+) -> float | None:
+    """Fraction of static cells whose standardised intensity no longer matches.
+
+    Sensitive to any change of framing — translation, rotation and zoom alike —
+    because all three move content out of the cells it was in. That breadth is the
+    point: the previous implementations were a global correlation score (which
+    missed a 600 px pan on a striped wall and called a 1 px vibration a total
+    change) and phase correlation (accurate for translation, but blind to rotation
+    and zoom, and 235 ms per 1080p frame — 15x the entire TDD §15 inference
+    budget). This costs ~1.8 ms and is throttled by the caller besides.
+
+    Returns ``None`` — never a number — when the comparison cannot be made:
+    no reference, an aspect ratio that does not match, too few static cells, or a
+    featureless region. A caller must treat that as "unknown", not "unmoved".
     """
     if reference is None:
         return None
     import cv2
 
     ref_gray = cv2.cvtColor(reference, cv2.COLOR_BGR2GRAY) if reference.ndim == 3 else reference
-    if ref_gray.shape != gray.shape:
-        # A substream at another resolution, or a downscaled stored reference.
-        # Resize rather than silently skipping the check — but scale the answer
-        # back to the live frame's pixels so the threshold keeps its meaning.
-        if ref_gray.size == 0 or gray.size == 0:
-            return None
-        ref_gray = cv2.resize(ref_gray, (gray.shape[1], gray.shape[0]))
-    if gray.shape[0] < 8 or gray.shape[1] < 8:
+    if ref_gray.size == 0 or gray.size == 0:
         return None
-    current = gray.astype(np.float64)
-    previous = ref_gray.astype(np.float64)
-    if current.std() == 0.0 or previous.std() == 0.0:
-        # A featureless frame carries no displacement information at all.
+    frame_aspect = gray.shape[1] / gray.shape[0]
+    ref_aspect = ref_gray.shape[1] / ref_gray.shape[0]
+    if abs(frame_aspect - ref_aspect) / frame_aspect > MAX_ASPECT_MISMATCH:
+        # Refused rather than resized: a cropped or letterboxed reference produced
+        # a steady 13-22 px false "camera moved" on a camera that had not moved.
         return None
-    window = cv2.createHanningWindow((gray.shape[1], gray.shape[0]), cv2.CV_64F)
-    (shift_x, shift_y), response = cv2.phaseCorrelate(previous, current, window)
-    if not math.isfinite(response) or response < MIN_PHASE_RESPONSE:
+    current = _cell_grid(gray, grid)
+    stored = _cell_grid(ref_gray, grid)
+    selected = static_mask if static_mask is not None else np.ones(current.shape, dtype=bool)
+    if selected.shape != current.shape or int(selected.sum()) < MIN_STATIC_CELLS:
         return None
-    distance = math.hypot(float(shift_x), float(shift_y))
-    return distance if math.isfinite(distance) else None
+    a, b = current[selected], stored[selected]
+    if a.std() < 1e-6 or b.std() < 1e-6:
+        return None
+    # Standardised over the SELECTED cells only. Using whole-frame statistics let a
+    # truck inside the loading zone shift the mean and so change every cell outside
+    # it — the excluded region leaked back in and read 1.00 for a stationary camera.
+    a_norm = (a - a.mean()) / a.std()
+    b_norm = (b - b.mean()) / b.std()
+    return float((np.abs(a_norm - b_norm) > cell_tolerance).mean())
+
+
+def measure_quality(
+    frame: np.ndarray,
+    reference: np.ndarray | None = None,
+    *,
+    thresholds: QualityThresholds | None = None,
+    static_mask: np.ndarray | None = None,
+) -> FrameQuality:
+    """Compute the FS-104 quality signals for one frame. Thresholds are not
+    applied here — :meth:`FrameQuality.failing_reasons` owns those."""
+    import cv2
+
+    limits = thresholds or QualityThresholds()
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if frame.ndim == 3 else frame
+    brightness = float(gray.mean())
+    blur = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+    # Not an occlusion measure and no longer named like one: this is the fraction
+    # of near-black pixels. A tarpaulin over the lens and a dark night both raise
+    # it, so the reason string says "blocked or dark" rather than asserting an
+    # obstruction the pixels cannot distinguish. FS-104's ">60% frame occlusion"
+    # is approximated by it — recorded as a deviation in TDD §2.2.
+    dark_frac = float((gray < 25).mean())
+    return FrameQuality(
+        brightness=brightness,
+        blur=blur,
+        dark_frac=dark_frac,
+        scene_change=scene_change_fraction(
+            gray,
+            reference,
+            grid=limits.grid,
+            cell_tolerance=limits.cell_tolerance,
+            static_mask=static_mask,
+        ),
+    )
 
 
 class CameraHealth:
@@ -256,11 +339,15 @@ class CameraHealth:
         self.periods: list[HealthPeriod] = []
         self.quality_measured_frames = 0
         self.frames_without_quality = 0
+        #: Frames measured but with at least one FS-104 signal unavailable.
+        self.unmeasured_signal_frames = 0
+        #: False until the movement check has produced a real answer even once.
+        self.movement_armed = False
         self._watch_started_at = started_at
+        self._last_tick_ts: float | None = None
         self._last_frame_ts: float | None = None
         self._poor_since: float | None = None
         self._poor_reasons: list[str] = []
-        self._last_known_shift_px: float | None = None
         # Index into ``periods`` so closing is O(1); list.index made every close
         # scan every period ever recorded.
         self._open: dict[str, int] = {}
@@ -284,6 +371,16 @@ class CameraHealth:
         )
 
     @property
+    def movement_check_active(self) -> bool:
+        """Whether FS-104's camera-movement signal has ever been answerable.
+
+        A caller must not read ``status == "OK"`` as "the camera has not moved"
+        while this is False: with no stored reference frame, or a loading zone
+        covering the whole view, the check is inert and reports nothing at all.
+        """
+        return self.movement_armed
+
+    @property
     def poor_view_armed(self) -> bool:
         """False while nothing has ever been measured — FR-1003 is then inactive.
 
@@ -305,8 +402,6 @@ class CameraHealth:
         # over — true regardless of the previous status, including UNREACHABLE
         # at startup and OFFLINE during recovery.
         self._last_frame_ts = ts
-        if self._watch_started_at is None:
-            self._watch_started_at = ts
         self._close("OFFLINE", ts)
 
         if quality is None:
@@ -314,17 +409,29 @@ class CameraHealth:
             # poor-view state — onset clock, reasons, and any open period — is
             # left exactly as it was.
             self.frames_without_quality += 1
-            if self.status in ("OFFLINE", "UNREACHABLE"):
-                self.status = "POOR_VIEW" if "POOR_VIEW" in self._open else "OK"
+            self.status = "POOR_VIEW" if "POOR_VIEW" in self._open else "OK"
             return
 
         self.quality_measured_frames += 1
-        reasons = quality.failing_reasons(
-            self.thresholds, movement_confirmed=self._movement_confirmed(quality.scene_shift_px)
-        )
+        if quality.fully_measured:
+            self.movement_armed = True
+        reasons = quality.failing_reasons(self.thresholds)
         if not reasons:
-            self._clear_poor(ts)
-            self.status = "OK"
+            if quality.fully_measured:
+                self._clear_poor(ts)
+                self.status = "OK"
+                return
+            # Some FS-104 signal could not be evaluated, so "no reasons" does not
+            # mean "the view is good". Clearing here closed an open POOR_VIEW period
+            # and wiped its onset clock, which is how a knocked camera stayed OK for
+            # a whole session: a trailer filling the view makes the movement check
+            # unavailable on most frames, and each one reset the 15 s timer.
+            self.unmeasured_signal_frames += 1
+            if "POOR_VIEW" in self._open:
+                self.status = "POOR_VIEW"
+            else:
+                # Reachability is the one thing this frame did prove.
+                self.status = "OK"
             return
 
         if self._poor_since is None:
@@ -336,7 +443,9 @@ class CameraHealth:
         self._poor_reasons = reasons
         if (ts - self._poor_since) > self.poor_view_after_s:
             # Sustained (FS-104 says "> 15 s"): only now is it a period.
-            self._open_or_update_period("POOR_VIEW", self._poor_since, ", ".join(reasons))
+            self._open_or_update_period(
+                "POOR_VIEW", self._poor_since, ", ".join(self._poor_reasons)
+            )
             self.status = "POOR_VIEW"
         else:
             # Degraded but not yet sustained — online, and not yet a period.
@@ -347,6 +456,12 @@ class CameraHealth:
         # A camera that has never delivered a frame is dated from the moment we
         # started watching it, so a dead-at-startup camera raises the banner and
         # records the period exactly like one that dies mid-session.
+        if self._last_tick_ts is not None and ts < self._last_tick_ts:
+            # Same guard as on_frame: a supervisor timer or a historical
+            # UPLOAD/CATCHUP clock must not be able to date an outage in the past
+            # on a camera that is delivering frames now.
+            return
+        self._last_tick_ts = ts
         reference = (
             self._last_frame_ts if self._last_frame_ts is not None else self._watch_started_at
         )
@@ -414,26 +529,19 @@ class CameraHealth:
         if index is None:
             return
         period = self.periods[index]
-        # Never let a period end before it began, whatever the caller's clock did.
-        self.periods[index] = replace(period, ended_at=max(ts, period.started_at))
+        if ts < period.started_at:
+            # The outage was dated from the watch start and the first ever frame is
+            # older than that. Clamping to started_at recorded a 0.0 s period for a
+            # real 20 s outage; the honest end is the moment evidence resumed, so
+            # the window is widened backwards instead of collapsed.
+            self.periods[index] = replace(period, started_at=ts, ended_at=ts)
+            return
+        self.periods[index] = replace(period, ended_at=ts)
 
     def _clear_poor(self, ts: float) -> None:
         self._poor_since = None
         self._poor_reasons = []
         self._close("POOR_VIEW", ts)
-
-    def _movement_confirmed(self, displacement: float | None) -> bool:
-        """True once two successive known estimates agree on the same offset."""
-        previous = self._last_known_shift_px
-        if displacement is not None:
-            self._last_known_shift_px = displacement
-        if displacement is None or previous is None:
-            return False
-        tolerance = max(
-            SCENE_SHIFT_AGREE_MIN_PX,
-            self.thresholds.scene_shift_max_px * SCENE_SHIFT_AGREE_FRACTION,
-        )
-        return abs(displacement - previous) <= tolerance
 
 
 class SkewMonitor:

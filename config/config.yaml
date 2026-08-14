@@ -52,7 +52,15 @@ health:
   brightness_min: 40          # mean luma below this is "low brightness"
   blur_min: 100               # variance of Laplacian below this is "blurred"
   dark_max: 0.60              # fraction of near-black pixels (lens blocked/dark)
-  scene_shift_max_px: 12      # camera displacement vs the calibration reference
+  # FS-104/FR-1003 camera movement. The view is compared to its calibration
+  # reference on a coarse grid, counting only cells OUTSIDE the loading zone —
+  # inside it a truck legitimately replaces the view. Measured: every pan, tilt,
+  # rotation and zoom tried scores >= 0.21 while a truck in the bay, moving sacks
+  # and a 50% light change all score <= 0.06.
+  scene_change_max: 0.15      # fraction of static cells that must change
+  scene_grid_cols: 48         # comparison grid; coarse enough to ignore texture
+  scene_grid_rows: 27
+  scene_cell_tolerance: 0.35  # per-cell change, in standard deviations
 
 quality_floor:
   min_width: 1920

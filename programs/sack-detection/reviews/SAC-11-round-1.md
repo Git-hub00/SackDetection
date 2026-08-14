@@ -63,3 +63,35 @@ A camera that keeps delivering the *same* decodable frame is reachable and its i
 passes all four FS-104 signals, so a frozen stream is not detected. FS-104 specifies no
 frozen-stream check and none was invented. `TestKnownLimitation` pins the current behaviour and
 names the deviation for the Gate 5 package rather than leaving a test that merely asserts health.
+
+
+---
+
+## Correction (recorded in round 2)
+
+Two claims in this record were wrong, and the round-2 reviewer caught both.
+
+1. **M6's resolution overstated the fix.** The same commit that moved four FS-104
+   thresholds into `config.yaml` introduced three *new* tuning constants at module
+   level (`MIN_PHASE_RESPONSE`, `SCENE_SHIFT_AGREE_FRACTION`,
+   `SCENE_SHIFT_AGREE_MIN_PX`) while leaving a docstring claiming every field was a
+   config key. Round 3 replaces the whole measurement, and its tuning values —
+   `scene_change_max`, `scene_grid_cols`, `scene_grid_rows`,
+   `scene_cell_tolerance` — are config keys. Two numerical-validity guards remain
+   module constants and now say why: they bound whether a measurement is
+   *possible*, not where the FS-104 line sits.
+
+2. **M2's fix was the wrong shape, not merely incomplete.** Phase correlation
+   measured translation accurately but was blind to rotation and zoom — a strict
+   coverage regression against the metric it replaced, since a twisted mount
+   invalidates the FS-306 interior zone exactly like a pan — and it cost 235 ms per
+   1080p frame, fifteen times the entire TDD §15 inference budget. Round 3 replaces
+   it again with a coarse-grid change fraction measured only outside the loading
+   zone: ~1.8 ms, sensitive to translation, rotation and zoom, and separating a
+   truck in the bay (0.00) from every framing change tried (0.21–0.66).
+
+The lesson for the record: a fix that makes the *number* honest can still leave the
+*verdict* unchanged. Round 1's M3 made an unusable reference return `None` instead
+of `0.0`, but `failing_reasons()` returned `[]` either way and `on_frame` then
+cleared the poor-view state — so "cannot measure" still read as "verified good" one
+level down, which is the same defect B2 was raised for.

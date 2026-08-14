@@ -155,11 +155,42 @@ class TestDeterminism:
         assert digest(render(a)) == digest(render(b))
 
     def test_zone_draw_order_is_normalised(self) -> None:
-        zones_a = {"vehicle-1": Box(30, 30, 150, 150), "vehicle-2": Box(40, 40, 160, 160)}
-        zones_b = {"vehicle-2": Box(40, 40, 160, 160), "vehicle-1": Box(30, 30, 150, 150)}
+        """Zone labels differ in length, so their overlapping text does depend on
+        draw order — with equal-length keys this test could not fail."""
+        zones_a = {"vehicle-1": Box(30, 30, 150, 150), "vehicle-22-long": Box(34, 34, 154, 154)}
+        zones_b = {"vehicle-22-long": Box(34, 34, 154, 154), "vehicle-1": Box(30, 30, 150, 150)}
         a = render(OverlayInput(frame=frame(), ts=0.0, zones=zones_a))
         b = render(OverlayInput(frame=frame(), ts=0.0, zones=zones_b))
         assert digest(a) == digest(b)
+        single = render(
+            OverlayInput(frame=frame(), ts=0.0, zones={"vehicle-1": Box(30, 30, 150, 150)})
+        )
+        assert digest(a) != digest(single), "both zones must actually be drawn"
+
+    def test_banner_severity_follows_the_fs601_catalogue(self) -> None:
+        """Red for an outage, orange for an advisory — UX §2 / FS-601."""
+        offline = render(
+            OverlayInput(
+                frame=frame(), ts=0.0, banners=["Camera Offline — Sack Count May Be Incomplete"]
+            )
+        )
+        poor = render(
+            OverlayInput(
+                frame=frame(),
+                ts=0.0,
+                banners=["Poor Camera View — Counting Accuracy May Be Affected"],
+            )
+        )
+        strip = slice(-30, None)
+        assert np.all(offline[strip] == COLOR_CRITICAL, axis=2).any()
+        assert np.all(poor[strip] == COLOR_PENDING, axis=2).any()
+        assert not np.all(poor[strip] == COLOR_CRITICAL, axis=2).any()
+
+    def test_a_single_banner_slot_still_shows_the_message(self) -> None:
+        tiny = np.full((30, 320, 3), 128, np.uint8)
+        rendered = render(OverlayInput(frame=tiny, ts=0.0, banners=["ALPHA", "BETA", "GAMMA"]))
+        summary_only = render(OverlayInput(frame=tiny, ts=0.0, banners=["+3 more warnings"]))
+        assert digest(rendered) != digest(summary_only), "a bare count hides every message"
 
     def test_flash_draw_order_is_normalised(self) -> None:
         """Evidence clips re-read flashes from the database; order is not promised."""
@@ -362,17 +393,24 @@ class TestCountStateAgreement:
         assert digest(render(shadow)) != digest(render(contradicting))
 
     def test_no_banner_when_nothing_is_counted_yet(self) -> None:
-        idle = render(
+        """An in-flight track with no committed count is not a contradiction."""
+        crossing = render(
             OverlayInput(
                 frame=frame(), ts=0.0, sacks=[obj(1, 100, 100)], track_states={1: CROSSING}
             )
         )
-        blank_with_box = render(
+        counted_with_nothing_durable = render(
             OverlayInput(
-                frame=frame(), ts=0.0, sacks=[obj(1, 100, 100)], track_states={1: CROSSING}
+                frame=frame(),
+                ts=0.0,
+                sacks=[obj(1, 100, 100)],
+                track_states={1: COUNTED_INSIDE},
+                loaded=0,
             )
         )
-        assert digest(idle) == digest(blank_with_box)
+        # Only the second raises the warning banner, so the two must differ in the
+        # banner strip rather than merely somewhere.
+        assert digest(crossing[-30:, :]) != digest(counted_with_nothing_durable[-30:, :])
 
 
 class TestCountsAndBanners:
@@ -405,6 +443,60 @@ class TestCountsAndBanners:
         a = render(OverlayInput(frame=frame(), ts=0.0, net=5, loaded=9, removed=4))
         b = render(OverlayInput(frame=frame(), ts=0.0, net=5, loaded=4, removed=9))
         assert digest(a) != digest(b)
+
+    def test_the_count_block_is_rendered_from_the_spec(self) -> None:
+        """The largest number on the frame, pinned against a reference render.
+
+        Digest-difference tests could not catch a negated NET or operands swapped
+        inside the format string — both change nothing about *which* inputs differ.
+        """
+        import cv2
+
+        canvas = frame()
+        font = cv2.FONT_HERSHEY_SIMPLEX
+        style = OverlayStyle()
+        cv2.putText(
+            canvas, "NET 7", (12, 40), font, style.count_font_scale, (255, 255, 255), 3, cv2.LINE_AA
+        )
+        cv2.putText(
+            canvas,
+            "loaded 9  removed 2",
+            (12, 64),
+            font,
+            style.font_scale,
+            (255, 255, 255),
+            1,
+            cv2.LINE_AA,
+        )
+        rendered = render(OverlayInput(frame=frame(), ts=0.0, net=7, loaded=9, removed=2))
+        assert digest(rendered) == digest(canvas)
+
+    def test_a_negated_net_would_be_caught(self) -> None:
+        import cv2
+
+        wrong = frame()
+        cv2.putText(
+            wrong,
+            "NET -7",
+            (12, 40),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            OverlayStyle().count_font_scale,
+            (255, 255, 255),
+            3,
+            cv2.LINE_AA,
+        )
+        cv2.putText(
+            wrong,
+            "loaded 9  removed 2",
+            (12, 64),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            OverlayStyle().font_scale,
+            (255, 255, 255),
+            1,
+            cv2.LINE_AA,
+        )
+        rendered = render(OverlayInput(frame=frame(), ts=0.0, net=7, loaded=9, removed=2))
+        assert digest(rendered) != digest(wrong)
 
     def test_net_is_top_left_and_larger_than_the_breakdown(self) -> None:
         """UX principle 1 — net is the number the operator reads first."""
@@ -444,12 +536,21 @@ class TestCountsAndBanners:
         assert digest(small) != digest(fewer), "the overflow must be visible as a summary"
 
     def test_a_long_banner_is_truncated_rather_than_running_off_the_frame(self) -> None:
+        """Asserted on the chip's own rows: a whole-column check can never fail,
+        because a chip is ~23 rows of a 240-row frame."""
         narrow = np.full((240, 200, 3), 128, np.uint8)
         rendered = render(OverlayInput(frame=narrow, ts=0.0, banners=["A" * 400]))
         assert rendered.shape == (240, 200, 3)
-        # The chip fill must not reach the right edge — that is the proof it was
-        # clipped rather than silently cropped by OpenCV.
-        assert not np.all(rendered[:, -1] == COLOR_CRITICAL)
+        painted = np.all(rendered[-30:, :] == COLOR_CRITICAL, axis=2)
+        assert painted.any(), "the chip must be drawn at all"
+        # The discriminating evidence is the text, not the chip fill: on a canvas
+        # wide enough to need no truncation the same banner renders different
+        # pixels in the same columns. Without truncation OpenCV would clip the
+        # rectangle to the frame and these would match.
+        untruncated = render(
+            OverlayInput(frame=np.full((240, 900, 3), 128, np.uint8), ts=0.0, banners=["A" * 400])
+        )
+        assert digest(rendered[-30:, :200]) != digest(untruncated[-30:, :200])
 
     def test_bring_up_banner_text_is_pinned(self) -> None:
         assert BANNER_BRING_UP == "Bring-up model — counts not production-valid"
