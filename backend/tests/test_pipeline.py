@@ -114,8 +114,24 @@ def _run(
         if persist is not None
         else None,
     )
+    _adopt_scenario_ghosts(pipeline, scenario)
     result = pipeline.run()
     return result, session_id, sink, camera_id
+
+
+def _adopt_scenario_ghosts(pipeline: Any, scenario: Scenario) -> None:
+    """FS-404: register the sacks that were already on the bed when the session opened.
+
+    This mirrors what `camera_worker._adopt_preexisting` does on the session-open
+    transition. Doing it here means the scenario suite exercises the same rule the
+    live path does, rather than a description of it — which is how FS-404 came to be
+    marked COVERED in the traceability matrix while having no production caller at all.
+    """
+    if not scenario.preexisting:
+        return
+    pipeline.fsm.adopt_preexisting(
+        {int(track_id): "Vehicle 1" for track_id in scenario.preexisting}, 0.0
+    )
 
 
 def _collect(sink: list) -> Any:

@@ -69,6 +69,82 @@ export function Settings() {
   )
 }
 
+/**
+ * FS-902's per-camera recording policy and retention, as ONE control.
+ *
+ * They were two independent handlers, each sending the *other* field from the
+ * last-fetched camera. So: type 7 into retention, blur, saved. Change the policy
+ * before the refetch lands, and it sends the stale 30 alongside — retention silently
+ * reverts to 30 while the box still shows 7, because the input was uncontrolled.
+ * The operator's setting was gone and the screen said it was there.
+ *
+ * Holding both in local state, keyed on the camera, makes every save carry what is
+ * actually on screen. The retention floor is also enforced here rather than left to
+ * the `min` attribute, which the browser does not apply to a value read in JS: 0 went
+ * to the server and came back as a bare "422 Unprocessable Entity".
+ */
+function RecordingControls({
+  camera,
+  onError,
+  onSaved,
+}: {
+  camera: Camera
+  onError: (message: string | null) => void
+  onSaved: () => void
+}) {
+  const [policy, setPolicy] = useState(camera.recording_policy)
+  const [days, setDays] = useState(
+    camera.recording_retention_days === null ? '' : String(camera.recording_retention_days),
+  )
+
+  const save = async (nextPolicy: string, nextDays: string) => {
+    const parsed = nextDays === '' ? null : Number(nextDays)
+    if (parsed !== null && (!Number.isFinite(parsed) || parsed < 1)) {
+      onError('Retention must be at least 1 day, or blank to keep recordings until deleted.')
+      return
+    }
+    onError(null)
+    try {
+      await api.setRecording(camera.id, nextPolicy, parsed)
+      onSaved()
+    } catch (exc) {
+      onError(exc instanceof Error ? exc.message : String(exc))
+    }
+  }
+
+  return (
+    <>
+      <label className="flex items-center gap-2">
+        <span className="text-slate-400">Recording</span>
+        <select
+          value={policy}
+          onChange={(event) => {
+            setPolicy(event.target.value)
+            void save(event.target.value, days)
+          }}
+          className={INPUT}
+        >
+          <option value="OFF">Off</option>
+          <option value="ON">On</option>
+          <option value="ASK">Ask</option>
+        </select>
+      </label>
+      <label className="flex items-center gap-2">
+        <span className="text-slate-400">Retention days</span>
+        <input
+          type="number"
+          min={1}
+          value={days}
+          onChange={(event) => setDays(event.target.value)}
+          onBlur={() => void save(policy, days)}
+          className={`${INPUT} w-20`}
+        />
+      </label>
+    </>
+  )
+}
+
+
 // ── Cameras ────────────────────────────────────────────────────────────────
 
 function Cameras({
@@ -237,44 +313,7 @@ function Cameras({
               )}
 
               <div className="mt-2 flex flex-wrap items-center gap-3 text-xs">
-                <label className="flex items-center gap-2">
-                  <span className="text-slate-400">Recording</span>
-                  <select
-                    value={camera.recording_policy}
-                    onChange={(event) =>
-                      act(() =>
-                        api.setRecording(
-                          camera.id,
-                          event.target.value,
-                          camera.recording_retention_days,
-                        ),
-                      )
-                    }
-                    className={INPUT}
-                  >
-                    <option value="OFF">Off</option>
-                    <option value="ON">On</option>
-                    <option value="ASK">Ask</option>
-                  </select>
-                </label>
-                <label className="flex items-center gap-2">
-                  <span className="text-slate-400">Retention days</span>
-                  <input
-                    type="number"
-                    min={1}
-                    defaultValue={camera.recording_retention_days ?? ''}
-                    onBlur={(event) =>
-                      act(() =>
-                        api.setRecording(
-                          camera.id,
-                          camera.recording_policy,
-                          event.target.value ? Number(event.target.value) : null,
-                        ),
-                      )
-                    }
-                    className={`${INPUT} w-20`}
-                  />
-                </label>
+                <RecordingControls camera={camera} onError={setActionError} onSaved={onChanged} />
                 {/* Not "counts nothing yet" — that was false and reassuring in the
                     wrong direction. An uncalibrated camera has an empty loading zone,
                     and `Calibration.contains()` answers True for one, so the camera

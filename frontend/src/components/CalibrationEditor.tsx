@@ -109,10 +109,24 @@ export function CalibrationEditor({
         onMouseLeave={() => setDrag(null)}
         className="relative select-none overflow-hidden rounded border border-slate-700 bg-black"
       >
+        {/* `h-auto`, not `aspect-video object-cover`.
+         *
+         * The clicks below are measured against this container's box, so the visible
+         * picture and the coordinate space have to be the same rectangle. Forcing 16:9
+         * and cropping with `object-cover` broke that on any camera that is not 16:9 —
+         * and FS-102 deliberately keeps sub-1080p cameras running, so 4:3 is a real
+         * case. The operator drew on a cropped view, the 0-1 point described the
+         * CONTAINER, and the backend converted it against the true frame size: a zone
+         * shifted and squashed relative to what was drawn. `preserveAspectRatio="none"`
+         * on the overlay then stretched the outline to match the crop, so it looked
+         * correct while being wrong.
+         *
+         * Letting the image size itself means the container hugs it exactly at every
+         * aspect ratio: no crop, no letterbox, and one rectangle for both. */}
         <img
           src={streamUrl(cameraId)}
           alt="Calibration frame"
-          className="aspect-video w-full object-cover opacity-90"
+          className="block h-auto w-full opacity-90"
         />
 
         <svg

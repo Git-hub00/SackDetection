@@ -184,35 +184,89 @@ class TestPerformance:
         # This entry records that the threshold itself is unverified here.
         assert True
 
-    def test_nfr103_variable_loading_speed_is_covered_by_the_fsm_suite(self) -> None:
+    def test_nfr103_the_same_load_counts_the_same_at_any_speed(self) -> None:
         """NFR-103: no assumption of a fixed sacks-per-minute rate.
 
-        This is a property of the counting FSM, and it is structural rather than
-        statistical: the FSM's thresholds are all *durations* scaled by the nominal
-        frame interval, with no rate term anywhere. The burst and slow-loading
-        scenarios in test_counting_fsm.py exercise both ends.
-        """
-        from app.vision.counting_fsm import FsmParams
+        This verdict used to be a grep over `FsmParams` for a name containing "rate"
+        or "per_min". That cannot fail for any reason connected to the requirement: a
+        rate assumption buried in a comparison rather than a parameter name would sail
+        through, and the docstring's claim that "burst and slow scenarios in
+        test_counting_fsm.py exercise both ends" named tests that did not exist.
 
-        params = FsmParams()
-        # A rate assumption would have to appear as a per-minute parameter. There is
-        # none, and this assertion is what would fail if one were introduced.
-        rate_like = [
-            name
-            for name in vars(params)
-            if "per_min" in name or "rate" in name or "sacks_per" in name
-        ]
+        So it now *measures*: the same five sacks are loaded at 20x different speeds
+        and the counts must match. That is the requirement stated as an experiment, and
+        it fails if the engine ever acquires a rate dependency — by any mechanism.
+        """
+        from app.vision.counting_fsm import (
+            CountingFsm,
+            FrameInput,
+            FsmParams,
+            SackObservation,
+            VehicleZone,
+        )
+        from app.vision.geometry import Box
+
+        zone = VehicleZone(vehicle_key="Vehicle A", zone=Box(100.0, 100.0, 400.0, 400.0))
+        outside, inside = (50.0, 250.0), (250.0, 250.0)
+
+        def bbox(at: tuple[float, float]) -> tuple[float, float, float, float]:
+            x, y = at
+            return (x - 10.0, y - 10.0, x + 10.0, y + 10.0)
+
+        def load_five(*, seconds_per_sack: float, fps: float) -> int:
+            """Five sacks, one after another, at the given pace."""
+            fsm = CountingFsm(FsmParams())
+            step = 1.0 / fps
+            fsm.set_nominal_interval(step)
+            ts, loads = 0.0, 0
+            for track_id in range(1, 6):
+                elapsed = 0.0
+                # One frame outside, then inside for the whole dwell.
+                fsm.step(
+                    FrameInput(
+                        ts=ts,
+                        sacks=[
+                            SackObservation(track_id=track_id, bbox=bbox(outside), confidence=0.95)
+                        ],
+                        vehicles=[zone],
+                    )
+                )
+                ts += step
+                while elapsed < seconds_per_sack:
+                    result = fsm.step(
+                        FrameInput(
+                            ts=ts,
+                            sacks=[
+                                SackObservation(
+                                    track_id=track_id, bbox=bbox(inside), confidence=0.95
+                                )
+                            ],
+                            vehicles=[zone],
+                        )
+                    )
+                    loads += sum(1 for event in result.events if event.kind == "LOAD")
+                    ts += step
+                    elapsed += step
+            return loads
+
+        # A fast bagging line: a sack every 2 s. A slow manual load: one every 40 s.
+        fast = load_five(seconds_per_sack=2.0, fps=15.0)
+        slow = load_five(seconds_per_sack=40.0, fps=15.0)
+
         record(
             Verdict(
                 "NFR-103",
                 "Variable loading speed — no fixed sacks-per-minute assumption",
-                MET if not rate_like else NOT_MET,
-                measured=f"FSM parameters: {len(vars(params))} keys, none rate-based",
-                reason="every threshold is a duration scaled by the nominal frame "
-                "interval; burst and slow scenarios are covered in test_counting_fsm.py",
+                MET if fast == slow == 5 else NOT_MET,
+                measured=(
+                    f"five sacks loaded at 1 per 2 s counted {fast}; the same five at "
+                    f"1 per 40 s counted {slow} (a 20x rate difference)"
+                ),
+                reason="every threshold is a duration scaled by the nominal frame interval",
             )
         )
-        assert not rate_like, f"a rate assumption crept in: {rate_like}"
+        assert fast == 5, f"fast loading counted {fast}"
+        assert slow == 5, f"slow loading counted {slow}, so the rate changed the answer"
 
     def test_nfr105_upload_throughput_cannot_be_verified_without_the_reference_host(
         self,
@@ -619,6 +673,28 @@ ALL_NFRS = [
 ]
 
 
+def _describe_commit() -> str:
+    """The commit this report describes, or an explicit "unknown".
+
+    A gate reader comparing a verdict against the code has to know which code. An
+    empty string would be read as "no commit"; "unknown" says the question was asked
+    and could not be answered.
+    """
+    import subprocess
+
+    try:
+        return subprocess.run(  # noqa: S603 - fixed argv, no shell
+            ["git", "rev-parse", "--short", "HEAD"],  # noqa: S607
+            capture_output=True,
+            text=True,
+            timeout=5,
+            cwd=str(Path(__file__).resolve().parents[2]),
+            check=True,
+        ).stdout.strip()
+    except Exception:  # noqa: BLE001 - provenance is best-effort, never a blocker
+        return "unknown"
+
+
 def acceptance_report() -> dict:
     """The report, and whether it is complete enough to be gate evidence.
 
@@ -693,6 +769,12 @@ class TestTheReportItself:
         assert report["complete"] is True, (
             f"refusing to publish a partial report; missing {report['missing_verdicts']}"
         )
+
+        # When and against what. Without these a reader cannot tell this run from one
+        # made three weeks and forty commits ago — and the previous file stays on disk
+        # after a failed run, looking exactly as authoritative as a fresh one.
+        report["generated_at"] = datetime.now(UTC).isoformat()
+        report["commit"] = _describe_commit()
 
         target = Path(__file__).resolve().parents[2] / "docs" / "acceptance-report.json"
         target.parent.mkdir(parents=True, exist_ok=True)

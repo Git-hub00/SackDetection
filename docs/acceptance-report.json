@@ -12,7 +12,7 @@
       "requirement": "NFR-101",
       "title": "Count latency \u2014 dashboard updates within 1\u20132 s",
       "status": "MET",
-      "measured": "commit+publish median 3.4 ms, worst 7.0 ms over 20 events (budget 250 ms)",
+      "measured": "commit+publish median 3.1 ms, worst 7.3 ms over 20 events (budget 250 ms)",
       "reason": "the browser hop is not measured here; only the server half is",
       "needs": ""
     },
@@ -28,8 +28,8 @@
       "requirement": "NFR-103",
       "title": "Variable loading speed \u2014 no fixed sacks-per-minute assumption",
       "status": "MET",
-      "measured": "FSM parameters: 13 keys, none rate-based",
-      "reason": "every threshold is a duration scaled by the nominal frame interval; burst and slow scenarios are covered in test_counting_fsm.py",
+      "measured": "five sacks loaded at 1 per 2 s counted 5; the same five at 1 per 40 s counted 5 (a 20x rate difference)",
+      "reason": "every threshold is a duration scaled by the nominal frame interval",
       "needs": ""
     },
     {
@@ -160,5 +160,7 @@
       "reason": "an architectural judgement about work not yet specified; no test can settle it",
       "needs": "a design review when a second site is actually scoped"
     }
-  ]
+  ],
+  "generated_at": "2026-08-14T20:01:34.284405+00:00",
+  "commit": "a66d095"
 }
