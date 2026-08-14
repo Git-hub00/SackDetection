@@ -138,6 +138,16 @@ class UploadsCfg(_Section):
     max_bytes: int = Field(gt=0)
     containers: list[str]
     codecs: list[str]
+    #: Decompression-bomb bounds. A file can be inside the byte cap and still be a
+    #: denial of service on the worker (threat model surface 2).
+    max_width: int = Field(gt=0)
+    max_height: int = Field(gt=0)
+    max_fps: int = Field(gt=0)
+    max_duration_s: int = Field(gt=0)
+    #: Rate bounds, so one client cannot fill the media volume as fast as the
+    #: network allows.
+    max_concurrent: int = Field(gt=0)
+    max_per_hour: int = Field(gt=0)
 
 
 class StorageCfg(_Section):

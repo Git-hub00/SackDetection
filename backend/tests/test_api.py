@@ -25,7 +25,16 @@ import pytest
 import sqlalchemy as sa
 from fastapi.testclient import TestClient
 
-from app.models import Alert, Camera, Correction, CountEvent, LoadingArea, MediaAsset, SessionRow
+from app.models import (
+    Alert,
+    Camera,
+    Correction,
+    CountEvent,
+    LoadingArea,
+    MediaAsset,
+    SessionRow,
+    Upload,
+)
 from tests.dbutil import fresh_migrated_engine
 
 pytestmark = pytest.mark.postgres
@@ -679,6 +688,107 @@ class TestUploads:
         assert response.status_code == 422
         assert response.json()["detail"]["error"] == CORRUPT
         assert CORRUPT == "File is corrupt or unreadable"
+
+    def test_concurrent_uploads_are_capped_before_a_byte_is_written(
+        self, client: Any, tmp_path: Path
+    ) -> None:
+        """Threat model surface 2: the byte cap alone does not stop disk exhaustion.
+
+        A client can send 2 GiB files as fast as the network allows; the storage guard
+        only intervenes at 95%, by which point recording is already degraded. The
+        refusal happens before the body is streamed so it costs no disk at all.
+        """
+        from app.api import deps
+        from app.api.routers.uploads import TOO_MANY_ACTIVE
+
+        settings = deps.get_settings()
+        tight = settings.model_copy(
+            update={"uploads": settings.uploads.model_copy(update={"max_concurrent": 1})}
+        )
+        for key in list(client.app.dependency_overrides):
+            client.app.dependency_overrides[key] = lambda: tight
+
+        with client.factory() as db:
+            db.add(Upload(filename="busy.mp4", size_bytes=1, status="PROCESSING", progress=0.5))
+            db.commit()
+
+        before = list(client.media.glob("uploads/*"))
+        response = client.post(
+            "/api/uploads", files={"file": ("next.mp4", b"z" * 4096, "video/mp4")}
+        )
+        assert response.status_code == 429
+        assert response.json()["detail"]["error"] == TOO_MANY_ACTIVE
+        assert list(client.media.glob("uploads/*")) == before, "no disk was used"
+
+    def test_the_hourly_upload_limit_is_enforced(self, client: Any) -> None:
+        from app.api import deps
+        from app.api.routers.uploads import TOO_MANY_RECENT
+
+        settings = deps.get_settings()
+        tight = settings.model_copy(
+            update={
+                "uploads": settings.uploads.model_copy(
+                    update={"max_per_hour": 1, "max_concurrent": 99}
+                )
+            }
+        )
+        for key in list(client.app.dependency_overrides):
+            client.app.dependency_overrides[key] = lambda: tight
+
+        with client.factory() as db:
+            db.add(Upload(filename="earlier.mp4", size_bytes=1, status="COMPLETED", progress=1.0))
+            db.commit()
+
+        response = client.post("/api/uploads", files={"file": ("next.mp4", b"z" * 32, "video/mp4")})
+        assert response.status_code == 429
+        assert response.json()["detail"]["error"] == TOO_MANY_RECENT
+
+    @pytest.mark.parametrize(
+        ("probe", "fragment"),
+        [
+            ({"ok": True, "width": 16384, "height": 16384, "fps": 25, "frames": 100}, "resolution"),
+            ({"ok": True, "width": 1920, "height": 1080, "fps": 1000, "frames": 100}, "frame rate"),
+            (
+                {"ok": True, "width": 1920, "height": 1080, "fps": 25, "frames": 25 * 3600 * 40},
+                "duration",
+            ),
+        ],
+    )
+    def test_a_decompression_bomb_is_refused_by_its_own_measurements(
+        self, probe: dict, fragment: str
+    ) -> None:
+        """A file inside the 2 GiB cap can still occupy the worker for a day."""
+        from app.api.deps import get_settings
+        from app.api.routers.uploads import _exceeds_bounds
+
+        message = _exceeds_bounds(probe, get_settings())
+        assert message is not None
+        assert fragment in message
+
+    def test_a_normal_video_is_within_every_bound(self) -> None:
+        from app.api.deps import get_settings
+        from app.api.routers.uploads import _exceeds_bounds
+
+        normal = {"ok": True, "width": 1920, "height": 1080, "fps": 25, "frames": 25 * 600}
+        assert _exceeds_bounds(normal, get_settings()) is None
+
+    def test_missing_probe_values_are_not_treated_as_breaches(self) -> None:
+        """OpenCV reports 0 fps for plenty of files it decodes correctly.
+
+        Refusing those would reject readable footage an operator can see plays
+        elsewhere, which is the worse error.
+        """
+        from app.api.deps import get_settings
+        from app.api.routers.uploads import _exceeds_bounds
+
+        assert _exceeds_bounds({"ok": True}, get_settings()) is None
+        assert (
+            _exceeds_bounds(
+                {"ok": True, "width": 1920, "height": 1080, "fps": 0, "frames": 0},
+                get_settings(),
+            )
+            is None
+        )
 
     def test_the_two_unreadable_messages_are_distinct(self) -> None:
         """FS-802 lists them separately, so they must not collapse into one string.

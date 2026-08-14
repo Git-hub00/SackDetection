@@ -94,6 +94,18 @@ uploads:
   max_bytes: 2147483648     # hard 2 GiB cap (FR-801)
   containers: [mp4, mkv, avi, mov]
   codecs: [h264, hevc]
+  # Decompression-bomb bounds (threat model surface 2). A 16k x 16k single frame or
+  # a 40-hour file passes the byte cap easily and then consumes the worker for the
+  # rest of the day, which is a denial of service on counting.
+  max_width: 7680
+  max_height: 4320
+  max_fps: 120
+  max_duration_s: 21600     # 6 h — longer than any loading session
+  # Concurrency and hourly bounds. Without these, one client can fill the media
+  # volume with 2 GiB files as fast as the network allows; the storage guard would
+  # stop it eventually, but only after recording had already been degraded.
+  max_concurrent: 3
+  max_per_hour: 10
 
 storage:
   root: /data

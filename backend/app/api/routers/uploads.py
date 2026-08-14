@@ -12,12 +12,12 @@ than being whatever the code happened to say.
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException, Query, UploadFile
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.api.deps import AppSettings, DbSession
@@ -35,6 +35,10 @@ TOO_LARGE = "File exceeds the 2 GB limit"
 BAD_FORMAT = "Unsupported format — allowed: MP4, MKV, AVI, MOV (H.264/H.265)"
 CORRUPT = "File is corrupt or unreadable"
 NO_VIDEO_STREAM = "No video stream found"
+#: Not an FS-802 validation message — these are capacity refusals, so they say what
+#: to do rather than what is wrong with the file.
+TOO_MANY_ACTIVE = "Too many uploads are already being processed. Wait for one to finish."
+TOO_MANY_RECENT = "Upload limit reached for this hour. Try again later."
 CHUNK = 1024 * 1024
 
 
@@ -44,10 +48,37 @@ def _upload_dir(settings: Settings) -> Path:
     return path
 
 
+def _enforce_rate(db: Session, settings: Settings) -> None:
+    """Refuse before a byte is written (threat model surface 2).
+
+    Both bounds exist because the byte cap alone does not stop disk exhaustion: a
+    client can send 2 GiB files as fast as the network allows, and the storage guard
+    would only intervene at 95% — after recording had already been degraded.
+
+    Refused with 429 and a message that says what to do, checked *before* the body
+    is streamed so a rejected upload costs no disk at all.
+    """
+    active = db.execute(
+        select(func.count())
+        .select_from(Upload)
+        .where(Upload.status.in_(("QUEUED", "PROCESSING", "PREEMPTED")))
+    ).scalar_one()
+    if active >= settings.uploads.max_concurrent:
+        raise HTTPException(status_code=429, detail={"error": TOO_MANY_ACTIVE})
+
+    since = datetime.now(UTC) - timedelta(hours=1)
+    recent = db.execute(
+        select(func.count()).select_from(Upload).where(Upload.created_at >= since)
+    ).scalar_one()
+    if recent >= settings.uploads.max_per_hour:
+        raise HTTPException(status_code=429, detail={"error": TOO_MANY_RECENT})
+
+
 @router.post("", response_model=UploadOut, status_code=201)
 async def create_upload(
     file: UploadFile, db: Session = DbSession, settings: Settings = AppSettings
 ) -> UploadOut:
+    _enforce_rate(db, settings)
     original = Path(file.filename or "upload").name
     suffix = Path(original).suffix.lower().lstrip(".")
     if suffix not in {c.lower() for c in settings.uploads.containers}:
@@ -79,6 +110,13 @@ async def create_upload(
             status_code=422,
             detail={"error": probe.get("error", CORRUPT), "probe": probe},
         )
+    bomb = _exceeds_bounds(probe, settings)
+    if bomb is not None:
+        # A file can sit inside the 2 GiB cap and still occupy the worker for a day:
+        # 16k x 16k frames, 1000 fps metadata, a 40-hour recording. Refused with the
+        # measurement, so an operator can see which bound it broke.
+        target.unlink(missing_ok=True)
+        raise HTTPException(status_code=422, detail={"error": bomb, "probe": probe})
     codec = str(probe.get("codec", "")).lower()
     allowed = {c.lower() for c in settings.uploads.codecs}
     # An unknown codec string is accepted rather than refused: OpenCV cannot always
@@ -154,6 +192,34 @@ def _probe_video(path: Path) -> dict:
         }
     finally:
         capture.release()
+
+
+def _exceeds_bounds(probe: dict, settings: Settings) -> str | None:
+    """Name the bound a probed file breaks, or None if it is within all of them.
+
+    Zero and missing values are *not* treated as breaches: OpenCV reports 0 fps for
+    plenty of files it decodes correctly, and refusing those would reject readable
+    footage. Only a value that is present and out of range is refused.
+    """
+    limits = settings.uploads
+    width, height = int(probe.get("width") or 0), int(probe.get("height") or 0)
+    if width > limits.max_width or height > limits.max_height:
+        return (
+            f"Video resolution {width}x{height} exceeds the "
+            f"{limits.max_width}x{limits.max_height} limit."
+        )
+    fps = float(probe.get("fps") or 0.0)
+    if fps > limits.max_fps:
+        return f"Video frame rate {fps:.0f} fps exceeds the {limits.max_fps} fps limit."
+    frames = int(probe.get("frames") or 0)
+    if fps > 0 and frames > 0:
+        duration = frames / fps
+        if duration > limits.max_duration_s:
+            return (
+                f"Video duration {duration / 3600:.1f} h exceeds the "
+                f"{limits.max_duration_s / 3600:.0f} h limit."
+            )
+    return None
 
 
 FOURCC_TO_CODEC = {
