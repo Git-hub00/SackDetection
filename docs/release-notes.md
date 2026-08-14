@@ -33,10 +33,11 @@ working instrument being calibrated, not a source of record.
 | Automatic session lifecycle | A truck arriving and being loaded opens a session; parking alone does not. Leaving and returning within 30 minutes continues the *same* session. Trucks are labelled Vehicle 1, 2, 3… per day. |
 | Multi-camera bays with failover | Several cameras may watch one bay; exactly one commits counts, so a sack seen three times is counted once. If it goes unhealthy another is promoted and the handover is recorded as an alert. |
 | Seven dashboard screens | Live, camera grid, session detail, searchable history, alert review queue, uploads, settings (including a click-to-draw loading-zone editor). |
-| Uploaded video analysis | Drag in a recording and the *same* counting code analyses it. Live cameras always preempt. An upload result can never alter a live count — only a person can, through the correction form. |
+| Uploaded video analysis | Drag in a recording and the *same* counting code analyses it, and play back the annotated result with the boxes and running count drawn on the frames the count was made from. Live cameras always preempt. An upload result can never alter a live count — only a person can, through the correction form. |
 | Alerts with evidence clips | Ten alert types from the FS-601 catalogue, each an incident with a start and end and a 20-second clip. |
 | Manual corrections with audit trail | The AI's figure is never overwritten. Both numbers, the actor, the time and the reason are kept. |
 | Crash recovery | Counts rebuilt from the durable event log; the blind window recorded, marked and alerted. |
+| Vehicle photographs | The truck as it arrives and as it leaves loaded, attached to the session and never auto-expired. The cheapest evidence the system produces, and usually the first thing anyone reaches for. |
 | Retention and disk protection | Clips expire at 90 days; vehicle images and uploads never auto-expire. At 95% disk, recording and uploads stop — counting never does. |
 
 ---
@@ -87,7 +88,7 @@ Each is a decision with a reason, recorded in the TDD deviation register (§2.2)
 | **NVR catch-up fetching** | A gap after a crash is marked unverified rather than recovered from the recorder. | Every recorder brand exports differently and the mill's is unknown. The seam (`FootageSource`) exists; an unconfigured NVR produces an honest unverified gap. |
 | **A soak test of the live path** | The live loop (camera worker → observations → session manager → counts) is wired and its parts are individually tested, but it has never been run against real RTSP cameras for a shift. | No cameras are available to this build. `GET /api/health` reports per-service liveness precisely so a stopped worker cannot look like a running one — see "Worker liveness" below. |
 | **Full-session video recording (FS-902)** | Turning the recording policy On produces **no file**. | The policy, retention and download all exist; the recorder does not. Defaults to Off (BRD OQ-14), so no configured deployment depends on it. **This is the deviation most likely to surprise someone.** |
-| **Annotated upload download (FS-806/807)** | "Download annotated" has nothing to serve for an upload. Source download works. | The overlay renderer exists and drives the live view; a second file-writing pass is unbuilt work. |
+| **Validation footage with trusted manual counts (DR-102)** | No accuracy claim about this mill can be made or defended, so the bring-up banner stays up. | Needs the mill. It is the single item blocking NFR-204, and no amount of generated data substitutes for it. |
 | **FS-303's occlusion trigger** | A person standing in the truck bed can produce a possibly-wrong count with no alert covering it. | Needs a per-zone foreground model. **This is the one deviation that costs an accuracy metric** (BRD M3). |
 | **Authentication** | Anyone on the network can view footage and post corrections. | BRD C6, decided at project start. Risk R-06. |
 
@@ -97,8 +98,9 @@ Each is a decision with a reason, recorded in the TDD deviation register (§2.2)
 
 From `docs/test-exit-report.md` and `docs/acceptance-report.json`:
 
-- **788 automated tests**, all passing (758 backend, 30 frontend).
-- Static analysis clean: ruff, ruff-format, mypy (46 modules), TypeScript; bandit
+- **931 automated tests**, all passing (897 backend, 34 frontend), plus a CI gate
+  holding the counting engine at 100% branch coverage.
+- Static analysis clean: ruff, ruff-format, mypy (51 modules), TypeScript; bandit
   clean apart from one informational finding on the intentional ffmpeg subprocess.
 - `npm audit`: **0 vulnerabilities** at any severity. `pip-audit`: clean.
 - Non-functional requirements: **8 met, 11 not verifiable on the build host, 0
