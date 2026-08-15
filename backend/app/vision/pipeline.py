@@ -77,7 +77,7 @@ from app.vision.tracker import TrackerBundle
 
 log = structlog.get_logger("pipeline")
 
-#: The `vehicle_key` used when counting against an operator-drawn bed rather than a
+#: FS-308. The `vehicle_key` used when counting against an operator-drawn bed rather than a
 #: detected vehicle. Stable across frames on purpose: FS-304 dedups on
 #: (track, vehicle, kind), so a key that changed per frame would let one sack be
 #: counted repeatedly. It is deliberately not "vehicle-<n>" so a reader of the event

@@ -126,7 +126,7 @@ def polygon_area(polygon: list[Point]) -> float:
 
 
 def bounding_box(polygon: list[Point]) -> Box:
-    """The axis-aligned box enclosing a drawn polygon.
+    """The axis-aligned box enclosing a drawn polygon (FS-308).
 
     Used for the FS-103 fixed bed zone. The FSM tests membership against a `Box`, and
     widening it to polygons would change the module the 100% branch-coverage gate

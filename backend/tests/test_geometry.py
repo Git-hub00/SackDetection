@@ -162,7 +162,7 @@ class TestPolygonArea:
 
 
 class TestBoundingBox:
-    """FS-103 fixed-bed mode: the drawn bed polygon becomes the counting region.
+    """FS-308 fixed-bed mode: the drawn bed polygon becomes the counting region.
 
     This is the only path by which a camera that looks INTO the bed — and so never
     sees a vehicle-shaped object for `interior_zone` to work from — counts anything

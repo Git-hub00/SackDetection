@@ -1,4 +1,4 @@
-"""Turning a stored camera calibration into a pipeline `Calibration` (FS-103).
+"""Turning a stored camera calibration into a pipeline `Calibration` (FS-103, FS-308).
 
 One function, used by both the live camera worker and the upload worker. FS-804
 requires an uploaded file to be analysed by the *identical* pipeline the live

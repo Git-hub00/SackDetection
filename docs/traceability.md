@@ -21,7 +21,7 @@ FS providing the chain.
 | BR | 25 | 15 | 4 | 4 | 2 | 0 | 0 |
 | FR | 63 | 6 | 31 | 16 | 9 | 0 | 1 |
 | NFR | 19 | 5 | 0 | 0 | 0 | 14 | 0 |
-| FS | 54 | 42 | 0 | 12 | 0 | 0 | 0 |
+| FS | 55 | 43 | 0 | 12 | 0 | 0 | 0 |
 | DR | 4 | 1 | 0 | 2 | 0 | 0 | 1 |
 
 ## Open questions (OQ) — decisions, not behaviours
@@ -103,7 +103,7 @@ requirement, but no test says so.
 | FS-805 | backend/app/services/uploads.py |
 | FS-902 | backend/app/models/tables.py, frontend/src/pages/Settings.tsx |
 | FS-903 | backend/app/api/routers/system.py, backend/app/schemas/api.py, frontend/src/pages/Settings.tsx |
-| DR-101 | backend/tests/fixtures/scenarios.py, training/evaluate.py, training/synth/scene.py |
+| DR-101 | backend/tests/fixtures/scenarios.py, training/evaluate.py, training/site_dataset.py, training/synth/scene.py |
 | DR-103 | backend/app/models/tables.py |
 
 ## Gaps — nothing implements these, directly or through an FS
@@ -155,7 +155,7 @@ second look: a test naming a rule no module claims may be testing its own fake.
 | BR-08 | COVERED-VIA | via FS-307 | — |
 | BR-09 | COVERED | backend/app/vision/counting_fsm.py | backend/tests/test_sessions.py |
 | BR-10 | UNTESTED | backend/app/services/sessions.py | — |
-| BR-11 | COVERED | backend/app/services/sessions.py, backend/app/vision/camera_worker.py | backend/tests/test_camera_worker.py, backend/tests/test_sessions.py |
+| BR-11 | COVERED | backend/app/api/routers/system.py, backend/app/schemas/api.py, backend/app/services/sessions.py, backend/app/vision/camera_worker.py, frontend/src/api/client.ts | backend/tests/test_api.py, backend/tests/test_camera_worker.py, backend/tests/test_sessions.py |
 | BR-12 | COVERED | backend/app/services/sessions.py | backend/tests/test_pipeline.py, backend/tests/test_sessions.py |
 | BR-13 | COVERED | backend/app/services/sessions.py | backend/tests/test_sessions.py |
 | BR-14 | COVERED | backend/app/services/sessions.py | backend/tests/test_sessions.py |
@@ -173,15 +173,15 @@ second look: a test naming a rule no module claims may be testing its own fake.
 | FR-101 | COVERED | backend/app/schemas/api.py, backend/app/vision/pipeline.py | backend/tests/test_pipeline.py |
 | FR-102 | GAP | — | — |
 | FR-103 | COVERED-VIA | via FS-101 | — |
-| FR-104 | COVERED-VIA | via FS-102 | backend/tests/test_acceptance.py |
-| FR-105 | COVERED-VIA | via FS-103 | — |
+| FR-104 | COVERED-VIA | via FS-102, FS-308 | backend/tests/test_acceptance.py |
+| FR-105 | COVERED-VIA | via FS-103, FS-308 | — |
 | FR-201 | UNTESTED | backend/app/vision/detect.py | — |
 | FR-202 | UNTESTED-VIA | via FS-201 | — |
 | FR-203 | UNTESTED | backend/app/vision/detect.py | — |
 | FR-301 | UNTESTED | backend/app/vision/tracker.py | — |
 | FR-302 | UNTESTED | backend/app/services/sessions.py, backend/app/vision/tracker.py | — |
 | FR-303 | UNTESTED | backend/app/services/sessions.py | — |
-| FR-401 | COVERED-VIA | via FS-306 | — |
+| FR-401 | COVERED-VIA | via FS-306, FS-308 | — |
 | FR-402 | UNTESTED-VIA | via FS-301 | — |
 | FR-403 | UNTESTED-VIA | via FS-301 | — |
 | FR-404 | UNTESTED-VIA | via FS-301 | — |
@@ -237,11 +237,11 @@ second look: a test naming a rule no module claims may be testing its own fake.
 | NFR-102 | TEST-ONLY | — | backend/tests/test_acceptance.py |
 | NFR-103 | TEST-ONLY | — | backend/tests/test_acceptance.py |
 | NFR-104 | TEST-ONLY | — | backend/tests/test_acceptance.py |
-| NFR-105 | COVERED | backend/app/services/upload_worker_main.py, backend/app/services/uploads.py, frontend/src/pages/Uploads.tsx | backend/tests/test_acceptance.py, backend/tests/test_uploads.py, frontend/src/__tests__/dashboard.test.tsx |
+| NFR-105 | COVERED | backend/app/services/upload_worker_main.py, backend/app/services/uploads.py, backend/app/vision/stream.py, frontend/src/pages/Uploads.tsx | backend/tests/test_acceptance.py, backend/tests/test_uploads.py, frontend/src/__tests__/dashboard.test.tsx |
 | NFR-201 | TEST-ONLY | — | backend/tests/test_acceptance.py |
 | NFR-202 | TEST-ONLY | — | backend/tests/test_acceptance.py |
 | NFR-203 | TEST-ONLY | — | backend/tests/test_acceptance.py |
-| NFR-204 | COVERED | backend/app/api/deps.py, backend/app/api/routers/system.py, backend/app/schemas/api.py, frontend/src/App.tsx, frontend/src/api/client.ts, frontend/src/components/common.tsx, training/evaluate.py, training/synth/generate.py, training/synth/scene.py | backend/tests/test_acceptance.py, backend/tests/test_api.py |
+| NFR-204 | COVERED | backend/app/api/deps.py, backend/app/api/routers/system.py, backend/app/schemas/api.py, frontend/src/App.tsx, frontend/src/api/client.ts, frontend/src/components/common.tsx, training/evaluate.py, training/site_dataset.py, training/synth/generate.py, training/synth/scene.py | backend/tests/test_acceptance.py, backend/tests/test_api.py |
 | NFR-301 | TEST-ONLY | — | backend/tests/test_acceptance.py |
 | NFR-302 | COVERED | backend/app/vision/camera_supervisor.py | backend/tests/test_acceptance.py |
 | NFR-401 | COVERED | backend/app/services/retention.py | backend/tests/test_acceptance.py |
@@ -254,7 +254,7 @@ second look: a test naming a rule no module claims may be testing its own fake.
 | NFR-802 | TEST-ONLY | — | backend/tests/test_acceptance.py |
 | FS-101 | COVERED | backend/app/api/routers/system.py, backend/app/models/tables.py, backend/app/vision/stream.py | backend/tests/test_api.py |
 | FS-102 | COVERED | backend/app/api/routers/system.py, backend/app/models/tables.py, backend/app/vision/health.py, backend/app/vision/stream.py, frontend/src/components/CalibrationEditor.tsx | backend/tests/test_health.py |
-| FS-103 | COVERED | backend/app/api/routers/system.py, backend/app/models/tables.py, backend/app/schemas/api.py, backend/app/vision/camera_worker.py, backend/app/vision/geometry.py, backend/app/vision/pipeline.py, frontend/src/api/client.ts, frontend/src/components/CalibrationEditor.tsx, frontend/src/pages/Settings.tsx | backend/tests/test_api.py, backend/tests/test_geometry.py, backend/tests/test_health.py, backend/tests/test_pipeline.py |
+| FS-103 | COVERED | backend/app/api/routers/system.py, backend/app/models/tables.py, backend/app/schemas/api.py, backend/app/vision/calibration_store.py, backend/app/vision/geometry.py, backend/app/vision/pipeline.py, frontend/src/api/client.ts, frontend/src/components/CalibrationEditor.tsx, frontend/src/pages/Settings.tsx | backend/tests/test_api.py, backend/tests/test_geometry.py, backend/tests/test_health.py |
 | FS-104 | COVERED | backend/app/models/tables.py, backend/app/vision/health.py, backend/app/vision/pipeline.py, backend/app/vision/stream.py | backend/tests/test_health.py, backend/tests/test_settings.py |
 | FS-105 | UNTESTED | backend/app/api/routers/live.py | — |
 | FS-201 | UNTESTED | backend/app/vision/counting_fsm.py | — |
@@ -263,10 +263,11 @@ second look: a test naming a rule no module claims may be testing its own fake.
 | FS-301 | UNTESTED | backend/app/vision/counting_fsm.py | — |
 | FS-302 | COVERED | backend/app/services/alerts.py, backend/app/vision/counting_fsm.py, backend/tests/fixtures/scenarios.py | backend/tests/test_counting_fsm.py |
 | FS-303 | COVERED | backend/app/vision/counting_fsm.py, backend/tests/fixtures/scenarios.py | backend/tests/test_counting_fsm.py |
-| FS-304 | COVERED | backend/app/models/tables.py, backend/app/services/events.py, backend/app/services/recovery.py, backend/app/services/upload_worker_main.py, backend/app/vision/counting_fsm.py, backend/app/vision/pipeline.py, backend/app/vision/tracker.py | backend/tests/test_counting_fsm.py, backend/tests/test_recovery.py, backend/tests/test_schema.py |
+| FS-304 | COVERED | backend/app/models/tables.py, backend/app/services/events.py, backend/app/services/recovery.py, backend/app/services/upload_worker_main.py, backend/app/vision/counting_fsm.py, backend/app/vision/pipeline.py, backend/app/vision/tracker.py | backend/tests/test_counting_fsm.py, backend/tests/test_recovery.py, backend/tests/test_schema.py, backend/tests/test_uploads.py |
 | FS-305 | COVERED | backend/app/services/events.py, backend/app/vision/counting_fsm.py, backend/app/vision/overlay.py | backend/tests/test_events.py |
-| FS-306 | COVERED | backend/app/api/routers/system.py, backend/app/schemas/api.py, backend/app/vision/camera_worker.py, backend/app/vision/detect.py, backend/app/vision/geometry.py, backend/app/vision/health.py, backend/app/vision/pipeline.py, frontend/src/api/client.ts, frontend/src/components/CalibrationEditor.tsx, frontend/src/pages/Live.tsx | backend/tests/test_api.py, backend/tests/test_geometry.py, backend/tests/test_health.py, backend/tests/test_pipeline.py, frontend/src/__tests__/dashboard.test.tsx |
+| FS-306 | COVERED | backend/app/api/routers/system.py, backend/app/schemas/api.py, backend/app/vision/calibration_store.py, backend/app/vision/camera_worker.py, backend/app/vision/detect.py, backend/app/vision/geometry.py, backend/app/vision/health.py, backend/app/vision/pipeline.py, frontend/src/api/client.ts, frontend/src/components/CalibrationEditor.tsx, frontend/src/pages/Live.tsx, training/site_dataset.py | backend/tests/test_api.py, backend/tests/test_geometry.py, backend/tests/test_health.py, backend/tests/test_pipeline.py, backend/tests/test_uploads.py, frontend/src/__tests__/dashboard.test.tsx |
 | FS-307 | COVERED | backend/app/vision/counting_fsm.py, backend/app/vision/geometry.py | backend/tests/test_counting_fsm.py, backend/tests/test_pipeline.py |
+| FS-308 | COVERED | backend/app/vision/calibration_store.py, backend/app/vision/geometry.py, backend/app/vision/pipeline.py | backend/tests/test_api.py, backend/tests/test_geometry.py, backend/tests/test_pipeline.py |
 | FS-401 | COVERED | backend/app/models/tables.py, backend/app/services/session_manager_main.py, backend/app/services/session_store.py, backend/app/services/sessions.py | backend/tests/test_session_manager.py, backend/tests/test_session_store.py, backend/tests/test_sessions.py |
 | FS-402 | COVERED | backend/app/services/session_store.py, backend/app/services/sessions.py, backend/app/vision/camera_worker.py | backend/tests/test_sessions.py |
 | FS-403 | COVERED | backend/app/models/tables.py, backend/app/services/session_manager.py, backend/app/services/session_store.py, backend/app/services/sessions.py | backend/tests/test_session_manager.py, backend/tests/test_session_store.py, backend/tests/test_sessions.py |
@@ -290,23 +291,23 @@ second look: a test naming a rule no module claims may be testing its own fake.
 | FS-801 | COVERED | backend/app/api/routers/uploads.py, frontend/src/pages/Uploads.tsx | frontend/src/__tests__/dashboard.test.tsx |
 | FS-802 | COVERED | backend/app/api/routers/uploads.py, frontend/src/api/client.ts | backend/tests/test_api.py |
 | FS-803 | COVERED | backend/app/api/routers/uploads.py, backend/app/services/sessions.py, backend/app/services/upload_worker_main.py, backend/app/services/uploads.py, frontend/src/pages/Uploads.tsx | backend/tests/test_uploads.py |
-| FS-804 | COVERED | backend/app/services/upload_worker_main.py, backend/app/services/uploads.py, backend/app/vision/pipeline.py | backend/tests/test_uploads.py |
+| FS-804 | COVERED | backend/app/models/tables.py, backend/app/services/upload_worker_main.py, backend/app/services/uploads.py, backend/app/vision/calibration_store.py, backend/app/vision/camera_worker.py, backend/app/vision/pipeline.py, frontend/src/pages/Uploads.tsx | backend/tests/test_uploads.py, frontend/src/__tests__/dashboard.test.tsx |
 | FS-805 | UNTESTED | backend/app/services/uploads.py | — |
 | FS-806 | COVERED | backend/app/services/annotated_output.py, backend/app/services/uploads.py, frontend/src/pages/SessionDetail.tsx | backend/tests/test_uploads.py |
 | FS-807 | COVERED | backend/app/services/annotated_output.py, backend/app/services/uploads.py | backend/tests/test_uploads.py |
 | FS-808 | COVERED | backend/app/api/routers/uploads.py, backend/app/services/annotated_output.py, backend/app/services/retention.py, backend/app/services/uploads.py | backend/tests/test_alerts.py, backend/tests/test_uploads.py |
-| FS-809 | COVERED | backend/app/services/uploads.py | backend/tests/test_uploads.py |
+| FS-809 | COVERED | backend/app/services/upload_worker_main.py, backend/app/services/uploads.py | backend/tests/test_uploads.py |
 | FS-901 | COVERED | backend/app/models/tables.py, backend/app/services/vehicle_images.py, backend/app/vision/camera_worker.py | backend/tests/test_vehicle_images.py |
 | FS-902 | UNTESTED | backend/app/models/tables.py, frontend/src/pages/Settings.tsx | — |
 | FS-903 | UNTESTED | backend/app/api/routers/system.py, backend/app/schemas/api.py, frontend/src/pages/Settings.tsx | — |
 | FS-904 | COVERED | backend/app/models/tables.py, backend/app/services/retention.py, backend/app/services/retention_worker_main.py, backend/app/services/vehicle_images.py | backend/tests/test_alerts.py, backend/tests/test_vehicle_images.py |
 | FS-905 | COVERED | backend/app/api/routers/uploads.py, backend/app/services/retention.py, backend/app/services/retention_worker_main.py, backend/app/vision/counting_fsm.py | backend/tests/test_alerts.py, backend/tests/test_api.py |
 | FS-1001 | COVERED | backend/app/api/routers/sessions.py | backend/tests/test_api.py |
-| FS-1002 | COVERED | backend/app/services/session_store.py, backend/app/services/sessions.py | backend/tests/test_recovery.py, backend/tests/test_sessions.py |
+| FS-1002 | COVERED | backend/app/services/session_store.py, backend/app/services/sessions.py, training/site_dataset.py | backend/tests/test_recovery.py, backend/tests/test_sessions.py |
 | FS-1101 | COVERED | backend/app/models/tables.py, backend/app/services/events.py, backend/app/services/recovery.py, backend/app/services/session_manager_main.py, backend/app/services/session_store.py, backend/app/vision/camera_worker.py, backend/app/vision/pipeline.py | backend/tests/test_events.py, backend/tests/test_pipeline.py, backend/tests/test_recovery.py, backend/tests/test_session_store.py |
 | FS-1102 | COVERED | backend/app/services/catchup_worker_main.py, backend/app/services/recovery.py, backend/app/services/session_store.py | backend/tests/test_recovery.py |
 | FS-1103 | COVERED | backend/app/api/routers/sessions.py, backend/app/models/tables.py, backend/app/schemas/api.py, backend/app/services/catchup_worker_main.py, backend/app/services/recovery.py, backend/app/services/session_manager_main.py, backend/app/services/session_store.py, backend/app/services/sessions.py, frontend/src/pages/History.tsx | backend/tests/test_alerts.py, backend/tests/test_api.py, backend/tests/test_recovery.py, backend/tests/test_sessions.py, frontend/src/__tests__/dashboard.test.tsx |
-| DR-101 | UNTESTED | backend/tests/fixtures/scenarios.py, training/evaluate.py, training/synth/scene.py | — |
+| DR-101 | UNTESTED | backend/tests/fixtures/scenarios.py, training/evaluate.py, training/site_dataset.py, training/synth/scene.py | — |
 | DR-102 | GAP | — | — |
 | DR-103 | UNTESTED | backend/app/models/tables.py | — |
 | DR-104 | COVERED | backend/app/core/timebase.py, backend/app/models/tables.py, backend/app/services/session_manager.py, backend/app/services/sessions.py, backend/app/vision/observations.py, backend/app/vision/pipeline.py, backend/app/vision/stream.py | backend/tests/test_pipeline.py |
@@ -327,6 +328,6 @@ second look: a test naming a rule no module claims may be testing its own fake.
 | OQ-15 | OPEN | — | — |
 | OQ-16 | ANSWERED | — | backend/tests/test_acceptance.py |
 | OQ-17 | OPEN | — | — |
-| OQ-18 | OPEN | backend/app/schemas/api.py, backend/app/vision/camera_worker.py, backend/app/vision/pipeline.py, frontend/src/api/client.ts | backend/tests/test_api.py, backend/tests/test_pipeline.py |
+| OQ-18 | OPEN | backend/app/schemas/api.py, backend/app/vision/calibration_store.py, backend/app/vision/pipeline.py, frontend/src/api/client.ts | — |
 | OQ-19 | ANSWERED | backend/app/services/model_stamp.py, backend/app/services/session_store.py, backend/app/services/uploads.py, backend/app/vision/detect.py, backend/app/vision/observations.py, backend/app/vision/tracker.py | backend/tests/test_recovery.py |
 | OQ-20 | ANSWERED | — | — |

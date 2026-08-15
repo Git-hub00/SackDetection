@@ -1370,7 +1370,7 @@ class TestStorageEndpoint:
 
 
 class TestFixedBedCalibration:
-    """FS-103/OQ-18 — drawing the bed, for cameras that never see a whole truck.
+    """FS-103c/FS-308 — drawing the bed, for cameras that never see a whole truck.
 
     Tested through the API because the storage round-trip is where this can silently
     revert: a `fixed_bed_zone` accepted and then dropped puts the camera back on

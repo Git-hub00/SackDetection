@@ -1247,7 +1247,7 @@ class TestCalibrationValidatesOnConstruction:
 
 
 class TestFixedBedZone:
-    """FS-103/OQ-18 — counting against a drawn bed instead of a detected vehicle.
+    """FS-308 — counting against a drawn bed instead of a detected vehicle.
 
     This mode exists because of a real camera. At an unloading point the camera looks
     down *into* the truck bed: the truck fills the frame and there is no
