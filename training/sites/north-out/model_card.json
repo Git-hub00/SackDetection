@@ -1,0 +1,11 @@
+{
+  "trained_at": "2026-08-15T08:05:02.270705+00:00",
+  "data": "work/site-north-out/mixed.yaml",
+  "start_weights": "work/synth-pretrained.pt",
+  "continued_from_checkpoint": false,
+  "epochs": 14,
+  "imgsz": 512,
+  "licence_note": "YOLO11 weights are AGPL-3.0. That is fine for internal evaluation and for the\nsynthetic bring-up model, but a model distributed to a customer must come from the\nApache-2.0 path the TDD specifies (RF-DETR). This script trains either; the licence\nof what you ship is decided by which weights you start from, and `--weights` records\nthat choice in the run metadata so it cannot be lost.",
+  "synthetic": false,
+  "label_provenance": "assisted"
+}

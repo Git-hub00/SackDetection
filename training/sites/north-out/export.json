@@ -1,0 +1,62 @@
+{
+  "weights": "work/site-final.pt",
+  "onnx": "work/site-final.onnx",
+  "imgsz": 512,
+  "images_checked": 12,
+  "conf": 0.25,
+  "conf_margin": 0.1,
+  "torch_detections_at_conf": 6,
+  "torch_detections_confident": 5,
+  "onnx_detections": 9,
+  "straddling_threshold": 1,
+  "agreement": 1.0,
+  "agreement_breakdown": {
+    "survival": {
+      "reference_boxes": 5,
+      "candidate_boxes": 9,
+      "matched": 5,
+      "recall": 1.0,
+      "precision": 0.5556,
+      "unmatched_candidates": 4
+    },
+    "invention": {
+      "reference_boxes": 6,
+      "candidate_boxes": 6,
+      "matched": 6,
+      "recall": 1.0,
+      "precision": 1.0,
+      "unmatched_candidates": 0
+    },
+    "recall": 1.0,
+    "precision": 1.0
+  },
+  "min_agreement": 0.95,
+  "min_iou": 0.7,
+  "iou_median": 0.9924,
+  "iou_p10": 0.9917,
+  "iou_min": 0.9917,
+  "served_agreement": 1.0,
+  "served_breakdown": {
+    "survival": {
+      "reference_boxes": 5,
+      "candidate_boxes": 9,
+      "matched": 5,
+      "recall": 1.0,
+      "precision": 0.5556,
+      "unmatched_candidates": 4
+    },
+    "invention": {
+      "reference_boxes": 6,
+      "candidate_boxes": 6,
+      "matched": 6,
+      "recall": 1.0,
+      "precision": 1.0,
+      "unmatched_candidates": 0
+    },
+    "recall": 1.0,
+    "precision": 1.0
+  },
+  "served_iou_median": 0.9924,
+  "served_error": null,
+  "parity_ok": true
+}

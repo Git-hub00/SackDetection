@@ -1,0 +1,27 @@
+{
+  "evaluated_at": "2026-08-15T18:09:38.170912+00:00",
+  "weights": "work/site-final.pt",
+  "data": "work/site-north-out/mixed.yaml",
+  "split": "test",
+  "imgsz": 512,
+  "dataset_is_synthetic": false,
+  "label_provenance": "assisted",
+  "precision": 0.6851,
+  "recall": 0.676,
+  "mAP50": 0.6659,
+  "mAP50_95": 0.3757,
+  "per_class": {
+    "sack": {
+      "precision": 0.6851,
+      "recall": 0.676,
+      "mAP50": 0.6659,
+      "mAP50_95": 0.3757
+    }
+  },
+  "floors": {
+    "precision": 0.97,
+    "recall": 0.97
+  },
+  "meets_numeric_floor": false,
+  "verdict": "BRING_UP"
+}
