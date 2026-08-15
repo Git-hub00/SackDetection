@@ -1367,3 +1367,78 @@ class TestStorageEndpoint:
             lambda _p: type("U", (), {"total": 1000, "used": 850, "free": 150})(),
         )
         assert client.get("/api/storage").json()["level"] == "WARN"
+
+
+class TestFixedBedCalibration:
+    """FS-103/OQ-18 — drawing the bed, for cameras that never see a whole truck.
+
+    Tested through the API because the storage round-trip is where this can silently
+    revert: a `fixed_bed_zone` accepted and then dropped puts the camera back on
+    FS-306, which on a bed-mounted camera counts zero with a perfect detector.
+    """
+
+    ZONE = [[0.05, 0.05], [0.95, 0.05], [0.95, 0.95], [0.05, 0.95]]
+    BED = [[0.12, 0.32], [0.93, 0.26], [0.97, 0.95], [0.06, 0.97]]
+
+    def test_a_drawn_bed_is_stored_and_survives_the_round_trip(self, client: Any) -> None:
+        _, camera_id, _ = make_session(client.factory)
+        response = client.put(
+            f"/api/cameras/{camera_id}/calibration",
+            json={
+                "loading_zone": self.ZONE,
+                "bed_band": {"y1": 0.30, "y2": 0.90},
+                "fixed_bed_zone": self.BED,
+            },
+        )
+        assert response.status_code == 200
+        stored = response.json()["calibration"]["current"]
+        assert stored["fixed_bed_zone"] == self.BED
+
+        # And the worker's own reader turns it back into a usable pixel zone.
+        from app.vision.pipeline import Calibration
+
+        pixels = Calibration.from_normalised(
+            [(x, y) for x, y in stored["loading_zone"]],
+            (stored["bed_band"]["y1"], stored["bed_band"]["y2"]),
+            width=352,
+            height=288,
+            fixed_bed_zone=[(x, y) for x, y in stored["fixed_bed_zone"]],
+        )
+        assert pixels.uses_fixed_bed is True
+
+    def test_omitting_it_keeps_fs306(self, client: Any) -> None:
+        """The default must not change for cameras that see whole trucks."""
+        _, camera_id, _ = make_session(client.factory)
+        response = client.put(
+            f"/api/cameras/{camera_id}/calibration",
+            json={"loading_zone": self.ZONE, "bed_band": {"y1": 0.30, "y2": 0.90}},
+        )
+        assert response.status_code == 200
+        assert response.json()["calibration"]["current"]["fixed_bed_zone"] is None
+
+    def test_a_half_drawn_bed_is_refused(self, client: Any) -> None:
+        _, camera_id, _ = make_session(client.factory)
+        response = client.put(
+            f"/api/cameras/{camera_id}/calibration",
+            json={
+                "loading_zone": self.ZONE,
+                "bed_band": {"y1": 0.30, "y2": 0.90},
+                "fixed_bed_zone": [[0.1, 0.1], [0.2, 0.2]],
+            },
+        )
+        assert response.status_code == 422
+        assert "at least 3 points" in response.json()["detail"]
+
+    def test_a_bed_too_small_to_hold_a_sack_is_refused(self, client: Any) -> None:
+        """The same silent-zero guard the loading zone has, on the region that counts."""
+        _, camera_id, _ = make_session(client.factory)
+        response = client.put(
+            f"/api/cameras/{camera_id}/calibration",
+            json={
+                "loading_zone": self.ZONE,
+                "bed_band": {"y1": 0.30, "y2": 0.90},
+                "fixed_bed_zone": [[0.10, 0.10], [0.11, 0.10], [0.11, 0.11], [0.10, 0.11]],
+            },
+        )
+        assert response.status_code == 422
+        assert "count nothing" in response.json()["detail"]

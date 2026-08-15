@@ -349,9 +349,20 @@ function Cameras({
                       (camera.calibration as { current?: { bed_band?: { y1: number; y2: number } } } | null)
                         ?.current?.bed_band
                     }
+                    initialBed={
+                      ((camera.calibration as { current?: { fixed_bed_zone?: Point[] | null } } | null)
+                        ?.current?.fixed_bed_zone ?? null) as Point[] | null
+                    }
                     onCancel={() => setCalibrating(null)}
-                    onSave={async (zone, band) => {
-                      await api.setCalibration(camera.id, { loading_zone: zone, bed_band: band })
+                    onSave={async (zone, band, bed) => {
+                      await api.setCalibration(camera.id, {
+                        loading_zone: zone,
+                        bed_band: band,
+                        // Always sent, null included: omitting it on a camera that HAS a
+                        // fixed bed would leave the old outline in place while the operator
+                        // watched it disappear from the frame they just saved.
+                        fixed_bed_zone: bed,
+                      })
                       setCalibrating(null)
                       onChanged()
                     }}

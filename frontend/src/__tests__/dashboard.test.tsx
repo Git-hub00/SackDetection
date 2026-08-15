@@ -14,7 +14,7 @@
  * * a degraded camera tile says the picture is frozen and when.
  */
 
-import { act, render, screen, waitFor, within } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -669,6 +669,114 @@ describe('calibration editor', () => {
     top.focus()
     await userEvent.keyboard('{ArrowDown}')
     expect(Number(top.getAttribute('aria-valuenow'))).toBeGreaterThan(before)
+  })
+
+  // ── Fixed bed outline ────────────────────────────────────────────────────
+  //
+  // A camera looking down INTO the bed never sees a vehicle-shaped object, so the
+  // pipeline derives no counting region from it and reports a healthy zero forever.
+  // Tracing the bed by hand is the only thing that makes that camera countable, so
+  // these tests guard the whole path from the toggle to the saved value.
+
+  const TRIANGLE: [number, number][] = [
+    [0.1, 0.1],
+    [0.9, 0.1],
+    [0.9, 0.9],
+  ]
+
+  it('sends no bed outline when none was drawn', async () => {
+    const onSave = vi.fn().mockResolvedValue(undefined)
+    render(
+      <CalibrationEditor
+        cameraId={1}
+        initialZone={TRIANGLE}
+        initialBand={{ y1: 0.2, y2: 0.8 }}
+        onSave={onSave}
+        onCancel={() => {}}
+      />,
+    )
+    await userEvent.click(screen.getByRole('button', { name: 'Save calibration' }))
+    await waitFor(() => expect(onSave).toHaveBeenCalled())
+    // null, not undefined and not []: the server clears a stale outline on null.
+    expect(onSave.mock.calls[0][2]).toBeNull()
+  })
+
+  it('round-trips an existing bed outline', async () => {
+    const onSave = vi.fn().mockResolvedValue(undefined)
+    render(
+      <CalibrationEditor
+        cameraId={1}
+        initialZone={TRIANGLE}
+        initialBand={{ y1: 0.2, y2: 0.8 }}
+        initialBed={TRIANGLE}
+        onSave={onSave}
+        onCancel={() => {}}
+      />,
+    )
+    await userEvent.click(screen.getByRole('button', { name: 'Save calibration' }))
+    await waitFor(() => expect(onSave).toHaveBeenCalled())
+    expect(onSave.mock.calls[0][2]).toEqual(TRIANGLE)
+  })
+
+  it('refuses a half-drawn bed outline rather than dropping it', async () => {
+    const onSave = vi.fn()
+    render(
+      <CalibrationEditor
+        cameraId={1}
+        initialZone={TRIANGLE}
+        initialBand={{ y1: 0.2, y2: 0.8 }}
+        initialBed={[[0.2, 0.2], [0.8, 0.2]]}
+        onSave={onSave}
+        onCancel={() => {}}
+      />,
+    )
+    await userEvent.click(screen.getByRole('button', { name: 'Save calibration' }))
+    expect(screen.getByText(/needs at least 3 points, or none at all/)).toBeInTheDocument()
+    expect(onSave).not.toHaveBeenCalled()
+  })
+
+  it('routes clicks to the bed outline once bed mode is selected', async () => {
+    // jsdom gives every element a zero-sized box, and the editor refuses to convert
+    // a click against a zero-sized frame (that would be a divide-by-zero producing a
+    // garbage zone). Give it a real rectangle so the click has somewhere to land.
+    const rect = vi
+      .spyOn(Element.prototype, 'getBoundingClientRect')
+      .mockReturnValue({ left: 0, top: 0, width: 200, height: 100 } as DOMRect)
+    try {
+      const onSave = vi.fn().mockResolvedValue(undefined)
+      render(
+        <CalibrationEditor
+          cameraId={1}
+          initialZone={TRIANGLE}
+          initialBand={{ y1: 0.2, y2: 0.8 }}
+          onSave={onSave}
+          onCancel={() => {}}
+        />,
+      )
+      await userEvent.click(screen.getByRole('button', { name: /Draw fixed bed/ }))
+      const frame = screen.getByRole('presentation')
+      // fireEvent, not userEvent: userEvent synthesises its own pointer coordinates
+      // and would send every click to (0, 0), which passes the "did it append?" half
+      // of this test while proving nothing about the conversion.
+      for (const [x, y] of [
+        [20, 20],
+        [180, 20],
+        [180, 80],
+      ]) {
+        fireEvent.click(frame, { clientX: x, clientY: y })
+      }
+      await userEvent.click(screen.getByRole('button', { name: 'Save calibration' }))
+      await waitFor(() => expect(onSave).toHaveBeenCalled())
+      // The zone is untouched — bed clicks must not silently extend it.
+      expect(onSave.mock.calls[0][0]).toEqual(TRIANGLE)
+      expect(onSave.mock.calls[0][2]).toEqual([
+        [0.1, 0.2],
+        [0.9, 0.2],
+        [0.9, 0.8],
+      ])
+    } finally {
+      rect.mockRestore()
+    }
   })
 })
 

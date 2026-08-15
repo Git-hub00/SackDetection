@@ -83,6 +83,19 @@ class CalibrationIn(Model):
     loading_zone: list[NormalisedPoint]
     bed_band: BedBand
     ref_frame: bool = True
+    #: FS-103/OQ-18 — the truck bed, drawn directly, for cameras where no whole
+    #: vehicle is ever in shot.
+    #:
+    #: FS-306's counting region is `vehicle bbox ∩ bed band`, which assumes the truck
+    #: is visible as an object. At an unloading point the camera commonly looks down
+    #: *into* the bed and the truck fills the frame — nothing vehicle-shaped exists to
+    #: detect, the derived zone is degenerate every frame, and the camera counts zero
+    #: with a perfect detector. Drawing the bed is what makes that mounting work, and
+    #: FR-101 requires the mill's existing cameras to work.
+    #:
+    #: Omitted (the default) keeps FS-306, which is better where the whole truck IS
+    #: visible because the zone follows a truck that parks differently each time.
+    fixed_bed_zone: list[NormalisedPoint] | None = None
 
 
 class RecordingIn(Model):

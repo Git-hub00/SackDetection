@@ -258,7 +258,13 @@ export const api = {
     request<Camera>(`/api/cameras/${id}`, { method: 'PUT', body: JSON.stringify(body) }),
   setCalibration: (
     id: number,
-    body: { loading_zone: [number, number][]; bed_band: { y1: number; y2: number } },
+    body: {
+      loading_zone: [number, number][]
+      bed_band: { y1: number; y2: number }
+      /** FS-103/OQ-18: the bed drawn directly, for cameras that never see a whole
+       *  truck. Omitted keeps FS-306's vehicle-derived zone. */
+      fixed_bed_zone?: [number, number][] | null
+    },
   ) =>
     request<Camera>(`/api/cameras/${id}/calibration`, {
       method: 'PUT',

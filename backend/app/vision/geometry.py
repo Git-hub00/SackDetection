@@ -123,3 +123,23 @@ def polygon_area(polygon: list[Point]) -> float:
         x2, y2 = polygon[(index + 1) % len(polygon)]
         total += x1 * y2 - x2 * y1
     return abs(total) / 2.0
+
+
+def bounding_box(polygon: list[Point]) -> Box:
+    """The axis-aligned box enclosing a drawn polygon.
+
+    Used for the FS-103 fixed bed zone. The FSM tests membership against a `Box`, and
+    widening it to polygons would change the module the 100% branch-coverage gate
+    protects — for no accuracy gain here, because detections are already filtered
+    against the loading-zone *polygon* (`Calibration.contains`) before they reach the
+    tracker. Anything outside the drawn area is gone by this point, so the enclosing
+    box and the polygon agree on everything that survives.
+
+    A polygon with fewer than 3 points yields a degenerate box, which the FSM reads
+    as "zone unobservable this frame" rather than as an empty bed.
+    """
+    if len(polygon) < 3:
+        return Box(0.0, 0.0, 0.0, 0.0)
+    xs = [x for x, _ in polygon]
+    ys = [y for _, y in polygon]
+    return Box(min(xs), min(ys), max(xs), max(ys))

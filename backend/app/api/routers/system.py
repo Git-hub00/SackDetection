@@ -255,6 +255,11 @@ def set_calibration(camera_id: int, body: CalibrationIn, db: Session = DbSession
             (body.bed_band.y1, body.bed_band.y2),
             width=width,
             height=height,
+            fixed_bed_zone=(
+                [(float(x), float(y)) for x, y in body.fixed_bed_zone]
+                if body.fixed_bed_zone
+                else None
+            ),
         )
     except ValueError as exc:
         # A half-drawn polygon or an inverted bed band makes the camera count zero
@@ -273,6 +278,28 @@ def set_calibration(camera_id: int, body: CalibrationIn, db: Session = DbSession
                 "frame — too thin to contain a sack, so the camera would count nothing"
             ),
         )
+    if body.fixed_bed_zone is not None:
+        # Same guard as the loading zone, and for the same reason: a bed drawn too
+        # small to hold a sack counts nothing while the camera reports healthy. It
+        # is checked separately because in fixed-bed mode this polygon — not the
+        # loading zone — is the region the count actually depends on.
+        if len(body.fixed_bed_zone) < 3:
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    "the vehicle-bed area needs at least 3 points; a half-drawn one "
+                    "would make the camera count nothing"
+                ),
+            )
+        bed_px = polygon_area(pixels.fixed_bed_zone or [])
+        if bed_px < MIN_ZONE_AREA_PX:
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    f"the vehicle-bed area covers {bed_px:.0f} px² of a {width}x{height} "
+                    "frame — too small to contain a sack, so the camera would count nothing"
+                ),
+            )
     if pixels.loading_zone and polygon_area(pixels.loading_zone) < MIN_ZONE_AREA_PX:
         raise HTTPException(
             status_code=422,
@@ -291,6 +318,11 @@ def set_calibration(camera_id: int, body: CalibrationIn, db: Session = DbSession
             "loading_zone": [list(point) for point in body.loading_zone],
             "bed_band": {"y1": body.bed_band.y1, "y2": body.bed_band.y2},
             "ref_frame": body.ref_frame,
+            # Stored even when None, so a reader can tell "this camera uses FS-306"
+            # from "this calibration predates the fixed-bed option".
+            "fixed_bed_zone": (
+                [list(point) for point in body.fixed_bed_zone] if body.fixed_bed_zone else None
+            ),
             "saved_at": datetime.now(UTC).isoformat(),
         },
         "history": history[-20:],

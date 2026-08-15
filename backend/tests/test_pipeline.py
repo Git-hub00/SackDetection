@@ -1244,3 +1244,116 @@ class TestCalibrationValidatesOnConstruction:
 
         with pytest.raises(ValueError, match="bed_inset"):
             replace(CALIBRATION, bed_inset=-0.25)
+
+
+class TestFixedBedZone:
+    """FS-103/OQ-18 — counting against a drawn bed instead of a detected vehicle.
+
+    This mode exists because of a real camera. At an unloading point the camera looks
+    down *into* the truck bed: the truck fills the frame and there is no
+    vehicle-shaped object anywhere in it. FS-306 derives the counting region as
+    `vehicle bbox ∩ bed band`, so on that footage the region is degenerate on every
+    frame, no sack is ever "inside a vehicle", no session opens, and the count is
+    zero — **with a perfect detector**. It is a mounting problem, not a model problem,
+    and FR-101 requires the mill's existing cameras to work.
+
+    The first test is the proof of the failure; the rest are the fix.
+    """
+
+    def _bed_calibration(self) -> Calibration:
+        # The bed drawn over the same region the scenario's vehicle occupies, so the
+        # two modes are compared on identical footage.
+        return Calibration(
+            loading_zone=LOADING_ZONE,
+            bed_band=BED_BAND,
+            bed_inset=0.05,
+            fixed_bed_zone=[(155.0, 95.0), (295.0, 95.0), (295.0, 195.0), (155.0, 195.0)],
+        )
+
+    def test_without_a_vehicle_detection_fs306_counts_nothing(
+        self, tmp_path: Path, factory: Any
+    ) -> None:
+        """The failure, reproduced: a clean load with the vehicle class suppressed."""
+        from tests.fixtures.scenarios import Scenario
+
+        no_vehicle = Scenario(
+            name="bed_camera_no_whole_vehicle",
+            frames=scenarios.CLEAN_LOAD.frames,
+            tracks=scenarios.CLEAN_LOAD.tracks,
+            vehicle=False,  # the truck fills the frame; nothing is detectable as one
+            expected_loads=0,
+        )
+        _, session_id, _, _ = _run(no_vehicle, tmp_path, factory)
+        assert _durable_counts(factory, session_id) == (0, 0), (
+            "FS-306 cannot count without a vehicle bbox — this is the defect"
+        )
+
+    def test_a_drawn_bed_counts_the_same_load(self, tmp_path: Path, factory: Any) -> None:
+        """And the fix: identical footage, counted, because the bed was drawn."""
+        from tests.fixtures.scenarios import Scenario
+
+        no_vehicle = Scenario(
+            name="bed_camera_drawn_zone",
+            frames=scenarios.CLEAN_LOAD.frames,
+            tracks=scenarios.CLEAN_LOAD.tracks,
+            vehicle=False,
+            expected_loads=1,
+        )
+        pipeline, session_id, _ = _build(
+            no_vehicle, tmp_path, factory, calibration=self._bed_calibration()
+        )
+        pipeline.run()
+        assert _durable_counts(factory, session_id) == (1, 0)
+
+    def test_the_zone_is_present_on_every_frame_not_only_when_a_truck_is_seen(self) -> None:
+        """The property that makes the mode work: it does not depend on a detection."""
+        from app.vision.pipeline import FIXED_BED_KEY
+
+        pipeline = CameraPipeline(
+            camera_id=None,
+            session_id=1,
+            vehicle_label="Vehicle 1",
+            source=FileSource(__file__, sampler=Sampler(pipeline_fps=FPS), nominal_fps=FPS),
+            detector=scenarios.CLEAN_LOAD.detector(),
+            tracker=TrackerBundle(),
+            fsm=CountingFsm(FsmParams()),
+            calibration=self._bed_calibration(),
+            sink=ShadowSink(),
+        )
+        zones = pipeline._derive_zones([])  # noqa: SLF001 - no vehicles at all
+        assert list(zones) == [FIXED_BED_KEY]
+        assert not zones[FIXED_BED_KEY].zone.is_degenerate()
+
+    def test_the_key_is_stable_so_fs304_dedup_still_holds(self) -> None:
+        """A key that changed per frame would let one sack be counted repeatedly."""
+        from app.vision.pipeline import FIXED_BED_KEY
+
+        calibration = self._bed_calibration()
+        pipeline = CameraPipeline(
+            camera_id=None,
+            session_id=1,
+            vehicle_label="Vehicle 1",
+            source=FileSource(__file__, sampler=Sampler(pipeline_fps=FPS), nominal_fps=FPS),
+            detector=scenarios.CLEAN_LOAD.detector(),
+            tracker=TrackerBundle(),
+            fsm=CountingFsm(FsmParams()),
+            calibration=calibration,
+            sink=ShadowSink(),
+        )
+        first = pipeline._derive_zones([])  # noqa: SLF001
+        second = pipeline._derive_zones([])  # noqa: SLF001
+        assert list(first) == list(second) == [FIXED_BED_KEY]
+
+    def test_the_default_is_still_fs306(self) -> None:
+        """A camera that CAN see whole trucks keeps the zone that follows them."""
+        plain = Calibration(loading_zone=LOADING_ZONE, bed_band=BED_BAND, bed_inset=0.05)
+        assert plain.uses_fixed_bed is False
+
+    def test_a_half_drawn_bed_is_not_treated_as_a_bed(self) -> None:
+        """Two points is not a polygon; falling back to FS-306 beats a degenerate zone."""
+        two_points = Calibration(
+            loading_zone=LOADING_ZONE,
+            bed_band=BED_BAND,
+            fixed_bed_zone=[(10.0, 10.0), (20.0, 20.0)],
+        )
+        assert two_points.uses_fixed_bed is False

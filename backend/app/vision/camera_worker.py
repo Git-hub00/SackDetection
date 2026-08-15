@@ -107,11 +107,17 @@ def _calibration(camera: Camera, width: int, height: int):  # noqa: ANN202
     current = (camera.calibration or {}).get("current") or {}
     zone = [(float(x), float(y)) for x, y in current.get("loading_zone", [])]
     band = current.get("bed_band") or {}
+    bed = current.get("fixed_bed_zone")
     return Calibration.from_normalised(
         zone,
         (float(band.get("y1", 0.35)), float(band.get("y2", 0.95))),
         width=width,
         height=height,
+        # FS-103/OQ-18: when the operator drew the bed, counting happens against it
+        # rather than against a detected vehicle. Dropping it here would silently
+        # revert the camera to FS-306 — and on a bed-mounted camera FS-306 counts
+        # zero, which is exactly the fault this mode exists to fix.
+        fixed_bed_zone=[(float(x), float(y)) for x, y in bed] if bed else None,
     )
 
 

@@ -25,17 +25,28 @@ export function CalibrationEditor({
   cameraId,
   initialZone,
   initialBand,
+  initialBed,
   onSave,
   onCancel,
 }: {
   cameraId: number
   initialZone?: Point[]
   initialBand?: { y1: number; y2: number }
-  onSave: (zone: Point[], band: { y1: number; y2: number }) => Promise<void>
+  initialBed?: Point[] | null
+  onSave: (
+    zone: Point[],
+    band: { y1: number; y2: number },
+    bed: Point[] | null,
+  ) => Promise<void>
   onCancel: () => void
 }) {
   const [zone, setZone] = useState<Point[]>(initialZone ?? [])
   const [band, setBand] = useState(initialBand ?? { y1: 0.55, y2: 0.75 })
+  const [bed, setBed] = useState<Point[]>(initialBed ?? [])
+  // Which polygon a click adds to. Two different regions with two different jobs:
+  // the loading zone filters what is looked at; the bed is what a sack must cross
+  // into to be counted.
+  const [drawing, setDrawing] = useState<'zone' | 'bed'>('zone')
   const [drag, setDrag] = useState<'y1' | 'y2' | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
@@ -53,7 +64,9 @@ export function CalibrationEditor({
   const addPoint = (event: React.MouseEvent) => {
     if (drag) return
     const point = relative(event)
-    if (point) setZone((current) => [...current, point])
+    if (!point) return
+    const append = drawing === 'zone' ? setZone : setBed
+    append((current) => [...current, point])
   }
 
   const move = (event: React.MouseEvent) => {
@@ -66,6 +79,11 @@ export function CalibrationEditor({
   const problem = (): string | null => {
     if (zone.length < MIN_POINTS)
       return `The loading zone needs at least ${MIN_POINTS} points — click the frame to add them.`
+    // A part-drawn bed is worse than no bed: the server would reject it, and if it
+    // did not, a two-point polygon has no area and would count nothing. Refuse the
+    // half-state rather than silently dropping the operator's clicks.
+    if (bed.length > 0 && bed.length < MIN_POINTS)
+      return `The fixed bed outline needs at least ${MIN_POINTS} points, or none at all — clear it if you did not mean to draw one.`
     const [low, high] = band.y1 <= band.y2 ? [band.y1, band.y2] : [band.y2, band.y1]
     if (high - low < MIN_BAND)
       return 'The vehicle-bed band is too thin to be usable. Drag the two lines further apart.'
@@ -83,7 +101,7 @@ export function CalibrationEditor({
     try {
       // Normalised so the band is always y1 < y2 whichever way it was dragged.
       const [y1, y2] = band.y1 <= band.y2 ? [band.y1, band.y2] : [band.y2, band.y1]
-      await onSave(zone, { y1, y2 })
+      await onSave(zone, { y1, y2 }, bed.length >= MIN_POINTS ? bed : null)
     } catch (exc) {
       setError(exc instanceof Error ? exc.message : String(exc))
     } finally {
@@ -91,13 +109,40 @@ export function CalibrationEditor({
     }
   }
 
-  const path = zone.map(([x, y]) => `${x * 100},${y * 100}`).join(' ')
+  const pathOf = (points: Point[]) => points.map(([x, y]) => `${x * 100},${y * 100}`).join(' ')
+  const active = drawing === 'zone' ? zone : bed
+  const setActive = drawing === 'zone' ? setZone : setBed
 
   return (
     <div className="space-y-2">
       <p className="text-xs text-slate-400">
         Click the frame to trace the loading zone. Drag the two orange lines to the top and bottom
         of the vehicle bed.
+      </p>
+
+      {/* Two modes because two camera geometries. A camera looking ACROSS a bay sees
+       * the whole vehicle, so the bed band is enough. A camera looking straight DOWN
+       * INTO the bed never sees a vehicle-shaped object at all — with only a band,
+       * the pipeline finds no vehicle, derives no counting region and reports a
+       * healthy zero forever. Tracing the bed explicitly is what makes that camera
+       * countable (FS-306 fixed-bed mode). */}
+      <div className="flex flex-wrap items-center gap-2" role="group" aria-label="Drawing mode">
+        {(['zone', 'bed'] as const).map((mode) => (
+          <Button
+            key={mode}
+            tone={drawing === mode ? 'primary' : undefined}
+            aria-pressed={drawing === mode}
+            onClick={() => setDrawing(mode)}
+          >
+            {mode === 'zone' ? 'Draw loading zone' : 'Draw fixed bed (optional)'}
+          </Button>
+        ))}
+      </div>
+
+      <p className="text-xs text-slate-500">
+        {drawing === 'zone'
+          ? 'Clicks add points to the blue loading-zone outline.'
+          : 'Clicks add points to the green bed outline. Use this when the camera looks into the bed and never sees the whole vehicle. Leave it empty otherwise.'}
       </p>
 
       <div
@@ -136,7 +181,7 @@ export function CalibrationEditor({
         >
           {zone.length >= 2 && (
             <polygon
-              points={path}
+              points={pathOf(zone)}
               fill="rgba(37,99,235,0.20)"
               stroke="#2563eb"
               strokeWidth={0.4}
@@ -144,7 +189,20 @@ export function CalibrationEditor({
             />
           )}
           {zone.map(([x, y], index) => (
-            <circle key={`${x}-${y}-${index}`} cx={x * 100} cy={y * 100} r={0.9} fill="#2563eb" />
+            <circle key={`zone-${x}-${y}-${index}`} cx={x * 100} cy={y * 100} r={0.9} fill="#2563eb" />
+          ))}
+          {bed.length >= 2 && (
+            <polygon
+              points={pathOf(bed)}
+              fill="rgba(22,163,74,0.20)"
+              stroke="#16a34a"
+              strokeWidth={0.4}
+              strokeDasharray="2 1"
+              vectorEffect="non-scaling-stroke"
+            />
+          )}
+          {bed.map(([x, y], index) => (
+            <circle key={`bed-${x}-${y}-${index}`} cx={x * 100} cy={y * 100} r={0.9} fill="#16a34a" />
           ))}
         </svg>
 
@@ -186,15 +244,19 @@ export function CalibrationEditor({
         <Button tone="primary" disabled={busy} onClick={save}>
           Save calibration
         </Button>
-        <Button onClick={() => setZone([])} disabled={zone.length === 0}>
-          Clear zone
+        <Button onClick={() => setActive([])} disabled={active.length === 0}>
+          Clear {drawing === 'zone' ? 'zone' : 'bed'}
         </Button>
-        <Button onClick={() => setZone((current) => current.slice(0, -1))} disabled={zone.length === 0}>
+        <Button
+          onClick={() => setActive((current) => current.slice(0, -1))}
+          disabled={active.length === 0}
+        >
           Undo point
         </Button>
         <Button onClick={onCancel}>Cancel</Button>
         <span className="text-xs text-slate-500">
-          {zone.length} point{zone.length === 1 ? '' : 's'} · bed {(band.y1 * 100).toFixed(0)}% →{' '}
+          zone {zone.length} point{zone.length === 1 ? '' : 's'} · bed outline {bed.length} point
+          {bed.length === 1 ? '' : 's'} · band {(band.y1 * 100).toFixed(0)}% →{' '}
           {(band.y2 * 100).toFixed(0)}%
         </span>
       </div>

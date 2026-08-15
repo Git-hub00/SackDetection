@@ -54,7 +54,14 @@ from app.vision.counting_fsm import (
     VehicleZone,
 )
 from app.vision.detect import Detector
-from app.vision.geometry import Box, bottom_center, center, interior_zone, point_in_polygon
+from app.vision.geometry import (
+    Box,
+    bottom_center,
+    bounding_box,
+    center,
+    interior_zone,
+    point_in_polygon,
+)
 from app.vision.health import (
     BANNER_OFFLINE,
     CameraHealth,
@@ -69,6 +76,13 @@ from app.vision.stream import Frame, FrameSource, Sampler
 from app.vision.tracker import TrackerBundle
 
 log = structlog.get_logger("pipeline")
+
+#: The `vehicle_key` used when counting against an operator-drawn bed rather than a
+#: detected vehicle. Stable across frames on purpose: FS-304 dedups on
+#: (track, vehicle, kind), so a key that changed per frame would let one sack be
+#: counted repeatedly. It is deliberately not "vehicle-<n>" so a reader of the event
+#: log can tell which mode produced a count.
+FIXED_BED_KEY = "bed"
 
 
 @dataclass(frozen=True)
@@ -97,6 +111,28 @@ class Calibration:
     loading_zone: list[tuple[float, float]]
     bed_band: tuple[float, float]
     bed_inset: float = 0.05
+    #: FS-103/OQ-18 — a bed region drawn directly by the operator, in PIXELS, used
+    #: **instead of** deriving one from a detected vehicle.
+    #:
+    #: FS-306 defines the counting region as `vehicle bbox ∩ bed band`, which assumes
+    #: the whole truck is in shot. Real mill cameras are frequently not mounted that
+    #: way: at an unloading point the camera looks down *into* the bed and the truck
+    #: fills the entire frame, so there is no vehicle-shaped object to detect. On
+    #: footage like that the derived zone is degenerate on every frame, no sack can
+    #: ever be "inside a vehicle", no session opens, and the count is zero — with a
+    #: perfect detector. It is a mounting problem, not a model problem.
+    #:
+    #: FR-101 requires the system to work with the mill's *existing* cameras, so this
+    #: is the mode that makes such a camera usable: the operator draws the bed once
+    #: and it becomes the counting region for as long as the camera does not move.
+    #: None keeps the FS-306 behaviour, which stays the default because a derived
+    #: zone follows a truck that parks slightly differently each time.
+    fixed_bed_zone: list[tuple[float, float]] | None = None
+
+    @property
+    def uses_fixed_bed(self) -> bool:
+        """Whether counting is against a drawn bed rather than a detected vehicle."""
+        return bool(self.fixed_bed_zone) and len(self.fixed_bed_zone or []) >= 3
 
     def __post_init__(self) -> None:
         # On the dataclass itself, so `Calibration(...)` and `replace(...)` are
@@ -113,12 +149,16 @@ class Calibration:
         width: int,
         height: int,
         bed_inset: float = 0.05,
+        fixed_bed_zone: list[tuple[float, float]] | None = None,
     ) -> Calibration:
         """Convert an operator-drawn 0–1 calibration to pixels for this frame size.
 
         The single conversion point between the two coordinate spaces. Called once
         the frame size is known, so a camera re-encoded from 1080p to 720p keeps the
         zone the operator drew instead of pointing at a quarter of the frame.
+
+        `fixed_bed_zone` is scaled the same way and for the same reason — it is drawn
+        in the same editor, on the same picture.
         """
         if width <= 0 or height <= 0:
             raise ValueError(f"frame size {width}x{height} cannot scale a calibration")
@@ -126,6 +166,9 @@ class Calibration:
             loading_zone=[(x * width, y * height) for x, y in loading_zone],
             bed_band=(bed_band[0] * height, bed_band[1] * height),
             bed_inset=bed_inset,
+            fixed_bed_zone=(
+                [(x * width, y * height) for x, y in fixed_bed_zone] if fixed_bed_zone else None
+            ),
         )
 
     @staticmethod
@@ -953,6 +996,30 @@ class CameraPipeline:
         return replace(tracked, zones=flags)
 
     def _derive_zones(self, vehicles: list[TrackedObject]) -> dict[str, VehicleZone]:
+        """The regions a sack must cross into to be counted (FS-306).
+
+        Two modes, and which one applies is a property of how the camera is mounted:
+
+        * **Vehicle-derived** (default, FS-306): the zone is each detected truck's
+          bbox intersected with the bed band, so it follows a truck that parks a
+          little differently each time. Requires the whole truck to be in shot.
+        * **Fixed bed** (FS-103/OQ-18): the operator drew the bed once and counting
+          happens against that. This is the mode for a camera looking down *into* the
+          bed — the truck fills the frame, nothing vehicle-shaped is detectable, and
+          the derived zone would be degenerate on every frame. That produces a count
+          of zero from a perfect detector, so without this mode such a camera cannot
+          be used at all (FR-101 requires the mill's existing cameras to work).
+        """
+        if self.calibration.uses_fixed_bed:
+            # One zone for the camera, present on every frame whether or not a truck
+            # was recognised. `FIXED_BED_KEY` is a stable vehicle_key, so FS-304's
+            # per-(track, vehicle) dedup and the FSM's attribution work unchanged.
+            return {
+                FIXED_BED_KEY: VehicleZone(
+                    vehicle_key=FIXED_BED_KEY,
+                    zone=bounding_box(self.calibration.fixed_bed_zone or []),
+                )
+            }
         zones: dict[str, VehicleZone] = {}
         for vehicle in vehicles:
             key = f"vehicle-{vehicle.track_id}"

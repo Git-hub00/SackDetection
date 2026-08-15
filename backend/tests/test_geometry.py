@@ -7,6 +7,7 @@ import pytest
 from app.vision.geometry import (
     Box,
     bottom_center,
+    bounding_box,
     center,
     interior_zone,
     iou,
@@ -158,3 +159,60 @@ class TestPolygonArea:
         drawn = [(0.1, 0.2), (0.9, 0.2), (0.9, 0.9), (0.1, 0.9)]
         pixels = [(x * 1920, y * 1080) for x, y in drawn]
         assert polygon_area(pixels) == pytest.approx(0.8 * 1920 * 0.7 * 1080)
+
+
+class TestBoundingBox:
+    """FS-103 fixed-bed mode: the drawn bed polygon becomes the counting region.
+
+    This is the only path by which a camera that looks INTO the bed — and so never
+    sees a vehicle-shaped object for `interior_zone` to work from — counts anything
+    at all. A wrong box here is not a visual glitch: it is a shift silently counting
+    zero.
+    """
+
+    def test_it_encloses_a_drawn_polygon(self) -> None:
+        assert bounding_box(SQUARE) == Box(0.0, 0.0, 10.0, 10.0)
+
+    def test_it_encloses_a_concave_polygon(self) -> None:
+        """The notch is inside the box. Documented and deliberate: detections are
+        already filtered against the loading-zone polygon before they get here."""
+        assert bounding_box(CONCAVE) == Box(0.0, 0.0, 10.0, 10.0)
+
+    def test_point_order_does_not_matter(self) -> None:
+        """An operator can trace a bed clockwise or anticlockwise, and can start at
+        any corner. All six orderings of a triangle must give the same bed."""
+        triangle = [(4.0, 9.0), (1.0, 2.0), (7.0, 5.0)]
+        expected = Box(1.0, 2.0, 7.0, 9.0)
+        for start in range(3):
+            rotated = triangle[start:] + triangle[:start]
+            assert bounding_box(rotated) == expected
+            assert bounding_box(list(reversed(rotated))) == expected
+
+    @pytest.mark.parametrize("polygon", [[], [(1.0, 1.0)], [(1.0, 1.0), (5.0, 5.0)]])
+    def test_too_few_points_yields_a_degenerate_box(self, polygon: list[tuple[float, float]]) -> None:
+        """Fewer than three points cannot enclose a bed. Returning the degenerate box
+        makes the FSM read the zone as unobservable — which is surfaced — rather than
+        as an empty bed, which would be reported as a confident zero."""
+        assert bounding_box(polygon) == Box(0.0, 0.0, 0.0, 0.0)
+
+    def test_a_degenerate_box_reads_as_unobservable(self) -> None:
+        """`is_degenerate`, not `contains`, is the property callers depend on.
+
+        `Box.contains` is inclusive on all four edges, so `Box(0,0,0,0)` does hold
+        the single point (0, 0) — a corner-of-frame detection. That is why every
+        consumer of a derived zone tests `is_degenerate()` first and reports the
+        zone unobservable, instead of trusting membership.
+        """
+        empty = bounding_box([])
+        assert empty.is_degenerate()
+        assert empty.area == 0.0
+        assert not empty.contains((5.0, 5.0))
+
+    def test_a_collinear_bed_is_degenerate_not_a_thin_bed(self) -> None:
+        """Three points on a line clear the vertex count but enclose nothing.
+
+        The API refuses this at save time (minimum-area check), and the box it would
+        have produced is degenerate — so neither layer can turn it into a bed that
+        silently counts zero.
+        """
+        assert bounding_box([(0.0, 5.0), (4.0, 5.0), (9.0, 5.0)]).is_degenerate()
