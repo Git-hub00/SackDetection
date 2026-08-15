@@ -1,0 +1,306 @@
+"""Request/response models mirroring TDD §6.
+
+Every response model is explicit rather than "whatever the ORM row had". Two
+reasons that matter here: the API is the only thing the dashboard can see, so a
+field silently disappearing is a screen silently going blank; and a count is a
+number someone may dispute months later, so what the API says a session contains
+has to be pinned by a schema and a test rather than by an ORM default.
+
+Where a count could be misread, the field name says which count it is:
+``loaded_count``/``removed_count`` are the AI's own tallies and never change,
+``net_count`` is derived by the database, and ``corrected_net`` is an operator's
+override that sits alongside them instead of replacing them (BR-23).
+"""
+
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Annotated, Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+Severity = Literal["red", "orange"]
+SessionStatus = Literal["ACTIVE", "DEPARTING", "COMPLETED", "PROCESSING", "FAILED"]
+CameraStatusName = Literal["OK", "OFFLINE", "POOR_VIEW", "UNREACHABLE"]
+
+
+class Model(BaseModel):
+    model_config = ConfigDict(from_attributes=True, populate_by_name=True)
+
+
+# ── Areas & cameras ────────────────────────────────────────────────────────
+
+
+class AreaIn(Model):
+    name: Annotated[str, Field(min_length=1, max_length=120)]
+
+
+class AreaOut(Model):
+    id: int
+    name: str
+
+
+class AreaModeIn(Model):
+    mode: Literal["AUTO", "MANUAL"]
+
+
+class CameraIn(Model):
+    name: Annotated[str, Field(min_length=1, max_length=120)]
+    area_id: int
+    stream_url: Annotated[str, Field(min_length=1, max_length=2000)]
+    is_primary: bool = False
+
+
+class CameraPatch(Model):
+    name: Annotated[str, Field(min_length=1, max_length=120)] | None = None
+    stream_url: Annotated[str, Field(min_length=1, max_length=2000)] | None = None
+    is_primary: bool | None = None
+
+
+class BedBand(Model):
+    """Vehicle-bed band as a fraction of frame height (0 = top, 1 = bottom)."""
+
+    y1: Annotated[float, Field(ge=0.0, le=1.0)]
+    y2: Annotated[float, Field(ge=0.0, le=1.0)]
+
+
+#: Normalised point. The bound is the contract: the pipeline works in pixels, and a
+#: pixel value arriving here would be stored as a calibration ~1900x larger than the
+#: frame, which silently rejects every detection.
+NormalisedPoint = tuple[
+    Annotated[float, Field(ge=0.0, le=1.0)], Annotated[float, Field(ge=0.0, le=1.0)]
+]
+
+
+class CalibrationIn(Model):
+    """FS-103 calibration **in normalised 0-1 coordinates**.
+
+    Normalised rather than pixels so a zone drawn once survives an encoder
+    resolution change. The conversion to pixels happens in exactly one place
+    (`Calibration.from_normalised`), and both ends refuse the other unit.
+    """
+
+    loading_zone: list[NormalisedPoint]
+    bed_band: BedBand
+    ref_frame: bool = True
+
+
+class RecordingIn(Model):
+    policy: Literal["OFF", "ON", "ASK"]
+    retention_days: Annotated[int, Field(ge=1, le=3650)] | None = None
+
+
+class CameraOut(Model):
+    id: int
+    name: str
+    area_id: int
+    stream_url: str
+    is_primary: bool
+    status: CameraStatusName
+    below_floor: bool
+    probe: dict | None = None
+    calibration: dict | None = None
+    recording_policy: str
+    recording_retention_days: int | None = None
+
+
+# ── Sessions ───────────────────────────────────────────────────────────────
+
+
+class CountEventOut(Model):
+    id: int
+    camera_id: int | None = None
+    track_id: int
+    vehicle_label: str
+    type: Literal["LOAD", "REMOVE"]
+    source: str
+    ts: datetime
+    confidence: float
+    evidence_asset_id: int | None = None
+
+
+class CorrectionOut(Model):
+    id: int
+    original_net: int
+    corrected_net: int
+    reason: str | None = None
+    evidence_ref: str | None = None
+    actor: str
+    created_at: datetime
+
+
+class CorrectionIn(Model):
+    corrected_net: Annotated[int, Field(ge=0, le=100_000)]
+    reason: Annotated[str, Field(max_length=2000)] | None = None
+    evidence_ref: Annotated[str, Field(max_length=500)] | None = None
+
+
+class AlertOut(Model):
+    id: int
+    session_id: int | None = None
+    camera_id: int | None = None
+    code: str
+    severity: str
+    message: str
+    started_at: datetime
+    ended_at: datetime | None = None
+    evidence_asset_id: int | None = None
+    reviewed_at: datetime | None = None
+    #: Evidence provenance: `clip` is complete | partial | unavailable | failed, with
+    #: `clip_coverage` when partial. Without this on the wire, the migration that
+    #: added the column changes nothing an operator can see — and a 40%-covered clip
+    #: reaches the reviewer looking complete, which is the BR-19 claim it exists to
+    #: prevent.
+    extra: dict | None = None
+
+
+class GapOut(Model):
+    id: int
+    camera_id: int
+    started_at: datetime
+    ended_at: datetime
+    status: str
+
+
+class MediaOut(Model):
+    id: int
+    kind: str
+    size_bytes: int
+    camera_id: int | None = None
+    ts_start: datetime | None = None
+    ts_end: datetime | None = None
+    retention_until: datetime | None = None
+
+
+class SessionSummary(Model):
+    id: int
+    type: str
+    area_id: int | None = None
+    vehicle_label: str
+    status: str
+    mode: str
+    preexisting_sacks: bool
+    loaded_count: int
+    removed_count: int
+    net_count: int
+    #: Aliased to the DDL's `corrected_count` column. The alias is deliberate: the
+    #: API speaks of a net figure (it is compared against `net_count`), the schema
+    #: column is named `corrected_count`, and writing to a name the table does not
+    #: have is a silent no-op — which is exactly the bug this alias replaced.
+    corrected_net: int | None = Field(default=None, validation_alias="corrected_count")
+    started_at: datetime | None = None
+    ended_at: datetime | None = None
+    finalized_at: datetime | None = None
+    #: Populated by the list endpoint so the History screen can badge a row
+    #: without a second request per session (FS-706).
+    alert_count: int = 0
+    unreviewed_alert_count: int = 0
+    #: Whether any window of this session went unwatched (FS-1103/BR-19). A history
+    #: row for an incomplete count must not look identical to a clean one, and the
+    #: flag has to travel with the LIST payload — an operator scanning a day of loads
+    #: will not open each row to find out.
+    has_unverified_gap: bool = False
+
+
+class SessionDetail(SessionSummary):
+    """The FS-705 payload. `notes` is what tells a reader why a count is odd."""
+
+    notes: list[dict] = Field(default_factory=list)
+    events: list[CountEventOut] = Field(default_factory=list)
+    corrections: list[CorrectionOut] = Field(default_factory=list)
+    alerts: list[AlertOut] = Field(default_factory=list)
+    gaps: list[GapOut] = Field(default_factory=list)
+    media: list[MediaOut] = Field(default_factory=list)
+    model_version_name: str | None = None
+    #: True while no model has cleared NFR-204 — the UI keeps its banner up.
+    bring_up_model: bool = False
+
+
+class SessionStartIn(Model):
+    area_id: int
+
+
+class Page(Model):
+    total: int
+    page: int
+    per_page: int
+
+
+class SessionPage(Model):
+    items: list[SessionSummary]
+    page: Page
+
+
+# ── Uploads ────────────────────────────────────────────────────────────────
+
+
+class UploadOut(Model):
+    id: int
+    filename: str
+    size_bytes: int
+    status: str
+    progress: float
+    error: str | None = None
+    total_frames: int | None = None
+    session_id: int | None = None
+    created_at: datetime
+    eta_seconds: int | None = None
+    #: When this row last actually moved. On the wire because a dead worker is
+    #: otherwise indistinguishable from a slow one: PROCESSING, a 60% bar, and an ETA
+    #: that grows on every poll all render exactly like work in progress. With this,
+    #: the Uploads screen can say the analysis has stopped responding rather than
+    #: leaving an operator watching a bar that will never move again.
+    updated_at: datetime | None = None
+
+
+# ── System ─────────────────────────────────────────────────────────────────
+
+
+class CameraHealthOut(Model):
+    id: int
+    name: str
+    status: CameraStatusName
+    below_floor: bool
+    fps: float | None = None
+    lag_ms: int | None = None
+    banners: list[str] = Field(default_factory=list)
+
+
+class HealthOut(Model):
+    cameras: list[CameraHealthOut]
+    db: bool
+    redis: bool
+    #: Per-service liveness from the heartbeat keys. A service that is not running —
+    #: or one that is an idle stub — reads False here, so the dashboard cannot show
+    #: green for a system that is not counting.
+    workers: dict[str, bool] = Field(default_factory=dict)
+    gpu: dict | None = None
+    #: The active model and whether it has been validated. A dashboard that shows a
+    #: count without this cannot honestly render the bring-up banner.
+    model_version_name: str | None = None
+    bring_up_model: bool = True
+
+
+class ModelVersionOut(Model):
+    """A row of the registry table on the Settings screen (UX §4.7)."""
+
+    id: int
+    name: str
+    engine_path: str
+    is_active: bool
+    created_at: datetime
+    precision: float | None = None
+    recall: float | None = None
+    dataset: str | None = None
+    #: Whether this model cleared NFR-204. Computed from the metrics by the same
+    #: rule the bring-up banner uses, so the table and the banner cannot disagree.
+    validated: bool = False
+
+
+class StorageOut(Model):
+    used_pct: float
+    total_bytes: int
+    free_bytes: int
+    by_kind: dict[str, int]
+    #: Which storage threshold has been crossed, if any (FS-903).
+    level: Literal["OK", "WARN", "ALERT", "STOP"]

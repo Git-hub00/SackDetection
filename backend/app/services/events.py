@@ -52,7 +52,10 @@ class EventDraft:
 
 @dataclass(frozen=True)
 class CommitResult:
-    status: Literal["committed", "duplicate", "failed"]
+    #: ``shadow`` is a non-primary camera declining to commit by design (FS-501).
+    #: It is deliberately distinct from ``duplicate``, which asserts the event is
+    #: already durably stored — a claim a shadow sink cannot make.
+    status: Literal["committed", "duplicate", "failed", "shadow"]
     event_id: int | None = None
     loaded: int | None = None
     removed: int | None = None
@@ -62,6 +65,35 @@ class CommitResult:
 WS_EVENTS_CHANNEL = "ws:events"
 
 DEDUP_CONSTRAINT = "uq_count_events_dedup"
+
+
+class CommitSink:
+    """Where committed events go.
+
+    Declared here rather than in the pipeline because it is the counterpart of
+    `EventDraft`/`CommitResult`, which live here — and because `EventCommitter`
+    must be able to *be* one. It was previously declared in `app.vision.pipeline`,
+    so the real committer only satisfied the interface by duck typing, and nothing
+    would have caught a signature drift between them.
+
+    ``commits_events`` tells the pipeline whether a "not stored" answer is news, and
+    whether the burned-in "count not durable" banner applies. Without it a shadow
+    camera's deliberate suppression (FS-501) would be indistinguishable from a real
+    FS-304 duplicate.
+
+    It is a **property** rather than a plain attribute so a sink whose behaviour
+    changes at run time (one gated on having an assigned session, say) can answer for
+    *now* instead of pinning one value forever.
+    """
+
+    _commits_events: bool = True
+
+    @property
+    def commits_events(self) -> bool:
+        return self._commits_events
+
+    def commit(self, draft: EventDraft) -> CommitResult:  # pragma: no cover - interface
+        raise NotImplementedError
 
 
 def _is_dedup_violation(exc: IntegrityError) -> bool:
@@ -75,7 +107,11 @@ def _is_dedup_violation(exc: IntegrityError) -> bool:
     return DEDUP_CONSTRAINT in str(orig)
 
 
-class EventCommitter:
+class EventCommitter(CommitSink):
+    #: This sink does persist events, so a "duplicate" answer from it is a real
+    #: FS-304 suppression and a caller may act on it (see CommitSink above).
+    _commits_events = True
+
     def __init__(self, session_factory: sessionmaker[Session], publisher: Publisher) -> None:
         self._factory = session_factory
         self._publisher = publisher
@@ -198,6 +234,11 @@ class EventCommitter:
                         severity="red",
                         message=f"Event write failed — count unchanged: {exc}",
                         started_at=draft.ts,
+                        # Closed as written: the write failed at this instant and is
+                        # not an ongoing condition. Left open, every transient blip
+                        # added a red banner that nothing could ever clear, and a run
+                        # of them buried the conditions that were still true.
+                        ended_at=draft.ts,
                     )
                 )
                 session.commit()

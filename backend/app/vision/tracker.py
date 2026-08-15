@@ -74,6 +74,11 @@ class _GreedyIouTracker:
         self._next_id = 1
         self.lost_track_ids: list[int] = []
 
+    def reset(self) -> None:
+        """Drop live tracks; the id counter keeps rising so ids never collide."""
+        self._slots.clear()
+        self.lost_track_ids.clear()
+
     def update(self, detections: list[Detection], ts: float) -> list[TrackedObject]:
         # Expire FIRST. Associating before expiry would let a stale slot be
         # matched and its last_seen_ts refreshed, so the gap would measure 0 and
@@ -209,6 +214,16 @@ class TrackerBundle:
     model_version_name: str = "unspecified"
     sacks: SackTracker = field(default_factory=SackTracker)
     vehicles: VehicleTracker = field(default_factory=VehicleTracker)
+
+    def reset(self) -> None:
+        """Drop every live track after the source's clock jumped.
+
+        Identities cannot survive a timeline discontinuity: the gap-scaled motion
+        gate has no meaningful gap to work with, so keeping tracks would associate
+        across an unknown interval. The caller raises the uncertainty alert.
+        """
+        for tracker in (self.sacks, self.vehicles):
+            tracker.reset()
 
     def update(
         self, detections: list[Detection], ts: float

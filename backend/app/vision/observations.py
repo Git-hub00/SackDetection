@@ -36,7 +36,8 @@ class TrackedObject:
 
 @dataclass(frozen=True)
 class FrameObservation:
-    camera_id: int
+    #: None for an offline run over a file: no camera produced these frames.
+    camera_id: int | None
     ts: float  # system-clock seconds (DR-104); the ONLY ordering time base
     video_ts: float  # video-relative seconds (uploads/catch-up provenance)
     model_version_name: str  # required: provenance is never optional (OQ-19)

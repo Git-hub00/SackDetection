@@ -1,0 +1,166 @@
+{
+  "generated_from": "backend/tests/test_acceptance.py",
+  "complete": true,
+  "missing_verdicts": [],
+  "counts": {
+    "MET": 8,
+    "NOT_MET": 0,
+    "CANNOT_VERIFY_HERE": 11
+  },
+  "verdicts": [
+    {
+      "requirement": "NFR-101",
+      "title": "Count latency \u2014 dashboard updates within 1\u20132 s",
+      "status": "MET",
+      "measured": "commit+publish median 4.1 ms, worst 8.1 ms over 20 events (budget 250 ms)",
+      "reason": "the browser hop is not measured here; only the server half is",
+      "needs": ""
+    },
+    {
+      "requirement": "NFR-102",
+      "title": "Live-stream processing at the FR-104 input floor with no backlog",
+      "status": "CANNOT_VERIFY_HERE",
+      "measured": "this host: 4 CPUs, no CUDA device",
+      "reason": "the target runtime is TensorRT FP16 on a GPU (TDD \u00a72); measuring ONNX-on-CPU here would characterise a different system",
+      "needs": "a run on the deployment host with the MVP camera set connected, checking the pipeline's own backpressure counter stays at zero"
+    },
+    {
+      "requirement": "NFR-103",
+      "title": "Variable loading speed \u2014 no fixed sacks-per-minute assumption",
+      "status": "MET",
+      "measured": "five sacks loaded at 1 per 2 s counted 5; the same five at 1 per 40 s counted 5 (a 20x rate difference)",
+      "reason": "every threshold is a duration scaled by the nominal frame interval",
+      "needs": ""
+    },
+    {
+      "requirement": "NFR-104",
+      "title": "Dashboard responsiveness on a standard mill PC/browser",
+      "status": "CANNOT_VERIFY_HERE",
+      "measured": "the production bundle is 226 kB (70 kB gzipped) with no runtime dependencies beyond React and the router",
+      "reason": "the browser matrix is OQ-16, still open, and no mill PC is available to this harness",
+      "needs": "the dashboard opened on the mill's actual PC and browser, with the live view running for an hour"
+    },
+    {
+      "requirement": "NFR-105",
+      "title": "Upload throughput \u2265 1\u00d7 real-time, never degrading live counting",
+      "status": "CANNOT_VERIFY_HERE",
+      "measured": "",
+      "reason": "'the reference hardware' is OQ-05, still open; and the ratio depends on the same GPU inference NFR-102 does",
+      "needs": "a 60-minute test video on the deployment host, timed end to end"
+    },
+    {
+      "requirement": "NFR-201",
+      "title": "Net-count accuracy \u2014 metric M1 per condition class",
+      "status": "CANNOT_VERIFY_HERE",
+      "measured": "",
+      "reason": "the metric is defined against a human tally of real loads in this mill's condition classes; no synthetic proxy is valid",
+      "needs": "the pilot dataset: recorded loads with an independent manual count per session, across the BRD's condition classes"
+    },
+    {
+      "requirement": "NFR-202",
+      "title": "Exactness \u2014 metric M2",
+      "status": "CANNOT_VERIFY_HERE",
+      "measured": "",
+      "reason": "the metric is defined against a human tally of real loads in this mill's condition classes; no synthetic proxy is valid",
+      "needs": "the pilot dataset: recorded loads with an independent manual count per session, across the BRD's condition classes"
+    },
+    {
+      "requirement": "NFR-203",
+      "title": "Flagged-error coverage \u2014 metric M3",
+      "status": "CANNOT_VERIFY_HERE",
+      "measured": "",
+      "reason": "the metric is defined against a human tally of real loads in this mill's condition classes; no synthetic proxy is valid",
+      "needs": "the pilot dataset: recorded loads with an independent manual count per session, across the BRD's condition classes"
+    },
+    {
+      "requirement": "NFR-204",
+      "title": "Detection quality gate \u2014 \u2265 0.97 precision and recall before pilot",
+      "status": "CANNOT_VERIFY_HERE",
+      "measured": "the gate is enforced: synthetic metrics and any non-PASS verdict keep bring-up mode on, and no model is registered as validated",
+      "reason": "the threshold is defined on a held-out set from this mill's cameras, which does not exist yet",
+      "needs": "labelled frames from the mill's cameras, then training/evaluate.py on that set \u2014 it returns PASS only for real data"
+    },
+    {
+      "requirement": "NFR-301",
+      "title": "Continuous operation with automatic recovery and durable events",
+      "status": "MET",
+      "measured": "a session whose counter cache was lost recovered all 5 events from the durable log on restart",
+      "reason": "24/7 uptime itself is a soak-test property, not a unit one",
+      "needs": ""
+    },
+    {
+      "requirement": "NFR-302",
+      "title": "Graceful degradation \u2014 a camera failure never halts the others",
+      "status": "MET",
+      "measured": "with one camera OFFLINE the healthy camera committed normally, and the outage surfaced as a red CAMERA_OFFLINE alert",
+      "reason": "",
+      "needs": ""
+    },
+    {
+      "requirement": "NFR-401",
+      "title": "Storage management \u2014 usage shown, thresholds warned, purge applied",
+      "status": "MET",
+      "measured": "purge removed 1 expired asset(s), freeing 2048 bytes; the guard classified the volume as OK",
+      "reason": "",
+      "needs": ""
+    },
+    {
+      "requirement": "NFR-402",
+      "title": "Backup \u2014 session/event database backed up daily",
+      "status": "CANNOT_VERIFY_HERE",
+      "measured": "",
+      "reason": "backup is an operational procedure on the deployment host, not behaviour of this codebase; and the media policy is OQ-10, still open",
+      "needs": "a pg_dump schedule on the mill host plus a restore rehearsal, recorded in ops/install.md"
+    },
+    {
+      "requirement": "NFR-501",
+      "title": "Network exposure \u2014 LAN-only, no public internet exposure in MVP",
+      "status": "CANNOT_VERIFY_HERE",
+      "measured": "configured bind is '0.0.0.0'",
+      "reason": "whether that address is reachable from outside the mill is a property of the site's network, which no test here can observe. C6 means there is no authentication to fall back on, so this must be verified at the firewall.",
+      "needs": "a port scan of the host from outside the trusted segment, recorded in the Gate 5 security verdict; residual risk is R-06"
+    },
+    {
+      "requirement": "NFR-601",
+      "title": "Worker privacy & CCTV compliance (DPDP Act 2023)",
+      "status": "CANNOT_VERIFY_HERE",
+      "measured": "",
+      "reason": "a legal determination, explicitly flagged in the BRD as requiring review rather than engineering sign-off. FR-1308's 'images kept permanently' is the specific item needing validation.",
+      "needs": "legal review against OQ-09, then a retention decision for IMAGE_FIRST/IMAGE_FINAL \u2014 the retention engine already honours whatever `retention_until` those rows carry"
+    },
+    {
+      "requirement": "NFR-701",
+      "title": "Operating conditions \u2014 alert rather than silently claim accuracy",
+      "status": "MET",
+      "measured": "poor view, offline, below-floor and missing-video each have a catalogue code, a severity and a banner string; the frontend renders the banner strip on every screen",
+      "reason": "whether the detector copes with this mill's dust and night lighting is NFR-201's question, not this one",
+      "needs": ""
+    },
+    {
+      "requirement": "NFR-702",
+      "title": "Language & clarity \u2014 English at MVP, Tamil as a fast-follow",
+      "status": "MET",
+      "measured": "10 alert banners defined as module constants; upload refusal strings likewise, asserted against the FSD verbatim",
+      "reason": "centralised so a Tamil pass is a translation table rather than a search through templates",
+      "needs": ""
+    },
+    {
+      "requirement": "NFR-801",
+      "title": "Camera scalability \u2014 add cameras without architectural redesign",
+      "status": "MET",
+      "measured": "7 cameras in one area accepted as data; one worker process per camera, so scaling is a row plus a process",
+      "reason": "the per-camera CPU cost is NFR-102's question, not this one",
+      "needs": ""
+    },
+    {
+      "requirement": "NFR-802",
+      "title": "Future expansion \u2014 more areas, mobile, multi-mill without rework",
+      "status": "CANNOT_VERIFY_HERE",
+      "measured": "",
+      "reason": "an architectural judgement about work not yet specified; no test can settle it",
+      "needs": "a design review when a second site is actually scoped"
+    }
+  ],
+  "generated_at": "2026-08-14T20:07:07.400918+00:00",
+  "commit": "7058907"
+}

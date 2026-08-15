@@ -112,3 +112,14 @@ def interior_zone(vehicle_bbox: BBox, bed_band: tuple[float, float], bed_inset: 
     dx = (x2 - x1) * bed_inset
     dy = max(0.0, zy2 - zy1) * bed_inset
     return Box(zx1 + dx, zy1 + dy, zx2 - dx, zy2 - dy)
+
+
+def polygon_area(polygon: list[Point]) -> float:
+    """Shoelace area in px². Used to refuse a calibration too small to hold a sack."""
+    if len(polygon) < 3:
+        return 0.0
+    total = 0.0
+    for index, (x1, y1) in enumerate(polygon):
+        x2, y2 = polygon[(index + 1) % len(polygon)]
+        total += x1 * y2 - x2 * y1
+    return abs(total) / 2.0

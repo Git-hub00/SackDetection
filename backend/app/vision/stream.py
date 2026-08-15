@@ -20,6 +20,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any, Protocol
 from urllib.parse import urlsplit, urlunsplit
 
@@ -77,6 +78,7 @@ class Sampler:
         shed_fps: int = 8,
         max_backlog_s: float = 3.0,
         recover_backlog_s: float | None = None,
+        sustained_shed_s: float = 60.0,
         health: SourceHealth | None = None,
     ) -> None:
         self.pipeline_fps = pipeline_fps
@@ -89,7 +91,10 @@ class Sampler:
             recover_backlog_s if recover_backlog_s is not None else max_backlog_s * 0.5
         )
         self.health = health
-        self.sustained_shed_s = 60.0  # FSD §13: SYSTEM alert if sustained > 60 s
+        # FSD §13: SYSTEM alert if sustained > 60 s. A constructor argument, not a
+        # hard-coded constant: config.pipeline.sustained_shed_s is the named key
+        # validation retunes, and a literal here would make that key inert.
+        self.sustained_shed_s = sustained_shed_s
         self._next_due: float | None = None
         self.shedding = False
         self._shedding_since: float | None = None
@@ -384,3 +389,58 @@ class RtspSource(_CaptureBase):
                 continue
             yield Frame(image=image, ts=ts, video_ts=video_ts, index=self._index)
             self._index += 1
+
+
+def probe_stream(url: str, *, timeout_s: float = 8.0) -> dict:
+    """Open a stream once and report what it is (FS-101).
+
+    Called before a camera row is created, so a URL that cannot be opened is a 422
+    with the reason rather than a row that quietly never produces a frame. The
+    quality floor is evaluated here too, so FS-102's badge is set from the moment
+    the camera exists instead of after the first session.
+    """
+    import cv2
+
+    from app.vision.health import below_quality_floor
+
+    scheme = urlsplit(url).scheme.lower()
+    if scheme and scheme not in ALLOWED_STREAM_SCHEMES and scheme != "file":
+        # Same allow-list the live source enforces: an operator-supplied URL is the
+        # one untrusted string that reaches a decoder (threat model surface 4).
+        return {
+            "ok": False,
+            "reason": f"unsupported stream scheme {scheme!r}",
+            "allowed": sorted(ALLOWED_STREAM_SCHEMES),
+        }
+    capture = cv2.VideoCapture(url[len("file://") :] if scheme == "file" else url)
+    try:
+        if not capture.isOpened():
+            return {"ok": False, "reason": "the stream could not be opened"}
+        ok, frame = capture.read()
+        if not ok or frame is None:
+            return {"ok": False, "reason": "opened but produced no decodable frame"}
+        height, width = frame.shape[:2]
+        fps = float(capture.get(cv2.CAP_PROP_FPS) or 0.0)
+        probe = {
+            "ok": True,
+            "width": int(width),
+            "height": int(height),
+            "fps": fps or None,
+            "probed_at": datetime.now(UTC).isoformat(),
+        }
+        # An unreadable fps is reported as unknown AND treated as below the floor:
+        # a feed whose rate cannot be established is not one whose accuracy can be
+        # warranted (FS-102).
+        probe["below_floor"] = below_quality_floor(
+            int(width),
+            int(height),
+            fps if fps > 0 else float("nan"),
+            min_width=1920,
+            min_height=1080,
+            min_fps=15,
+        )
+        return probe
+    except Exception as exc:  # noqa: BLE001 - a probe reports, it does not raise
+        return {"ok": False, "reason": f"{type(exc).__name__}: {exc}"}
+    finally:
+        capture.release()

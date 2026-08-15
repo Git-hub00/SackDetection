@@ -1,0 +1,7 @@
+path: /home/user/SackDetection/training/dataset/synth
+train: images/train
+val: images/val
+test: images/test
+names:
+  0: sack
+  1: vehicle

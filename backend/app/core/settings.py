@@ -21,7 +21,14 @@ import os
 from pathlib import Path
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 # backend/app/core/settings.py → repo root is three levels above ``app``.
 # In containers the same relative shape holds: /srv/backend/app + /srv/config.
@@ -73,6 +80,11 @@ class SessionsCfg(_Section):
     t_vehicle_absent_s: float = Field(gt=0)
     t_finalize_s: float
     t_reassociate_min: float = Field(gt=0)
+    t_primary_unhealthy_s: float = Field(gt=0)
+    failover_cooldown_s: float = Field(ge=0)
+    reassoc_size_tolerance: float = Field(gt=0, le=1.0)
+    reassoc_match_min: float = Field(ge=0.0, le=1.0)
+    reassoc_ambiguous_min: float = Field(ge=0.0, le=1.0)
 
     @field_validator("t_finalize_s")
     @classmethod
@@ -82,6 +94,14 @@ class SessionsCfg(_Section):
         if not (10.0 <= v <= 20.0):
             raise ValueError("t_finalize_s must be within 10–20 s (BR-15)")
         return v
+
+    @model_validator(mode="after")
+    def _match_above_ambiguous(self) -> SessionsCfg:
+        # Inverted thresholds would make every marginal re-association a
+        # confident merge — two vehicles' loads in one record, and no alert.
+        if self.reassoc_match_min < self.reassoc_ambiguous_min:
+            raise ValueError("reassoc_match_min must be >= reassoc_ambiguous_min")
+        return self
 
 
 class HealthCfg(_Section):
@@ -109,10 +129,25 @@ class ClipsCfg(_Section):
     retention_days: int = Field(gt=0)
 
 
+class RingCfg(_Section):
+    window_s: float = Field(gt=0)
+    segment_len_s: float = Field(gt=0)
+
+
 class UploadsCfg(_Section):
     max_bytes: int = Field(gt=0)
     containers: list[str]
     codecs: list[str]
+    #: Decompression-bomb bounds. A file can be inside the byte cap and still be a
+    #: denial of service on the worker (threat model surface 2).
+    max_width: int = Field(gt=0)
+    max_height: int = Field(gt=0)
+    max_fps: int = Field(gt=0)
+    max_duration_s: int = Field(gt=0)
+    #: Rate bounds, so one client cannot fill the media volume as fast as the
+    #: network allows.
+    max_concurrent: int = Field(gt=0)
+    max_per_hour: int = Field(gt=0)
 
 
 class StorageCfg(_Section):
@@ -152,11 +187,23 @@ class FileConfig(_Section):
     health: HealthCfg
     quality_floor: QualityFloorCfg
     clips: ClipsCfg
+    ring: RingCfg
     uploads: UploadsCfg
     storage: StorageCfg
     stream_out: StreamOutCfg
     model: ModelCfg
     server: ServerCfg
+
+    @model_validator(mode="after")
+    def _ring_window_holds_a_whole_clip(self) -> FileConfig:
+        required = self.clips.pre_s + self.clips.post_s + self.ring.segment_len_s
+        if self.ring.window_s < required:
+            raise ValueError(
+                f"ring.window_s ({self.ring.window_s}) must be at least "
+                f"clips.pre_s + clips.post_s + ring.segment_len_s ({required}); a shorter "
+                "window truncates every evidence clip's pre-roll with no warning"
+            )
+        return self
 
 
 class Settings(_Section):
@@ -169,6 +216,7 @@ class Settings(_Section):
     health: HealthCfg
     quality_floor: QualityFloorCfg
     clips: ClipsCfg
+    ring: RingCfg
     uploads: UploadsCfg
     storage: StorageCfg
     stream_out: StreamOutCfg

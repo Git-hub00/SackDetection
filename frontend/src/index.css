@@ -1,0 +1,16 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html {
+    color-scheme: dark;
+  }
+
+  /* UX §2: numbers are tabular so a count changing 99 → 100 does not shift the
+     layout. An operator watching a running total should not see the panel jump. */
+  body {
+    font-variant-numeric: tabular-nums;
+    font-feature-settings: 'tnum';
+  }
+}
