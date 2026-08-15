@@ -146,8 +146,13 @@ def main() -> int:
         row = client.get(f"/api/uploads/{upload['id']}").json()
         raise SystemExit(f"analysis failed: {row.get('error')}")
 
-    result: dict[str, Any] = client.get(f"/api/uploads/{upload['id']}/result").json()
-    session = result.get("session", result)
+    # Two calls because they answer two questions. `/result` is the Uploads
+    # screen's summary; the session detail is the FS-805 view with the per-event
+    # breakdown, and it is the one that shows WHY a number is what it is.
+    summary: dict[str, Any] = client.get(f"/api/uploads/{upload['id']}/result").json()
+    result: dict[str, Any] = client.get(f"/api/sessions/{session_id}").json()
+    result["upload_result"] = summary
+    session = result
     print("\n─── counts ───")
     for key in ("loaded_count", "removed_count", "net_count", "corrected_net", "status"):
         print(f"  {key:<16} {session.get(key)}")
