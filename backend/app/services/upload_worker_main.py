@@ -156,6 +156,9 @@ def build_pipeline_factory(settings: Settings, factory):  # noqa: ANN201
             may_shed=False,
         )
         tracker_params = params_from_config(settings.tracker, settings.pipeline, settings.fsm)
+        # Same resolution the camera workers do, so FS-804's "same model version"
+        # is a fact rather than two code paths reading the same config string.
+        detector = _detector(settings, factory)
         return CameraPipeline(
             # NO_CAMERA even when the upload names one. `camera_id` here is stamped
             # on every committed EVENT, and an upload event carrying a live camera's
@@ -166,9 +169,9 @@ def build_pipeline_factory(settings: Settings, factory):  # noqa: ANN201
             session_id=session_id,
             vehicle_label="Vehicle 1",
             source=FileSource(str(path), sampler=sampler),
-            detector=_detector(settings),
+            detector=detector,
             tracker=TrackerBundle(
-                model_version_name=settings.model.active,
+                model_version_name=detector.model_version_name,
                 sacks=SackTracker(tracker_params),
                 vehicles=VehicleTracker(
                     tracker_params, t_vehicle_absent_s=settings.sessions.t_vehicle_absent_s
@@ -186,7 +189,7 @@ def build_pipeline_factory(settings: Settings, factory):  # noqa: ANN201
     return make
 
 
-def _detector(settings: Settings):  # noqa: ANN202
+def _detector(settings: Settings, factory=None):  # noqa: ANN001, ANN202
     """The active model, loaded the same way a camera worker loads it.
 
     FS-804 requires the *same model version* as the live path, so the version name
@@ -195,11 +198,10 @@ def _detector(settings: Settings):  # noqa: ANN202
     against would answer the operator's question with the wrong evidence.
     """
     from app.vision.detect import YoloOnnxDetector
+    from app.vision.model_resolve import resolve_model_path
 
-    return YoloOnnxDetector(
-        settings.model.active,
-        model_version_name=Path(settings.model.active).stem,
-    )
+    path = resolve_model_path(settings.model.active, factory)
+    return YoloOnnxDetector(str(path), model_version_name=path.stem)
 
 
 def main() -> None:  # pragma: no cover - the loop is exercised via UploadRunner

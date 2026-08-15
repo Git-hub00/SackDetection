@@ -27,6 +27,12 @@ frontend/dist/
 *.engine
 *.pt
 *.pth
+# ...with one deliberate exception: models/ carries the bring-up detector so a
+# fresh clone RUNS. Without it `docker compose up` starts a stack whose detector
+# has no weights to load, and "counts nothing" is indistinguishable from "not set
+# up yet" — the failure this whole project is built to avoid. It is ~10 MB, it is
+# not production-valid, and models/README.md says so.
+!models/*.onnx
 training/dataset/images/
 # Training run outputs: checkpoints, per-epoch CSVs and logs are large,
 # machine-generated and reproducible from the scripts. The model CARD and the

@@ -70,14 +70,18 @@ def build_pipeline(settings: Settings, factory, camera: Camera, session_id: int)
     probe = camera.probe or {}
     width = int(probe.get("width") or 1920)
     height = int(probe.get("height") or 1080)
+    # Resolved once and reused for the tracker's stamp: the version recorded on every
+    # observation must be the model that actually produced it, not the config string
+    # `auto`, which is what a session's `model_version_id` used to end up meaning.
+    detector = _detector(settings, factory)
     return CameraPipeline(
         camera_id=camera.id,
         session_id=session_id,
         vehicle_label="Vehicle 1",
         source=RtspSource(camera.stream_url, sampler=sampler),
-        detector=_detector(settings),
+        detector=detector,
         tracker=TrackerBundle(
-            model_version_name=settings.model.active,
+            model_version_name=detector.model_version_name,
             sacks=SackTracker(params),
             vehicles=VehicleTracker(
                 params, t_vehicle_absent_s=settings.sessions.t_vehicle_absent_s
@@ -164,12 +168,17 @@ def _adopt_preexisting(pipeline, factory, observation, session_id: int) -> None:
         log.warning("preexisting_flag_failed", session_id=session_id, error=str(exc))
 
 
-def _detector(settings: Settings):  # noqa: ANN202
-    from app.vision.detect import YoloOnnxDetector
+def _detector(settings: Settings, factory=None):  # noqa: ANN001, ANN202
+    """The active detector, with `model.active: auto` actually resolved.
 
-    return YoloOnnxDetector(
-        settings.model.active, model_version_name=Path(settings.model.active).stem
-    )
+    Passing the config string straight through meant the shipped default tried to
+    open a file named `auto`: a worker that started, went green and never counted.
+    """
+    from app.vision.detect import YoloOnnxDetector
+    from app.vision.model_resolve import resolve_model_path
+
+    path = resolve_model_path(settings.model.active, factory)
+    return YoloOnnxDetector(str(path), model_version_name=path.stem)
 
 
 class SessionGatedSink(CommitSink):
