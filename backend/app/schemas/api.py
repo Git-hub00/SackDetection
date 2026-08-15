@@ -38,6 +38,17 @@ class AreaIn(Model):
 class AreaOut(Model):
     id: int
     name: str
+    #: Whether BR-11 auto-start can work in this area at all.
+    #:
+    #: A session opens when a sack is seen inside a *detected vehicle*, so an area
+    #: whose every camera is in FS-103 fixed-bed mode can never open one: those
+    #: cameras look INTO a bed and never see a vehicle-shaped object. They count
+    #: perfectly well once a session exists — the operator has to start it.
+    #:
+    #: On the wire so the Settings screen can say so. Without it, tracing a bed
+    #: produces a calibrated camera, a green dot, and a permanent zero, which is
+    #: the fault fixed-bed mode was added to remove rather than relocate.
+    auto_sessions_possible: bool = True
 
 
 class AreaModeIn(Model):

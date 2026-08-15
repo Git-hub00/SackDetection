@@ -19,7 +19,7 @@
  */
 
 import { useState } from 'react'
-import { api, type Camera } from '../api/client'
+import { api, type Area, type Camera } from '../api/client'
 import { useFetch } from '../hooks/useFetch'
 import { useLive } from '../ws/LiveContext'
 import { CalibrationEditor, type Point } from '../components/CalibrationEditor'
@@ -384,7 +384,7 @@ function Areas({
   error,
   onChanged,
 }: {
-  areas: { id: number; name: string }[]
+  areas: Area[]
   error: string | null
   onChanged: () => void
 }) {
@@ -410,6 +410,18 @@ function Areas({
       <ul className="space-y-2 text-sm">
         {areas.map((area) => (
           <li key={area.id} className="flex flex-wrap items-center gap-3">
+            {/* Said here because this is where somebody presses Auto. A bed-mounted
+                camera counts perfectly well and can never START a session — it
+                never sees a whole vehicle — so an area made entirely of them sits
+                in Auto, green, counting nothing, which is exactly the failure
+                fixed-bed mode was added to remove rather than move. */}
+            {!area.auto_sessions_possible && (
+              <p className="w-full rounded border border-warn/40 bg-warn/10 px-2 py-1 text-xs text-warn">
+                Every camera here is calibrated to a fixed bed, so none of them sees a whole
+                vehicle. Automatic start cannot work — use Start loading and End loading, or add
+                a camera with a view of the vehicle.
+              </p>
+            )}
             {editing === area.id ? (
               <>
                 <input

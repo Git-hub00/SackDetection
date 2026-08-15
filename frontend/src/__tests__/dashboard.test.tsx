@@ -28,6 +28,7 @@ import { SessionDetail } from '../pages/SessionDetail'
 import { History } from '../pages/History'
 import { Alerts } from '../pages/Alerts'
 import { Uploads, TOO_LARGE } from '../pages/Uploads'
+import { Settings } from '../pages/Settings'
 import { Live } from '../pages/Live'
 import { App } from '../App'
 
@@ -181,7 +182,7 @@ function json(body: unknown, status = 200) {
 
 beforeEach(() => {
   Object.assign(routes, {
-    '/api/areas': [{ id: 1, name: 'Bay 1' }],
+    '/api/areas': [{ id: 1, name: 'Bay 1', auto_sessions_possible: true }],
     '/api/cameras': [CAMERA],
     '/api/sessions': { items: [SESSION], page: { total: 1, page: 1, per_page: 25 } },
     '/api/sessions/7': DETAIL,
@@ -601,6 +602,26 @@ describe('uploads', () => {
     await waitFor(() => expect(bodies.length).toBe(1))
     expect(bodies[0].get('camera_id')).toBe(String(CAMERA.id))
     expect(screen.getByText(/calibrated loading zone and bed/)).toBeInTheDocument()
+  })
+})
+
+// ── Settings ───────────────────────────────────────────────────────────────
+
+describe('settings', () => {
+  it('warns when no camera in an area can start a session', async () => {
+    // A camera calibrated to a fixed bed counts correctly and can never START a
+    // session — it never sees a whole vehicle. Unsaid, an area of them sits in
+    // Auto, green, counting nothing: the same silent zero one layer up from the
+    // one fixed-bed mode was added to remove.
+    routes['/api/areas'] = [{ id: 1, name: 'Bay 1', auto_sessions_possible: false }]
+    mount(<Settings />, '/settings')
+    expect(await screen.findByText(/Automatic start cannot work/)).toBeInTheDocument()
+  })
+
+  it('stays quiet when a camera can see the vehicle', async () => {
+    mount(<Settings />, '/settings')
+    await screen.findByText('Bay 1')
+    expect(screen.queryByText(/Automatic start cannot work/)).not.toBeInTheDocument()
   })
 })
 

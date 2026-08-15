@@ -127,6 +127,12 @@ export interface Camera {
 export interface Area {
   id: number
   name: string
+  /**
+   * False when every camera in this area is in fixed-bed mode, so no camera ever
+   * sees a whole vehicle and BR-11 auto-start cannot fire. Such an area counts
+   * correctly once a session exists; somebody has to start it.
+   */
+  auto_sessions_possible: boolean
 }
 
 export interface CameraHealth {

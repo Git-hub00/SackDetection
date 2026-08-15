@@ -1442,3 +1442,64 @@ class TestFixedBedCalibration:
         )
         assert response.status_code == 422
         assert "count nothing" in response.json()["detail"]
+
+    # ── What fixed-bed mode does NOT fix ───────────────────────────────────
+    #
+    # It supplies the counting region. It does not supply a vehicle, and BR-11
+    # opens a session when a sack is seen inside a *detected vehicle*. An area
+    # made only of bed-mounted cameras therefore counts correctly and can never
+    # auto-start — every count has nowhere to go. Left unsaid that is the same
+    # silent zero one layer up, so the area says so and the Settings screen
+    # renders it next to the Auto button.
+
+    def _area_of(self, client: Any, area_id: int) -> dict:
+        return next(a for a in client.get("/api/areas").json() if a["id"] == area_id)
+
+    def test_an_area_of_bed_cameras_reports_that_auto_start_cannot_work(self, client: Any) -> None:
+        area_id, camera_id, _ = make_session(client.factory)
+        assert self._area_of(client, area_id)["auto_sessions_possible"] is True
+
+        client.put(
+            f"/api/cameras/{camera_id}/calibration",
+            json={
+                "loading_zone": self.ZONE,
+                "bed_band": {"y1": 0.30, "y2": 0.90},
+                "fixed_bed_zone": self.BED,
+            },
+        )
+        assert self._area_of(client, area_id)["auto_sessions_possible"] is False
+
+    def test_one_camera_that_sees_the_vehicle_is_enough(self, client: Any) -> None:
+        """The limit is the area's, not the camera's: a second camera watching the
+        bay opens the session and the bed camera keeps counting into it."""
+        from app.models import Camera
+
+        area_id, camera_id, _ = make_session(client.factory)
+        client.put(
+            f"/api/cameras/{camera_id}/calibration",
+            json={
+                "loading_zone": self.ZONE,
+                "bed_band": {"y1": 0.30, "y2": 0.90},
+                "fixed_bed_zone": self.BED,
+            },
+        )
+        assert self._area_of(client, area_id)["auto_sessions_possible"] is False
+
+        with client.factory() as db:
+            db.add(
+                Camera(
+                    area_id=area_id,
+                    name="bay-wide",
+                    stream_url="rtsp://example/wide",
+                    is_primary=False,
+                )
+            )
+            db.commit()
+        assert self._area_of(client, area_id)["auto_sessions_possible"] is True
+
+    def test_a_fresh_area_is_not_warned_about_cameras_it_does_not_have(self, client: Any) -> None:
+        """Otherwise every new install opens on a warning about a limitation that
+        does not apply yet, and warnings that are always on get ignored."""
+        created = client.post("/api/areas", json={"name": f"fresh-{uuid4().hex[:8]}"})
+        assert created.status_code == 201
+        assert created.json()["auto_sessions_possible"] is True

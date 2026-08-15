@@ -51,15 +51,47 @@ MIN_ZONE_AREA_PX = 10_000.0
 #: And the bed band must be tall enough to hold one. A band thinner than this makes
 #: every interior zone degenerate, which is the same silent zero by another route.
 MIN_BAND_PX = 40.0
+#: Fewer vertices than this is not a polygon. Shared by the calibration validator and
+#: the fixed-bed detection below, so the two cannot disagree about what counts as a
+#: drawn bed.
+MIN_ZONE_POINTS = 3
 
 
 # ── Areas ──────────────────────────────────────────────────────────────────
 
 
+def _uses_fixed_bed(camera: Camera) -> bool:
+    zone = ((camera.calibration or {}).get("current") or {}).get("fixed_bed_zone") or []
+    return len(zone) >= MIN_ZONE_POINTS
+
+
+def _auto_sessions_possible(cameras: list[Camera]) -> bool:
+    """Can BR-11 auto-start work here?
+
+    Only if some camera can see a vehicle, because that is what a session opens
+    against. A camera in fixed-bed mode cannot — it is pointed into the bed. An
+    area with no cameras at all is reported as possible: nothing is configured
+    yet, and warning about a limitation of a camera that does not exist would be
+    noise on every fresh install.
+    """
+    return not cameras or any(not _uses_fixed_bed(camera) for camera in cameras)
+
+
+def _area_out(area: LoadingArea, cameras: list[Camera]) -> AreaOut:
+    return AreaOut(
+        id=area.id,
+        name=area.name,
+        auto_sessions_possible=_auto_sessions_possible(
+            [camera for camera in cameras if camera.area_id == area.id]
+        ),
+    )
+
+
 @router.get("/areas", response_model=list[AreaOut])
 def list_areas(db: Session = DbSession) -> list[AreaOut]:
     rows = db.execute(select(LoadingArea).order_by(LoadingArea.id)).scalars().all()
-    return [AreaOut.model_validate(row) for row in rows]
+    cameras = list(db.execute(select(Camera)).scalars().all())
+    return [_area_out(row, cameras) for row in rows]
 
 
 @router.post("/areas", response_model=AreaOut, status_code=201)
@@ -70,7 +102,8 @@ def create_area(body: AreaIn, db: Session = DbSession) -> AreaOut:
     db.add(row)
     db.commit()
     db.refresh(row)
-    return AreaOut.model_validate(row)
+    # A brand-new area has no cameras, so nothing limits auto-start yet.
+    return _area_out(row, [])
 
 
 @router.put("/areas/{area_id}", response_model=AreaOut)
@@ -91,7 +124,7 @@ def rename_area(area_id: int, body: AreaIn, db: Session = DbSession) -> AreaOut:
     area.name = body.name
     db.commit()
     db.refresh(area)
-    return AreaOut.model_validate(area)
+    return _area_out(area, list(db.execute(select(Camera)).scalars().all()))
 
 
 @router.put("/areas/{area_id}/mode", response_model=AreaOut)
@@ -121,7 +154,7 @@ def set_area_mode(area_id: int, body: AreaModeIn, db: Session = DbSession) -> Ar
             },
         ]
     db.commit()
-    return AreaOut.model_validate(area)
+    return _area_out(area, list(db.execute(select(Camera)).scalars().all()))
 
 
 # ── Cameras ────────────────────────────────────────────────────────────────
@@ -283,12 +316,12 @@ def set_calibration(camera_id: int, body: CalibrationIn, db: Session = DbSession
         # small to hold a sack counts nothing while the camera reports healthy. It
         # is checked separately because in fixed-bed mode this polygon — not the
         # loading zone — is the region the count actually depends on.
-        if len(body.fixed_bed_zone) < 3:
+        if len(body.fixed_bed_zone) < MIN_ZONE_POINTS:
             raise HTTPException(
                 status_code=422,
                 detail=(
-                    "the vehicle-bed area needs at least 3 points; a half-drawn one "
-                    "would make the camera count nothing"
+                    f"the vehicle-bed area needs at least {MIN_ZONE_POINTS} points; a "
+                    "half-drawn one would make the camera count nothing"
                 ),
             )
         bed_px = polygon_area(pixels.fixed_bed_zone or [])
