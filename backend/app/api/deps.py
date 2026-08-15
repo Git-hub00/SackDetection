@@ -1,0 +1,89 @@
+"""Shared API dependencies — settings, database session, Redis, model state.
+
+Deliberately tiny. The API's job is to read the durable truth and stream it; it
+holds no counting state of its own, because a second source of truth for a count is
+how two screens end up disagreeing about the same load.
+"""
+
+from __future__ import annotations
+
+import functools
+from collections.abc import Iterator
+
+from fastapi import Depends
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.core.db import make_engine, make_session_factory
+from app.core.settings import Settings, load_settings
+from app.models import ModelVersion
+
+
+@functools.lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    return load_settings()
+
+
+@functools.lru_cache(maxsize=1)
+def _session_factory():  # noqa: ANN202 - sessionmaker generic is noisy here
+    settings = get_settings()
+    return make_session_factory(make_engine(settings.database_url))
+
+
+def get_db() -> Iterator[Session]:
+    factory = _session_factory()
+    with factory() as session:
+        yield session
+
+
+DbSession = Depends(get_db)
+AppSettings = Depends(get_settings)
+
+
+def active_model(db: Session) -> ModelVersion | None:
+    return (
+        db.execute(select(ModelVersion).where(ModelVersion.is_active.is_(True))).scalars().first()
+    )
+
+
+#: NFR-204's floor, and the only bar that clears the bring-up banner.
+ACCURACY_FLOOR = 0.97
+#: Any of these in a metrics blob means "measured on data that cannot certify".
+SYNTHETIC_MARKERS = ("synthetic", "synth", "simulated")
+
+
+def is_bring_up(model: ModelVersion | None) -> bool:
+    """True while no model has cleared NFR-204.
+
+    The rule, in priority order:
+
+    1. No model at all is bring-up.
+    2. **A recorded verdict is final.** `PASS` clears the banner; anything else —
+       `BRING_UP`, `FAIL`, or a value nobody recognises — keeps it. This ordering is
+       the point of the function: the evaluation harness refuses to certify a model
+       trained on synthetic scenes *however good its numbers are*, and a rule that
+       consulted the numbers first would let a 0.99/0.98 synthetic score suppress
+       the one banner telling the operator those figures are not warranted.
+    3. With no verdict recorded, the numeric floor decides, and a dataset that names
+       itself synthetic still cannot pass.
+    4. Anything unmeasured is bring-up. The cautious default is deliberate: a
+       missing metrics blob must never read as a validated model.
+    """
+    if model is None:
+        return True
+    metrics = model.metrics or {}
+
+    verdict = metrics.get("verdict")
+    if verdict is not None:
+        return str(verdict).upper() != "PASS"
+
+    if metrics.get("dataset_is_synthetic"):
+        return True
+    dataset = str(metrics.get("dataset", "")).lower()
+    if any(marker in dataset for marker in SYNTHETIC_MARKERS):
+        return True
+
+    precision, recall = metrics.get("precision"), metrics.get("recall")
+    if isinstance(precision, (int, float)) and isinstance(recall, (int, float)):
+        return not (precision >= ACCURACY_FLOOR and recall >= ACCURACY_FLOOR)
+    return True

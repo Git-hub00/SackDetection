@@ -112,6 +112,12 @@ class Scenario:
     expected_loads: int = 0
     expected_removes: int = 0
     expected_alert_codes: tuple[str, ...] = ()
+    #: Track ids that were already on the bed when the session opened (FS-404). The
+    #: runner registers these as ghosts before the first frame, which is what the
+    #: camera worker does when a session is assigned. Without a scenario that uses
+    #: this, FS-404 was claimed by the traceability matrix and exercised by nothing —
+    #: and it turned out to be unwired in production.
+    preexisting: tuple[int, ...] | list[int] = ()
 
     def detection_script(self) -> list[list[Detection]]:
         script: list[list[Detection]] = []
@@ -236,6 +242,26 @@ THREE_SIMULTANEOUS = Scenario(
     expected_loads=3,
 )
 
+PREEXISTING_SACKS = Scenario(
+    name="preexisting_sacks_on_the_bed",
+    frames=80,
+    tracks=[
+        # Never outside the bed: this sack was already aboard when the truck arrived,
+        # and it shifts around during loading. FS-404 says it contributes 0, and its
+        # movement must not be read as an entry.
+        Track(track_id=1, waypoints=[(0, INSIDE), (30, (200.0, 130.0)), (60, INSIDE)]),
+        # And one genuine load alongside it, so the scenario distinguishes "counts
+        # nothing" from "counts nothing because the whole camera is broken". Landed
+        # well clear of the pre-existing sack: two 24 px sacks 5 px apart overlap
+        # enough to trip FS-303's ambiguity rule, which would be the fixture testing
+        # occlusion handling under the name of pre-existing sacks.
+        Track(track_id=2, waypoints=[(0, OUTSIDE), (4, (270.0, 172.0))]),
+    ],
+    preexisting=[1],
+    expected_loads=1,
+    expected_removes=0,
+)
+
 NO_VEHICLE = Scenario(
     name="sack_movement_without_vehicle",
     frames=36,
@@ -269,6 +295,7 @@ ALL_SCENARIOS = [
     LOAD_THEN_REMOVE,
     REARRANGEMENT,
     THREE_SIMULTANEOUS,
+    PREEXISTING_SACKS,
     NO_VEHICLE,
     LOW_CONFIDENCE,
     TRACK_LOST_MID_ENTRY,

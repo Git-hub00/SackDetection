@@ -43,7 +43,7 @@ import numpy as np
 import structlog
 
 from app.core.timebase import utc_from_ts
-from app.services.events import CommitResult, EventDraft
+from app.services.events import CommitResult, CommitSink, EventDraft
 from app.vision.counting_fsm import (
     CountingFsm,
     FrameInput,
@@ -84,6 +84,14 @@ class Calibration:
       the FSM reasonably reads "degenerate" as a transient dropout;
     * ``bed_inset`` at or above 0.5 collapses the zone; a negative inset *grows*
       it past the bed, defeating BR-04's edge-rest rule.
+
+    **This class is in PIXELS.** `geometry.py` intersects these values with detection
+    boxes directly, so a fractional band and a pixel bbox produce a degenerate zone
+    for every vehicle — the camera counts nothing and reports healthy. The operator
+    UI works in normalised 0–1 (a zone drawn once survives an encoder resolution
+    change), so the conversion happens in exactly one place: `from_normalised`.
+    `validate()` refuses values that look like the wrong unit, because "which space
+    is this in" is otherwise unanswerable from the data.
     """
 
     loading_zone: list[tuple[float, float]]
@@ -95,6 +103,43 @@ class Calibration:
         # both covered. Round 1's record claimed this existed; it did not, and a
         # negative inset could still be introduced by replace().
         self.validate()
+
+    @classmethod
+    def from_normalised(
+        cls,
+        loading_zone: list[tuple[float, float]],
+        bed_band: tuple[float, float],
+        *,
+        width: int,
+        height: int,
+        bed_inset: float = 0.05,
+    ) -> Calibration:
+        """Convert an operator-drawn 0–1 calibration to pixels for this frame size.
+
+        The single conversion point between the two coordinate spaces. Called once
+        the frame size is known, so a camera re-encoded from 1080p to 720p keeps the
+        zone the operator drew instead of pointing at a quarter of the frame.
+        """
+        if width <= 0 or height <= 0:
+            raise ValueError(f"frame size {width}x{height} cannot scale a calibration")
+        return cls(
+            loading_zone=[(x * width, y * height) for x, y in loading_zone],
+            bed_band=(bed_band[0] * height, bed_band[1] * height),
+            bed_inset=bed_inset,
+        )
+
+    @staticmethod
+    def looks_normalised(
+        loading_zone: list[tuple[float, float]], bed_band: tuple[float, float]
+    ) -> bool:
+        """True when every value is ≤ 1.0 — i.e. this is 0–1 data, not pixels.
+
+        A real polygon drawn on any camera this system accepts (the quality floor is
+        1920x1080) spans hundreds of pixels. A "polygon" one pixel across is not
+        something an operator drew; it is normalised data in a pixel field.
+        """
+        values = [value for point in loading_zone for value in point] + list(bed_band)
+        return bool(values) and all(abs(value) <= 1.0 for value in values)
 
     def validate(self) -> None:
         if self.loading_zone and len(self.loading_zone) < 3:
@@ -112,6 +157,15 @@ class Calibration:
             raise ValueError(
                 f"bed_inset {self.bed_inset} must be within [0.0, 0.5): a negative inset "
                 "grows the interior zone past the bed and a large one collapses it"
+            )
+        if self.looks_normalised(self.loading_zone, self.bed_band):
+            # Refused rather than accepted-and-degenerate. This exact mistake made
+            # every uploaded video count zero and every operator-calibrated camera
+            # blind, in both cases with a green status dot.
+            raise ValueError(
+                f"calibration {self.loading_zone or self.bed_band} is in normalised 0-1 "
+                "coordinates but Calibration is in PIXELS — use "
+                "Calibration.from_normalised(..., width=..., height=...)"
             )
 
     def contains(self, bbox: tuple[float, float, float, float]) -> bool:
@@ -195,23 +249,6 @@ class PipelineAlert:
     media_ts: float
 
 
-class CommitSink:
-    """Where committed events go. The live worker uses EventCommitter; the
-    upload/catch-up runner uses the same interface with a different source
-    tag; shadow (non-primary) cameras use ``ShadowSink`` and commit nothing
-    (FS-501 — primary-only commit, enforced structurally).
-
-    ``commits_events`` tells the pipeline whether a "not stored" answer is
-    news. Without it a shadow camera's deliberate suppression is
-    indistinguishable from a real duplicate-suppression event.
-    """
-
-    commits_events: bool = True
-
-    def commit(self, draft: EventDraft) -> CommitResult:  # pragma: no cover - interface
-        raise NotImplementedError
-
-
 class ShadowSink(CommitSink):
     """Non-primary camera: runs the full FSM for display/alerts, commits nothing.
 
@@ -221,7 +258,7 @@ class ShadowSink(CommitSink):
     would never commit that load at all (FS-502).
     """
 
-    commits_events = False
+    _commits_events = False
 
     def __init__(self) -> None:
         self.suppressed: list[EventDraft] = []
@@ -233,7 +270,10 @@ class ShadowSink(CommitSink):
 
 @dataclass
 class CameraPipeline:
-    camera_id: int
+    #: None for an offline run over a file (upload, catch-up): no camera produced
+    #: those frames, and `count_events.camera_id` is a foreign key, so a placeholder
+    #: integer makes every commit fail.
+    camera_id: int | None
     session_id: int
     vehicle_label: str
     source: FrameSource
@@ -257,6 +297,17 @@ class CameraPipeline:
     on_frame: Callable[[FrameObservation, object], None] | None = None
     #: (code, message, wall_ts) for every SYSTEM condition the loop detects.
     on_alert: Callable[[str, str, float], None] | None = None
+    #: (code, track_id, detail, wall_ts) for every FS-601 counting uncertainty the FSM
+    #: decides. Separate from `on_alert` because the two are different things — "the
+    #: detector died" and "this crossing was ambiguous" belong in different queues —
+    #: and because collapsing them would put a worker failure on a session's record.
+    #:
+    #: Without this hook the FSM's alerts went into `result.alerts` and were read by
+    #: nothing: six of the ten catalogue codes had no producer, the `alerts` table
+    #: stayed empty on the live path, no evidence clip was ever cut, and BRD metric M3
+    #: (flagged-error coverage) was structurally zero. A possibly-wrong count with no
+    #: flag on it is the exact outcome the whole alert catalogue exists to prevent.
+    on_uncertainty: Callable[[str, int, str, float], None] | None = None
     overlay_style: OverlayStyle | None = None
     #: Default ON: with it off, FR-1003's poor-view detection never runs at all
     #: while camera health still reports OK — a degraded view with a green dot.
@@ -265,6 +316,13 @@ class CameraPipeline:
     last_frame_ts_interval_s: float = 1.0
     #: Durable counters at start-up, so the burned-in NET is not 0 until this
     #: process happens to commit something (FS-1101 restarts mid-session).
+    #:
+    #: **Read once, in `__post_init__`.** Assigning to it on a live pipeline changes
+    #: nothing and looks like it worked — which is exactly what happened: the worker
+    #: set it after `build_pipeline` returned, the overlay kept drawing NET 0 over a
+    #: half-loaded truck, and three tests passed because they exercised the helper
+    #: that produces the value rather than the pipeline that consumes it. Use
+    #: `seed_counters()` after construction.
     opening_counters: tuple[int, int] = (0, 0)
     session_status: str = ""
     #: Consecutive failing frames tolerated before the worker gives up and alerts.
@@ -472,6 +530,21 @@ class CameraPipeline:
         self.drain_health_periods()
         return out
 
+    def seed_counters(self, loaded: int, removed: int) -> None:
+        """Set the running tally a restart resumes from (FS-1101).
+
+        This exists because assigning `opening_counters` after construction does
+        nothing — the field is consumed once, in `__post_init__`. The overlay is drawn
+        from `_counters`, so the visible symptom of that no-op was "NET 0" burned into
+        the evidence video of a truck with 57 sacks already on it: the count itself was
+        safe in `count_events`, but the artefact used to settle a dispute was wrong.
+
+        Both fields are set so the pipeline cannot end up in a state where the value it
+        reports having started from and the value it is counting from disagree.
+        """
+        self.opening_counters = (int(loaded), int(removed))
+        self._counters = self.opening_counters
+
     def _process(self, frame: Frame, result: PipelineResult, flashes: list[FlashEvent]) -> None:
         """Everything that happens to one frame. Raises on failure; the caller classifies."""
         loaded, removed = self._counters
@@ -550,6 +623,17 @@ class CameraPipeline:
         result.events.extend(step.events)
         result.alerts.extend(step.alerts)
         result.notes.extend(step.notes)
+        for uncertainty in step.alerts:
+            # `frame.ts` (wall clock), not the FSM's media time: the consumer cuts a
+            # 20-second evidence clip around this moment out of the ring buffer, and
+            # the ring is indexed by the real world (DR-104).
+            self._safe_call(
+                self.on_uncertainty,
+                uncertainty.code,
+                uncertainty.track_id,
+                uncertainty.detail,
+                frame.ts,
+            )
 
         loaded, removed = self._drain_retry_queue(result, frame, loaded, removed)
 

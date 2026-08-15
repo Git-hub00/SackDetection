@@ -114,8 +114,24 @@ def _run(
         if persist is not None
         else None,
     )
+    _adopt_scenario_ghosts(pipeline, scenario)
     result = pipeline.run()
     return result, session_id, sink, camera_id
+
+
+def _adopt_scenario_ghosts(pipeline: Any, scenario: Scenario) -> None:
+    """FS-404: register the sacks that were already on the bed when the session opened.
+
+    This mirrors what `camera_worker._adopt_preexisting` does on the session-open
+    transition. Doing it here means the scenario suite exercises the same rule the
+    live path does, rather than a description of it — which is how FS-404 came to be
+    marked COVERED in the traceability matrix while having no production caller at all.
+    """
+    if not scenario.preexisting:
+        return
+    pipeline.fsm.adopt_preexisting(
+        {int(track_id): "Vehicle 1" for track_id in scenario.preexisting}, 0.0
+    )
 
 
 def _collect(sink: list) -> Any:
@@ -776,6 +792,40 @@ class TestOpeningCounters:
         pipeline.run()
         assert _durable_counts(factory, session_id) == (1, 0)
         assert pipeline._counters == (1, 0), "the database, not the opening guess"
+
+    def test_seeding_after_construction_reaches_the_overlay(
+        self, tmp_path: Path, factory: Any
+    ) -> None:
+        """The worker seeds an ALREADY-BUILT pipeline, so that path must work.
+
+        This is the assertion whose absence hid the real defect. The worker could only
+        look the counters up after `build_pipeline` returned, and assigning
+        `opening_counters` at that point is a no-op — the field is consumed in
+        `__post_init__`. Three tests covered the helper that produced the number and
+        none covered the pipeline that had to receive it, so a green suite reported a
+        fix that changed nothing on screen.
+        """
+        import hashlib
+
+        rendered: dict[tuple[int, int], str] = {}
+        for opening in ((0, 0), (57, 2)):
+            seen: list = []
+            pipeline, _, _ = _build(
+                scenarios.CLEAN_LOAD, tmp_path, factory, on_frame=_collect(seen)
+            )
+            assert pipeline._counters == (0, 0), "built with nothing carried"
+            pipeline.seed_counters(*opening)
+            # Both must move: reporting one opening value while counting from another
+            # is how a plausible-looking overlay disagrees with the session record.
+            assert pipeline._counters == opening
+            assert pipeline.opening_counters == opening
+            pipeline.run()
+            assert seen, "no frames rendered"
+            rendered[opening] = hashlib.sha256(seen[0].tobytes()).hexdigest()
+
+        assert rendered[(0, 0)] != rendered[(57, 2)], (
+            "the seeded NET must be visible in the burned-in overlay"
+        )
 
 
 class TestRetention:

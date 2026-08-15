@@ -9,9 +9,60 @@ one-click on the production environment — no agent identity can deploy.
 | G0 | Scope + program profile (program.yaml) | **APPROVED** | "Approved" (human reply, verbatim) | 2026-08-14 | [Gate 0 package](https://sharpmindlabs.atlassian.net/wiki/spaces/SackDetect1/pages/163053569) |
 | G1 | Design baseline: FSD v1.0, TDD v1.0, UX v1.0, threat model v1.0 | **APPROVED** | "Approved" (human reply, verbatim) | 2026-08-14 | [Gate 1 package](https://sharpmindlabs.atlassian.net/wiki/spaces/SackDetect1/pages/163053569) |
 | G3 | Plan: epics, stories, sequence, real-vs-stubbed expectations | **APPROVED** | "Approved — unlock the build queue" (human reply, verbatim) | 2026-08-14 | [Gate 3 package](https://sharpmindlabs.atlassian.net/wiki/spaces/SackDetect1/pages/163151873) |
-| G5 | Security verdict — human accepts risk or blocks | NOT REACHED | — | — | — |
-| G6 | Change advisory — deployment window | NOT REACHED | — | — | — |
-| G7 | Production deploy — human one-click only | NOT REACHED | — | — | — |
+| G5 | Security verdict — human accepts risk or blocks | **AWAITING HUMAN** | Package prepared, verdict *conditional pass*. Three items cannot be closed from the repository — see below. | 2026-08-14 | [`docs/security-verdict.md`](docs/security-verdict.md) |
+| G6 | Change advisory — deployment window | **AWAITING HUMAN** | Package prepared. | 2026-08-14 | [`docs/release-notes.md`](docs/release-notes.md), [`docs/test-exit-report.md`](docs/test-exit-report.md), [`ops/install.md`](ops/install.md) |
+| G7 | Production deploy — human one-click only | NOT REACHED | Blocked on G5 and G6. | — | — |
+
+## Open conditions attached to G5
+
+These are stated as conditions rather than resolved, because none of them can
+honestly be signed off by the agent that wrote the code:
+
+1. **R-06 — no authentication (BRD C6).** Needs an explicit written acceptance from a
+   named person. The network segment is the entire security boundary.
+2. **LAN-only reachability (NFR-501).** Needs a port scan of the deployment host from
+   outside the operator subnet, confirming 8080 and 5432 are unreachable. The
+   configured bind is `0.0.0.0`, so the firewall is the control.
+3. **NFR-601 — worker privacy under the DPDP Act 2023.** Needs legal review of
+   indefinite retention of identifiable vehicle/worker images (FR-1308, OQ-09).
+
+## Note on G4 (per-PR review gates)
+
+The flow's per-change gate is the independent review on every pull request. Those are
+recorded per ticket in `programs/sack-detection/reviews/`, not in this ledger. The
+rule enforced throughout: **an author never approves or merges its own change**, and a
+review that reaches three rounds without convergence is parked with a decision memo
+rather than merged.
+
+### Review record for PR #7
+
+Eight independent reviews ran against this branch, each by an agent that did not write
+the code under review:
+
+| Review | Verdict | Blockers | Majors | Blockers fixed |
+|---|---|---|---|---|
+| SAC-11 round 1 | CHANGES REQUESTED | 2 | 7 | 2 |
+| SAC-12 rounds 1–3 | CHANGES REQUESTED → resolved | 4 | 9 | 4 |
+| SAC-13 round 1 | CHANGES REQUESTED | 6 | 7 | 6 |
+| SAC-13 round 2 | CHANGES REQUESTED | 6 | 8 | 6 |
+| SAC-13 round 3 | BLOCK | 4 | 5 | 4 |
+| SAC-14 round 1 | CHANGES REQUESTED | 3 | 3 | 3 |
+| SAC-15 round 1 | CHANGES REQUESTED | 2 | 6 | 2 |
+| SAC-18 round 1 | CHANGES REQUESTED | 2 | 8 | 2 |
+| SAC-20 round 1 | CHANGES REQUESTED | 3 | 6 | 3 |
+
+**All 32 blockers are fixed. Roughly 20 majors are not**, and are enumerated with
+reasoning in the review files rather than left implicit.
+
+SAC-13 reached the three-round cap, so it is parked with
+[`SAC-13-decision-memo.md`](programs/sack-detection/reviews/SAC-13-decision-memo.md)
+as the flow requires. The memo states the one thing a human should weigh before
+approving: **the post-round-3 fixes have not themselves had an adversarial review
+round**, and on this branch three separate fixes had previously passed their own new
+tests while changing nothing. A targeted verification pass
+([`SAC-13-verification.md`](programs/sack-detection/reviews/SAC-13-verification.md))
+checks each fix against its specific claim, including mutation tests where a claim
+could be falsified; it is deliberately not a substitute for a review round.
 
 ## Record format
 

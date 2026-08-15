@@ -209,3 +209,137 @@ class OnnxRfDetrDetector(Detector):
             min_confidence=self.min_confidence,
             class_map=self.class_map,
         )
+
+
+class YoloOnnxDetector(Detector):
+    """YOLO-family ONNX detector — the model the synthetic training run produces.
+
+    Sits behind the same ``Detector`` interface as RF-DETR, so which architecture
+    counts the sacks is a deployment choice and not a code change. The postprocess
+    below is YOLO's own output layout: ``(1, 4 + num_classes, num_anchors)`` with
+    xywh in input-space pixels and per-class scores, no objectness column.
+
+    Letterboxing is undone with the same integer padding ``letterbox`` applied,
+    because a half-pixel bias on every box shifts the FS-306 zone test at exactly
+    the moment a sack crosses the bed edge — which is the decision BR-04 turns on.
+    """
+
+    def __init__(
+        self,
+        engine_path: str,
+        *,
+        model_version_name: str,
+        input_size: int = 512,
+        min_confidence: float = 0.25,
+        iou_threshold: float = 0.55,
+        class_map: dict[int, ClassName] | None = None,
+        session: Any = None,
+        providers: list[str] | None = None,
+    ) -> None:
+        self.engine_path = engine_path
+        self.model_version_name = model_version_name
+        self.input_size = input_size
+        self.min_confidence = min_confidence
+        self.iou_threshold = iou_threshold
+        # The training class order (training/synth/scene.py): 0 sack, 1 vehicle.
+        self.class_map = class_map or {0: "sack", 1: "vehicle"}
+        self._session = session
+        self._providers = providers or ["CPUExecutionProvider"]
+
+    def _load(self) -> Any:
+        if self._session is None:
+            import onnxruntime as ort  # imported here so CI stays runtime-free
+
+            self._session = ort.InferenceSession(self.engine_path, providers=self._providers)
+        return self._session
+
+    def detect(self, image: np.ndarray) -> list[Detection]:
+        session = self._load()
+        canvas, scale, pad = letterbox(image, self.input_size)
+        tensor = canvas[:, :, ::-1].astype(np.float32).transpose(2, 0, 1)[None] / 255.0
+        input_name = session.get_inputs()[0].name
+        raw = session.run(None, {input_name: tensor})[0]
+        return postprocess_yolo(
+            raw,
+            image_size=(image.shape[1], image.shape[0]),
+            scale=scale,
+            pad=pad,
+            min_confidence=self.min_confidence,
+            iou_threshold=self.iou_threshold,
+            class_map=self.class_map,
+        )
+
+
+def nms(boxes: list[Detection], iou_threshold: float) -> list[Detection]:
+    """Greedy per-class non-maximum suppression, highest confidence first.
+
+    Per class, not class-agnostic: a sack resting against a vehicle overlaps it
+    heavily, and suppressing across classes would delete one of the two objects the
+    counting engine needs to see together.
+    """
+    from app.vision.geometry import iou as box_iou
+
+    kept: list[Detection] = []
+    for candidate in sorted(boxes, key=lambda d: -d.confidence):
+        if all(
+            box_iou(candidate.bbox, other.bbox) <= iou_threshold
+            for other in kept
+            if other.class_name == candidate.class_name
+        ):
+            kept.append(candidate)
+    return kept
+
+
+def postprocess_yolo(
+    raw: np.ndarray,
+    *,
+    image_size: tuple[int, int],
+    scale: float,
+    pad: tuple[float, float],
+    min_confidence: float,
+    iou_threshold: float,
+    class_map: dict[int, ClassName],
+) -> list[Detection]:
+    """Map a YOLO ONNX output tensor back to pixel-space detections."""
+    array = np.asarray(raw)
+    if array.ndim == 3:
+        array = array[0]
+    if array.shape[0] < array.shape[1]:
+        array = array.T  # (anchors, 4 + classes)
+    if array.shape[1] < 5:
+        raise ValueError(
+            f"YOLO output has {array.shape[1]} columns; expected 4 box values plus at "
+            "least one class score — the export and this postprocess disagree"
+        )
+    class_count = array.shape[1] - 4
+    if class_map and max(class_map) >= class_count:
+        # Silently dropping every prediction would be indistinguishable from an
+        # empty scene, which is the one thing a detector must never fake.
+        raise ValueError(
+            f"class map indices {sorted(class_map)} exceed the {class_count} classes in "
+            "the export: the engine and the class map disagree"
+        )
+    width, height = image_size
+    out: list[Detection] = []
+    for row in array:
+        scores = row[4:]
+        if not np.all(np.isfinite(scores)):
+            continue  # NaN from a broken engine passes `<` comparisons; reject it
+        index = int(np.argmax(scores))
+        confidence = float(scores[index])
+        if confidence < min_confidence:
+            continue
+        class_name = class_map.get(index)
+        if class_name is None:
+            continue
+        cx, cy, box_w, box_h = (float(v) for v in row[:4])
+        x1 = (cx - box_w / 2.0 - pad[0]) / scale
+        y1 = (cy - box_h / 2.0 - pad[1]) / scale
+        x2 = (cx + box_w / 2.0 - pad[0]) / scale
+        y2 = (cy + box_h / 2.0 - pad[1]) / scale
+        x1, x2 = max(0.0, min(x1, width)), max(0.0, min(x2, width))
+        y1, y2 = max(0.0, min(y1, height)), max(0.0, min(y2, height))
+        if x2 <= x1 or y2 <= y1:
+            continue
+        out.append(Detection(bbox=(x1, y1, x2, y2), confidence=confidence, class_name=class_name))
+    return nms(out, iou_threshold)
