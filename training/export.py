@@ -159,6 +159,15 @@ def _agreement(
     did not run — no images, a threshold nothing cleared, a model emitting nothing —
     and reporting a perfect score for "we measured nothing" is the worst answer
     available.
+
+    **Both sides must be filtered the same way.** The two legs are measured against
+    different candidate sets on purpose (see `main`): comparing a *confident*
+    reference against an *at-threshold* candidate makes every legitimate borderline
+    box an "invention", and precision is then capped by how many detections happen
+    to sit in the margin. On a small sample that dominates — measured here, 5 of 9
+    detections straddled, capping the score at 0.500 for an export whose matched
+    boxes agreed to an IoU of 0.994. A gate that cannot pass is one somebody
+    eventually turns down, and that is how a real export defect ships.
     """
     matched = 0
     reference_total = sum(len(frame) for frame in reference)
@@ -197,6 +206,51 @@ def _agreement(
     return min(recall, precision), ious, breakdown
 
 
+def two_leg_parity(
+    confident_reference: list[list[tuple]],
+    candidate_at_threshold: list[list[tuple]],
+    confident_candidate: list[list[tuple]],
+    reference_at_threshold: list[list[tuple]],
+) -> tuple[float, list[float], dict[str, object]]:
+    """Compare two runtimes without letting borderline boxes decide the verdict.
+
+    Two legs, each a pure directional-recall question against the side that is
+    *confident*, because a box within float noise of the threshold is a coin flip in
+    either runtime and says nothing about export fidelity:
+
+      survival  — every box the reference is sure of must appear in what the
+                  candidate serves at the real operating threshold.
+      invention — every box the candidate is sure of must be a real one, present in
+                  what the reference sees at the real operating threshold.
+
+    The score is the worse of the two. Both are needed:
+
+    * survival alone passes an export whose NMS is lost and which emits every box
+      eight times — each reference box still finds a partner.
+    * survival measured against an UNFILTERED candidate (the previous shape) counts
+      every legitimate borderline detection as an invention, so the score is capped
+      by whatever fraction happens to straddle. Measured on a real export: 5 of 9
+      detections straddled, capping the score at 0.500 while the matched boxes
+      agreed to an IoU of 0.994. A gate that cannot pass is one somebody eventually
+      turns down, and that is how a real export defect ships.
+    """
+    _, survival_ious, survival = _agreement(confident_reference, candidate_at_threshold)
+    _, invention_ious, invention = _agreement(
+        confident_candidate, reference_at_threshold
+    )
+    score = min(float(survival.get("recall", 0.0)), float(invention.get("recall", 0.0)))
+    return (
+        score,
+        survival_ious + invention_ious,
+        {
+            "survival": survival,
+            "invention": invention,
+            "recall": survival.get("recall", 0.0),
+            "precision": invention.get("recall", 0.0),
+        },
+    )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -232,11 +286,30 @@ def main() -> int:
     exported = YOLO(str(onnx_path))
     # Reference: what PyTorch is confident about. Candidate: what ONNX produces at
     # the threshold the product actually runs at.
+    #
+    # Two legs, each with the CONFIDENT set as its reference, because a box within
+    # float noise of the threshold is a coin flip in either runtime and says nothing
+    # about export fidelity:
+    #
+    #   survival — torch@conf+margin vs onnx@conf ....... did every box torch is
+    #              sure of come through the export at all?
+    #   invention — onnx@conf+margin vs torch@conf ...... is every box onnx is sure
+    #              of a real one, or did a lost NMS duplicate it?
+    #
+    # The score is the worse of the two. Measuring only the first leg passes an
+    # export that emits every box eight times; measuring the first leg against an
+    # unfiltered candidate (the previous shape) makes every borderline box an
+    # invention and caps the score at whatever fraction of detections happen to
+    # straddle.
     confident = _detections(model, images, args.imgsz, args.conf + CONF_MARGIN)
     onnx_detections = _detections(exported, images, args.imgsz, args.conf)
-    agreement, ious, breakdown = _agreement(confident, onnx_detections)
-    # Reported for transparency: how many boxes straddle the threshold at all.
+    onnx_confident = _detections(exported, images, args.imgsz, args.conf + CONF_MARGIN)
     at_threshold = _detections(model, images, args.imgsz, args.conf)
+
+    agreement, ious, breakdown = two_leg_parity(
+        confident, onnx_detections, onnx_confident, at_threshold
+    )
+    # Reported for transparency: how many boxes straddle the threshold at all.
     straddling = sum(len(f) for f in at_threshold) - sum(len(f) for f in confident)
 
     # The leg that actually protects production. Everything above compares
@@ -249,8 +322,17 @@ def main() -> int:
     served, served_error = _production_detections(
         onnx_path, images, args.imgsz, args.conf
     )
+    served_confident, served_confident_error = _production_detections(
+        onnx_path, images, args.imgsz, args.conf + CONF_MARGIN
+    )
+    served_error = served_error or served_confident_error
     if served_error is None:
-        served_agreement, served_ious, served_breakdown = _agreement(confident, served)
+        # Same two legs, same reason. This is the comparison that protects the
+        # runtime the product actually loads, so it must not be the one graded on a
+        # scale it cannot reach.
+        served_agreement, served_ious, served_breakdown = two_leg_parity(
+            confident, served, served_confident, at_threshold
+        )
     else:
         served_agreement, served_ious, served_breakdown = (
             0.0,

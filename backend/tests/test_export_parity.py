@@ -19,7 +19,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "training"))
 
-from export import MIN_AGREEMENT, MIN_IOU, _agreement, _iou  # noqa: E402
+from export import MIN_AGREEMENT, MIN_IOU, _agreement, _iou, two_leg_parity  # noqa: E402
 
 
 def box(cls: int, x1: float, y1: float, x2: float, y2: float) -> tuple:
@@ -177,3 +177,71 @@ class TestThresholds:
 
     def test_min_iou_is_stricter_than_coco_same_object(self) -> None:
         assert MIN_IOU > 0.5
+
+
+class TestTwoLegParity:
+    """The composite the export gate actually reads.
+
+    `_agreement` above is one direction. The gate runs two, each against the side
+    that is *confident*, and takes the worse — so these cases are the ones that
+    decide whether an export ships.
+    """
+
+    BORDERLINE = box(0, 700.0, 700.0, 780.0, 780.0)
+
+    def test_a_faithful_export_scores_one_despite_borderline_boxes(self) -> None:
+        """The bug this shape exists to fix.
+
+        Both runtimes see the same three boxes; one of them sits within float noise
+        of the operating threshold, so each runtime is *confident* about only two.
+        The old shape compared 2 confident references against 3 at-threshold
+        candidates and scored 0.67 — and with 5 of 9 straddling, 0.50 — for an
+        export that changed nothing.
+        """
+        confident = [[SACK, VEHICLE]]
+        at_threshold = [[SACK, VEHICLE, self.BORDERLINE]]
+        score, _, breakdown = two_leg_parity(
+            confident, at_threshold, confident, at_threshold
+        )
+        assert score == pytest.approx(1.0)
+        assert breakdown["recall"] == pytest.approx(1.0)
+        assert breakdown["precision"] == pytest.approx(1.0)
+
+    def test_a_dropped_detection_still_fails(self) -> None:
+        """The survival leg. An export that loses a box the source was sure of."""
+        score, _, _ = two_leg_parity(
+            [[SACK, VEHICLE]], [[SACK]], [[SACK]], [[SACK, VEHICLE]]
+        )
+        assert score < MIN_AGREEMENT
+
+    def test_a_lost_nms_still_fails(self) -> None:
+        """The invention leg, and the reason it exists.
+
+        An export emitting each box eight times would triple every sack count.
+        Survival alone cannot see it: every reference box still finds a partner.
+        """
+        duplicated = [[SACK] * 8 + [VEHICLE] * 8]
+        score, _, _ = two_leg_parity(
+            [[SACK, VEHICLE]], duplicated, duplicated, [[SACK, VEHICLE]]
+        )
+        assert score < MIN_AGREEMENT
+
+    def test_invented_detections_still_fail(self) -> None:
+        noise = [box(0, 10.0 * i, 10.0 * i, 10.0 * i + 30, 10.0 * i + 30) for i in range(1, 20)]
+        invented = [[SACK, VEHICLE, *noise]]
+        score, _, _ = two_leg_parity(
+            [[SACK, VEHICLE]], invented, invented, [[SACK, VEHICLE]]
+        )
+        assert score < MIN_AGREEMENT
+
+    def test_a_swapped_class_map_still_fails(self) -> None:
+        swapped = [[box(1, *SACK[1:]), box(0, *VEHICLE[1:])]]
+        score, _, _ = two_leg_parity(
+            [[SACK, VEHICLE]], swapped, swapped, [[SACK, VEHICLE]]
+        )
+        assert score == 0.0
+
+    def test_an_export_that_produced_nothing_still_fails(self) -> None:
+        """Not a pass for "we measured nothing"."""
+        score, _, _ = two_leg_parity([[SACK, VEHICLE]], [[]], [[]], [[SACK, VEHICLE]])
+        assert score == 0.0
