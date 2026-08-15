@@ -101,24 +101,13 @@ def _calibration(camera: Camera, width: int, height: int):  # noqa: ANN202
     An uncalibrated camera monitors the whole frame with a wide bed band. That is
     less accurate than a drawn zone, but it counts — and the Settings screen says
     "not calibrated" so the operator knows to fix it.
-    """
-    from app.vision.pipeline import Calibration
 
-    current = (camera.calibration or {}).get("current") or {}
-    zone = [(float(x), float(y)) for x, y in current.get("loading_zone", [])]
-    band = current.get("bed_band") or {}
-    bed = current.get("fixed_bed_zone")
-    return Calibration.from_normalised(
-        zone,
-        (float(band.get("y1", 0.35)), float(band.get("y2", 0.95))),
-        width=width,
-        height=height,
-        # FS-103/OQ-18: when the operator drew the bed, counting happens against it
-        # rather than against a detected vehicle. Dropping it here would silently
-        # revert the camera to FS-306 — and on a bed-mounted camera FS-306 counts
-        # zero, which is exactly the fault this mode exists to fix.
-        fixed_bed_zone=[(float(x), float(y)) for x, y in bed] if bed else None,
-    )
+    Shared with the upload worker (FS-804): the same footage must be counted the
+    same way whether it arrives live or as a file.
+    """
+    from app.vision.calibration_store import calibration_from_stored
+
+    return calibration_from_stored(camera.calibration, width, height)
 
 
 def _durable_counters(factory, session_id: int) -> tuple[int, int]:  # noqa: ANN001

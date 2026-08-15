@@ -38,6 +38,11 @@ export function Uploads() {
   const { resyncKey } = useLive()
   const uploads = useFetch(() => api.uploads(), [resyncKey])
   const storage = useFetch(() => api.storage(), [resyncKey])
+  const cameras = useFetch(() => api.cameras(), [resyncKey])
+  // Which camera shot this footage. Its calibration is what the analysis counts
+  // against (FS-804), so on a camera whose bed was traced by hand this is the
+  // difference between the right number and a confident zero.
+  const [cameraId, setCameraId] = useState<number | null>(null)
   const [rejected, setRejected] = useState<{ name: string; reason: string }[]>([])
   const [error, setError] = useState<string | null>(null)
   const [dragging, setDragging] = useState(false)
@@ -72,7 +77,7 @@ export function Uploads() {
       try {
         // Each file is queued independently (FS-801): one refusal must not stop
         // the rest of a multi-file drop from being accepted.
-        await api.uploadFile(file)
+        await api.uploadFile(file, cameraId)
       } catch (exc) {
         bad.push({ name: file.name, reason: exc instanceof Error ? exc.message : String(exc) })
       }
@@ -114,6 +119,33 @@ export function Uploads() {
           <p className="mt-1 text-xs text-slate-500">
             H.264 or H.265 video, up to 2 GB per file. Files queue independently.
           </p>
+
+          <label className="mt-3 flex flex-wrap items-center justify-center gap-2 text-xs text-slate-400">
+            <span>Footage from</span>
+            <select
+              aria-label="Camera this footage came from"
+              value={cameraId ?? ''}
+              onChange={(event) => setCameraId(event.target.value ? Number(event.target.value) : null)}
+              className="rounded border border-slate-700 bg-slate-900 px-2 py-1 text-slate-200"
+            >
+              <option value="">no particular camera</option>
+              {(cameras.data ?? []).map((camera) => (
+                <option key={camera.id} value={camera.id}>
+                  {camera.name}
+                  {camera.calibration ? '' : ' (not calibrated)'}
+                </option>
+              ))}
+            </select>
+          </label>
+          {/* Said plainly, because the consequence is invisible otherwise: the
+              counting region comes from the calibration, and analysing a
+              bed-mounted camera's footage without it counts nothing at all. */}
+          <p className="mt-1 text-xs text-slate-500">
+            {cameraId === null
+              ? 'Counted against the whole frame. Pick the camera to use its calibrated zone instead.'
+              : "Counted against that camera's calibrated loading zone and bed, exactly as the live view does."}
+          </p>
+
           <div className="mt-3">
             <Button tone="primary" onClick={() => input.current?.click()}>
               Choose files

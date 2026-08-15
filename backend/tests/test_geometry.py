@@ -189,7 +189,9 @@ class TestBoundingBox:
             assert bounding_box(list(reversed(rotated))) == expected
 
     @pytest.mark.parametrize("polygon", [[], [(1.0, 1.0)], [(1.0, 1.0), (5.0, 5.0)]])
-    def test_too_few_points_yields_a_degenerate_box(self, polygon: list[tuple[float, float]]) -> None:
+    def test_too_few_points_yields_a_degenerate_box(
+        self, polygon: list[tuple[float, float]]
+    ) -> None:
         """Fewer than three points cannot enclose a bed. Returning the degenerate box
         makes the FSM read the zone as unobservable — which is surfaced — rather than
         as an empty bed, which would be reported as a confident zero."""

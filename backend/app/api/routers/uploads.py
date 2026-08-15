@@ -16,13 +16,13 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
 
-from fastapi import APIRouter, HTTPException, Query, UploadFile
+from fastapi import APIRouter, Form, HTTPException, Query, UploadFile
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.api.deps import AppSettings, DbSession
 from app.core.settings import Settings
-from app.models import MediaAsset, SessionRow, Upload
+from app.models import Camera, MediaAsset, SessionRow, Upload
 from app.schemas.api import UploadOut
 
 router = APIRouter(prefix="/api/uploads", tags=["uploads"])
@@ -40,6 +40,10 @@ NO_VIDEO_STREAM = "No video stream found"
 TOO_MANY_ACTIVE = "Too many uploads are already being processed. Wait for one to finish."
 TOO_MANY_RECENT = "Upload limit reached for this hour. Try again later."
 DISK_FULL = "Storage is full — uploads are stopped until space is freed. Counting continues."
+#: Refused rather than ignored. Silently dropping an unknown camera would analyse
+#: the file with default whole-frame settings while the operator believed it ran
+#: with the calibration they picked — a wrong count that looks deliberate.
+NO_SUCH_CAMERA = "That camera does not exist. Pick one from the list, or leave it unset."
 CHUNK = 1024 * 1024
 
 
@@ -111,10 +115,18 @@ def _enforce_rate(db: Session, settings: Settings) -> None:
 
 @router.post("", response_model=UploadOut, status_code=201)
 async def create_upload(
-    file: UploadFile, db: Session = DbSession, settings: Settings = AppSettings
+    file: UploadFile,
+    camera_id: int | None = Form(default=None),
+    db: Session = DbSession,
+    settings: Settings = AppSettings,
 ) -> UploadOut:
     _enforce_storage(settings)
     _enforce_rate(db, settings)
+    # Checked before a byte is written: refusing a 2 GB transfer after it lands
+    # because of a field we could have validated first wastes the operator's time
+    # and the disk.
+    if camera_id is not None and db.get(Camera, camera_id) is None:
+        raise HTTPException(status_code=422, detail={"error": NO_SUCH_CAMERA})
     original = Path(file.filename or "upload").name
     suffix = Path(original).suffix.lower().lstrip(".")
     if suffix not in {c.lower() for c in settings.uploads.containers}:
@@ -168,6 +180,7 @@ async def create_upload(
         status="QUEUED",
         progress=0.0,
         total_frames=probe.get("frames"),
+        camera_id=camera_id,
     )
     db.add(row)
     asset = MediaAsset(

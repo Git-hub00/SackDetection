@@ -561,6 +561,47 @@ describe('uploads', () => {
     expect(await screen.findByText(TOO_LARGE)).toBeInTheDocument()
     await waitFor(() => expect(posted.length).toBe(1))
   })
+
+  // FS-804: which camera shot the footage decides the counting region the analysis
+  // runs with. On a camera whose bed was traced by hand it is the difference
+  // between the right number and a confident zero, so it has to reach the request.
+
+  it('sends no camera when the operator picks none', async () => {
+    const bodies: FormData[] = []
+    routes['POST /api/uploads'] = (body?: unknown) => {
+      bodies.push(body as FormData)
+      return { id: 1 }
+    }
+    routes['/api/uploads'] = []
+    mount(<Uploads />, '/uploads')
+    const picker = document.querySelector('input[type=file]') as HTMLInputElement
+    await userEvent.upload(picker, new File(['y'], 'fine.mp4', { type: 'video/mp4' }))
+
+    await waitFor(() => expect(bodies.length).toBe(1))
+    // Absent, not an empty string: the field is `int | None` server-side.
+    expect(bodies[0].has('camera_id')).toBe(false)
+  })
+
+  it('sends the chosen camera so the file is counted against its calibration', async () => {
+    const bodies: FormData[] = []
+    routes['POST /api/uploads'] = (body?: unknown) => {
+      bodies.push(body as FormData)
+      return { id: 1 }
+    }
+    routes['/api/uploads'] = []
+    mount(<Uploads />, '/uploads')
+
+    const select = await screen.findByRole('combobox', {
+      name: 'Camera this footage came from',
+    })
+    await userEvent.selectOptions(select, String(CAMERA.id))
+    const picker = document.querySelector('input[type=file]') as HTMLInputElement
+    await userEvent.upload(picker, new File(['y'], 'fine.mp4', { type: 'video/mp4' }))
+
+    await waitFor(() => expect(bodies.length).toBe(1))
+    expect(bodies[0].get('camera_id')).toBe(String(CAMERA.id))
+    expect(screen.getByText(/calibrated loading zone and bed/)).toBeInTheDocument()
+  })
 })
 
 // ── Alerts ─────────────────────────────────────────────────────────────────

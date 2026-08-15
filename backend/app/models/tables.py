@@ -266,6 +266,14 @@ class Upload(Base):
     source_asset_id: Mapped[int | None] = mapped_column(
         ForeignKey("media_assets.id", ondelete="SET NULL"), nullable=True
     )
+    #: Which camera shot this footage, when the operator says. Supplies the
+    #: calibration the analysis runs with (FS-804): without it the upload path
+    #: monitors the whole frame and derives its counting region from a detected
+    #: vehicle, which a bed-mounted camera never provides — so that camera's own
+    #: recording counted zero while the camera itself counted correctly.
+    camera_id: Mapped[int | None] = mapped_column(
+        ForeignKey("cameras.id", ondelete="SET NULL"), nullable=True
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     #: Touched on every write, database-side. This is what distinguishes an upload
     #: being analysed slowly from one whose worker died — both read PROCESSING, and

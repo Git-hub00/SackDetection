@@ -20,6 +20,7 @@ from app.core.db import make_engine, make_session_factory
 from app.core.logging import configure_logging
 from app.core.settings import Settings, load_settings
 from app.services.uploads import UploadRunner
+from app.vision.calibration_store import DEFAULT_BED_BAND
 
 IDLE_SLEEP_S = 5.0
 #: A camera reporting within this window counts as live work in progress.
@@ -33,27 +34,27 @@ LIVE_ACTIVE_WINDOW_S = 5.0
 #: with a net of 0. NULL is what the FS-304 dedup constraint already expects for
 #: upload and offline events (`NULLS NOT DISTINCT` in the DDL).
 NO_CAMERA = None
-#: The bed band used for an uncalibrated file, as a fraction of frame height. An
-#: operator draws no zone on a video, so the band spans most of the frame; the
-#: loading zone is left empty, which means "monitor the whole frame".
-UPLOAD_BED_BAND = (0.35, 0.95)
+#: The bed band used for an uncalibrated file. Defined once, in the module both
+#: workers read, so live and upload cannot drift apart on what "uncalibrated" means.
+UPLOAD_BED_BAND = DEFAULT_BED_BAND
 
 
-def _frame_height(path: Path) -> int:
-    """The video's own pixel height, for scaling the band.
+def _frame_size(path: Path) -> tuple[int, int]:
+    """The video's own pixel size, for scaling a normalised calibration.
 
-    Falls back to 1080 (the quality floor) when the container will not report it,
-    rather than to a fraction — a band of 0.35 px makes every interior zone
+    Falls back to 1920x1080 (the quality floor) when the container will not report
+    it, rather than to a fraction — a band of 0.35 px makes every interior zone
     degenerate, which is a silent zero-count.
     """
     import cv2
 
     capture = cv2.VideoCapture(str(path))
     try:
+        width = int(capture.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
         height = int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
     finally:
         capture.release()
-    return height if height > 0 else 1080
+    return (width if width > 0 else 1920, height if height > 0 else 1080)
 
 
 class LiveCameraDemand:
@@ -96,14 +97,47 @@ class LiveCameraDemand:
         return False
 
 
+def _upload_calibration(factory, camera_id: int | None, path: Path):  # noqa: ANN001, ANN202
+    """The calibration this file is analysed with (FS-804).
+
+    With a camera named, its own calibration — including a hand-traced
+    `fixed_bed_zone`. That is what makes the upload path agree with the live path:
+    a camera mounted looking into the bed counts correctly live because the
+    operator traced the bed, and its own recording used to count zero here because
+    the upload worker derived the region from a vehicle that camera never sees.
+
+    With no camera named, the previous behaviour: monitor the whole frame with a
+    wide bed band. The operator drew no zone on this footage and inventing one
+    would silently drop detections.
+
+    Either way the normalised values are scaled to the FILE's own pixel size, not
+    the camera's. `Calibration` is in pixels, and a zone drawn on a 1080p live view
+    applied unscaled to a 352x288 export lands outside the frame — a region that
+    holds nothing, which reads as a confident zero.
+    """
+    from app.models import Camera
+    from app.vision.calibration_store import calibration_from_stored
+
+    width, height = _frame_size(path)
+    stored = None
+    if camera_id is not None:
+        with factory() as db:
+            camera = db.get(Camera, camera_id)
+            # A camera deleted between upload and analysis falls back to whole-frame
+            # rather than failing the run: the footage is still worth counting, and
+            # `SET NULL` on the FK means the row itself is already consistent.
+            stored = camera.calibration if camera is not None else None
+    return calibration_from_stored(stored, width, height)
+
+
 def build_pipeline_factory(settings: Settings, factory):  # noqa: ANN201
     """Return a callable that assembles the shared pipeline for one file."""
 
-    def make(*, session_id: int, path: Path):  # noqa: ANN202
+    def make(*, session_id: int, path: Path, camera_id: int | None = None):  # noqa: ANN202
         from app.core.redisbus import make_redis
         from app.services.events import EventCommitter
         from app.vision.counting_fsm import CountingFsm, FsmParams
-        from app.vision.pipeline import Calibration, CameraPipeline
+        from app.vision.pipeline import CameraPipeline
         from app.vision.stream import FileSource, Sampler
         from app.vision.tracker import (
             SackTracker,
@@ -119,6 +153,11 @@ def build_pipeline_factory(settings: Settings, factory):  # noqa: ANN201
         )
         tracker_params = params_from_config(settings.tracker, settings.pipeline, settings.fsm)
         return CameraPipeline(
+            # NO_CAMERA even when the upload names one. `camera_id` here is stamped
+            # on every committed EVENT, and an upload event carrying a live camera's
+            # id would collide with that camera's FS-304 dedup key and break the
+            # FS-809 isolation rule. The named camera contributes its CALIBRATION
+            # and nothing else.
             camera_id=NO_CAMERA,
             session_id=session_id,
             vehicle_label="Vehicle 1",
@@ -132,16 +171,7 @@ def build_pipeline_factory(settings: Settings, factory):  # noqa: ANN201
                 ),
             ),
             fsm=CountingFsm(FsmParams.from_config(settings.fsm, settings.pipeline)),
-            # An uncalibrated file monitors the whole frame: the operator drew no
-            # zone on a video, and inventing one would silently drop detections.
-            #
-            # The band is derived from the file's OWN height, because Calibration is
-            # in pixels. Passing the fractions directly made `interior_zone`
-            # degenerate for every vehicle, so every uploaded video counted zero and
-            # still reported COMPLETED.
-            calibration=Calibration.from_normalised(
-                [], UPLOAD_BED_BAND, width=1, height=_frame_height(path)
-            ),
+            calibration=_upload_calibration(factory, camera_id, path),
             sink=EventCommitter(factory, make_redis(settings.redis_url)),
             source_tag="UPLOAD",
             retain=None,  # offline runs terminate and need the whole sequence

@@ -181,6 +181,8 @@ export interface Upload {
   error: string | null
   total_frames: number | null
   session_id: number | null
+  /** Whose calibration this file was counted against. Null means whole-frame. */
+  camera_id: number | null
   created_at: string
   eta_seconds: number | null
   /** When the row last actually moved. Null on older rows. */
@@ -304,9 +306,12 @@ export const api = {
   uploads: () => request<Upload[]>('/api/uploads'),
   upload: (id: number) => request<Upload>(`/api/uploads/${id}`),
   cancelUpload: (id: number) => request<Upload>(`/api/uploads/${id}/cancel`, { method: 'POST' }),
-  uploadFile: async (file: File): Promise<Upload> => {
+  uploadFile: async (file: File, cameraId?: number | null): Promise<Upload> => {
     const form = new FormData()
     form.append('file', file)
+    // Omitted rather than sent empty when no camera is chosen: the field is typed
+    // `int | None` server-side and an empty string is not either of those.
+    if (cameraId != null) form.append('camera_id', String(cameraId))
     const response = await fetch('/api/uploads', { method: 'POST', body: form })
     if (!response.ok) {
       const body = await response.json().catch(() => ({}))

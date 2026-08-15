@@ -225,6 +225,9 @@ class UploadRunner:
                 log.info("upload_already_terminal", upload_id=upload_id, status=upload.status)
                 return upload.session_id
             filename, total_frames = upload.filename, upload.total_frames
+            # Read inside the session that loaded the row: the pipeline is built
+            # outside it, and touching a detached instance there would raise.
+            camera_id = upload.camera_id
 
         source_path = self._source_path(upload_id)
         if source_path is None:
@@ -233,7 +236,7 @@ class UploadRunner:
 
         session_id = self._open_session(upload_id, filename)
         try:
-            frames = self._analyse(upload_id, session_id, source_path, total_frames)
+            frames = self._analyse(upload_id, session_id, source_path, total_frames, camera_id)
         except CancelledUpload:
             # A cancelled upload keeps its partial session so the operator can see
             # what was analysed before they stopped it, clearly marked CANCELLED.
@@ -307,11 +310,16 @@ class UploadRunner:
             return row.id
 
     def _analyse(
-        self, upload_id: int, session_id: int, path: Path, total_frames: int | None
+        self,
+        upload_id: int,
+        session_id: int,
+        path: Path,
+        total_frames: int | None,
+        camera_id: int | None = None,
     ) -> int:
         from app.vision.pipeline import PipelineResult
 
-        pipeline = self._make_pipeline(session_id=session_id, path=path)
+        pipeline = self._make_pipeline(session_id=session_id, path=path, camera_id=camera_id)
         # retain=None: an offline run genuinely needs the whole sequence for FS-805's
         # event list, and it terminates, so the live worker's memory bound does not
         # apply.

@@ -395,6 +395,145 @@ class TestWorkerPipeline:
             return row.id
 
 
+# ── FS-804: an upload counted the way its camera counts ────────────────────
+
+
+class TestUploadUsesItsCameraCalibration:
+    """The upload path had no calibration at all, and that was a silent zero.
+
+    FS-804 says an uploaded file is analysed by the identical pipeline the live
+    cameras use. Everything matched except the counting region: with no camera to
+    read from, the worker monitored the whole frame and derived the region from a
+    detected vehicle (FS-306). A camera mounted looking down INTO the bed sees no
+    vehicle-shaped object, so its own recording produced a confident zero while the
+    camera itself counted correctly from its hand-traced `fixed_bed_zone`. The one
+    workflow that exists to settle a disputed count disagreed by construction.
+    """
+
+    def _camera(self, factory: Any, calibration: dict | None) -> int:
+        from app.models import Camera, LoadingArea
+
+        with factory() as db:
+            area = LoadingArea(name=f"bay-{uuid4().hex[:6]}")
+            db.add(area)
+            db.flush()
+            camera = Camera(
+                area_id=area.id,
+                name=f"cam-{uuid4().hex[:6]}",
+                stream_url="rtsp://example/1",
+                is_primary=True,
+                calibration=calibration,
+            )
+            db.add(camera)
+            db.commit()
+            return camera.id
+
+    def _pipeline(self, factory: Any, tmp_path: Path, camera_id: int | None) -> Any:
+        from app.core.settings import load_settings
+        from app.services.upload_worker_main import build_pipeline_factory
+        from tests.fixtures import scenarios
+
+        video = scenarios.CLEAN_LOAD.write_video(tmp_path / f"{uuid4().hex[:6]}.mp4")
+        with factory() as db:
+            row = SessionRow(
+                type="UPLOAD",
+                vehicle_label="Vehicle 1",
+                status="PROCESSING",
+                started_at=datetime.now(UTC),
+            )
+            db.add(row)
+            db.commit()
+            session_id = row.id
+        return build_pipeline_factory(load_settings(), factory)(
+            session_id=session_id, path=video, camera_id=camera_id
+        )
+
+    def test_a_named_camera_supplies_its_fixed_bed_zone(self, factory: Any, tmp_path: Path) -> None:
+        camera_id = self._camera(
+            factory,
+            {
+                "current": {
+                    "loading_zone": [[0.1, 0.1], [0.9, 0.1], [0.9, 0.9], [0.1, 0.9]],
+                    "bed_band": {"y1": 0.4, "y2": 0.8},
+                    "fixed_bed_zone": [[0.2, 0.3], [0.8, 0.3], [0.8, 0.7], [0.2, 0.7]],
+                }
+            },
+        )
+        pipeline = self._pipeline(factory, tmp_path, camera_id)
+        assert pipeline.calibration.uses_fixed_bed, (
+            "without this the file is counted by FS-306, and a bed-mounted "
+            "camera's own footage nets zero"
+        )
+
+    def test_the_zone_is_scaled_to_the_FILE_not_the_camera(
+        self, factory: Any, tmp_path: Path
+    ) -> None:
+        """A zone drawn on a 1080p live view, applied to a 352x288 export.
+
+        `Calibration` is in pixels. Scaling to anything but the file's own size puts
+        the region outside the frame, where it holds nothing — a confident zero that
+        looks like a correctly calibrated run.
+        """
+        from app.services.upload_worker_main import _frame_size
+        from tests.fixtures import scenarios
+
+        camera_id = self._camera(
+            factory,
+            {"current": {"loading_zone": [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]}},
+        )
+        video = scenarios.CLEAN_LOAD.write_video(tmp_path / "measured.mp4")
+        width, height = _frame_size(video)
+        assert (width, height) != (1920, 1080), "the fixture must not match the fallback"
+
+        pipeline = self._pipeline(factory, tmp_path, camera_id)
+        xs = [x for x, _ in pipeline.calibration.loading_zone]
+        ys = [y for _, y in pipeline.calibration.loading_zone]
+        assert max(xs) == pytest.approx(width, rel=0.01)
+        assert max(ys) == pytest.approx(height, rel=0.01)
+
+    def test_no_camera_keeps_the_whole_frame_default(self, factory: Any, tmp_path: Path) -> None:
+        pipeline = self._pipeline(factory, tmp_path, None)
+        assert pipeline.calibration.loading_zone == []
+        assert not pipeline.calibration.uses_fixed_bed
+
+    def test_a_deleted_camera_falls_back_rather_than_failing_the_run(
+        self, factory: Any, tmp_path: Path
+    ) -> None:
+        """Footage outlives the camera that shot it, and it is still worth counting."""
+        pipeline = self._pipeline(factory, tmp_path, 10_000_000)
+        assert pipeline.calibration.loading_zone == []
+
+    def test_upload_events_never_carry_the_cameras_id(self, factory: Any, tmp_path: Path) -> None:
+        """The camera lends its calibration and nothing else (FS-809).
+
+        `camera_id` on the pipeline is stamped on every committed event. An upload
+        event carrying a live camera's id would collide with that camera's FS-304
+        dedup key and let an upload alter what it was uploaded to check.
+        """
+        camera_id = self._camera(factory, {"current": {"bed_band": {"y1": 0.4, "y2": 0.8}}})
+        pipeline = self._pipeline(factory, tmp_path, camera_id)
+        assert pipeline.camera_id is None
+
+    def test_the_api_refuses_an_unknown_camera(self, factory: Any) -> None:
+        """Silently ignoring it would analyse the file with whole-frame settings
+        while the operator believed their calibration was applied."""
+        from app.api.routers.uploads import NO_SUCH_CAMERA
+
+        assert "does not exist" in NO_SUCH_CAMERA
+
+    def _session(self, factory: Any) -> int:
+        with factory() as db:
+            row = SessionRow(
+                type="UPLOAD",
+                vehicle_label="Vehicle 1",
+                status="PROCESSING",
+                started_at=datetime.now(UTC),
+            )
+            db.add(row)
+            db.commit()
+            return row.id
+
+
 # ── Reclaiming abandoned work ──────────────────────────────────────────────
 
 

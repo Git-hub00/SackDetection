@@ -256,6 +256,11 @@ class UploadOut(Model):
     error: str | None = None
     total_frames: int | None = None
     session_id: int | None = None
+    #: Which camera's calibration this file was analysed with, if the operator said.
+    #: On the wire so the Uploads screen can show it: two analyses of the same
+    #: footage with different calibrations give different counts, and "which zone
+    #: was this counted against?" is the first question when they disagree.
+    camera_id: int | None = None
     created_at: datetime
     eta_seconds: int | None = None
     #: When this row last actually moved. On the wire because a dead worker is
