@@ -62,3 +62,56 @@ def test_gpu_overlay_reserves_nvidia_devices() -> None:
         devices = overlay["services"][name]["deploy"]["resources"]["reservations"]["devices"]
         assert devices[0]["driver"] == "nvidia"
         assert "gpu" in devices[0]["capabilities"]
+
+
+# ── What a fresh clone actually gets ───────────────────────────────────────
+#
+# These are the "does `docker compose up` produce a working system" checks. Both
+# guard faults that were live in this file and that no other test could see,
+# because every other test runs on a host where the repository root is the working
+# directory and the dashboard was built by hand.
+
+
+def test_the_shipped_model_is_mounted_into_the_backend_services() -> None:
+    """Without this the containers resolve no detector at all.
+
+    `model_resolve.REPO_ROOT` is three parents up from `app/vision/`, which is
+    `/srv` given the image's `WORKDIR /srv/backend`. So the mount target is not
+    decorative: it is what makes one code path work on a host and in Docker. Miss
+    it and the host counts while the containers do not — the worse of the two
+    failures, because only one of them is visible while you are testing.
+    """
+    for name, svc in _compose()["services"].items():
+        if name not in BACKEND_SERVICES:
+            continue
+        mounts = svc.get("volumes") or []
+        assert any(str(m).startswith("./models:/srv/models") for m in mounts), (
+            f"{name} cannot see models/, so it will start with no detector"
+        )
+
+
+def test_the_dashboard_is_built_from_source_not_bind_mounted() -> None:
+    """`frontend/dist` is gitignored.
+
+    Bind-mounting it served an empty directory on a fresh clone — the dashboard
+    404'd under a stack that was otherwise running correctly — and it made Node a
+    prerequisite for anyone who only wanted to run the system.
+    """
+    frontend = _compose()["services"]["frontend"]
+    assert frontend.get("build") == "./frontend"
+    assert "image" not in frontend
+    mounts = [str(m) for m in (frontend.get("volumes") or [])]
+    assert not any("frontend/dist" in m for m in mounts), (
+        "dist is gitignored; mounting it means a clone serves nothing"
+    )
+    assert (REPO_ROOT / "frontend" / "Dockerfile").is_file()
+
+
+def test_the_model_mount_is_read_only() -> None:
+    """A worker has no business writing to the model it is running."""
+    for name, svc in _compose()["services"].items():
+        if name not in BACKEND_SERVICES:
+            continue
+        for mount in svc.get("volumes") or []:
+            if str(mount).startswith("./models:"):
+                assert str(mount).endswith(":ro"), f"{name} mounts models/ writable"

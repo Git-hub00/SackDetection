@@ -14,6 +14,16 @@ x-backend: &backend
     TZ: ${TZ:-Asia/Kolkata}
   volumes:
     - ./config:/srv/config:ro
+    # The shipped bring-up detector. Mounted rather than baked into the image so a
+    # retrained model can be dropped in and the workers restarted without a rebuild.
+    #
+    # `/srv/models` is not an arbitrary path: the image's WORKDIR is /srv/backend, so
+    # `model_resolve.REPO_ROOT` (three parents up from app/vision/) is `/srv` in the
+    # container exactly as it is the repository root on a host. One code path, both
+    # environments. Without this mount the containers resolve no detector at all —
+    # the host would count and Docker would not, which is the worst of the two
+    # failures because only one of them is visible while you are testing.
+    - ./models:/srv/models:ro
     - ${MEDIA_ROOT:-./data}:/data
   depends_on:
     postgres:
@@ -72,12 +82,15 @@ services:
     command: python -m app.services.retention_worker_main
 
   frontend:
-    image: nginx:alpine
+    # Built from source in the image (frontend/Dockerfile). It used to bind-mount
+    # ./frontend/dist, which is gitignored: a fresh clone served an empty directory,
+    # so the dashboard 404'd under a stack that was otherwise fine, and Node became a
+    # prerequisite for people who only wanted to run the system.
+    build: ./frontend
     restart: unless-stopped
     ports:
       - "80:80"
     volumes:
-      - ./frontend/dist:/usr/share/nginx/html:ro
       - ./ops/nginx.conf:/etc/nginx/conf.d/default.conf:ro
     depends_on:
       - api
