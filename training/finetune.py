@@ -27,8 +27,15 @@ from __future__ import annotations
 import argparse
 import json
 import shutil
+import sys
 from datetime import UTC, datetime
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+# One definition of "may this dataset certify anything", shared with the evaluator.
+# Two copies of a fail-closed rule is one copy that drifts open.
+from evaluate import label_provenance, looks_synthetic  # noqa: E402
 
 LICENCE_NOTE = """
 YOLO11 weights are AGPL-3.0. That is fine for internal evaluation and for the
@@ -50,6 +57,7 @@ def train(
     project: Path,
     name: str,
     patience: int,
+    lr0: float,
 ) -> Path:
     from ultralytics import YOLO
 
@@ -70,6 +78,11 @@ def train(
         exist_ok=True,
         device="cpu",
         patience=patience,
+        # Adapting a converged model to a new domain wants a smaller step than
+        # training one from COCO weights: at the from-scratch rate the first epochs
+        # move far enough to undo what the model already knows, and the run ends
+        # worse than it started while every logged loss looks normal.
+        lr0=lr0,
         # Mount-drift and shed-lighting augmentation (see module docstring).
         degrees=10.0,
         translate=0.12,
@@ -102,7 +115,14 @@ def train(
         "epochs": epochs,
         "imgsz": imgsz,
         "licence_note": LICENCE_NOTE,
-        "synthetic": "synth" in str(data),
+        # Read out of the dataset descriptor, not guessed from the path. The card is
+        # what a later reader uses to decide whether this model may clear the
+        # bring-up banner, and `"synth" in path` answers a question about a
+        # directory name — `--data work/site-a/mixed.yaml` is not synthetic by that
+        # test and half of it is. `evaluate.looks_synthetic` fails closed, so an
+        # unreadable or undeclared descriptor is recorded as synthetic.
+        "synthetic": looks_synthetic(data),
+        "label_provenance": label_provenance(data),
     }
     (run / "model_card.json").write_text(
         json.dumps(metadata, indent=2), encoding="utf-8"
@@ -123,6 +143,12 @@ def main() -> int:
     parser.add_argument("--project", type=Path, default=Path("training/runs"))
     parser.add_argument("--name", default="sack-detector")
     parser.add_argument("--patience", type=int, default=12)
+    parser.add_argument(
+        "--lr0",
+        type=float,
+        default=0.01,
+        help="initial learning rate; use ~0.002 when adapting an already-trained model",
+    )
     parser.add_argument("--out", type=Path, default=Path("training/artifacts/best.pt"))
     args = parser.parse_args()
 
@@ -136,6 +162,7 @@ def main() -> int:
         project=args.project,
         name=args.name,
         patience=args.patience,
+        lr0=args.lr0,
     )
     if best.is_file():
         args.out.parent.mkdir(parents=True, exist_ok=True)

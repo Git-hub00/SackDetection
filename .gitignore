@@ -38,6 +38,13 @@ training/runs/
 training/artifacts/
 training/dataset/annotations/*.json
 !training/dataset/annotations/.gitkeep
+# Site bring-up working area (training/site_dataset.py): extracted frames, review
+# sheets, checkpoints. All large and all regenerable from the source clip. The
+# parts that are NOT regenerable — the reviewer's accept/reject decisions and the
+# resulting manifest — are copied into training/sites/<name>/ and committed there.
+work/
+# Ultralytics label caches: rebuilt on demand from the labels beside them.
+*.cache
 /data/
 *.mp4
 *.mkv

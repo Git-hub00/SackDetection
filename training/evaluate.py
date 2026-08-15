@@ -13,6 +13,14 @@ dataset marked real can produce `PASS`.
 
 A dataset is treated as real unless its path or its `data.yaml` says otherwise, so
 the failure mode is a *harder* gate rather than an accidental pass.
+
+**Real frames are not enough on their own.** `training/site_dataset.py` produces
+real frames with *assisted* labels: a heuristic proposes the boxes and a reviewer
+accepts or rejects whole tracks. Scoring a model against those measures agreement
+with the proposal heuristic, and a detector that learned the same bias scores well
+for the wrong reason. So NFR-204 needs both — real footage AND labels a person drew
+or checked box by box (`label_provenance: human-verified`). Anything weaker is
+`BRING_UP`, on the same fail-closed rule as `looks_synthetic`.
 """
 
 from __future__ import annotations
@@ -26,6 +34,9 @@ import yaml
 
 PRECISION_FLOOR = 0.97
 RECALL_FLOOR = 0.97
+
+#: The only label provenance a dataset may declare and still certify NFR-204.
+VERIFIED_LABELS = "human-verified"
 
 
 def looks_synthetic(data: Path) -> bool:
@@ -63,6 +74,21 @@ def looks_synthetic(data: Path) -> bool:
     return bool(declared)
 
 
+def label_provenance(data: Path) -> str:
+    """How the boxes in this dataset were produced, read fail-closed.
+
+    An unreadable or undeclared descriptor returns "undeclared", which is not
+    `human-verified` and therefore cannot certify. A dataset whose labels really
+    were drawn by hand says so in one line; silence is not that claim.
+    """
+    try:
+        raw = yaml.safe_load(data.read_text(encoding="utf-8")) or {}
+    except (OSError, yaml.YAMLError):
+        return "undeclared"
+    declared = raw.get("label_provenance")
+    return str(declared) if declared else "undeclared"
+
+
 def evaluate(weights: Path, data: Path, split: str, imgsz: int) -> dict:
     from ultralytics import YOLO
 
@@ -84,6 +110,8 @@ def evaluate(weights: Path, data: Path, split: str, imgsz: int) -> dict:
             "mAP50_95": round(float(ap), 4),
         }
     synthetic = looks_synthetic(data)
+    provenance = label_provenance(data)
+    certifiable = not synthetic and provenance == VERIFIED_LABELS
     precision, recall = float(box.mp), float(box.mr)
     meets_floor = precision >= PRECISION_FLOOR and recall >= RECALL_FLOOR
     return {
@@ -93,6 +121,7 @@ def evaluate(weights: Path, data: Path, split: str, imgsz: int) -> dict:
         "split": split,
         "imgsz": imgsz,
         "dataset_is_synthetic": synthetic,
+        "label_provenance": provenance,
         "precision": round(precision, 4),
         "recall": round(recall, 4),
         "mAP50": round(float(box.map50), 4),
@@ -102,7 +131,7 @@ def evaluate(weights: Path, data: Path, split: str, imgsz: int) -> dict:
         "meets_numeric_floor": meets_floor,
         # BRING_UP is not a soft PASS. It means: this model may run, the UI must
         # keep the "counts not production-valid" banner up, and NFR-204 is unmet.
-        "verdict": "BRING_UP" if synthetic else ("PASS" if meets_floor else "FAIL"),
+        "verdict": ("PASS" if meets_floor else "FAIL") if certifiable else "BRING_UP",
     }
 
 
@@ -131,9 +160,14 @@ def main() -> int:
         print(f"  {name:<8} P {values['precision']:.4f}  R {values['recall']:.4f}")
     print(f"verdict: {report['verdict']}")
     if report["verdict"] == "BRING_UP":
+        reason = (
+            "synthetic dataset"
+            if report["dataset_is_synthetic"]
+            else f"labels are {report['label_provenance']}, not {VERIFIED_LABELS}"
+        )
         print(
-            "  synthetic dataset — NFR-204 is NOT met by this number. The bring-up\n"
-            "  banner stays up until a real labelled mill set clears the same floors."
+            f"  {reason} — NFR-204 is NOT met by this number. The bring-up banner\n"
+            "  stays up until real footage with hand-checked labels clears the floors."
         )
     print(f"report -> {args.report}")
     return 0 if report["verdict"] in ("PASS", "BRING_UP") else 1

@@ -1,0 +1,7 @@
+{
+  "reviewer": "agent-review (Claude Code) — NOT a mill operator; see label_provenance",
+  "verified": false,
+  "note": "Reviewed against work/site-north-out/review/tracks_0*.png. Accepted tracks are white woven sacks being carried or lifted. Rejected tracks are the two workers in pale clothing standing at the railing, whose shirts and head-cloths pass the same brightness test but do not translate across the bay.",
+  "accepted": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 18, 19, 20, 22, 24, 25, 29, 32, 36, 39, 40, 41, 43],
+  "rejected": [12, 14, 16, 17, 21, 23, 26, 27, 28, 30, 31, 33, 34, 35, 37, 38, 42, 44, 45, 46]
+}
