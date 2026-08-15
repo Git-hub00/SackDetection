@@ -14,7 +14,7 @@
  *   reach the clip is an accusation nobody can check.
  */
 
-import { useMemo, useState } from 'react'
+import { useCallback, useMemo, useRef, useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import {
   api,
@@ -60,9 +60,12 @@ export function SessionDetail() {
       <Counts row={row} onCorrected={session.reload} />
       <Coverage notes={row.notes as SessionNote[]} gaps={row.gaps} />
       <Alerts alerts={row.alerts} />
-      <Timeline events={row.events} alerts={row.alerts} startedAt={row.started_at} />
-      <Images media={row.media} />
-      <Videos media={row.media} />
+      <SessionMedia
+        events={row.events}
+        alerts={row.alerts}
+        startedAt={row.started_at}
+        media={row.media}
+      />
       <Corrections row={row} />
     </div>
   )
@@ -274,14 +277,107 @@ type TimelineRow =
   | { at: string; kind: 'event'; event: CountEvent }
   | { at: string; kind: 'alert'; alert: AlertRow }
 
-function Timeline({
+/** mm:ss from a number of seconds; the form an operator reads off a player. */
+function clockOf(seconds: number): string {
+  const whole = Math.max(0, Math.round(seconds))
+  return `${Math.floor(whole / 60)}:${String(whole % 60).padStart(2, '0')}`
+}
+
+/**
+ * The time column of one timeline row (FS-805, FS-806).
+ *
+ * For an uploaded session `at` is when the *analysis* ran — a recording of
+ * yesterday's 16:00 load is stamped with whenever somebody pressed Upload, which
+ * tells a viewer nothing. `video_ts` is the position in the footage, so when it is
+ * present it is both the label AND the thing to seek to. "Jump to event" is this:
+ * the row is the control, because a separate button per row is a second thing to
+ * find and the time is what somebody is already looking at.
+ */
+function TimeCell({
+  row,
+  offset,
+  onSeek,
+}: {
+  row: TimelineRow
+  offset: string
+  onSeek?: (videoSeconds: number) => void
+}) {
+  const videoTs = row.kind === 'event' ? row.event.video_ts : null
+  if (videoTs === null || videoTs === undefined || !onSeek) {
+    return (
+      <span className="w-16 shrink-0 tabular-nums text-xs text-slate-500">{offset}</span>
+    )
+  }
+  return (
+    <button
+      type="button"
+      onClick={() => onSeek(videoTs)}
+      title="Jump to this moment in the annotated video"
+      className="w-16 shrink-0 rounded tabular-nums text-left text-xs text-info underline hover:text-info/80"
+    >
+      {clockOf(videoTs)}
+    </button>
+  )
+}
+
+/**
+ * Timeline and player together, because one drives the other.
+ *
+ * They were separate panels, which meant the annotated video FS-806 asks for was on
+ * the page and there was no way to get from "the count went up here" to that moment
+ * in it — an operator scrubbing a 40-minute recording by hand for the third
+ * disputed sack is not the feature that was specified.
+ */
+function SessionMedia({
   events,
   alerts,
   startedAt,
+  media,
 }: {
   events: CountEvent[]
   alerts: AlertRow[]
   startedAt: string | null
+  media: MediaAsset[]
+}) {
+  const player = useRef<HTMLVideoElement>(null)
+  const annotated = media.find((asset) => asset.kind === 'UPLOAD_ANNOTATED')
+  const seek = useCallback((videoSeconds: number) => {
+    const element = player.current
+    if (!element) return
+    element.currentTime = videoSeconds
+    // Scrolled into view because the player may be below the fold on a long
+    // timeline, and a seek nobody can see reads as a dead control.
+    element.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    void element.play().catch(() => {
+      /* autoplay may be refused; the seek still happened */
+    })
+  }, [])
+
+  return (
+    <>
+      <Timeline
+        events={events}
+        alerts={alerts}
+        startedAt={startedAt}
+        onSeek={annotated ? seek : undefined}
+      />
+      <Images media={media} />
+      <Videos media={media} playerRef={player} />
+    </>
+  )
+}
+
+function Timeline({
+  events,
+  alerts,
+  startedAt,
+  onSeek,
+}: {
+  events: CountEvent[]
+  alerts: AlertRow[]
+  startedAt: string | null
+  /** Present only when an annotated video is on the page to seek (FS-806). */
+  onSeek?: (videoSeconds: number) => void
 }) {
   const rows = useMemo<TimelineRow[]>(() => {
     const merged: TimelineRow[] = [
@@ -310,9 +406,7 @@ function Timeline({
               key={row.kind === 'event' ? `e${row.event.id}` : `a${row.alert.id}`}
               className="flex flex-wrap items-center gap-3 border-b border-slate-800/60 py-1 last:border-0"
             >
-              <span className="w-16 shrink-0 tabular-nums text-xs text-slate-500">
-                {offset(row.at)}
-              </span>
+              <TimeCell row={row} offset={offset(row.at)} onSeek={onSeek} />
               {row.kind === 'event' ? (
                 <>
                   <span
@@ -403,7 +497,13 @@ function Images({ media }: { media: MediaAsset[] }) {
   )
 }
 
-function Videos({ media }: { media: MediaAsset[] }) {
+function Videos({
+  media,
+  playerRef,
+}: {
+  media: MediaAsset[]
+  playerRef?: React.RefObject<HTMLVideoElement>
+}) {
   const videos = media.filter((asset) =>
     ['FULL_VIDEO', 'CLIP', 'UPLOAD_SRC', 'UPLOAD_ANNOTATED'].includes(asset.kind),
   )
@@ -418,6 +518,7 @@ function Videos({ media }: { media: MediaAsset[] }) {
       {annotated && (
         <figure className="mb-3">
           <video
+            ref={playerRef}
             src={mediaUrl(annotated.id)}
             controls
             preload="metadata"
@@ -425,6 +526,7 @@ function Videos({ media }: { media: MediaAsset[] }) {
           />
           <figcaption className="mt-1 text-xs text-slate-500">
             Annotated analysis — the boxes and running count this session was produced from.
+            Click a time in the timeline above to jump to that moment.
           </figcaption>
         </figure>
       )}

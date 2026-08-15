@@ -124,6 +124,7 @@ const DETAIL = {
       ts: '2026-08-14T09:05:00Z',
       confidence: 0.93,
       evidence_asset_id: null,
+      video_ts: 95,
     },
   ],
   corrections: [],
@@ -602,6 +603,55 @@ describe('uploads', () => {
     await waitFor(() => expect(bodies.length).toBe(1))
     expect(bodies[0].get('camera_id')).toBe(String(CAMERA.id))
     expect(screen.getByText(/calibrated loading zone and bed/)).toBeInTheDocument()
+  })
+})
+
+// ── Upload playback (FS-805 / FS-806) ──────────────────────────────────────
+
+describe('uploaded-session playback', () => {
+  const ANNOTATED = {
+    id: 55,
+    kind: 'UPLOAD_ANNOTATED',
+    size_bytes: 1024,
+    camera_id: null,
+    ts_start: null,
+    ts_end: null,
+    retention_until: null,
+  }
+
+  it('labels events by their position in the video, not by when the analysis ran', async () => {
+    // `ts` on an uploaded event is when the worker processed the frame. A recording
+    // of yesterday's 16:00 load is therefore stamped with whenever somebody pressed
+    // Upload, which tells a viewer nothing about where to look.
+    routes['/api/sessions/7'] = { ...DETAIL, type: 'UPLOAD', media: [ANNOTATED] }
+    mount(<SessionDetail />, '/sessions/7', '/sessions/:id')
+    expect(await screen.findByRole('button', { name: '1:35' })).toBeInTheDocument()
+  })
+
+  it('jumps the annotated player to the moment the count changed', async () => {
+    routes['/api/sessions/7'] = { ...DETAIL, type: 'UPLOAD', media: [ANNOTATED] }
+    // jsdom implements neither of these on HTMLMediaElement.
+    const play = vi
+      .spyOn(HTMLMediaElement.prototype, 'play')
+      .mockResolvedValue(undefined as unknown as void)
+    Element.prototype.scrollIntoView = vi.fn()
+    try {
+      mount(<SessionDetail />, '/sessions/7', '/sessions/:id')
+      await userEvent.click(await screen.findByRole('button', { name: '1:35' }))
+      const player = document.querySelector('video') as HTMLVideoElement
+      expect(player.currentTime).toBe(95)
+      expect(play).toHaveBeenCalled()
+    } finally {
+      play.mockRestore()
+    }
+  })
+
+  it('shows a plain offset on a live session, where wall-clock is the truth', async () => {
+    // No video to seek and `ts` is the real world, so a seek control would be a
+    // button that does nothing.
+    mount(<SessionDetail />, '/sessions/7', '/sessions/:id')
+    expect(await screen.findByText('+5:00')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: '1:35' })).not.toBeInTheDocument()
   })
 })
 

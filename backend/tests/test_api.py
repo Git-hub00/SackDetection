@@ -133,6 +133,75 @@ def make_session(factory: Any, *, loaded: int = 10, removed: int = 1) -> tuple[i
         return area.id, camera.id, row.id
 
 
+class TestEventVideoTimestamps:
+    """FS-805/FS-806 — an uploaded event's position in its own footage.
+
+    The pipeline has always written `extra.video_ts`. It had no field on the wire, so
+    it never left the database, and `ts` — the wall-clock moment the *worker*
+    processed the frame — was the only time the UI could show. On a recording of
+    yesterday's 16:00 load that is whenever somebody pressed Upload: useless for
+    finding the moment, and it made FS-806's "jump to event" impossible to build
+    because there was no time to seek to.
+    """
+
+    def _event(self, factory: Any, session_id: int, camera_id: int, extra: Any) -> None:
+        with factory() as db:
+            db.add(
+                CountEvent(
+                    session_id=session_id,
+                    camera_id=camera_id,
+                    track_id=42,
+                    vehicle_label="Vehicle 1",
+                    type="LOAD",
+                    ts=datetime(2026, 8, 14, 9, 7, tzinfo=UTC),
+                    confidence=0.9,
+                    extra=extra,
+                )
+            )
+            db.commit()
+
+    def _events(self, client: Any, session_id: int) -> list[dict]:
+        return client.get(f"/api/sessions/{session_id}").json()["events"]
+
+    def test_the_stored_video_position_reaches_the_client(self, client: Any) -> None:
+        _, camera_id, session_id = make_session(client.factory)
+        self._event(client.factory, session_id, camera_id, {"video_ts": 34.5})
+        mine = next(e for e in self._events(client, session_id) if e["track_id"] == 42)
+        assert mine["video_ts"] == pytest.approx(34.5)
+
+    def test_a_live_event_reports_no_video_position(self, client: Any) -> None:
+        """`ts` is the real world there, and inventing a video offset for a stream
+        with no beginning would be a number pointing at nothing."""
+        _, camera_id, session_id = make_session(client.factory)
+        self._event(client.factory, session_id, camera_id, None)
+        mine = next(e for e in self._events(client, session_id) if e["track_id"] == 42)
+        assert mine["video_ts"] is None
+
+    def test_the_rest_of_extra_stays_internal(self, client: Any) -> None:
+        """`extra` is a free-form pipeline bag, not an API contract. Publishing it
+        wholesale would put every key the pipeline ever adds on the wire."""
+        _, camera_id, session_id = make_session(client.factory)
+        self._event(client.factory, session_id, camera_id, {"video_ts": 8.0, "vehicle_key": "bed"})
+        mine = next(e for e in self._events(client, session_id) if e["track_id"] == 42)
+        assert mine["video_ts"] == pytest.approx(8.0)
+        assert "extra" not in mine
+        assert "vehicle_key" not in mine
+
+    @pytest.mark.parametrize("bad", [{"video_ts": "soon"}, {"video_ts": None}, {"video_ts": True}])
+    def test_a_nonsense_value_does_not_break_the_session_page(self, client: Any, bad: dict) -> None:
+        """`extra` is JSONB — a hand-edited row can hold anything, and one bad event
+        must not 500 the page an operator opens to check a disputed count.
+
+        `True` is in the list because `isinstance(True, int)` is True in Python, and a
+        boolean rendered as a 1-second offset would be a plausible-looking lie."""
+        _, camera_id, session_id = make_session(client.factory)
+        self._event(client.factory, session_id, camera_id, bad)
+        response = client.get(f"/api/sessions/{session_id}")
+        assert response.status_code == 200
+        mine = next(e for e in response.json()["events"] if e["track_id"] == 42)
+        assert mine["video_ts"] is None
+
+
 class TestSessions:
     def test_history_returns_the_session_with_its_alert_badge(self, client: Any) -> None:
         _, _, session_id = make_session(client.factory)

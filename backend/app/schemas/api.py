@@ -141,6 +141,17 @@ class CountEventOut(Model):
     ts: datetime
     confidence: float
     evidence_asset_id: int | None = None
+    #: Seconds from the start of the source video (FS-805, FS-806).
+    #:
+    #: The pipeline has always computed this and stored it in `extra.video_ts`; it
+    #: had no field on the wire, so it never left the database. For an UPLOAD that
+    #: made the whole event list unreadable — `ts` is when the *analysis* ran, so a
+    #: recording of yesterday's 16:00 load showed timestamps from whenever somebody
+    #: happened to press Upload — and it made FS-806's "jump to event" impossible to
+    #: build, because there was no time to seek to.
+    #:
+    #: Null on a live session, where `ts` is the real world and is the right answer.
+    video_ts: float | None = None
 
 
 class CorrectionOut(Model):

@@ -54,6 +54,12 @@ export interface CountEvent {
   ts: string
   confidence: number
   evidence_asset_id: number | null
+  /**
+   * Seconds into the source video. Null on a live session, where `ts` is the real
+   * world. On an upload `ts` is when the *analysis* ran, so this is the only
+   * timestamp that means anything to someone watching the footage.
+   */
+  video_ts: number | null
 }
 
 export interface Correction {

@@ -169,6 +169,24 @@ def _alert_counts(db: Session, session_ids: list[int]) -> dict[int, tuple[int, i
     return {int(sid): (int(total), int(unreviewed)) for sid, total, unreviewed in rows if sid}
 
 
+def _event_out(event: CountEvent) -> CountEventOut:
+    """One event, with its position in the source video lifted out of `extra`.
+
+    `extra` is a free-form JSONB bag written by the pipeline; it is not part of the
+    API contract and must not be handed to a client wholesale, because that publishes
+    every internal key the pipeline ever adds. `video_ts` is the one value in it the
+    UI is specified to need (FS-805's event list, FS-806's jump-to-event), so it gets
+    a named, typed field and the rest stays internal.
+    """
+    out = CountEventOut.model_validate(event)
+    raw = (event.extra or {}).get("video_ts")
+    # Defensive: `extra` is JSONB, so a hand-edited row can put anything here, and a
+    # bad value must not 500 the whole session page.
+    if isinstance(raw, int | float) and not isinstance(raw, bool):
+        out.video_ts = float(raw)
+    return out
+
+
 @router.get("/{session_id}", response_model=SessionDetail)
 def get_session(session_id: int, db: Session = DbSession) -> SessionDetail:
     row = db.get(SessionRow, session_id)
@@ -178,7 +196,7 @@ def get_session(session_id: int, db: Session = DbSession) -> SessionDetail:
     total, unreviewed = _alert_counts(db, [session_id]).get(session_id, (0, 0))
     detail.alert_count, detail.unreviewed_alert_count = total, unreviewed
     detail.events = [
-        CountEventOut.model_validate(event)
+        _event_out(event)
         for event in db.execute(
             select(CountEvent).where(CountEvent.session_id == session_id).order_by(CountEvent.ts)
         ).scalars()
