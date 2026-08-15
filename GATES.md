@@ -54,6 +54,11 @@ the code under review:
 **All 32 blockers are fixed. Roughly 20 majors are not**, and are enumerated with
 reasoning in the review files rather than left implicit.
 
+**Merged to the program mainline on 2026-08-15** as PRs #7 → #6 → #5 (the branches
+were stacked, so the chain merges bottom-up): `934af4d` → `0d3311f` → `52535dc`. All
+fourteen stories and all six epics are closed in Jira, each story carrying a solution
+note that states what shipped, what its review found, and what was deferred.
+
 SAC-13 reached the three-round cap, so it is parked with
 [`SAC-13-decision-memo.md`](programs/sack-detection/reviews/SAC-13-decision-memo.md)
 as the flow requires. The memo states the one thing a human should weigh before
