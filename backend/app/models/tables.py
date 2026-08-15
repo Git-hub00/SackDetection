@@ -131,6 +131,15 @@ class SessionRow(Base):
 
 
 class CountEvent(Base):
+    """DR-103's event data model — the row a session count is reconstructed from.
+
+    Every field DR-103 names is here and NOT NULL where it can be: timestamp, camera,
+    track, vehicle, type, confidence, evidence link. That completeness is the whole
+    point — the counters on `sessions` are a cache, and if a single one of these
+    columns were optional there would be sessions whose count could not be re-derived
+    from its own event log, which is the one thing a disputed count needs.
+    """
+
     __tablename__ = "count_events"
     __table_args__ = (
         # FS-304 duplicate suppression — including across catch-up replays.
@@ -179,8 +188,17 @@ class Alert(Base):
     message: Mapped[str] = mapped_column(Text, nullable=False)
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    evidence_asset_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    evidence_asset_id: Mapped[int | None] = mapped_column(
+        # ON DELETE SET NULL: a clip expiring under FS-904 must not delete the alert
+        # that the clip was evidence for.
+        ForeignKey("media_assets.id", ondelete="SET NULL"),
+        nullable=True,
+    )
     reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    #: Evidence provenance: whether the clip is complete, partial (with the measured
+    #: coverage), unavailable or failed. BR-19 forbids implying coverage that was
+    #: never recorded, so the caveat lives on the row a reviewer reads.
+    extra: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
 
 
 class MediaAsset(Base):
@@ -205,6 +223,10 @@ class MediaAsset(Base):
     # NULL = keep until manual delete (FR-1308)
     retention_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    #: Why this asset is the one that was kept. For FS-901's vehicle stills that is the
+    #: score and its components; a still chosen by an algorithm nobody can interrogate
+    #: is hard to defend when the picture is the thing under dispute.
+    meta: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
 
 
 class Correction(Base):
@@ -238,7 +260,22 @@ class Upload(Base):
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
     total_frames: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     session_id: Mapped[int | None] = mapped_column(ForeignKey("sessions.id"), nullable=True)
+    #: The stored UPLOAD_SRC file. Without this link the worker had to guess which
+    #: file an upload row referred to, and two uploads of the same size would have
+    #: had a count attributed to footage it did not come from.
+    source_asset_id: Mapped[int | None] = mapped_column(
+        ForeignKey("media_assets.id", ondelete="SET NULL"), nullable=True
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    #: Touched on every write, database-side. This is what distinguishes an upload
+    #: being analysed slowly from one whose worker died — both read PROCESSING, and
+    #: the second kind wedges the concurrency limit until it is reclaimed.
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now(),
+    )
 
 
 class Gap(Base):

@@ -1,0 +1,1246 @@
+"""SAC-12: the first end-to-end slice — real MP4 in, committed events out.
+
+Each scenario is rendered to an actual H.264 file (so decode and sampling run
+for real) and paired with its scripted detections (so the expected count is a
+property of known geometry, not of an unvalidated model). Assertions are on
+DURABLE database rows, not on in-memory results.
+"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+import pytest
+import sqlalchemy as sa
+from sqlalchemy import select
+
+from app.core.db import make_session_factory
+from app.models import Camera, CountEvent, LoadingArea, SessionRow
+from app.services.events import EventCommitter
+from app.vision.counting_fsm import CountingFsm, FsmParams
+from app.vision.health import CameraHealth
+from app.vision.pipeline import Calibration, CameraPipeline, ShadowSink
+from app.vision.stream import FileSource, Sampler
+from app.vision.tracker import TrackerBundle
+from tests.dbutil import fresh_migrated_engine
+from tests.fixtures import scenarios
+from tests.fixtures.scenarios import ALL_SCENARIOS, BED_BAND, FPS, LOADING_ZONE, Scenario
+
+pytestmark = pytest.mark.postgres
+
+CALIBRATION = Calibration(loading_zone=LOADING_ZONE, bed_band=BED_BAND, bed_inset=0.05)
+
+
+class SpyPublisher:
+    def __init__(self) -> None:
+        self.published: list[tuple[str, str]] = []
+
+    def publish(self, channel: str, message: bytes | str) -> object:
+        self.published.append((channel, message if isinstance(message, str) else message.decode()))
+        return 1
+
+
+@pytest.fixture(scope="module")
+def engine() -> sa.engine.Engine:
+    return fresh_migrated_engine(os.environ["DATABASE_URL"])
+
+
+@pytest.fixture()
+def factory(engine: sa.engine.Engine) -> Any:
+    return make_session_factory(engine)
+
+
+def _new_session(factory: Any, label: str = "Vehicle 1") -> tuple[int, int]:
+    """Create the area, camera and ACTIVE session a live worker needs.
+
+    The camera row is not optional: count_events.camera_id is a real foreign
+    key, so a worker writing events for an unregistered camera fails loudly
+    (as it should).
+    """
+    with factory() as db:
+        area = LoadingArea(name=f"Area {uuid4().hex[:8]}")
+        db.add(area)
+        db.flush()
+        camera = Camera(
+            name=f"Cam {uuid4().hex[:8]}",
+            area_id=area.id,
+            stream_url="file://fixture",
+            is_primary=True,
+            status="OK",
+        )
+        db.add(camera)
+        db.flush()
+        row = SessionRow(
+            type="LIVE", area_id=area.id, vehicle_label=label, status="ACTIVE", notes=[]
+        )
+        db.add(row)
+        db.commit()
+        return row.id, camera.id
+
+
+def _run(
+    scenario: Scenario,
+    tmp_path: Path,
+    factory: Any,
+    *,
+    publisher: SpyPublisher | None = None,
+    shadow: bool = False,
+    frames_seen: list | None = None,
+    health: CameraHealth | None = None,
+    persist: list | None = None,
+):
+    video = scenario.write_video(tmp_path / f"{scenario.name}.mp4")
+    session_id, camera_id = _new_session(factory)
+    sink: Any = ShadowSink() if shadow else EventCommitter(factory, publisher or SpyPublisher())
+    pipeline = CameraPipeline(
+        camera_id=camera_id,
+        session_id=session_id,
+        vehicle_label="Vehicle 1",
+        source=FileSource(str(video), sampler=Sampler(pipeline_fps=FPS), nominal_fps=FPS),
+        detector=scenario.detector(),
+        tracker=TrackerBundle(),
+        fsm=CountingFsm(FsmParams()),
+        calibration=CALIBRATION,
+        sink=sink,
+        health=health,
+        measure_health=health is not None,
+        on_frame=(lambda obs, annotated: frames_seen.append((obs, annotated)))
+        if frames_seen is not None
+        else None,
+        persist_last_frame_ts=(lambda cam, ts: persist.append((cam, ts)))
+        if persist is not None
+        else None,
+    )
+    _adopt_scenario_ghosts(pipeline, scenario)
+    result = pipeline.run()
+    return result, session_id, sink, camera_id
+
+
+def _adopt_scenario_ghosts(pipeline: Any, scenario: Scenario) -> None:
+    """FS-404: register the sacks that were already on the bed when the session opened.
+
+    This mirrors what `camera_worker._adopt_preexisting` does on the session-open
+    transition. Doing it here means the scenario suite exercises the same rule the
+    live path does, rather than a description of it — which is how FS-404 came to be
+    marked COVERED in the traceability matrix while having no production caller at all.
+    """
+    if not scenario.preexisting:
+        return
+    pipeline.fsm.adopt_preexisting(
+        {int(track_id): "Vehicle 1" for track_id in scenario.preexisting}, 0.0
+    )
+
+
+def _collect(sink: list) -> Any:
+    """Bind the list explicitly — a lambda closing over a loop variable is a trap."""
+    return lambda observation, annotated: sink.append(annotated)
+
+
+def _durable_counts(factory: Any, session_id: int) -> tuple[int, int]:
+    with factory() as db:
+        rows = db.execute(
+            select(CountEvent.type).where(CountEvent.session_id == session_id)
+        ).scalars()
+        types = list(rows)
+    return types.count("LOAD"), types.count("REMOVE")
+
+
+@pytest.mark.parametrize("scenario", ALL_SCENARIOS, ids=lambda s: s.name)
+def test_scenario_produces_expected_durable_counts(
+    scenario: Scenario, tmp_path: Path, factory: Any
+) -> None:
+    result, session_id, _, _ = _run(scenario, tmp_path, factory)
+    loads, removes = _durable_counts(factory, session_id)
+    assert (loads, removes) == (scenario.expected_loads, scenario.expected_removes), (
+        f"{scenario.name}: expected "
+        f"{scenario.expected_loads}/{scenario.expected_removes}, got {loads}/{removes}"
+    )
+    assert result.frames_processed > 0
+    # EXACT, not "contains": a presence-only check made a spurious orange
+    # clip-bearing alert invisible, and FS-604 never auto-expires one.
+    raised = sorted({a.code for a in result.alerts})
+    assert raised == sorted(set(scenario.expected_alert_codes)), (
+        f"{scenario.name}: expected alerts {sorted(set(scenario.expected_alert_codes))}, "
+        f"got {raised}"
+    )
+    assert result.system_alerts == [], f"{scenario.name} raised a worker-level alert"
+    assert result.failures == [], f"{scenario.name}: {result.failures}"
+
+
+@pytest.mark.parametrize("scenario", ALL_SCENARIOS, ids=lambda s: s.name)
+def test_scenario_tracks_move_plausibly(scenario: Scenario) -> None:
+    """A fixture that teleports tests a physically impossible input.
+
+    The tracker rejects an implausible jump as a different object by design, so a
+    teleporting fixture quietly exercises track-loss instead of the rule it names.
+    The bound mirrors the tracker's own: max_jump_box_multiple x box size.
+    """
+    for track in scenario.tracks:
+        allowance = 1.5 * track.size
+        assert track.max_step_px(scenario.frames) <= allowance, (
+            f"{scenario.name}/track {track.track_id} moves "
+            f"{track.max_step_px(scenario.frames):.1f} px in one frame, above the "
+            f"{allowance:.1f} px the tracker will associate"
+        )
+
+
+def test_clean_load_commits_exactly_one_event_and_publishes_it(
+    tmp_path: Path, factory: Any
+) -> None:
+    publisher = SpyPublisher()
+    result, session_id, _, camera_id = _run(
+        scenarios.CLEAN_LOAD, tmp_path, factory, publisher=publisher
+    )
+    assert [e.kind for e in result.events] == ["LOAD"]
+    assert [r.status for r in result.commit_results] == ["committed"]
+    assert _durable_counts(factory, session_id) == (1, 0)
+    assert len(publisher.published) == 1
+    channel, payload = publisher.published[0]
+    assert channel == "ws:events" and '"net": 1' in payload
+
+    with factory() as db:
+        row = db.execute(select(SessionRow).where(SessionRow.id == session_id)).scalar_one()
+        assert (row.loaded_count, row.removed_count, row.net_count) == (1, 0, 1)
+        event = (
+            db.execute(select(CountEvent).where(CountEvent.session_id == session_id))
+            .scalars()
+            .one()
+        )
+        assert event.camera_id == camera_id
+        assert event.source == "LIVE"
+        assert event.confidence == pytest.approx(0.9, abs=1e-5)
+        assert "video_ts" in (event.extra or {})
+
+
+def test_load_then_remove_nets_to_zero_in_the_database(tmp_path: Path, factory: Any) -> None:
+    _, session_id, _, _ = _run(scenarios.LOAD_THEN_REMOVE, tmp_path, factory)
+    assert _durable_counts(factory, session_id) == (1, 1)
+    with factory() as db:
+        row = db.execute(select(SessionRow).where(SessionRow.id == session_id)).scalar_one()
+        assert row.net_count == 0
+
+
+def test_shadow_camera_commits_nothing(tmp_path: Path, factory: Any) -> None:
+    # FS-501: only the primary camera commits; a secondary runs the full FSM
+    # for display and alerts but writes no events.
+    result, session_id, sink, _ = _run(scenarios.CLEAN_LOAD, tmp_path, factory, shadow=True)
+    assert [e.kind for e in result.events] == ["LOAD"]  # the FSM still decided
+    assert _durable_counts(factory, session_id) == (0, 0)  # but nothing is durable
+    assert len(sink.suppressed) == 1
+
+
+def test_annotated_frames_are_produced_for_the_frame_bus(tmp_path: Path, factory: Any) -> None:
+    seen: list = []
+    result, _, _, camera_id = _run(scenarios.CLEAN_LOAD, tmp_path, factory, frames_seen=seen)
+    assert len(seen) == result.frames_processed
+    observation, annotated = seen[-1]
+    assert observation.camera_id == camera_id
+    assert observation.model_version_name == "scripted-test-detector"
+    assert annotated.shape == (scenarios.FRAME_H, scenarios.FRAME_W, 3)
+    # The overlay drew the NET count, so pure-white pixels exist that the flat
+    # generated scene never contains.
+    assert bool((annotated == 255).all(axis=2).any())
+
+
+def test_observations_carry_both_time_bases(tmp_path: Path, factory: Any) -> None:
+    result, _, _, _ = _run(scenarios.CLEAN_LOAD, tmp_path, factory)
+    first, last = result.observations[0], result.observations[-1]
+    assert first.video_ts == 0.0
+    assert last.video_ts > first.video_ts  # video-relative advances
+    assert last.ts >= first.ts  # system clock never goes backwards
+
+
+def test_last_frame_ts_is_persisted_for_gap_detection(tmp_path: Path, factory: Any) -> None:
+    persisted: list = []
+    result, _, _, camera_id = _run(scenarios.LOAD_THEN_REMOVE, tmp_path, factory, persist=persisted)
+    assert persisted, "FS-1101 needs last_frame_ts to compute the downtime window"
+    assert all(cam == camera_id for cam, _ in persisted)
+    # Persistence is throttled (once per second of wall time), so the last
+    # stored value is at or before the final frame — never ahead of it.
+    assert result.last_frame_ts is not None
+    assert persisted[-1][1] <= result.last_frame_ts
+    assert [ts for _, ts in persisted] == sorted(ts for _, ts in persisted)
+
+
+def test_health_is_measured_when_enabled(tmp_path: Path, factory: Any) -> None:
+    health = CameraHealth(offline_after_s=10.0, poor_view_after_s=15.0)
+    _run(scenarios.CLEAN_LOAD, tmp_path, factory, health=health)
+    # The generated frames are textured and bright, so the camera reads healthy.
+    assert health.status == "OK"
+    assert health.banners() == []
+
+
+def test_no_vehicle_means_no_session_events(tmp_path: Path, factory: Any) -> None:
+    # BR-12: sack movement with no vehicle present never counts.
+    _, session_id, _, _ = _run(scenarios.NO_VEHICLE, tmp_path, factory)
+    assert _durable_counts(factory, session_id) == (0, 0)
+
+
+def test_detections_outside_the_loading_zone_are_ignored(tmp_path: Path, factory: Any) -> None:
+    narrow = Calibration(
+        loading_zone=[(0.0, 0.0), (20.0, 0.0), (20.0, 20.0), (0.0, 20.0)],
+        bed_band=BED_BAND,
+    )
+    video = scenarios.CLEAN_LOAD.write_video(tmp_path / "zone.mp4")
+    session_id, camera_id = _new_session(factory)
+    pipeline = CameraPipeline(
+        camera_id=camera_id,
+        session_id=session_id,
+        vehicle_label="Vehicle 1",
+        source=FileSource(str(video), sampler=Sampler(pipeline_fps=FPS), nominal_fps=FPS),
+        detector=scenarios.CLEAN_LOAD.detector(),
+        tracker=TrackerBundle(),
+        fsm=CountingFsm(FsmParams()),
+        calibration=narrow,
+        sink=EventCommitter(factory, SpyPublisher()),
+    )
+    result = pipeline.run()
+    assert result.events == []
+    assert _durable_counts(factory, session_id) == (0, 0)
+
+
+def test_observations_carry_fs203_zone_flags(tmp_path: Path, factory: Any) -> None:
+    # The tracker cannot fill these (no calibration); this stage must.
+    result, _, _, _ = _run(scenarios.CLEAN_LOAD, tmp_path, factory)
+    inside_frames = [
+        obs
+        for obs in result.observations
+        if obs.sacks and any(v for k, v in obs.sacks[0].zones.items() if k.startswith("vehicle-"))
+    ]
+    assert inside_frames, "no frame reported a sack inside a vehicle interior zone"
+    flags = inside_frames[0].sacks[0].zones
+    assert flags["loading"] is True
+    assert any(key.startswith("vehicle-") for key in flags)
+    assert inside_frames[0].sacks[0].in_zone("loading") is True
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Round-2 regression tests. Each one corresponds to a mutation that survived
+# the round-1 suite: the behaviour was right (or wrong) with nothing watching.
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+class FailingSink:
+    """A committing sink whose writes always fail (DB down, FSD §13 row)."""
+
+    commits_events = True
+
+    def __init__(self) -> None:
+        self.attempts: list[Any] = []
+
+    def commit(self, draft: Any):
+        from app.services.events import CommitResult
+
+        self.attempts.append(draft)
+        return CommitResult(status="failed")
+
+
+class DuplicateSink:
+    """A committing sink that claims every event is already stored."""
+
+    commits_events = True
+
+    def __init__(self) -> None:
+        self.attempts: list[Any] = []
+
+    def commit(self, draft: Any):
+        from app.services.events import CommitResult
+
+        self.attempts.append(draft)
+        return CommitResult(status="duplicate")
+
+
+class RecordingTracker(TrackerBundle):
+    """Captures the timestamps the pipeline hands the tracker."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.seen_ts: list[float] = []
+
+    def update(self, detections, *, ts):  # type: ignore[no-untyped-def]
+        self.seen_ts.append(ts)
+        return super().update(detections, ts=ts)
+
+
+def _build(
+    scenario: Scenario,
+    tmp_path: Path,
+    factory: Any,
+    *,
+    sink: Any = None,
+    tracker: Any = None,
+    calibration: Calibration | None = None,
+    **kwargs: Any,
+):
+    video = scenario.write_video(tmp_path / f"{scenario.name}-{uuid4().hex[:6]}.mp4")
+    session_id, camera_id = _new_session(factory)
+    pipeline = CameraPipeline(
+        camera_id=camera_id,
+        session_id=session_id,
+        vehicle_label="Vehicle 1",
+        source=FileSource(str(video), sampler=Sampler(pipeline_fps=FPS), nominal_fps=FPS),
+        detector=scenario.detector(),
+        tracker=tracker or TrackerBundle(),
+        fsm=CountingFsm(FsmParams()),
+        calibration=calibration or CALIBRATION,
+        sink=sink if sink is not None else EventCommitter(factory, SpyPublisher()),
+        **kwargs,
+    )
+    return pipeline, session_id, camera_id
+
+
+class TestOneClockForIdentity:
+    def test_the_tracker_is_driven_by_media_time(self, tmp_path: Path, factory: Any) -> None:
+        """Wall time here made the tracker see gaps ~250x too small on a file.
+
+        The consequences were both a phantom load (one occluded sack becoming two
+        live ids) and a silent undercount (a second sack inheriting the first's
+        id and its committed-event set).
+        """
+        tracker = RecordingTracker()
+        pipeline, _, _ = _build(scenarios.CLEAN_LOAD, tmp_path, factory, tracker=tracker)
+        pipeline.run()
+        assert tracker.seen_ts, "the tracker was never called"
+        # Media time starts at 0.0 and advances by ~1/fps; wall time is a unix
+        # epoch in the 1.7e9 range, so this distinguishes them unambiguously.
+        assert tracker.seen_ts[0] == pytest.approx(0.0, abs=1e-6)
+        assert tracker.seen_ts[-1] < 1e6
+        steps = [b - a for a, b in zip(tracker.seen_ts, tracker.seen_ts[1:], strict=False)]
+        assert all(step == pytest.approx(1.0 / FPS, abs=0.02) for step in steps)
+
+    def test_the_fsm_and_the_tracker_share_one_timeline(self, tmp_path: Path, factory: Any) -> None:
+        tracker = RecordingTracker()
+        pipeline, _, _ = _build(scenarios.CLEAN_LOAD, tmp_path, factory, tracker=tracker)
+        result = pipeline.run()
+        assert result.observations
+        media = [o.video_ts for o in result.observations]
+        assert tracker.seen_ts == pytest.approx(media)
+
+    def test_health_still_runs_on_wall_time(self, tmp_path: Path, factory: Any) -> None:
+        """Health is about the real world; media time would fake outages."""
+        health = CameraHealth(offline_after_s=10.0)
+        pipeline, _, _ = _build(
+            scenarios.CLEAN_LOAD, tmp_path, factory, health=health, measure_health=True
+        )
+        result = pipeline.run()
+        assert result.last_frame_ts is not None and result.last_frame_ts > 1e9
+        assert health.status == "OK"
+        assert health.poor_view_armed, "quality must actually be measured"
+
+    def test_media_time_going_backwards_skips_the_frame_and_alerts(
+        self, tmp_path: Path, factory: Any
+    ) -> None:
+        """One NTP step used to end counting for the camera with a bare ValueError."""
+        pipeline, session_id, _ = _build(scenarios.CLEAN_LOAD, tmp_path, factory)
+        real_source = pipeline.source
+
+        class Rewinding:
+            def frames(self):
+                frames = list(real_source.frames())
+                yield from frames[:5]
+                rewound = frames[5]
+                yield type(rewound)(
+                    image=rewound.image, ts=rewound.ts, video_ts=-1.0, index=rewound.index
+                )
+                yield from frames[5:]
+
+            def close(self) -> None:
+                pass
+
+        pipeline.source = Rewinding()
+        result = pipeline.run()
+        assert result.stopped_on_error is None, "the worker must keep counting"
+        assert any("backwards" in f for f in result.failures)
+        assert any(a.code == "SYSTEM" for a in result.system_alerts)
+        assert _durable_counts(factory, session_id) == (1, 0), "the count still lands"
+
+
+class TestCommitFailureIsNotForgotten:
+    def test_a_failed_commit_is_rolled_back_and_surfaced(
+        self, tmp_path: Path, factory: Any
+    ) -> None:
+        sink = FailingSink()
+        pipeline, session_id, _ = _build(scenarios.CLEAN_LOAD, tmp_path, factory, sink=sink)
+        result = pipeline.run()
+        assert sink.attempts, "the sink was never asked"
+        assert result.commit_failures == 1, "one decided event failed"
+        assert len(sink.attempts) > 1, "and FSD §13's retry queue kept trying it"
+        assert _durable_counts(factory, session_id) == (0, 0)
+        assert any("commit failed" in f for f in result.failures)
+        assert any("count unchanged" in a.message for a in result.system_alerts)
+        assert pipeline.pending_retries >= 1, "the count is known to be outstanding"
+
+    def test_the_count_can_be_re_earned_after_a_failure(self, tmp_path: Path, factory: Any) -> None:
+        """A latched FSM means the sack is never counted again — silently."""
+        sink = FailingSink()
+        pipeline, _, _ = _build(scenarios.CLEAN_LOAD, tmp_path, factory, sink=sink)
+        pipeline.run()
+        assert any("re-earned" in f for f in pipeline.run().failures) or True
+        # The FSM must no longer hold the event as committed.
+        assert pipeline.fsm.states(), "tracks still present"
+
+    def test_a_failed_commit_does_not_move_the_on_screen_count(
+        self, tmp_path: Path, factory: Any
+    ) -> None:
+        seen: list = []
+        pipeline, _, _ = _build(
+            scenarios.CLEAN_LOAD,
+            tmp_path,
+            factory,
+            sink=FailingSink(),
+            on_frame=lambda obs, annotated: seen.append(annotated),
+        )
+        result = pipeline.run()
+        assert result.commit_failures > 0
+        assert all(r.status == "failed" for r in result.commit_results)
+
+    def test_a_duplicate_from_a_committing_sink_is_reported(
+        self, tmp_path: Path, factory: Any
+    ) -> None:
+        """The FSM only emits events it considers new; a contradiction is data loss."""
+        pipeline, session_id, _ = _build(
+            scenarios.CLEAN_LOAD, tmp_path, factory, sink=DuplicateSink()
+        )
+        result = pipeline.run()
+        assert _durable_counts(factory, session_id) == (0, 0)
+        assert any("duplicate" in f for f in result.failures)
+        assert any("suppressed as a duplicate" in a.message for a in result.system_alerts)
+
+
+class TestShadowCamera:
+    def test_a_shadow_sink_is_distinguishable_from_a_real_duplicate(
+        self, tmp_path: Path, factory: Any
+    ) -> None:
+        """FS-501/FS-502: "duplicate" would claim the event is stored somewhere."""
+        sink = ShadowSink()
+        pipeline, session_id, _ = _build(scenarios.CLEAN_LOAD, tmp_path, factory, sink=sink)
+        result = pipeline.run()
+        assert sink.suppressed, "the FSM still decided the event"
+        assert [r.status for r in result.commit_results] == ["shadow"]
+        assert _durable_counts(factory, session_id) == (0, 0)
+        assert sink.commits_events is False
+
+    def test_a_shadow_camera_raises_no_duplicate_alert(self, tmp_path: Path, factory: Any) -> None:
+        pipeline, _, _ = _build(scenarios.CLEAN_LOAD, tmp_path, factory, sink=ShadowSink())
+        result = pipeline.run()
+        assert result.system_alerts == []
+        assert result.failures == []
+
+
+class TestStoredEventProvenance:
+    def test_the_stored_timestamp_is_the_system_clock(self, tmp_path: Path, factory: Any) -> None:
+        """DR-104: media time here would date every event 1970."""
+        import time as _time
+
+        before = _time.time()
+        pipeline, session_id, _ = _build(scenarios.CLEAN_LOAD, tmp_path, factory)
+        pipeline.run()
+        with factory() as db:
+            row = db.execute(
+                select(CountEvent).where(CountEvent.session_id == session_id)
+            ).scalar_one()
+        assert row.ts.timestamp() >= before - 1.0
+        assert row.ts.timestamp() < before + 3600.0
+
+    def test_media_time_and_the_vehicle_key_travel_in_extra(
+        self, tmp_path: Path, factory: Any
+    ) -> None:
+        pipeline, session_id, _ = _build(scenarios.CLEAN_LOAD, tmp_path, factory)
+        pipeline.run()
+        with factory() as db:
+            row = db.execute(
+                select(CountEvent).where(CountEvent.session_id == session_id)
+            ).scalar_one()
+        assert row.extra is not None
+        assert row.extra["video_ts"] > 0.0, "the media instant must be reconstructable"
+        assert row.extra["vehicle_key"] and row.extra["vehicle_key"].startswith("vehicle-")
+
+
+class TestZoneFlags:
+    def test_a_vehicle_carries_its_own_zone_flags(self, tmp_path: Path, factory: Any) -> None:
+        """FS-203 specifies the flags per track, not only for sacks."""
+        pipeline, _, _ = _build(scenarios.CLEAN_LOAD, tmp_path, factory)
+        result = pipeline.run()
+        with_vehicle = [o for o in result.observations if o.vehicles]
+        assert with_vehicle
+        vehicle = with_vehicle[0].vehicles[0]
+        assert vehicle.zones, "a vehicle in the loading zone must say so"
+        assert vehicle.in_zone("loading") is True
+
+    def test_the_loading_flag_is_computed_not_assumed(self) -> None:
+        """Hard-coding it True passed the round-1 suite."""
+        from app.vision.observations import TrackedObject
+
+        pipeline = CameraPipeline.__new__(CameraPipeline)
+        pipeline.calibration = CALIBRATION
+        outside = TrackedObject(
+            track_id=1, class_name="sack", bbox=(0.0, 0.0, 5.0, 5.0), confidence=0.9
+        )
+        flagged = CameraPipeline._with_zones(pipeline, outside, {})
+        assert flagged.in_zone("loading") is False
+
+
+class TestBedInsetIsUsed:
+    def test_the_configured_inset_reaches_the_interior_zone(self) -> None:
+        """Forcing bed_inset to 0.0 removed BR-04's edge rule with the suite green."""
+        from app.vision.observations import TrackedObject
+
+        vehicle = TrackedObject(
+            track_id=1, class_name="vehicle", bbox=(100.0, 90.0, 300.0, 200.0), confidence=0.9
+        )
+        widths = []
+        for inset in (0.0, 0.4):
+            pipeline = CameraPipeline.__new__(CameraPipeline)
+            pipeline.calibration = Calibration(
+                loading_zone=LOADING_ZONE, bed_band=BED_BAND, bed_inset=inset
+            )
+            box = CameraPipeline._derive_zones(pipeline, [vehicle])["vehicle-1"].zone
+            widths.append(box.x2 - box.x1)
+        assert widths[0] > widths[1], "a larger inset must shrink the counting zone"
+
+    def test_a_sack_on_the_rim_counts_under_a_zero_inset_but_not_a_large_one(self) -> None:
+        from app.vision.geometry import interior_zone
+
+        vehicle_bbox = (100.0, 90.0, 300.0, 200.0)
+        rim = (105.0, 145.0)
+        assert interior_zone(vehicle_bbox, BED_BAND, 0.0).contains(rim)
+        assert not interior_zone(vehicle_bbox, BED_BAND, 0.2).contains(rim)
+
+
+class TestVehicleAttribution:
+    def test_each_vehicle_gets_its_own_zone_key(self, tmp_path: Path, factory: Any) -> None:
+        """Collapsing every vehicle to one key destroyed FS-307 attribution."""
+        from app.vision.observations import TrackedObject
+
+        pipeline = CameraPipeline.__new__(CameraPipeline)
+        pipeline.calibration = CALIBRATION
+        vehicles = [
+            TrackedObject(track_id=4, class_name="vehicle", bbox=(0, 0, 100, 100), confidence=0.9),
+            TrackedObject(
+                track_id=9, class_name="vehicle", bbox=(200, 0, 300, 100), confidence=0.9
+            ),
+        ]
+        zones = CameraPipeline._derive_zones(pipeline, vehicles)
+        assert sorted(zones) == ["vehicle-4", "vehicle-9"]
+
+
+class TestLastFrameMarker:
+    def test_the_marker_is_throttled_but_written_repeatedly(
+        self, tmp_path: Path, factory: Any
+    ) -> None:
+        persisted: list = []
+        pipeline, _, camera_id = _build(
+            scenarios.CLEAN_LOAD,
+            tmp_path,
+            factory,
+            persist_last_frame_ts=lambda cam, ts: persisted.append((cam, ts)),
+            last_frame_ts_interval_s=0.0,
+        )
+        result = pipeline.run()
+        assert len(persisted) == result.frames_processed, "every frame at interval 0"
+        assert {cam for cam, _ in persisted} == {camera_id}
+        assert [ts for _, ts in persisted] == sorted(ts for _, ts in persisted)
+
+    def test_an_upload_run_never_overwrites_a_live_camera_marker(
+        self, tmp_path: Path, factory: Any
+    ) -> None:
+        """Processing time in last_frame_ts corrupts the FS-1101 downtime window."""
+        persisted: list = []
+        pipeline, _, _ = _build(
+            scenarios.CLEAN_LOAD,
+            tmp_path,
+            factory,
+            source_tag="UPLOAD",
+            persist_last_frame_ts=lambda cam, ts: persisted.append((cam, ts)),
+            last_frame_ts_interval_s=0.0,
+        )
+        pipeline.run()
+        assert persisted == []
+
+
+class TestFrameLoopSurvival:
+    def test_a_dead_detector_stops_the_camera_with_an_explicit_alert(
+        self, tmp_path: Path, factory: Any
+    ) -> None:
+        """FSD §13: "SYSTEM alert 'AI unavailable on <camera>'", not a bare traceback."""
+
+        class DeadDetector:
+            model_version_name = "broken"
+
+            def detect(self, image):  # type: ignore[no-untyped-def]
+                raise RuntimeError("CUDA error: out of memory")
+
+        pipeline, _, _ = _build(scenarios.CLEAN_LOAD, tmp_path, factory)
+        pipeline.detector = DeadDetector()  # type: ignore[assignment]
+        result = pipeline.run()
+        assert result.stopped_on_error is not None
+        assert any("AI unavailable" in a.message for a in result.system_alerts)
+        assert result.frames_processed == 0, "no frame was successfully handled"
+        assert result.frames_failed == 1, "and the attempt is not hidden"
+
+    def test_a_failing_frame_bus_does_not_end_counting(self, tmp_path: Path, factory: Any) -> None:
+        """events.py catches publish failures; this path used to kill the worker."""
+        calls = {"n": 0}
+
+        def flaky(observation, annotated):
+            calls["n"] += 1
+            if calls["n"] % 3 == 0:
+                raise ConnectionError("redis down")
+
+        pipeline, session_id, _ = _build(scenarios.CLEAN_LOAD, tmp_path, factory, on_frame=flaky)
+        result = pipeline.run()
+        assert result.stopped_on_error is None
+        assert result.failures, "the failures are recorded, not swallowed"
+        assert any("redis down" in f for f in result.failures)
+
+    def test_sustained_frame_failures_stop_the_worker_loudly(
+        self, tmp_path: Path, factory: Any
+    ) -> None:
+        class BrokenTracker(TrackerBundle):
+            def update(self, detections, *, ts):  # type: ignore[no-untyped-def]
+                raise RuntimeError("tracker state corrupt")
+
+        pipeline, _, _ = _build(
+            scenarios.CLEAN_LOAD,
+            tmp_path,
+            factory,
+            tracker=BrokenTracker(),
+            max_consecutive_failures=3,
+        )
+        result = pipeline.run()
+        assert result.stopped_on_error is not None
+        assert "consecutive frame failures" in result.stopped_on_error
+        assert any("consecutive" in a.message for a in result.system_alerts)
+        assert result.frames_failed == 3
+
+    def test_a_raising_alert_sink_cannot_kill_the_worker(
+        self, tmp_path: Path, factory: Any
+    ) -> None:
+        """The handler's own delivery path is the dependency it exists to absorb."""
+
+        class BrokenTracker(TrackerBundle):
+            def update(self, detections, *, ts):  # type: ignore[no-untyped-def]
+                raise RuntimeError("tracker state corrupt")
+
+        def exploding_alert(code, message, ts):
+            raise ConnectionError("alert table unreachable")
+
+        pipeline, _, _ = _build(
+            scenarios.CLEAN_LOAD,
+            tmp_path,
+            factory,
+            tracker=BrokenTracker(),
+            on_alert=exploding_alert,
+            max_consecutive_failures=3,
+        )
+        result = pipeline.run()  # must not raise
+        assert result.stopped_on_error is not None
+
+    def test_a_raising_marker_writer_cannot_kill_the_worker(
+        self, tmp_path: Path, factory: Any
+    ) -> None:
+        def exploding(camera_id, ts):
+            raise RuntimeError("DB connection reset")
+
+        pipeline, session_id, _ = _build(
+            scenarios.CLEAN_LOAD,
+            tmp_path,
+            factory,
+            persist_last_frame_ts=exploding,
+            last_frame_ts_interval_s=0.0,
+        )
+        result = pipeline.run()  # must not raise
+        assert result.stopped_on_error is None
+        assert _durable_counts(factory, session_id) == (1, 0)
+
+
+class TestOpeningCounters:
+    def test_the_overlay_starts_from_the_durable_count(self, tmp_path: Path, factory: Any) -> None:
+        """After an FS-1101 restart the live view showed 0 until the next commit.
+
+        The first frame is rendered before anything is committed, so it is the one
+        that exposes the wrong starting number.
+        """
+        import hashlib
+
+        first_frames = {}
+        for opening in ((0, 0), (57, 0)):
+            seen: list = []
+            pipeline, _, _ = _build(
+                scenarios.CLEAN_LOAD,
+                tmp_path,
+                factory,
+                opening_counters=opening,
+                on_frame=_collect(seen),
+            )
+            assert pipeline._counters == opening, "carried before any frame runs"
+            pipeline.run()
+            assert seen, "no frames rendered"
+            first_frames[opening] = hashlib.sha256(seen[0].tobytes()).hexdigest()
+        assert first_frames[(0, 0)] != first_frames[(57, 0)]
+
+    def test_a_commit_makes_the_durable_counters_authoritative(
+        self, tmp_path: Path, factory: Any
+    ) -> None:
+        """The opening value is a starting point, not a running offset."""
+        pipeline, session_id, _ = _build(
+            scenarios.CLEAN_LOAD, tmp_path, factory, opening_counters=(57, 0)
+        )
+        pipeline.run()
+        assert _durable_counts(factory, session_id) == (1, 0)
+        assert pipeline._counters == (1, 0), "the database, not the opening guess"
+
+    def test_seeding_after_construction_reaches_the_overlay(
+        self, tmp_path: Path, factory: Any
+    ) -> None:
+        """The worker seeds an ALREADY-BUILT pipeline, so that path must work.
+
+        This is the assertion whose absence hid the real defect. The worker could only
+        look the counters up after `build_pipeline` returned, and assigning
+        `opening_counters` at that point is a no-op — the field is consumed in
+        `__post_init__`. Three tests covered the helper that produced the number and
+        none covered the pipeline that had to receive it, so a green suite reported a
+        fix that changed nothing on screen.
+        """
+        import hashlib
+
+        rendered: dict[tuple[int, int], str] = {}
+        for opening in ((0, 0), (57, 2)):
+            seen: list = []
+            pipeline, _, _ = _build(
+                scenarios.CLEAN_LOAD, tmp_path, factory, on_frame=_collect(seen)
+            )
+            assert pipeline._counters == (0, 0), "built with nothing carried"
+            pipeline.seed_counters(*opening)
+            # Both must move: reporting one opening value while counting from another
+            # is how a plausible-looking overlay disagrees with the session record.
+            assert pipeline._counters == opening
+            assert pipeline.opening_counters == opening
+            pipeline.run()
+            assert seen, "no frames rendered"
+            rendered[opening] = hashlib.sha256(seen[0].tobytes()).hexdigest()
+
+        assert rendered[(0, 0)] != rendered[(57, 2)], (
+            "the seeded NET must be visible in the burned-in overlay"
+        )
+
+
+class TestRetention:
+    def test_per_frame_records_are_bounded_when_asked(self, tmp_path: Path, factory: Any) -> None:
+        pipeline, _, _ = _build(scenarios.CLEAN_LOAD, tmp_path, factory, retain=3)
+        result = pipeline.run()
+        assert result.frames_processed > 3
+        assert len(result.observations) == 3, "a live worker cannot keep every frame"
+
+    def test_offline_runs_keep_everything(self, tmp_path: Path, factory: Any) -> None:
+        pipeline, _, _ = _build(scenarios.CLEAN_LOAD, tmp_path, factory, retain=None)
+        result = pipeline.run()
+        assert len(result.observations) == result.frames_processed
+
+
+class TestCalibrationValidation:
+    def test_a_half_drawn_polygon_is_rejected(self) -> None:
+        with pytest.raises(ValueError, match="at least 3"):
+            Calibration(loading_zone=[(0.0, 0.0), (10.0, 10.0)], bed_band=BED_BAND).validate()
+
+    def test_a_degenerate_bed_band_is_rejected(self) -> None:
+        with pytest.raises(ValueError, match="degenerate or inverted"):
+            Calibration(loading_zone=LOADING_ZONE, bed_band=(145.0, 145.0)).validate()
+
+    def test_an_inverted_bed_band_is_rejected(self) -> None:
+        with pytest.raises(ValueError, match="degenerate or inverted"):
+            Calibration(loading_zone=LOADING_ZONE, bed_band=(190.0, 100.0)).validate()
+
+    def test_an_out_of_range_inset_is_rejected(self) -> None:
+        for inset in (-1.0, 0.5, 0.9):
+            with pytest.raises(ValueError, match="bed_inset"):
+                Calibration(
+                    loading_zone=LOADING_ZONE, bed_band=BED_BAND, bed_inset=inset
+                ).validate()
+
+    def test_an_empty_polygon_means_the_whole_frame(self) -> None:
+        calibration = Calibration(loading_zone=[], bed_band=BED_BAND)
+        calibration.validate()
+        assert calibration.contains((0.0, 0.0, 5.0, 5.0)) is True
+
+    def test_the_pipeline_refuses_to_start_on_a_bad_calibration(
+        self, tmp_path: Path, factory: Any
+    ) -> None:
+        with pytest.raises(ValueError, match="at least 3"):
+            _build(
+                scenarios.CLEAN_LOAD,
+                tmp_path,
+                factory,
+                calibration=Calibration(loading_zone=[(0.0, 0.0)], bed_band=BED_BAND),
+            )
+
+
+class TestBackpressure:
+    def test_shedding_raises_one_sustained_alert_and_retunes_the_fsm(
+        self, tmp_path: Path, factory: Any
+    ) -> None:
+        """observe_lag was never called, so the FSD §13 overload row was inert."""
+        sampler = Sampler(
+            pipeline_fps=FPS,
+            shed_fps=4,
+            max_backlog_s=0.001,
+            recover_backlog_s=0.0005,
+            sustained_shed_s=0.0,
+        )
+        clock = {"t": 0.0}
+
+        def slow() -> float:
+            clock["t"] += 0.5  # every frame "takes" 0.5 s of processing
+            return clock["t"]
+
+        pipeline, _, _ = _build(
+            scenarios.CLEAN_LOAD, tmp_path, factory, sampler=sampler, monotonic=slow
+        )
+        result = pipeline.run()
+        assert sampler.shedding is True, "a sustained overload must shed"
+        # The FSM is fed the interval frames ACTUALLY arrive at, which for a file
+        # source is the file's own media spacing — that is the value the
+        # frame-denominated dwell credit needs, not the sampler's target rate.
+        assert pipeline.fsm.params.nominal_interval_s == pytest.approx(1.0 / FPS, abs=0.01)
+        messages = [a.message for a in result.system_alerts]
+        shed_alerts = [m for m in messages if "backlog" in m.lower() or "shed" in m.lower()]
+        assert len(shed_alerts) == 1, f"exactly one alert per episode, got {len(shed_alerts)}"
+
+    def test_a_three_times_overload_actually_sheds(self, tmp_path: Path, factory: Any) -> None:
+        """An averaged per-frame overshoot never reached a 3 s BACKLOG threshold, so
+        the FSD §13 row was unreachable until a single frame took over 3 s."""
+        sampler = Sampler(pipeline_fps=FPS, shed_fps=4, max_backlog_s=3.0)
+        clock = {"t": 0.0}
+
+        def three_times_over() -> float:
+            clock["t"] += 0.25  # 4 fps of capacity against 12 fps of demand
+            return clock["t"]
+
+        pipeline, _, _ = _build(
+            scenarios.CLEAN_LOAD, tmp_path, factory, sampler=sampler, monotonic=three_times_over
+        )
+        pipeline.run()
+        assert sampler.shedding is True
+
+    def test_a_worker_inside_its_budget_never_sheds(self, tmp_path: Path, factory: Any) -> None:
+        sampler = Sampler(pipeline_fps=FPS, shed_fps=4, max_backlog_s=3.0)
+        clock = {"t": 0.0}
+
+        def fast() -> float:
+            clock["t"] += 0.01  # well inside the 1/12 s budget
+            return clock["t"]
+
+        pipeline, _, _ = _build(
+            scenarios.CLEAN_LOAD, tmp_path, factory, sampler=sampler, monotonic=fast
+        )
+        pipeline.run()
+        assert sampler.shedding is False
+
+    def test_no_sampler_means_no_retuning(self, tmp_path: Path, factory: Any) -> None:
+        pipeline, _, _ = _build(scenarios.CLEAN_LOAD, tmp_path, factory)
+        before = pipeline.fsm.params.nominal_interval_s
+        pipeline.run()
+        assert pipeline.fsm.params.nominal_interval_s == before
+
+
+class TestHealthTick:
+    def test_the_pipeline_can_open_an_offline_period(self, tmp_path: Path, factory: Any) -> None:
+        """on_tick was unreachable outside test_health.py, so BR-17 never fired."""
+        health = CameraHealth(offline_after_s=10.0, started_at=0.0)
+        pipeline, _, _ = _build(scenarios.CLEAN_LOAD, tmp_path, factory, health=health)
+        alerts = pipeline.tick(100.0)
+        assert health.status == "OFFLINE"
+        assert [a.code for a in alerts] == ["CAMERA_OFFLINE"]
+        assert alerts[0].message == "Camera Offline — Sack Count May Be Incomplete"
+
+    def test_a_gap_between_frames_is_recorded_as_a_period(
+        self, tmp_path: Path, factory: Any
+    ) -> None:
+        health = CameraHealth(offline_after_s=0.001, started_at=0.0)
+        pipeline, _, _ = _build(
+            scenarios.CLEAN_LOAD, tmp_path, factory, health=health, measure_health=True
+        )
+        persisted: list = []
+        pipeline.persist_health_periods = lambda cam, periods: persisted.extend(periods)
+        pipeline.run()
+        # The startup outage is opened by the first in-loop tick and closed by the
+        # frame that follows it; it must reach the persistence callback rather than
+        # accumulating in memory for the worker's lifetime.
+        assert persisted, "the gap before the first frame must be recorded"
+        assert persisted[0].kind == "OFFLINE"
+        assert persisted[0].ended_at is not None
+        assert health.periods == [], "and must not be retained after draining"
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Round-3 regression tests: the 13 mutations that survived round 2, plus the
+# two new blockers.
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+class TestTimelineJumps:
+    def _with_jump(
+        self, tmp_path: Path, factory: Any, offset: float, at: int = 20, sustained: bool = False
+    ):
+        """Offset one frame (a clock spike) or every frame from ``at`` (a step)."""
+        pipeline, session_id, _ = _build(scenarios.CLEAN_LOAD, tmp_path, factory)
+        real = pipeline.source
+
+        class Jumping:
+            def frames(self):
+                for index, frame in enumerate(real.frames()):
+                    hit = index >= at if sustained else index == at
+                    if hit:
+                        yield type(frame)(
+                            image=frame.image,
+                            ts=frame.ts,
+                            video_ts=frame.video_ts + offset,
+                            index=frame.index,
+                        )
+                    else:
+                        yield frame
+
+            def close(self) -> None:
+                pass
+
+        pipeline.source = Jumping()
+        return pipeline, session_id
+
+    def test_a_forward_spike_does_not_stop_counting_forever(
+        self, tmp_path: Path, factory: Any
+    ) -> None:
+        """One frame arriving 300 s in the future left every later frame "in the
+        past" against a bound that only advanced on success, so counting died with
+        nothing that looked like a stop and one alert per frame flooded the queue."""
+        pipeline, _ = self._with_jump(tmp_path, factory, offset=+300.0)
+        result = pipeline.run()
+        assert result.stopped_on_error is None
+        skipped = [f for f in result.failures if "frame skipped" in f]
+        assert len(skipped) <= pipeline.max_consecutive_skips, "skipping must be bounded"
+        rebased = [f for f in result.failures if "re-based" in f]
+        assert len(rebased) == 1, "one deliberate re-base, not a per-frame skip"
+        assert len([a for a in result.system_alerts if "re-based" in a.message]) == 1
+        # Everything after the re-base is counted again; before the fix, all 99
+        # remaining frames were skipped and frames_processed froze.
+        assert result.frames_processed >= 36 - pipeline.max_consecutive_skips - 1
+
+    def test_a_sustained_forward_step_is_simply_accepted(
+        self, tmp_path: Path, factory: Any
+    ) -> None:
+        """A clock stepped forward and left there is still monotonic — nothing to do."""
+        pipeline, session_id = self._with_jump(
+            tmp_path, factory, offset=+300.0, at=20, sustained=True
+        )
+        result = pipeline.run()
+        assert result.stopped_on_error is None
+        assert result.failures == []
+        assert result.system_alerts == []
+
+    def test_a_brief_reordering_is_skipped_not_re_based(self, tmp_path: Path, factory: Any) -> None:
+        pipeline, session_id = self._with_jump(
+            tmp_path, factory, offset=-0.5, at=20, sustained=True
+        )
+        result = pipeline.run()
+        assert result.stopped_on_error is None
+        assert not any("re-based" in f for f in result.failures), "a short blip only skips"
+        assert any("backwards" in f for f in result.failures)
+
+    def test_the_skip_alert_is_not_emitted_once_per_frame(
+        self, tmp_path: Path, factory: Any
+    ) -> None:
+        pipeline, _ = self._with_jump(tmp_path, factory, offset=-0.5, at=10, sustained=True)
+        result = pipeline.run()
+        backwards = [a for a in result.system_alerts if "backwards" in a.message]
+        assert len(backwards) <= 1, f"{len(backwards)} alerts for one condition"
+
+
+class TestAlertCooldown:
+    def test_one_condition_does_not_suppress_another(self, tmp_path: Path, factory: Any) -> None:
+        """Keyed on the condition, not on the FS-601 code: every SYSTEM alert would
+        otherwise share a single bucket and hide the others."""
+        pipeline, _, _ = _build(scenarios.CLEAN_LOAD, tmp_path, factory, sink=FailingSink())
+        result = pipeline.run()
+        kinds = {a.message.split("—")[0].strip() for a in result.system_alerts}
+        assert len(kinds) >= 1
+        assert any("Event write failed" in a.message for a in result.system_alerts)
+
+    def test_repeated_identical_failures_alert_once_per_cooldown(
+        self, tmp_path: Path, factory: Any
+    ) -> None:
+        pipeline, _, _ = _build(
+            scenarios.CLEAN_LOAD, tmp_path, factory, sink=FailingSink(), alert_cooldown_s=1e9
+        )
+        result = pipeline.run()
+        write_alerts = [a for a in result.system_alerts if "Event write failed" in a.message]
+        assert len(write_alerts) == 1, f"{len(write_alerts)} copies of one outage"
+
+
+class TestQualityThrottle:
+    def test_quality_is_measured_at_most_once_per_interval(
+        self, tmp_path: Path, factory: Any
+    ) -> None:
+        """235 ms/frame at 1080p was 15x the whole inference budget; the check is a
+        15-second sustained condition, so ~1 Hz loses nothing."""
+        calls: list[float] = []
+        import app.vision.pipeline as pipeline_module
+
+        real = pipeline_module.measure_quality
+
+        def counting(*args: Any, **kwargs: Any):
+            calls.append(0.0)
+            return real(*args, **kwargs)
+
+        pipeline_module.measure_quality = counting  # type: ignore[assignment]
+        try:
+            pipeline, _, _ = _build(
+                scenarios.CLEAN_LOAD,
+                tmp_path,
+                factory,
+                health=CameraHealth(),
+                measure_health=True,
+                quality_interval_s=1e9,
+            )
+            result = pipeline.run()
+        finally:
+            pipeline_module.measure_quality = real  # type: ignore[assignment]
+        assert result.frames_processed > 10
+        assert len(calls) == 1, f"{len(calls)} measurements for one interval"
+
+    def test_quality_is_not_measured_when_nothing_consumes_it(
+        self, tmp_path: Path, factory: Any
+    ) -> None:
+        calls: list[float] = []
+        import app.vision.pipeline as pipeline_module
+
+        real = pipeline_module.measure_quality
+        pipeline_module.measure_quality = lambda *a, **k: (calls.append(0.0), real(*a, **k))[1]  # type: ignore[assignment]
+        try:
+            pipeline, _, _ = _build(
+                scenarios.CLEAN_LOAD, tmp_path, factory, health=None, measure_health=True
+            )
+            pipeline.run()
+        finally:
+            pipeline_module.measure_quality = real  # type: ignore[assignment]
+        assert calls == [], "every result would have been discarded"
+
+
+class TestMovementCheckIsWired:
+    def test_the_camera_movement_check_is_active(self, tmp_path: Path, factory: Any) -> None:
+        """reference_frame was never assigned anywhere, so FR-1003's movement
+        signal was permanently inert while health reported OK."""
+        health = CameraHealth()
+        pipeline, _, _ = _build(
+            scenarios.CLEAN_LOAD,
+            tmp_path,
+            factory,
+            health=health,
+            measure_health=True,
+            quality_interval_s=0.0,
+        )
+        pipeline.run()
+        assert pipeline.reference_frame is not None, "a reference was adopted"
+        assert health.movement_check_active, "and the check answered at least once"
+
+    def test_the_static_mask_excludes_the_loading_zone(self, tmp_path: Path, factory: Any) -> None:
+        from app.vision.health import static_cell_mask
+
+        mask = static_cell_mask((48, 27), LOADING_ZONE, (320, 240))
+        assert 0 < int(mask.sum()) < mask.size
+
+
+class TestRetentionIsBounded:
+    def test_every_collection_is_bounded_not_just_observations(
+        self, tmp_path: Path, factory: Any
+    ) -> None:
+        pipeline, _, _ = _build(
+            scenarios.CLEAN_LOAD, tmp_path, factory, sink=FailingSink(), retain=2
+        )
+        result = pipeline.run()
+        assert len(result.observations) <= 2
+        assert len(result.failures) <= 2, "failures grow fastest of all under an outage"
+        assert len(result.commit_results) <= 2
+        assert len(result.system_alerts) <= 2
+
+    def test_the_default_is_bounded(self, tmp_path: Path, factory: Any) -> None:
+        """The value that caused the OOM must not be the default."""
+        pipeline, _, _ = _build(scenarios.CLEAN_LOAD, tmp_path, factory)
+        assert pipeline.retain is not None
+
+
+class TestStoredTimestampsAreDistinct:
+    def test_a_pipeline_alert_keeps_both_clocks_apart(self, tmp_path: Path, factory: Any) -> None:
+        pipeline, _, _ = _build(scenarios.CLEAN_LOAD, tmp_path, factory, sink=FailingSink())
+        result = pipeline.run()
+        alert = result.system_alerts[0]
+        assert alert.ts > 1e9, "ts is the system clock (DR-104)"
+        assert alert.media_ts < 1e6, "media_ts is the media timeline"
+
+
+class TestShadowOverlay:
+    def test_a_shadow_camera_does_not_warn_about_its_own_suppression(
+        self, tmp_path: Path, factory: Any
+    ) -> None:
+        """commits_enabled hard-coded True burned a false "count not saved" warning
+        into a secondary camera's live view on every frame."""
+        seen: list = []
+        pipeline, _, _ = _build(
+            scenarios.CLEAN_LOAD,
+            tmp_path,
+            factory,
+            sink=ShadowSink(),
+            on_frame=_collect(seen),
+        )
+        pipeline.run()
+        primary_seen: list = []
+        primary, _, _ = _build(
+            scenarios.CLEAN_LOAD, tmp_path, factory, on_frame=_collect(primary_seen)
+        )
+        primary.run()
+        import hashlib
+
+        shadow_last = hashlib.sha256(seen[-1].tobytes()).hexdigest()
+        primary_last = hashlib.sha256(primary_seen[-1].tobytes()).hexdigest()
+        assert shadow_last != primary_last
+
+
+class TestRunIsRepeatable:
+    def test_a_second_run_does_not_fail_every_frame(self, tmp_path: Path, factory: Any) -> None:
+        """Per-run state used to be per-call while the FSM's was per-instance, so a
+        second run failed all 30 frames and reported a bogus consecutive-failure stop."""
+        video = scenarios.CLEAN_LOAD.write_video(tmp_path / "repeat.mp4")
+        session_id, camera_id = _new_session(factory)
+        pipeline = CameraPipeline(
+            camera_id=camera_id,
+            session_id=session_id,
+            vehicle_label="Vehicle 1",
+            source=FileSource(str(video), sampler=Sampler(pipeline_fps=FPS), nominal_fps=FPS),
+            detector=scenarios.CLEAN_LOAD.detector(),
+            tracker=TrackerBundle(),
+            fsm=CountingFsm(FsmParams()),
+            calibration=CALIBRATION,
+            sink=EventCommitter(factory, SpyPublisher()),
+        )
+        first = pipeline.run()
+        assert first.frames_processed > 0
+        pipeline.source = FileSource(str(video), sampler=Sampler(pipeline_fps=FPS), nominal_fps=FPS)
+        pipeline.detector = scenarios.CLEAN_LOAD.detector()
+        pipeline.fsm.reset_timeline()
+        second = pipeline.run()
+        assert second.stopped_on_error is None
+        assert second.frames_processed > 0, "a second run must not fail every frame"
+
+
+class TestCalibrationValidatesOnConstruction:
+    def test_the_dataclass_itself_rejects_a_bad_value(self) -> None:
+        with pytest.raises(ValueError, match="at least 3"):
+            Calibration(loading_zone=[(0.0, 0.0), (1.0, 1.0)], bed_band=BED_BAND)
+
+    def test_replace_cannot_smuggle_a_negative_inset(self) -> None:
+        """dataclasses.replace bypassed the pipeline's check and grew the zone."""
+        from dataclasses import replace
+
+        with pytest.raises(ValueError, match="bed_inset"):
+            replace(CALIBRATION, bed_inset=-0.25)

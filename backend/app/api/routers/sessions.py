@@ -1,0 +1,327 @@
+"""Sessions, corrections and history — TDD §6, FS-705/FS-706, BR-23/BR-24.
+
+The one rule this router enforces above all others: **an operator correction never
+overwrites the AI's count.** `loaded_count`/`removed_count` stay exactly as the
+engine committed them, the correction is appended to its own table, and
+`corrected_net` is a separate display field. A month later, "what did the system
+see" and "what did the operator decide" must both still be answerable.
+"""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+
+from fastapi import APIRouter, HTTPException, Query
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from app.api.deps import DbSession, active_model, is_bring_up
+from app.models import Alert, Correction, CountEvent, Gap, MediaAsset, ModelVersion, SessionRow
+from app.schemas.api import (
+    AlertOut,
+    CorrectionIn,
+    CorrectionOut,
+    CountEventOut,
+    GapOut,
+    MediaOut,
+    Page,
+    SessionDetail,
+    SessionPage,
+    SessionStartIn,
+    SessionSummary,
+)
+from app.services.recovery import NOT_VERIFIED
+
+router = APIRouter(prefix="/api/sessions", tags=["sessions"])
+
+MAX_PER_PAGE = 200
+
+
+def _csv(value: str) -> list[str]:
+    """Split a comma-separated filter, dropping blanks so "A," is not a NULL match."""
+    return [part.strip() for part in value.split(",") if part.strip()]
+
+
+@router.get("", response_model=SessionPage)
+def list_sessions(
+    db: Session = DbSession,
+    type: str | None = None,  # noqa: A002 - the FSD calls this field "type"
+    status: str | None = None,
+    area_id: int | None = None,
+    vehicle: str | None = None,
+    date_from: datetime | None = None,
+    date_to: datetime | None = None,
+    count: int | None = None,
+    count_min: int | None = None,
+    count_max: int | None = None,
+    has_alerts: bool | None = None,
+    has_unreviewed_alerts: bool | None = None,
+    page: int = Query(1, ge=1),
+    per_page: int = Query(50, ge=1, le=MAX_PER_PAGE),
+) -> SessionPage:
+    """FS-706 history with every documented filter.
+
+    `status` and `type` accept a comma-separated list. The Live screen asks for
+    "ACTIVE,DEPARTING" in one request, and an equality test against that string
+    matches nothing — a filter that silently returns an empty page is worse than no
+    filter at all, because the screen looks like "no vehicles are loading".
+    """
+    query = select(SessionRow)
+    if type:
+        query = query.where(SessionRow.type.in_(_csv(type)))
+    if status:
+        query = query.where(SessionRow.status.in_(_csv(status)))
+    if area_id is not None:
+        query = query.where(SessionRow.area_id == area_id)
+    if vehicle:
+        query = query.where(SessionRow.vehicle_label.ilike(f"%{vehicle}%"))
+    if date_from is not None:
+        query = query.where(SessionRow.started_at >= date_from)
+    if date_to is not None:
+        query = query.where(SessionRow.started_at <= date_to)
+    # FS-706's "final count (exact or range)". All three compare the SAME figure —
+    # the one an operator would quote, i.e. the correction when one exists and the
+    # AI's net otherwise. An earlier version matched the corrected figure for `count`
+    # and the raw net for the range, so "final count" meant two different things in
+    # one filter bar and a corrected session appeared under one and not the other.
+    final_count = func.coalesce(SessionRow.corrected_count, SessionRow.net_count)
+    if count is not None:
+        query = query.where(final_count == count)
+    if count_min is not None:
+        query = query.where(final_count >= count_min)
+    if count_max is not None:
+        query = query.where(final_count <= count_max)
+    if has_alerts is not None:
+        exists = select(Alert.id).where(Alert.session_id == SessionRow.id).exists()
+        query = query.where(exists if has_alerts else ~exists)
+    if has_unreviewed_alerts is not None:
+        pending = (
+            select(Alert.id)
+            .where(Alert.session_id == SessionRow.id, Alert.reviewed_at.is_(None))
+            .exists()
+        )
+        query = query.where(pending if has_unreviewed_alerts else ~pending)
+
+    total = db.execute(select(func.count()).select_from(query.subquery())).scalar_one()
+    rows = (
+        db.execute(
+            query.order_by(SessionRow.started_at.desc().nullslast(), SessionRow.id.desc())
+            .offset((page - 1) * per_page)
+            .limit(per_page)
+        )
+        .scalars()
+        .all()
+    )
+    ids = [row.id for row in rows]
+    counts = _alert_counts(db, ids)
+    unverified = _unverified_sessions(db, ids)
+    items = []
+    for row in rows:
+        summary = SessionSummary.model_validate(row)
+        summary.alert_count, summary.unreviewed_alert_count = counts.get(row.id, (0, 0))
+        summary.has_unverified_gap = row.id in unverified
+        items.append(summary)
+    return SessionPage(items=items, page=Page(total=int(total), page=page, per_page=per_page))
+
+
+def _unverified_sessions(db: Session, session_ids: list[int]) -> set[int]:
+    """Which of these sessions have an unwatched window (FS-1103/BR-19).
+
+    One query for the page, like the alert counts: an operator scanning a day of
+    loads must be able to see which counts are incomplete without opening each row,
+    and a per-row query would make the History screen unusable on a year of data.
+    """
+    if not session_ids:
+        return set()
+    # `NOT_VERIFIED`, not `== "UNVERIFIED"`. A gap starts life PENDING, and only the
+    # opt-in catch-up worker ever promotes it — so an equality test here meant that on
+    # the shipped stack no history row was EVER flagged, while Session detail showed
+    # the same gap as an interruption. See recovery.NOT_VERIFIED.
+    return {
+        int(session_id)
+        for session_id in db.execute(
+            select(Gap.session_id)
+            .where(Gap.session_id.in_(session_ids), Gap.status.in_(NOT_VERIFIED))
+            .distinct()
+        ).scalars()
+        if session_id
+    }
+
+
+def _alert_counts(db: Session, session_ids: list[int]) -> dict[int, tuple[int, int]]:
+    """Total and unreviewed alert counts per session, in one query.
+
+    One query rather than one per row: the History screen shows 50 sessions, and
+    an N+1 there is the difference between a page that loads and a page that
+    times out on a table with a year of loads in it.
+    """
+    if not session_ids:
+        return {}
+    rows = db.execute(
+        select(
+            Alert.session_id,
+            func.count(Alert.id),
+            func.count(Alert.id).filter(Alert.reviewed_at.is_(None)),
+        )
+        .where(Alert.session_id.in_(session_ids))
+        .group_by(Alert.session_id)
+    ).all()
+    return {int(sid): (int(total), int(unreviewed)) for sid, total, unreviewed in rows if sid}
+
+
+@router.get("/{session_id}", response_model=SessionDetail)
+def get_session(session_id: int, db: Session = DbSession) -> SessionDetail:
+    row = db.get(SessionRow, session_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="session not found")
+    detail = SessionDetail.model_validate(row)
+    total, unreviewed = _alert_counts(db, [session_id]).get(session_id, (0, 0))
+    detail.alert_count, detail.unreviewed_alert_count = total, unreviewed
+    detail.events = [
+        CountEventOut.model_validate(event)
+        for event in db.execute(
+            select(CountEvent).where(CountEvent.session_id == session_id).order_by(CountEvent.ts)
+        ).scalars()
+    ]
+    detail.corrections = [
+        CorrectionOut.model_validate(correction)
+        for correction in db.execute(
+            select(Correction)
+            .where(Correction.session_id == session_id)
+            .order_by(Correction.created_at)
+        ).scalars()
+    ]
+    detail.alerts = [
+        AlertOut.model_validate(alert)
+        for alert in db.execute(
+            select(Alert).where(Alert.session_id == session_id).order_by(Alert.started_at)
+        ).scalars()
+    ]
+    detail.gaps = [
+        GapOut.model_validate(gap)
+        for gap in db.execute(
+            select(Gap).where(Gap.session_id == session_id).order_by(Gap.started_at)
+        ).scalars()
+    ]
+    detail.media = [
+        MediaOut.model_validate(asset)
+        for asset in db.execute(
+            select(MediaAsset).where(MediaAsset.session_id == session_id).order_by(MediaAsset.id)
+        ).scalars()
+    ]
+    model = db.get(ModelVersion, row.model_version_id) if row.model_version_id else active_model(db)
+    detail.model_version_name = model.name if model else None
+    detail.bring_up_model = is_bring_up(model)
+    return detail
+
+
+@router.post("/{session_id}/corrections", response_model=CorrectionOut, status_code=201)
+def add_correction(session_id: int, body: CorrectionIn, db: Session = DbSession) -> CorrectionOut:
+    """FS-1001 correction flow (FR-1401/FR-1402, BR-23/BR-24).
+
+    Append a correction; the AI's own counts are never touched. Corrections stack
+    chronologically rather than replacing one another, so the whole sequence of what
+    was decided and when survives — that is FR-1402's audit trail, and it is the
+    reason `corrections` is a table and not a column.
+    """
+    row = db.get(SessionRow, session_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="session not found")
+    if row.status not in ("COMPLETED", "FAILED"):
+        # FS-1001 says a correction applies to a COMPLETED session, and the reason is
+        # not procedural. `corrected_count` is what every "final count" reader uses —
+        # the History filter, the row display, the docket. Setting it while sacks are
+        # still going on freezes the quoted figure at a number the load has already
+        # passed: the AI's net climbs to 120 and the session reports 92 for ever, with
+        # both numbers correct as of different moments and nothing saying so.
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"session {session_id} is {row.status}; a correction can only be applied "
+                "once loading has finished, because it fixes the final count and this "
+                "count is still moving"
+            ),
+        )
+    original = int(row.net_count)
+    correction = Correction(
+        session_id=session_id,
+        original_net=original,
+        corrected_net=body.corrected_net,
+        reason=body.reason,
+        evidence_ref=body.evidence_ref,
+        actor="Operator",
+    )
+    db.add(correction)
+    # Only the display field moves. loaded_count and removed_count are the record
+    # of what the system saw and stay put, so the two numbers can be compared.
+    # The column is `corrected_count` (TDD §5 DDL); assigning `corrected_net` here
+    # created a stray Python attribute that was never written to the database.
+    row.corrected_count = body.corrected_net
+    db.commit()
+    db.refresh(correction)
+    return CorrectionOut.model_validate(correction)
+
+
+@router.post("/{session_id}/end", response_model=SessionSummary)
+def end_session(session_id: int, db: Session = DbSession) -> SessionSummary:
+    """FS-405 End Loading — immediate finalization."""
+    row = db.get(SessionRow, session_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="session not found")
+    if row.status in ("COMPLETED", "FAILED"):
+        raise HTTPException(status_code=409, detail=f"session is already {row.status}")
+    now = datetime.now(UTC)
+    row.status = "COMPLETED"
+    row.ended_at = row.ended_at or now
+    row.finalized_at = now
+    row.notes = [
+        *(row.notes or []),
+        {"kind": "MANUAL_END", "message": "ended from the dashboard", "at": now.isoformat()},
+    ]
+    db.commit()
+    db.refresh(row)
+    return SessionSummary.model_validate(row)
+
+
+start_router = APIRouter(prefix="/api/sessions", tags=["sessions"])
+
+
+@start_router.post("/start", response_model=SessionSummary, status_code=201)
+def start_session(body: SessionStartIn, db: Session = DbSession) -> SessionSummary:
+    """FS-405 Start Loading.
+
+    Refuses when the area already has an open session: FS-503 allows exactly one,
+    and a second would split one truck's load across two records.
+    """
+    existing = (
+        db.execute(
+            select(SessionRow).where(
+                SessionRow.area_id == body.area_id,
+                SessionRow.type == "LIVE",
+                SessionRow.status.in_(("ACTIVE", "DEPARTING")),
+            )
+        )
+        .scalars()
+        .first()
+    )
+    if existing is not None:
+        raise HTTPException(
+            status_code=409,
+            detail=f"area already has an open session ({existing.id}, {existing.status})",
+        )
+    now = datetime.now(UTC)
+    row = SessionRow(
+        type="LIVE",
+        area_id=body.area_id,
+        vehicle_label="Vehicle —",
+        status="ACTIVE",
+        mode="MANUAL",
+        started_at=now,
+        notes=[
+            {"kind": "MANUAL_START", "message": "started from the dashboard", "at": now.isoformat()}
+        ],
+    )
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    return SessionSummary.model_validate(row)

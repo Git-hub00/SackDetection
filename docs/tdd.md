@@ -347,6 +347,47 @@ server: {bind: 0.0.0.0, port: 8080, lan_only: true}
 ```
 Env vars: `DATABASE_URL`, `REDIS_URL`, `MEDIA_ROOT`, `TZ`. Every FSD default cross-references a key here.
 
+### 2.2 Deviation register — where the build does less than the FSD says
+
+Recorded here rather than in a commit message or a review file, because a gate
+reader needs to price these and a reader of the code needs to know they exist.
+Each entry states the requirement, what is actually implemented, why, and what the
+residual risk is. None of them is a silent substitution.
+
+| Requirement | What is built | Why | Residual risk |
+|---|---|---|---|
+| **FS-104 "> 60% frame occlusion"** | The fraction of near-black pixels (`health.dark_max`), reported as "lens blocked or scene dark" | Distinguishing an obstruction from darkness needs a foreground model the two-class detector (§14) cannot provide. The reason string deliberately does not claim an obstruction the pixels cannot separate from night. | A dark night raises the same condition as a covered lens. Both are genuine POOR_VIEW causes, so the *period* is correct; only the diagnosis is ambiguous. |
+| **FS-104 camera movement** | Fraction of coarse grid cells outside the loading zone whose standardised intensity changed (`health.scene_change_max`) | Detects translation, rotation and zoom alike, costs ~1.8 ms at 1080p, and is confined to the area the calibration itself says is static — inside the loading zone a truck legitimately replaces the view, and no comparison against a stored snapshot can separate that from a knock. | Requires a calibrated loading zone that leaves ≥16 static grid cells. With no calibration, or a zone covering the frame, the check reports itself **unavailable** (`CameraHealth.movement_check_active` is False) rather than reporting "unmoved". |
+| **FS-104 camera movement, reference frame** | The stored calibration reference if supplied; otherwise the worker's first frame, with a logged warning | Nothing assigned a reference before, so the check was inert on every camera. | With an adopted reference, movement is judged relative to *worker start*: a camera moved before a restart reads as unmoved. A stored reference (`media_assets.kind = REF_FRAME`) removes this and is preferred. |
+| **FS-104 frozen stream** | Not detected | A camera repeating one decodable frame is reachable and its image quality passes all four FS-104 signals. The FSD specifies no frozen-stream check and none was invented. | A frozen feed counts nothing while reporting OK. `TestKnownLimitation` pins the behaviour so the gap cannot be mistaken for coverage. |
+| **FS-303 occlusion trigger** ("interior zone > 50% occluded for > 3 s") | `VehicleZone.occlusion_frac` is left at 0.0, so the third UNCERTAIN_CROSSING trigger never fires | The trigger needs a per-zone foreground blob measure — a background model plus its tuning, which is a design decision rather than wiring. The cheap alternative (differencing the static calibration reference) would flag the truck, the sacks and every lighting change, which is worse than an honest zero. | A person standing in the bed can produce a possibly-wrong count inside no flagged period, weakening BRD M3's "every miscount covered by an alert". This is the one deviation that costs an accuracy metric. |
+| **FSD §13 "Event write failure → retry queue"** | A bounded in-process queue (`max_retry_queue`, default 256) plus FSM rollback | The FSM rollback alone re-earns the count only while the sack stays tracked; a truck departing during a database outage would lose it. The queue is not durable across a process restart. | A worker killed with entries pending loses those counts. The queue reports `retries_dropped` and raises a SYSTEM alert when full, so the loss is visible rather than silent. FS-1101 recovery reconciles from committed events, which cannot recover what was never written. |
+| **Threat model surface 2 "`ffprobe` validation"** | OpenCV `VideoCapture`: open the container, read the dimensions, decode one frame | A stronger check than metadata parsing — a file whose headers lie still fails, because a frame must actually decode. It also avoids a second video toolchain in the API image. | ffmpeg's demuxers are still reached (OpenCV links them), so the CVE exposure recorded in the security verdict is unchanged either way. The distinct FS-802 failure messages ("no video stream" vs "corrupt or unreadable") are derived from whether the container opened with real dimensions. |
+| **FS-902 full-session recording** | The policy column, the retention field, the API and the download all exist; nothing writes the session MP4 | The recorder is a separate concern from counting and the policy defaults to Off for unattended sessions (BRD OQ-14), so no configured deployment depends on it. | Turning the policy On produces no file. The Settings screen shows the policy honestly, but an operator could enable it and get nothing. This is the deviation most likely to surprise someone. |
+| **FS-806/807 annotated upload playback** | Analysis, results, event list and source download exist; the burned-in annotated copy is not written | The overlay renderer exists and is tested (it draws the live MJPEG); wiring it to a second file-writing pass is work, not design. | "Download annotated" has nothing to serve for an upload. Source download works, and the live path's overlay is unaffected. |
+
+### 13a. Addendum — keys added during build
+
+The block above is the TDD v1.0 baseline. The keys below were added while implementing the
+sections that reference them, because the FSD reading rules require **every** threshold to be a
+named key here: a value hard-coded in a module cannot be retuned during validation without a
+code change. Each entry names the requirement that forced it. `config/config.yaml` and the
+closed pydantic schema in `app/core/settings.py` are the enforced form of this table.
+
+| Section · key | Default | Requirement it serves |
+|---|---|---|
+| `health.brightness_min` | 40 | FS-104 poor-view: mean luma floor |
+| `health.blur_min` | 100 | FS-104 poor-view: variance-of-Laplacian floor |
+| `health.dark_max` | 0.60 | FS-104 poor-view: near-black frame fraction |
+| `health.scene_shift_max_px` | 12 | FS-104/FR-1003 camera movement, measured in pixels of displacement |
+| `pipeline.shed_fps`, `max_backlog_s`, `recover_backlog_s`, `sustained_shed_s` | 8, 3.0, 1.5, 60 | FSD §13 inference-overload row (shed rate + hysteresis + sustained alert) |
+| `pipeline.reconnect_start_s`, `reconnect_max_s` | 2.0, 60.0 | FSD §13 RTSP backoff row (2 s → 60 s cap) |
+| `fsm.max_dwell_credit_frames` | 3 | FS-301 dwell: an absence is never credited as presence, denominated in frames so a shed sampling rate cannot inflate it |
+| `fsm.iou_ambig_exit_margin` | 0.10 | FS-302 ambiguity hysteresis (enter 0.6, leave 0.5) |
+| `fsm.alert_cooldown_s` | 5 | FS-601 one clip-bearing alert per track per cooldown |
+| `fsm.lost_retention_s` | 1800 | Bounds the LOST_* track table; matches the FS-403 re-association window |
+| `tracker.min_iou`, `max_center_distance_px`, `max_jump_box_multiple` | 0.2, 250, 1.5 | FS-202 association and re-identification gates |
+
 # 14. Model Lifecycle (offline, prerequisite for production accuracy)
 
 1. **Data** `training/dataset/` COCO format: `images/{train,val,test}`, `annotations/*.json`; sourcing per BRD DR-101 (mill footage across all Section 17 conditions); labeling guide: box every visible sack ≥40 px, class `sack`; box every vehicle, class `vehicle`; occluded >70% → skip; consistent through handoffs.

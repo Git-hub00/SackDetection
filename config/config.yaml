@@ -41,11 +41,36 @@ sessions:
   t_vehicle_absent_s: 5
   t_finalize_s: 15          # BR-15 bounds 10–20 s, enforced by the loader
   t_reassociate_min: 30
+  t_primary_unhealthy_s: 10     # FS-502 promotion threshold
+  failover_cooldown_s: 30       # no second promotion inside this window (anti-flap)
+  # FS-403 re-association match. Two gates, both required: a size gate (relative
+  # area difference) and an appearance gate. Between `ambiguous` and `match` the
+  # system does NOT guess the same vehicle — it opens a new session and raises
+  # UNCERTAIN_ASSIGNMENT, because silently merging two vehicles corrupts a
+  # finalized record while a duplicate session is visibly wrong and fixable.
+  reassoc_size_tolerance: 0.35
+  reassoc_match_min: 0.72
+  reassoc_ambiguous_min: 0.55
 
 health:
   offline_after_s: 10
   poor_view_after_s: 15
   skew_alert_s: 2
+  # FS-104 quality limits. Named keys because validation retunes these against
+  # the real plant lighting; hard-coded module constants cannot be retuned
+  # without a code change (FSD reading rules).
+  brightness_min: 40          # mean luma below this is "low brightness"
+  blur_min: 100               # variance of Laplacian below this is "blurred"
+  dark_max: 0.60              # fraction of near-black pixels (lens blocked/dark)
+  # FS-104/FR-1003 camera movement. The view is compared to its calibration
+  # reference on a coarse grid, counting only cells OUTSIDE the loading zone —
+  # inside it a truck legitimately replaces the view. Measured: every pan, tilt,
+  # rotation and zoom tried scores >= 0.21 while a truck in the bay, moving sacks
+  # and a 50% light change all score <= 0.06.
+  scene_change_max: 0.15      # fraction of static cells that must change
+  scene_grid_cols: 48         # comparison grid; coarse enough to ignore texture
+  scene_grid_rows: 27
+  scene_cell_tolerance: 0.35  # per-cell change, in standard deviations
 
 quality_floor:
   min_width: 1920
@@ -57,10 +82,30 @@ clips:
   post_s: 10
   retention_days: 90
 
+ring:
+  # Rolling on-disk video window per camera, from which evidence clips are cut.
+  # The loader rejects a window shorter than pre_s + post_s + segment_len_s: a
+  # short window silently truncates every clip's pre-roll, because by the time
+  # the post-roll exists the pre-roll has already aged out.
+  window_s: 60
+  segment_len_s: 5
+
 uploads:
   max_bytes: 2147483648     # hard 2 GiB cap (FR-801)
   containers: [mp4, mkv, avi, mov]
   codecs: [h264, hevc]
+  # Decompression-bomb bounds (threat model surface 2). A 16k x 16k single frame or
+  # a 40-hour file passes the byte cap easily and then consumes the worker for the
+  # rest of the day, which is a denial of service on counting.
+  max_width: 7680
+  max_height: 4320
+  max_fps: 120
+  max_duration_s: 21600     # 6 h — longer than any loading session
+  # Concurrency and hourly bounds. Without these, one client can fill the media
+  # volume with 2 GiB files as fast as the network allows; the storage guard would
+  # stop it eventually, but only after recording had already been degraded.
+  max_concurrent: 3
+  max_per_hour: 10
 
 storage:
   root: /data
