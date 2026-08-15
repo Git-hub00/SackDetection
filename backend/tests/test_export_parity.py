@@ -200,18 +200,14 @@ class TestTwoLegParity:
         """
         confident = [[SACK, VEHICLE]]
         at_threshold = [[SACK, VEHICLE, self.BORDERLINE]]
-        score, _, breakdown = two_leg_parity(
-            confident, at_threshold, confident, at_threshold
-        )
+        score, _, breakdown = two_leg_parity(confident, at_threshold, confident, at_threshold)
         assert score == pytest.approx(1.0)
         assert breakdown["recall"] == pytest.approx(1.0)
         assert breakdown["precision"] == pytest.approx(1.0)
 
     def test_a_dropped_detection_still_fails(self) -> None:
         """The survival leg. An export that loses a box the source was sure of."""
-        score, _, _ = two_leg_parity(
-            [[SACK, VEHICLE]], [[SACK]], [[SACK]], [[SACK, VEHICLE]]
-        )
+        score, _, _ = two_leg_parity([[SACK, VEHICLE]], [[SACK]], [[SACK]], [[SACK, VEHICLE]])
         assert score < MIN_AGREEMENT
 
     def test_a_lost_nms_still_fails(self) -> None:
@@ -221,24 +217,18 @@ class TestTwoLegParity:
         Survival alone cannot see it: every reference box still finds a partner.
         """
         duplicated = [[SACK] * 8 + [VEHICLE] * 8]
-        score, _, _ = two_leg_parity(
-            [[SACK, VEHICLE]], duplicated, duplicated, [[SACK, VEHICLE]]
-        )
+        score, _, _ = two_leg_parity([[SACK, VEHICLE]], duplicated, duplicated, [[SACK, VEHICLE]])
         assert score < MIN_AGREEMENT
 
     def test_invented_detections_still_fail(self) -> None:
         noise = [box(0, 10.0 * i, 10.0 * i, 10.0 * i + 30, 10.0 * i + 30) for i in range(1, 20)]
         invented = [[SACK, VEHICLE, *noise]]
-        score, _, _ = two_leg_parity(
-            [[SACK, VEHICLE]], invented, invented, [[SACK, VEHICLE]]
-        )
+        score, _, _ = two_leg_parity([[SACK, VEHICLE]], invented, invented, [[SACK, VEHICLE]])
         assert score < MIN_AGREEMENT
 
     def test_a_swapped_class_map_still_fails(self) -> None:
         swapped = [[box(1, *SACK[1:]), box(0, *VEHICLE[1:])]]
-        score, _, _ = two_leg_parity(
-            [[SACK, VEHICLE]], swapped, swapped, [[SACK, VEHICLE]]
-        )
+        score, _, _ = two_leg_parity([[SACK, VEHICLE]], swapped, swapped, [[SACK, VEHICLE]])
         assert score == 0.0
 
     def test_an_export_that_produced_nothing_still_fails(self) -> None:
