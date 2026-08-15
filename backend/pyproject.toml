@@ -22,6 +22,13 @@ dependencies = [
     "opencv-python-headless>=4.10",
     "supervision>=0.22",
     "python-multipart>=0.0.9",
+    # Security floor on a TRANSITIVE runtime dependency, not a package we import.
+    # supervision → requests → urllib3, so urllib3 ships inside the API and worker
+    # images; PYSEC-2026-141/142 are fixed in 2.7.0. Declared here because a
+    # transitive package with no floor is the version the resolver happens to pick,
+    # which is how a patched CVE quietly reappears in a rebuild. Remove once
+    # supervision's own floor is at or above this.
+    "urllib3>=2.7.0",
 ]
 
 [project.optional-dependencies]

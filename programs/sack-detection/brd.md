@@ -3,8 +3,8 @@
 
 | Field | Value |
 |---|---|
-| Document version | 1.0 |
-| Date | 14 August 2026 |
+| Document version | 1.0.1 |
+| Date | 14 August 2026 (errata 15 August 2026) |
 | Status | Draft — pending resolution of Open Questions (Section 15) |
 | Project stage | MVP requirements |
 | Deployment scope | Single mill location |
@@ -15,6 +15,12 @@
 **How to read this document:** every functional requirement (FR), business rule (BR), non-functional requirement (NFR), and data requirement (DR) carries an ID, a MoSCoW priority, and a source — either a question number (Qn) from the requirements Q&A transcript or **Derived**, meaning the requirement was identified during gap analysis of that transcript rather than stated directly in it. Measurable acceptance targets live in Sections 3 and 12, undecided items in the Open Questions register (Section 15), known risks in Section 16, and full Q&A-to-requirement traceability in Section 19.
 
 > Requirements marked **[Proposed — confirm]** are defaults chosen by the author and require explicit business sign-off; until signed off, they are working assumptions, not commitments.
+
+<!-- traceability:ignore-start -->
+**Errata (1.0 → 1.0.1).** Editorial only; no requirement was added, removed or reworded. The ids named below are historical, which is why this block is excluded from the traceability audit.
+
+- FR-105 cited `FR-1102` for poor-view detection. No such requirement is defined anywhere in this document, and the traceability audit flagged it as a dangling cross-reference. Corrected to FR-1003 (Poor-view alert), which lists camera movement among its triggers and is what FR-105's sentence describes.
+<!-- traceability:ignore-end -->
 
 ---
 
@@ -143,7 +149,7 @@ Each requirement lists a MoSCoW priority and its source: a question number (Qn) 
 
 **FR-104 · Minimum input quality floor · Must · Derived [Proposed — confirm].** Accuracy commitments apply only to feeds meeting a minimum floor of 1080p resolution at 15 fps with the loading area occupying a usable portion of the frame. Feeds below the floor are accepted but flagged on the dashboard as "Below recommended quality — accuracy not warranted." Rationale: "support all CCTV" without a floor makes every accuracy target unfalsifiable.
 
-**FR-105 · Camera onboarding & zone calibration · Must · Derived.** For each camera, an installer/operator workflow shall define the loading zone and vehicle-interior boundary references used by the counting logic, and shall allow recalibration when a camera is moved (linked to FR-1102 poor-view detection).
+**FR-105 · Camera onboarding & zone calibration · Must · Derived.** For each camera, an installer/operator workflow shall define the loading zone and vehicle-interior boundary references used by the counting logic, and shall allow recalibration when a camera is moved (linked to FR-1003 poor-view detection, which lists camera movement as a trigger).
 
 ## 10.2 Sack Detection
 

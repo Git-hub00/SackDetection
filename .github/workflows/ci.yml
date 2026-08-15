@@ -68,12 +68,34 @@ jobs:
           python-version: "3.11"
           cache: pip
       - name: Install backend (for dependency audit)
-        # setuptools upgraded first: the runner's preinstalled copy trips
-        # pip-audit (env-wide scan) independent of our pins.
-        run: pip install --upgrade pip setuptools && pip install -e "./backend[onnx]" && pip install bandit pip-audit
+        # setuptools and wheel upgraded first: pip-audit scans the whole
+        # environment, and the runner's preinstalled build tooling trips it
+        # independent of our pins. These are build-time only — they are not in the
+        # runtime image. Anything that DOES ship gets a floor in pyproject.toml
+        # instead (see the urllib3 entry), so the fix travels with the product
+        # rather than living only in CI.
+        run: pip install --upgrade pip setuptools wheel && pip install -e "./backend[onnx]" && pip install bandit pip-audit
       - name: Static security scan (bandit)
         run: bandit -r backend/app -ll
-      - name: Dependency audit (pip-audit)
+      - name: Dependency audit — shipped closure (pip-audit)
+        # The audit that speaks about the PRODUCT. `pip-audit` with no argument
+        # scans whatever is installed, so a runner-provided package can fail the
+        # build while a CVE in something we actually ship is buried in the same
+        # list. Resolving `backend[onnx]` on its own and auditing exactly that set
+        # keeps the signal about the images we publish.
+        run: |
+          pip install --dry-run --ignore-installed --quiet --report /tmp/closure.json -e "./backend[onnx]"
+          python - <<'PY'
+          import json
+          report = json.load(open("/tmp/closure.json"))
+          with open("/tmp/closure.txt", "w") as fh:
+              for item in report["install"]:
+                  meta = item["metadata"]
+                  if meta["name"].lower() != "sackcount-backend":
+                      fh.write(f"{meta['name']}=={meta['version']}\n")
+          PY
+          pip-audit -r /tmp/closure.txt
+      - name: Dependency audit — full environment (pip-audit)
         run: pip-audit
 
   compose:

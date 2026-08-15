@@ -122,6 +122,25 @@ RANGE = re.compile(
     r"\b(BR|FR|NFR|FS|DR|OQ)-(\d{2,4})\s*(?:…|\.\.\.)\s*(?:\1-)?(\d{2,4})\b"
 )
 
+#: A region of a controlled document that talks ABOUT requirement ids rather than
+#: with them: errata, deprecation notes, "renamed X to Y" records.
+#:
+#: Without it a document cannot describe its own history. An errata saying "FR-105
+#: used to cite FR-1102, which was never defined" makes the audit report FR-1102 as
+#: a dangling id — the very defect the errata records as fixed — and bolding it for
+#: emphasis makes the audit report it as *defined*. Either way the note that closes
+#: a finding re-opens it. Marking the region says "these ids are historical", which
+#: is exactly what an errata means, and keeps it out of both counts.
+IGNORED_REGION = re.compile(
+    r"<!--\s*traceability:ignore-start\s*-->.*?<!--\s*traceability:ignore-end\s*-->",
+    re.DOTALL,
+)
+
+
+def controlled(text: str) -> str:
+    """A document's live cross-references, with historical regions removed."""
+    return IGNORED_REGION.sub("", text)
+
 
 @dataclass
 class Requirement:
@@ -197,7 +216,8 @@ def fsd_decomposition() -> dict[str, set[str]]:
     if not document.is_file():
         return {}
     mapping: dict[str, set[str]] = {}
-    for fs_id, citation in FS_HEADING.findall(document.read_text(encoding="utf-8")):
+    text = controlled(document.read_text(encoding="utf-8"))
+    for fs_id, citation in FS_HEADING.findall(text):
         cited = ids_in(citation) | expand_ranges(citation)
         cited.discard(fs_id)
         if cited:
@@ -257,7 +277,7 @@ def collect() -> dict[str, Requirement]:
     for document in documents:
         if not document.is_file():
             continue
-        text = document.read_text(encoding="utf-8")
+        text = controlled(document.read_text(encoding="utf-8"))
         for rid in ids_in(text):
             requirements.setdefault(rid, Requirement(rid)).sources.add(document.name)
         for rid in definitions_in(text):
