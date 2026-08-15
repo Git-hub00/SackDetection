@@ -90,6 +90,33 @@ class TestSampler:
         emitted = [t / 30 for t in range(30) if sampler.should_emit(t / 30)]
         assert len(emitted) == 8
 
+    def test_an_offline_sampler_never_sheds_however_far_behind_it_falls(self) -> None:
+        """An upload takes longer; it does not count less.
+
+        Shedding trades accuracy for real time, which a live stream must do and a
+        file must not. With it on, an upload on any host slower than real time
+        accumulates lag that never drains — media time runs at the file's fps while
+        the CPU manages less — so it latches into a permanent shed, analyses a third
+        fewer frames, and reports COMPLETED with a lower count and no explanation.
+        """
+        sampler = Sampler(pipeline_fps=12, shed_fps=8, max_backlog_s=3.0, may_shed=False)
+        for lag in (0.5, 5.0, 60.0, 600.0):
+            assert sampler.observe_lag(lag, ts=lag) is None
+            assert sampler.shedding is False
+            assert sampler.interval() == pytest.approx(1 / 12)
+        emitted = [t / 30 for t in range(30) if sampler.should_emit(t / 30)]
+        assert len(emitted) == 12, "the full configured rate, not the shed rate"
+
+    def test_the_upload_worker_builds_an_offline_sampler(self) -> None:
+        """The flag is worthless if the one caller that needs it does not pass it."""
+        from app.core.settings import load_settings
+        from app.services.upload_worker_main import build_pipeline_factory
+
+        pipeline = build_pipeline_factory(load_settings(), lambda: None)(
+            session_id=1, path=Path("unused.mp4")
+        )
+        assert pipeline.sampler.may_shed is False
+
 
 class TestFileSource:
     def test_decodes_and_samples(self) -> None:

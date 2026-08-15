@@ -69,6 +69,16 @@ class Sampler:
     Keeps a target interval of 1/pipeline_fps. If the consumer's reported lag
     exceeds ``max_backlog_s`` the target drops to ``shed_fps`` until lag
     recovers; ``shedding`` is exposed so a sustained shed can raise SYSTEM.
+
+    ``may_shed=False`` turns that off, and offline sources must use it. Shedding
+    trades accuracy for keeping up with real time, which is the only option on a
+    live stream — you cannot ask a camera to wait. A recorded file *can* wait: the
+    cost of running slower is wall-clock, not counts. Left on, an upload analysed
+    on any host slower than real time accumulates lag that never drains (media time
+    advances at 25 fps while the CPU manages less), latches into a permanent shed,
+    silently analyses a third fewer frames, and reports COMPLETED. NFR-105's "live
+    always wins" is served by the PREEMPTED yield, which stops an upload outright —
+    not by quietly degrading its answer.
     """
 
     def __init__(
@@ -80,8 +90,10 @@ class Sampler:
         recover_backlog_s: float | None = None,
         sustained_shed_s: float = 60.0,
         health: SourceHealth | None = None,
+        may_shed: bool = True,
     ) -> None:
         self.pipeline_fps = pipeline_fps
+        self.may_shed = may_shed
         self.shed_fps = shed_fps
         self.max_backlog_s = max_backlog_s
         # Hysteresis: shedding starts above max_backlog_s but only stops below
@@ -110,7 +122,11 @@ class Sampler:
         operator learns the counts are being taken at a reduced rate.
         """
         was_shedding = self.shedding
-        if self.shedding:
+        if not self.may_shed:
+            # An offline run reports its lag — health and progress still want it —
+            # and simply takes longer instead of dropping frames.
+            self.shedding = False
+        elif self.shedding:
             self.shedding = lag_s > self.recover_backlog_s
         else:
             self.shedding = lag_s > self.max_backlog_s

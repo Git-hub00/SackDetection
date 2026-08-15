@@ -150,6 +150,10 @@ def build_pipeline_factory(settings: Settings, factory):  # noqa: ANN201
             settings.pipeline.fps,
             shed_fps=settings.pipeline.shed_fps,
             max_backlog_s=settings.pipeline.max_backlog_s,
+            # Offline: take longer rather than count less. See `Sampler.may_shed` —
+            # on a host slower than real time the lag never drains, so a shedding
+            # upload analyses a third fewer frames and still reports COMPLETED.
+            may_shed=False,
         )
         tracker_params = params_from_config(settings.tracker, settings.pipeline, settings.fsm)
         return CameraPipeline(
