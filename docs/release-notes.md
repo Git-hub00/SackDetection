@@ -1,12 +1,37 @@
-# Release notes — v1.0.0-pilot
+# Release notes — v1.0.1-pilot
 
 | Field | Value |
 |---|---|
-| Version | `1.0.0-pilot` |
-| Date | 14 August 2026 |
-| Branch | `feature/SAC-13` |
+| Version | `1.0.1-pilot` |
+| Date | 15 August 2026 |
+| Branch | `claude/project-flow-review-sp8opa` |
 | Intended use | **Pilot installation in bring-up mode.** Not a replacement for manual tally counting. |
 | Gates | G0, G1, G3 approved. G5 conditional pass (`docs/security-verdict.md`). G6 is this document. G7 needs a person. |
+
+---
+
+## What changed in 1.0.1 — the first real footage
+
+A 148-second clip from the mill's own "Unload point North" camera was run through the
+finished product. It counted **zero**, and chasing that zero found three faults past
+900 tests and eight independent reviews:
+
+| Ticket | Fault | Why it was invisible |
+|---|---|---|
+| SAC-21 | A camera mounted looking **into** the bed sees no vehicle, so FS-306 derives no counting region and no session opens. | Every frame processed cleanly. Green dot, confident zero. Fixed by FS-308: the operator traces the bed once and it becomes the counting region. |
+| SAC-24 | An uploaded file was analysed with default whole-frame settings, never with its own camera's calibration. | The one workflow that exists to settle a disputed count was guaranteed to disagree with the live system on any bed-mounted camera. Uploads now name their camera. |
+| SAC-25 | On a host slower than real time an offline analysis shed a third of its frames and reported COMPLETED. | Shedding is a live-stream mitigation; a file can wait. Now it does. |
+| SAC-26 | FS-308 supplies a region but not a *vehicle*, so an area of only bed cameras can never auto-start a session. | SAC-21's fix relocated the silent zero rather than removing it. The limitation is now stated on the Settings screen beside the Auto button. |
+| SAC-27 | The export parity gate could not pass a faithful export (0.500 with an IoU of 0.994). | A gate that cannot pass is one somebody eventually turns down. Now compared in both directions with both sides filtered the same way. |
+
+Also new: `training/site_dataset.py` turns a site's own clip into a labelled dataset
+(SAC-22) — the first thing on this project able to make progress against DR-101 —
+and `tools/analyse_clip.py`, which drives one video through the real API end to end
+and found SAC-24 and SAC-25 on its first two runs.
+
+**The accuracy gate got stricter, not looser.** `training/evaluate.py` now requires
+real footage *and* hand-checked labels before it will issue PASS. Assisted labels are
+good enough to train on and not good enough to certify with.
 
 ---
 

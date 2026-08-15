@@ -74,3 +74,23 @@ could be falsified; it is deliberately not a substitute for a review round.
 Each verdict row links the package the human saw, quotes the human's reply
 verbatim, and lists any conditions attached to the approval. Conditions become
 tracked work items before the next gate.
+
+## Post-release: first real mill footage (15 August 2026)
+
+A 148 s clip from the site's own camera was run through the shipped product for the
+first time. It counted zero, and the diagnosis produced SAC-21…SAC-27 — three
+architectural faults, one relocated-fault follow-up, one gate that could not pass, and
+the site-dataset tool that closes part of DR-101.
+
+| Item | State |
+|---|---|
+| Code | Merged to `claude/project-flow-review-sp8opa`, pushed |
+| Tests | 932 backend + 42 frontend, all passing; counting engine at 100% branch coverage |
+| Traceability | 186 ids, 0 dangling, 2 gaps (FR-102 procurement, DR-102 validation footage) |
+| Independent review | **NOT PERFORMED** — see the decision memo on SAC-21 |
+| Gate impact | None re-opened. G5/G6 verdicts unchanged; G7 still needs a person. |
+
+The review deviation is recorded rather than glossed: these seven changes were
+authored, self-reviewed and committed by one agent with no independent reviewer and no
+PR. What that self-review is worth, what backs it up instead, and the four places a
+later reviewer should look first are written down on SAC-21.

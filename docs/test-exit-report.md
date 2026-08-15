@@ -14,22 +14,27 @@ promise at the process level rather than the code level.
 
 | Suite | Count | Status |
 |---|---|---|
-| Backend (pytest) | 897 | all passing |
-| Frontend (Vitest) | 34 | all passing |
-| **Total** | **931** | **all passing** |
+| Backend (pytest) | 932 | all passing |
+| Frontend (Vitest) | 42 | all passing |
+| **Total** | **974** | **all passing** |
 
 Static analysis: `ruff check` clean, `ruff format --check` clean, `mypy` clean over
-51 modules, `bandit` clean apart from one informational B404 (the intentional
+52 modules, `bandit` clean apart from one informational B404 (the intentional
 `subprocess` import that drives ffmpeg). Frontend: `tsc --noEmit` clean,
-`vite build` clean (245 kB, 76 kB gzipped), `npm audit --audit-level=high` clean.
+`vite build` clean (248 kB, 77 kB gzipped), `npm audit --audit-level=high` clean.
 
 The counting engine (`counting_fsm` + `geometry`) is held at **100% branch coverage**
 by a separate CI gate, because that is the module where a missed branch is a missed
 sack.
 
-Migrations: four revisions, `9da8f9030fd9` → `b1c4e77a2f18` → `c2d5f88b3a41` →
-`d3e6a99c4b52`, applied from empty on every test run — so the schema in the
-repository is the schema the tests exercise.
+Dependency audit is now run twice: once over the **shipped closure** (`backend[onnx]`
+resolved on its own — 55 packages, clean) and once over the whole environment. With
+one combined scan a runner-provided package could fail the build while a CVE in
+something we ship sat in the same undifferentiated list.
+
+Migrations: five revisions, `9da8f9030fd9` → `b1c4e77a2f18` → `c2d5f88b3a41` →
+`d3e6a99c4b52` → `e4f7baad5c63`, applied from empty on every test run — so the schema
+in the repository is the schema the tests exercise.
 
 ### What the count does not tell you
 
@@ -39,9 +44,22 @@ all: the live view could never render a frame, uncertainty alerts were never wri
 a sack already on the truck was counted again. Three fixes passed their own new tests
 while changing nothing.
 
-A test count measures how much was checked, not whether the right things were. The
-review records in `programs/sack-detection/reviews/` are the more honest artefact and
-should be read alongside this one.
+And then a **two-and-a-half-minute clip of real mill footage** — the first this
+project had seen — found three more, two of them architectural, past all of that:
+
+- a camera mounted looking INTO the bed derives no counting region and counts zero
+  under a green dot (SAC-21);
+- an uploaded file was never counted with its own camera's calibration, so the tool
+  that exists to settle a disputed count disagreed with the live system by
+  construction (SAC-24);
+- an offline analysis shed a third of its frames on a slow host and reported
+  COMPLETED (SAC-25).
+
+A test count measures how much was checked, not whether the right things were, and a
+review checks the system against what its authors *believed* the world looks like.
+This project's beliefs about camera mounting were wrong, and only real input could
+show that. The review records in `programs/sack-detection/reviews/` and the SAC-21…27
+tickets are the more honest artefacts and should be read alongside this one.
 
 ---
 
@@ -104,9 +122,10 @@ reports which are referenced by code and by tests. Full table in
 - **2 real gaps**, and neither is code: FR-102 (buy dedicated cameras where placement
   cannot meet the accuracy target) and DR-102 (validation footage with trusted manual
   counts). Both need the mill.
-- 1 dangling requirement id: the BRD cites **FR-1102** in FR-105's prose and defines
-  it nowhere. A documentation defect to correct at the next BRD revision, recorded
-  rather than silently satisfied.
+- 0 dangling requirement ids. The BRD's citation of a poor-view requirement it never
+  defined was corrected as errata 1.0.1 (it meant FR-1003), and the audit tool learned
+  to honour `<!-- traceability:ignore -->` regions so that recording the fix does not
+  re-raise it.
 - Open questions are reported separately as decisions rather than scored like
   requirements: 8 of 20 have a working assumption recorded in `program.yaml`.
 
@@ -115,6 +134,23 @@ dangerous direction — the tool was not following the FSD's decomposition — a
 false gaps in one family teach a reader to skim the column, so the real gap goes
 unread too. The tool now follows the citations, distinguishes direct evidence from
 transitive, and flags dangling ids; it found the one above.
+
+### What the first real footage changed
+
+DR-101 (real labelled mill frames) was recorded as un-closable off-site. It is now
+partly addressable: `training/site_dataset.py` turns a site clip into a labelled
+dataset by proposing carrying events and asking a reviewer for one yes/no per event.
+On the customer's clip that produced 1 553 labelled frames from about fifteen minutes
+of review, and a model fine-tuned on them detects sacks in that footage where the
+synthetic-only model detected none.
+
+**This does not close DR-102 and must not be read as closing it.** Those labels are
+*assisted* — a threshold drew the boxes and a reviewer accepted whole tracks — so
+scoring a model against them measures agreement with the proposal heuristic. The
+accuracy gate was tightened accordingly: `training/evaluate.py` now requires real
+footage AND `label_provenance: human-verified` before it will issue PASS, and refuses
+on anything weaker. A production accuracy claim still needs a clip with a person's
+count written down beside it.
 
 ### Deliberately not built
 
