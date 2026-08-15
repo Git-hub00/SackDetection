@@ -63,6 +63,25 @@ Primary commits nothing.
    drag the two orange lines to the top and bottom of the vehicle bed. A zone with
    fewer than 3 points or a bed band thinner than 2% of the frame is refused, because
    both make the camera count zero while reporting healthy.
+
+   **Which of the two modes this camera needs depends on where it points, and getting
+   it wrong counts nothing under a green dot.** Look at the camera's own picture:
+
+   | What you see | Mode | What to do |
+   |---|---|---|
+   | The whole vehicle, from the side or at an angle | **Standard (FS-306)** | Loading zone + bed band. Leave the bed outline empty. |
+   | The inside of the bed — no vehicle shape, just cargo and the bay floor | **Fixed bed (FS-308)** | Also press *Draw fixed bed* and trace the bed area itself. |
+
+   A bed-mounted camera in standard mode looks perfectly configured and counts zero
+   for ever: the system derives its counting region from a detected vehicle, and there
+   is no vehicle in that picture to detect. If you are unsure, trace the bed — a bed
+   outline on a camera that also sees the vehicle is harmless.
+
+   ⚠️ **A fixed-bed camera cannot START a loading session on its own**, for the same
+   reason: a session opens when a sack is seen inside a *detected vehicle*. If every
+   camera in a bay is fixed-bed, the Loading areas panel says so, and that bay must be
+   driven with **Start loading / End loading** rather than Auto. One camera anywhere in
+   the bay with a view of the vehicle removes the limitation for the whole bay.
 5. **Set the recording policy per camera.** ⚠️ **Recording currently writes no file**
    (FS-902 deviation, TDD §2.2) — the policy is stored and the retention honoured, but
    nothing produces the MP4. Leave it Off until that is built.
@@ -76,6 +95,51 @@ Primary commits nothing.
    `docker compose logs session-manager camera-workers`. This is deliberately loud:
    green camera dots on a stack with no workers is the most misleading thing this
    dashboard could show.
+
+## 3a-bis. Teaching the model this site's sacks (SAC-22)
+
+The shipped detector learned generated scenes. It will find bag-shaped objects in the
+abstract and it has never seen *your* sacks, through *your* encoder, in *your* light.
+Closing that gap used to mean labelling thousands of boxes by hand; it now takes about
+fifteen minutes of looking per camera.
+
+```bash
+# 1. Record 2-10 minutes of ordinary work from one camera, as a file.
+python3 training/site_dataset.py propose --video north-out.mp4 --out work/site-north-out
+
+# 2. Open work/site-north-out/review/tracks_*.png. Each ROW is one candidate
+#    carrying event, shown at five moments. Write down the row numbers that are
+#    really sacks — the rest are usually workers in pale clothing.
+cat > work/site-north-out/decisions.json <<'JSON'
+{"reviewer": "your name", "verified": false, "accepted": [0, 1, 2, 4, 7]}
+JSON
+
+# 3. Build the dataset, mix it with the synthetic set, fine-tune, evaluate.
+python3 training/site_dataset.py build --out work/site-north-out
+python3 training/site_dataset.py mix --site work/site-north-out/dataset \
+    --out work/site-north-out/mixed.yaml
+python3 training/finetune.py --data work/site-north-out/mixed.yaml \
+    --weights training/artifacts/best.pt --lr0 0.002 --epochs 14 \
+    --name sack-detector-north-out --out work/site-north-out/best.pt
+python3 training/evaluate.py --weights work/site-north-out/best.pt \
+    --data work/site-north-out/mixed.yaml --split test
+```
+
+Two things this does **not** do, stated because the difference decides whether a
+number can go on a docket:
+
+- The `mix` step is not optional. A site clip labels sacks and nothing else, so
+  training on it alone teaches the model that vehicles do not exist — which breaks
+  standard-mode counting at every camera that is not this one.
+- These labels are **assisted**: a brightness threshold drew the boxes and a person
+  accepted or rejected whole events. Good enough to train on. Not good enough to
+  certify with, and `training/evaluate.py` enforces that — it will report `BRING_UP`,
+  not `PASS`, however good the numbers look. Clearing the banner needs a clip where a
+  person counted the sacks and wrote the number down (`verified: true`, and boxes
+  checked one by one).
+
+Repeat per camera position. Each site's decisions and dataset manifest belong in
+`training/sites/<name>/` so a later reader can see what was accepted and by whom.
 
 ## 3b. Model bring-up and replacement (TDD §14)
 
@@ -147,6 +211,9 @@ dropdb sackcount_restore_test
 | Symptom | Most likely cause | Check |
 |---|---|---|
 | Counts stay at 0 with every camera green | A camera with no calibration, or a loading-zone polygon that excludes the bed | Settings → Cameras: each should read "calibrated". An uncalibrated camera monitors the whole frame; a *wrongly* calibrated one monitors nothing. |
+| Counts stay at 0 on a camera that looks *into* the bed | It is in standard mode, so the system is waiting for a vehicle it will never see | Recalibrate with *Draw fixed bed* (step 4). This is the single most common cause of a healthy camera counting nothing. |
+| A bay never opens a session, though sacks are clearly moving | Every camera in the bay is fixed-bed, so nothing can trigger auto-start | Settings → Loading areas shows the warning. Use Start loading / End loading, or add a camera with a view of the vehicle. |
+| An uploaded video's count disagrees with the live count for the same load | The upload was submitted without naming its camera, so it was analysed against the whole frame instead of that camera's zone | Re-upload and pick the camera in the "Footage from" selector. |
 | Live screen says no truck is loading while one is | The area has no Primary camera, so nothing commits | Settings → Cameras → "make primary" |
 | The bring-up banner will not go away | The active model's metrics do not record a `PASS` on a non-synthetic dataset | `GET /api/models` → the `validated` column |
 | A session shows "Unverified / Missing Video" | The worker was down for that window and no NVR is configured | Expected behaviour, not a fault. The count for that session is genuinely incomplete. |
