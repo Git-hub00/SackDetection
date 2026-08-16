@@ -48,7 +48,17 @@ def test_repo_config_loads_with_tdd_defaults() -> None:
     assert (s.storage.warn_pct, s.storage.alert_pct, s.storage.stop_pct) == (80, 90, 95)
     assert s.stream_out.mjpeg_fps == 10
     assert s.stream_out.jpeg_quality == 70
-    assert s.model.active == "auto"
+    # Not a literal: the shipped default is a deliberate choice that may change, and
+    # pinning the string would make every future change a test edit rather than a
+    # check. What must stay true is that whatever it names actually resolves to a
+    # model on disk — a config pointing at nothing is a stack that starts, goes green
+    # and counts zero.
+    from app.vision.model_resolve import resolve_model_path
+
+    resolved = resolve_model_path(s.model.active, None)
+    assert resolved.is_file()
+    assert resolved.suffix == ".onnx"
+    assert s.model.banner is True  # bring-up warning on until somebody turns it off
     assert s.server.port == 8080
     assert s.server.lan_only is True
 

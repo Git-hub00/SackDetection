@@ -235,6 +235,8 @@ class YoloOnnxDetector(Detector):
         class_map: dict[int, ClassName] | None = None,
         session: Any = None,
         providers: list[str] | None = None,
+        has_objectness: bool = False,
+        max_aspect: float = 0.0,
     ) -> None:
         self.engine_path = engine_path
         self.model_version_name = model_version_name
@@ -245,6 +247,10 @@ class YoloOnnxDetector(Detector):
         self.class_map = class_map or {0: "sack", 1: "vehicle"}
         self._session = session
         self._providers = providers or ["CPUExecutionProvider"]
+        #: YOLOv5 exports carry an objectness column; YOLO11 exports do not. Stated,
+        #: never guessed — see `postprocess_yolo`.
+        self.has_objectness = has_objectness
+        self.max_aspect = max_aspect
 
     def _load(self) -> Any:
         if self._session is None:
@@ -267,6 +273,8 @@ class YoloOnnxDetector(Detector):
             min_confidence=self.min_confidence,
             iou_threshold=self.iou_threshold,
             class_map=self.class_map,
+            has_objectness=self.has_objectness,
+            max_aspect=self.max_aspect,
         )
 
 
@@ -299,18 +307,42 @@ def postprocess_yolo(
     min_confidence: float,
     iou_threshold: float,
     class_map: dict[int, ClassName],
+    has_objectness: bool = False,
+    max_aspect: float = 0.0,
 ) -> list[Detection]:
-    """Map a YOLO ONNX output tensor back to pixel-space detections."""
+    """Map a YOLO ONNX output tensor back to pixel-space detections.
+
+    ``has_objectness`` selects the layout, and is a parameter rather than something
+    inferred from the shape **on purpose**. YOLOv5 emits ``(N, 5 + classes)`` with an
+    objectness column between the box and the class scores; YOLO11 emits
+    ``(N, 4 + classes)`` with none. On a single-class model the two are
+    ``(N, 6)`` and ``(N, 5)`` — no shape tells them apart with certainty, and
+    guessing wrong makes column 4 (objectness) read as a class score. That does not
+    fail: it produces confident, plausible, wrong detections, which is the exact
+    outcome this project refuses. The caller states the layout; a mismatch is then a
+    configuration error somebody can find.
+
+    ``max_aspect`` drops boxes taller than that multiple of their width. A sack-only
+    detector has no class for a person, and on low-resolution CCTV an upright worker
+    is the most common false positive; the reference implementation measured people
+    at h/w ≈ 2.2 and sacks at ≤ 1.5. ``0`` disables it — the correct default for a
+    multi-class model that can already tell a vehicle from a sack.
+    """
     array = np.asarray(raw)
     if array.ndim == 3:
         array = array[0]
     if array.shape[0] < array.shape[1]:
         array = array.T  # (anchors, 4 + classes)
-    if array.shape[1] < 5:
+    minimum = 6 if has_objectness else 5
+    if array.shape[1] < minimum:
         raise ValueError(
-            f"YOLO output has {array.shape[1]} columns; expected 4 box values plus at "
-            "least one class score — the export and this postprocess disagree"
+            f"YOLO output has {array.shape[1]} columns; expected 4 box values"
+            + (" plus objectness" if has_objectness else "")
+            + " plus at least one class score — the export and this postprocess disagree"
         )
+    objectness = array[:, 4] if has_objectness else None
+    if has_objectness:
+        array = np.concatenate([array[:, :4], array[:, 5:]], axis=1)
     class_count = array.shape[1] - 4
     if class_map and max(class_map) >= class_count:
         # Silently dropping every prediction would be indistinguishable from an
@@ -321,10 +353,19 @@ def postprocess_yolo(
         )
     width, height = image_size
     out: list[Detection] = []
-    for row in array:
+    for position, row in enumerate(array):
         scores = row[4:]
         if not np.all(np.isfinite(scores)):
             continue  # NaN from a broken engine passes `<` comparisons; reject it
+        if objectness is not None:
+            # YOLOv5's confidence is objectness x class probability. Using the class
+            # score alone would keep every anchor the head is confident is *a sack
+            # rather than something else*, including the ones it is confident hold
+            # nothing at all.
+            obj = float(objectness[position])
+            if not np.isfinite(obj):
+                continue
+            scores = scores * obj
         index = int(np.argmax(scores))
         confidence = float(scores[index])
         if confidence < min_confidence:
@@ -341,5 +382,7 @@ def postprocess_yolo(
         y1, y2 = max(0.0, min(y1, height)), max(0.0, min(y2, height))
         if x2 <= x1 or y2 <= y1:
             continue
+        if max_aspect and (y2 - y1) > max_aspect * (x2 - x1):
+            continue  # person-shaped: tall and narrow. See the docstring.
         out.append(Detection(bbox=(x1, y1, x2, y2), confidence=confidence, class_name=class_name))
     return nms(out, iou_threshold)

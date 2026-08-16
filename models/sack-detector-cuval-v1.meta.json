@@ -1,0 +1,10 @@
+{
+  "layout": "yolov5",
+  "input_size": 640,
+  "classes": {
+    "0": "sack"
+  },
+  "max_aspect": 1.6,
+  "min_confidence": 0.35,
+  "_note": "YOLOv5m, single class 'cuval' (Turkish: sack). Imported from the reference implementation's m6405Ri.pt via training/import_yolov5.py. max_aspect drops person-shaped boxes because this model has no class for a worker."
+}

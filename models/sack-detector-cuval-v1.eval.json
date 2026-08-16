@@ -1,0 +1,16 @@
+{
+  "verdict": "BRING_UP",
+  "dataset_is_synthetic": false,
+  "label_provenance": "none",
+  "source": "third-party checkpoint, not evaluated against any labelled set here",
+  "measured": {
+    "clip": "work/analyse-media/uploads/224e1637d73e474da04592784f213082.mp4",
+    "frames_sampled": 41,
+    "frames_with_a_detection_at_0.35": 41,
+    "best_score_range": [
+      0.419,
+      0.933
+    ]
+  },
+  "not_measured": "No precision, no recall, no ground truth. Detection RATE is not accuracy: this model fires on the whole static pile as well as carried sacks, which the reference implementation also recorded. NFR-204 needs a hand-counted clip."
+}

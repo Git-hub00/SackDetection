@@ -118,7 +118,16 @@ stream_out:
   jpeg_quality: 70
 
 model:
-  active: auto              # resolved from model_versions.is_active (TDD §14)
+  # An explicit path, not `auto`, and the reason matters. `auto` picks the
+  # lexicographically newest file in models/, which would silently prefer
+  # sack-detector-north-out-v1 — a model fine-tuned on ONE mill camera and blind to
+  # anything else. The cuval detector is the general one and it ships as the default,
+  # so which model a fresh install runs is a decision written down here rather than
+  # an accident of alphabetical order.
+  #
+  # Set to `auto` to go back to "newest shipped, or whatever model_versions says is
+  # active". An operator's activation in the registry always wins over either.
+  active: models/sack-detector-cuval-v1.onnx
   # Show "Bring-up model — counts not production-valid" while no model has been
   # measured against a human's count (NFR-204). Set false to hide it — an explicit
   # decision that hides the warning without validating anything. The real verdict

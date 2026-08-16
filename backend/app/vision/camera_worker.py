@@ -174,11 +174,14 @@ def _detector(settings: Settings, factory=None):  # noqa: ANN001, ANN202
     Passing the config string straight through meant the shipped default tried to
     open a file named `auto`: a worker that started, went green and never counted.
     """
-    from app.vision.detect import YoloOnnxDetector
+    from app.vision.model_meta import build_detector
     from app.vision.model_resolve import resolve_model_path
 
-    path = resolve_model_path(settings.model.active, factory)
-    return YoloOnnxDetector(str(path), model_version_name=path.stem)
+    # `build_detector`, not YoloOnnxDetector directly: how to decode a model (input
+    # size, objectness column, class map) travels in a sidecar beside the weights,
+    # and both workers must read it the same way or an upload and its own live
+    # camera decode the same file differently.
+    return build_detector(resolve_model_path(settings.model.active, factory))
 
 
 class SessionGatedSink(CommitSink):

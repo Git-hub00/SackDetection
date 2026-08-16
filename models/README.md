@@ -2,9 +2,35 @@
 
 | File | What it is |
 |---|---|
-| `sack-detector-north-out-v1.onnx` | The shipped bring-up detector. YOLO11n, 2 classes (`sack`, `vehicle`), 512×512 input. |
+| `sack-detector-cuval-v1.onnx` | **The default.** YOLOv5m, 1 class (`sack`), 640×640. Imported from the reference implementation's `m6405Ri.pt` — a detector trained on a general sack dataset, so it transfers to cameras this project has never seen. |
+| `sack-detector-cuval-v1.meta.json` | How to *decode* it: layout, input size, class map, people-filter. |
+| `sack-detector-cuval-v1.eval.json` | What is and is not known about its accuracy. Read this before quoting a number. |
+| `sack-detector-north-out-v1.onnx` | The site-tuned detector. YOLO11n, 2 classes (`sack`, `vehicle`), 512×512. Sharper on the North-out camera it was fine-tuned on, effectively blind elsewhere. |
 | `sack-detector-north-out-v1.eval.json` | Its measured accuracy, and the verdict computed from it. |
 | `sack-detector-north-out-v1.export.json` | Proof the ONNX behaves like the weights it came from — including as `YoloOnnxDetector` serves it. |
+
+## Which one runs, and why that is written down
+
+`config/config.yaml` names `sack-detector-cuval-v1.onnx` **explicitly** rather than
+using `auto`. `auto` picks the lexicographically newest file here, which would quietly
+select `north-out` — a model fine-tuned on 1 553 frames from a single camera. It is
+better than cuval *on that camera* and much worse everywhere else, so having it win by
+alphabetical accident is exactly the kind of invisible decision this project avoids.
+
+Switch by editing `model.active`, or by activating a row in `model_versions`, which
+outranks the config either way.
+
+## The `.meta.json` sidecar is not optional decoration
+
+These two models have **different output layouts**. A YOLOv5 export carries an
+objectness column between the box and the class scores; a YOLO11 export does not. For
+a single-class v5 and a two-class v11 both tensors are `(N, 6)` — **no shape tells them
+apart.** Decode one as the other and nothing raises: the objectness column is read as a
+class score and the detector returns confident, plausible, wrong boxes.
+
+So the layout travels with the file, and `app/vision/model_meta.py` reads it. A model
+with no sidecar is assumed to be what the synthetic pipeline has always produced
+(YOLO11, 512 px, `sack`/`vehicle`), because that is what every such model actually is.
 
 ## Why a binary is in git at all
 
