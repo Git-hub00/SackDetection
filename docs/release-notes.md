@@ -4,7 +4,7 @@
 |---|---|
 | Version | `1.0.1-pilot` |
 | Date | 15 August 2026 |
-| Branch | `claude/project-flow-review-sp8opa` |
+| Branch | `main` |
 | Intended use | **Pilot installation in bring-up mode.** Not a replacement for manual tally counting. |
 | Gates | G0, G1, G3 approved. G5 conditional pass (`docs/security-verdict.md`). G6 is this document. G7 needs a person. |
 

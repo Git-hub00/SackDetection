@@ -6,7 +6,7 @@ name: ci
 on:
   push:
     branches:
-      - claude/project-flow-review-sp8opa
+      - main
       - "feature/**"
   pull_request:
 

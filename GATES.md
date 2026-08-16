@@ -84,7 +84,7 @@ the site-dataset tool that closes part of DR-101.
 
 | Item | State |
 |---|---|
-| Code | Merged to `claude/project-flow-review-sp8opa`, pushed |
+| Code | Merged to `main`, pushed |
 | Tests | 932 backend + 42 frontend, all passing; counting engine at 100% branch coverage |
 | Traceability | 186 ids, 0 dangling, 2 gaps (FR-102 procurement, DR-102 validation footage) |
 | Independent review | **NOT PERFORMED** — see the decision memo on SAC-21 |

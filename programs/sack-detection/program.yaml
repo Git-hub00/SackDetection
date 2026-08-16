@@ -73,7 +73,12 @@ ledger: GATES.md
 # ── Delivery mechanics for this program run ──────────────────────────────────
 delivery:
   repo: sharpmindlabs/SackDetection
-  integration_branch: claude/project-flow-review-sp8opa   # program mainline; PRs merge here
+  # Was `claude/project-flow-review-sp8opa` until 15 Aug 2026 — a name that came
+  # from the session that created it rather than from a decision. Renamed so a
+  # clone lands somewhere recognisable and no instruction needs an extra checkout
+  # line for people to skip (SAC-27). The old branch still exists: links posted in
+  # Jira and Confluence point at it, and deleting it breaks them for no gain.
+  integration_branch: main   # program mainline; PRs merge here
   feature_branch_pattern: feature/SAC-<n>
   review: every PR reviewed by a different agent; author never merges own change
   review_rounds_max: 3      # then parked with a decision memo
