@@ -115,3 +115,72 @@ def test_the_model_mount_is_read_only() -> None:
         for mount in svc.get("volumes") or []:
             if str(mount).startswith("./models:"):
                 assert str(mount).endswith(":ro"), f"{name} mounts models/ writable"
+
+
+class TestTheImageCanRunTheDocumentedSetup:
+    """SAC-32: every file the setup guide's commands need is inside the image.
+
+    `docker compose exec api alembic upgrade head` is step 5 of the setup guide and
+    the step that creates every table. The image copied only `pyproject.toml` and
+    `app/`, so alembic ran in a directory with no `alembic.ini` and failed with
+    "No 'script_location' key found in configuration" — every time, for everyone,
+    on a stack that was otherwise up and healthy.
+
+    Nothing tested this because the whole suite runs on a host, where `alembic.ini`
+    is simply present in the working directory. These assertions are about the
+    IMAGE, so they fail if a future edit drops the files again.
+    """
+
+    @staticmethod
+    def _dockerfile() -> str:
+        return (REPO_ROOT / "backend" / "Dockerfile").read_text(encoding="utf-8")
+
+    @staticmethod
+    def _copied(dockerfile: str) -> list[str]:
+        """Sources named by COPY lines, ignoring --from build stages."""
+        sources = []
+        for line in dockerfile.splitlines():
+            stripped = line.strip()
+            if not stripped.upper().startswith("COPY "):
+                continue
+            parts = [p for p in stripped.split()[1:] if not p.startswith("--")]
+            sources.extend(parts[:-1])
+        return sources
+
+    def test_the_migration_config_is_in_the_image(self) -> None:
+        assert "alembic.ini" in self._copied(self._dockerfile()), (
+            "alembic cannot find script_location without alembic.ini; "
+            "`alembic upgrade head` fails and the database stays empty"
+        )
+
+    def test_the_migrations_themselves_are_in_the_image(self) -> None:
+        """The ini alone points at a directory that would not exist."""
+        assert "alembic" in self._copied(self._dockerfile()), (
+            "alembic.ini names script_location = alembic; that directory must ship too"
+        )
+
+    def test_script_location_names_a_directory_that_is_copied(self) -> None:
+        """Ties the two together: whatever the ini points at has to be in the image.
+
+        Written against the ini rather than the literal string "alembic" so that
+        renaming the directory cannot silently reintroduce the bug.
+        """
+        ini = (REPO_ROOT / "backend" / "alembic.ini").read_text(encoding="utf-8")
+        location = next(
+            line.split("=", 1)[1].strip()
+            for line in ini.splitlines()
+            if line.strip().startswith("script_location")
+        )
+        assert location in self._copied(self._dockerfile())
+        assert (REPO_ROOT / "backend" / location).is_dir()
+
+    def test_the_migrations_directory_actually_holds_revisions(self) -> None:
+        """A copied but empty directory would upgrade to nothing and report success —
+        the same silent-success shape as every other fault on this project."""
+        versions = REPO_ROOT / "backend" / "alembic" / "versions"
+        assert list(versions.glob("*.py")), "no migrations to run"
+
+    def test_the_api_service_is_the_one_the_guide_names(self) -> None:
+        """The guide says `docker compose exec api ...`. If that service is renamed
+        the instruction breaks in a way that reads as the user's mistake."""
+        assert "api" in _compose()["services"]
