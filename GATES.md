@@ -78,19 +78,47 @@ tracked work items before the next gate.
 ## Post-release: first real mill footage (15 August 2026)
 
 A 148 s clip from the site's own camera was run through the shipped product for the
-first time. It counted zero, and the diagnosis produced SAC-21…SAC-27 — three
-architectural faults, one relocated-fault follow-up, one gate that could not pass, and
-the site-dataset tool that closes part of DR-101.
+first time. It counted zero, and the diagnosis produced SAC-21…SAC-26 — three
+architectural faults, one relocated-fault follow-up, and the site-dataset tool that
+closes part of DR-101.
+
+The branch was then cloned the way an installer would clone it, and *that* produced
+SAC-28…SAC-31: no resolvable detector, no model inside the containers, a dashboard
+served from a gitignored directory, and an export gate that a faithful export could
+not pass. None of these were visible from inside a working tree that already had
+everything, which is the reason the clone test now exists.
+
+SAC-27 is the branch change below and carries no code of its own. Four commits made
+before those tickets were filed reference SAC-27…SAC-30 by their intended numbers; the
+mismatch is recorded on SAC-31 rather than corrected by rewriting pushed history.
 
 | Item | State |
 |---|---|
 | Code | Merged to `main`, pushed |
-| Tests | 932 backend + 42 frontend, all passing; counting engine at 100% branch coverage |
+| Tests | 952 backend + 45 frontend, all passing; counting engine at 100% branch coverage |
 | Traceability | 186 ids, 0 dangling, 2 gaps (FR-102 procurement, DR-102 validation footage) |
 | Independent review | **NOT PERFORMED** — see the decision memo on SAC-21 |
 | Gate impact | None re-opened. G5/G6 verdicts unchanged; G7 still needs a person. |
 
-The review deviation is recorded rather than glossed: these seven changes were
-authored, self-reviewed and committed by one agent with no independent reviewer and no
-PR. What that self-review is worth, what backs it up instead, and the four places a
-later reviewer should look first are written down on SAC-21.
+The review deviation is recorded rather than glossed: these changes were authored,
+self-reviewed and committed by one agent with no independent reviewer and no PR. What
+that self-review is worth, what backs it up instead, and the four places a later
+reviewer should look first are written down on SAC-21.
+
+## Mainline renamed to `main` (16 August 2026, SAC-27)
+
+The program was built on `claude/project-flow-review-sp8opa`, the branch the session
+was started on, and that name became the repository default by accident rather than by
+decision. `main` now exists with the full history — the two refs are the same commit,
+`git rev-list --count` is 0 in both directions — and every reference in
+`program.yaml`, `.github/workflows/ci.yml`, this ledger and the release notes points at
+`main`. All future merges go there.
+
+**The repository's default-branch *setting* was not changed, and could not be.**
+`PATCH /repos/sharpmindlabs/SackDetection {"default_branch":"main"}` is refused with
+`403 "Repository settings writes are not permitted through this proxy."` — a policy
+block on the agent's network path, not a missing token scope, so no retry or
+alternative endpoint reaches it. A repository admin flips it in one click at
+**Settings → General → Default branch**. Until then a bare `git clone` still checks out
+the old branch, which is byte-identical to `main`, so the consequence is cosmetic and
+`git checkout main` covers it. The Local Setup page says so at the point it matters.

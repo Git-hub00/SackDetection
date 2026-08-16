@@ -3,8 +3,8 @@
 | Field | Value |
 |---|---|
 | Version | `1.0.1-pilot` |
-| Date | 15 August 2026 |
-| Branch | `main` |
+| Date | 15–16 August 2026 |
+| Branch | `main` (see GATES.md — the repository *default* still needs one admin click) |
 | Intended use | **Pilot installation in bring-up mode.** Not a replacement for manual tally counting. |
 | Gates | G0, G1, G3 approved. G5 conditional pass (`docs/security-verdict.md`). G6 is this document. G7 needs a person. |
 
@@ -22,7 +22,30 @@ finished product. It counted **zero**, and chasing that zero found three faults 
 | SAC-24 | An uploaded file was analysed with default whole-frame settings, never with its own camera's calibration. | The one workflow that exists to settle a disputed count was guaranteed to disagree with the live system on any bed-mounted camera. Uploads now name their camera. |
 | SAC-25 | On a host slower than real time an offline analysis shed a third of its frames and reported COMPLETED. | Shedding is a live-stream mitigation; a file can wait. Now it does. |
 | SAC-26 | FS-308 supplies a region but not a *vehicle*, so an area of only bed cameras can never auto-start a session. | SAC-21's fix relocated the silent zero rather than removing it. The limitation is now stated on the Settings screen beside the Auto button. |
-| SAC-27 | The export parity gate could not pass a faithful export (0.500 with an IoU of 0.994). | A gate that cannot pass is one somebody eventually turns down. Now compared in both directions with both sides filtered the same way. |
+| SAC-31 | The export parity gate could not pass a faithful export (0.500 with an IoU of 0.994). | A gate that cannot pass is one somebody eventually turns down. Now compared in both directions with both sides filtered the same way. |
+
+Then the branch was cloned the way an installer would clone it, and it did not run.
+Three more faults, none of which any test on this repository could have seen, because
+every test ran in a working tree that already had everything:
+
+| Ticket | Fault | Why it was invisible |
+|---|---|---|
+| SAC-28 | `video_ts` was carried in an untyped `extra` blob, so the API returned events with no playback timestamp and the annotated player had nothing to seek to. | The response validated and the field was simply absent. Now a typed field on `CountEventOut`. |
+| SAC-29 | `model.active: auto` was documented as "resolved from `model_versions.is_active`" and nothing resolved it — both workers passed the literal string `auto` to the detector. | A fresh clone started every service, reported healthy, and could not load a detector. `resolve_model_path` now tries the configured path, then the registry, then the shipped `models/` directory, and **raises** if all three fail. |
+| SAC-30 | Compose mounted no model into the containers and served the dashboard from a gitignored `dist/`. | `docker compose up` on a clean clone gave a running stack with a 404 dashboard and a worker with no weights. `models/` is now mounted read-only and the frontend is built by its own Dockerfile. |
+
+### The detector now finds sacks in this mill's footage
+
+`training/site_dataset.py` turned the site clip into 1,553 labelled frames (assisted
+labelling, reviewed by hand), and a 14-epoch fine-tune mixed with the synthetic set
+shipped as `models/sack-detector-north-out-v1.onnx`. On the same clip that counted
+zero, the system now counts **9**, checked three ways: every one of the nine frames
+looked at, an independent detector sweep finding exactly nine carrying runs matching
+within 0.4 s, and spacings of 11–32 s consistent with manual loading.
+
+**This is not an accuracy claim.** Both checks use the same model, so they establish
+that the pipeline reports what the detector sees — not that the detector sees
+everything. The bring-up banner stays up, and DR-102 is still what would take it down.
 
 Also new: `training/site_dataset.py` turns a site's own clip into a labelled dataset
 (SAC-22) — the first thing on this project able to make progress against DR-101 —
@@ -123,9 +146,9 @@ Each is a decision with a reason, recorded in the TDD deviation register (§2.2)
 
 From `docs/test-exit-report.md` and `docs/acceptance-report.json`:
 
-- **931 automated tests**, all passing (897 backend, 34 frontend), plus a CI gate
+- **997 automated tests**, all passing (952 backend, 45 frontend), plus a CI gate
   holding the counting engine at 100% branch coverage.
-- Static analysis clean: ruff, ruff-format, mypy (51 modules), TypeScript; bandit
+- Static analysis clean: ruff, ruff-format, mypy (53 modules), TypeScript; bandit
   clean apart from one informational finding on the intentional ffmpeg subprocess.
 - `npm audit`: **0 vulnerabilities** at any severity. `pip-audit`: clean.
 - Non-functional requirements: **8 met, 11 not verifiable on the build host, 0
@@ -146,7 +169,8 @@ From `docs/test-exit-report.md` and `docs/acceptance-report.json`:
 
 This is the first release, so there is nothing to upgrade from. For future releases:
 
-- **Migrations** are Alembic, forward and backward. Current head `b1c4e77a2f18`.
+- **Migrations** are Alembic, forward and backward. Current head `e4f7baad5c63`
+  (five revisions; the head adds `uploads.camera_id` for SAC-24).
   `alembic downgrade -1` reverses it cleanly.
 - **Rollback** is `docker compose down && git checkout <previous tag> && docker
   compose up -d --build`, then `alembic downgrade` to that tag's head if the newer
