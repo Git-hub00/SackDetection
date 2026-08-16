@@ -17,6 +17,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from fastapi import APIRouter, Form, HTTPException, Query, UploadFile
+from fastapi.responses import StreamingResponse
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
@@ -26,6 +27,13 @@ from app.models import Camera, MediaAsset, SessionRow, Upload
 from app.schemas.api import UploadOut
 
 router = APIRouter(prefix="/api/uploads", tags=["uploads"])
+
+#: Its own boundary token rather than importing live.py's: the two relays are
+#: independent and a shared constant would make one importable only via the other.
+PREVIEW_BOUNDARY = "sackcountupload"
+#: Longer than the live tile's 5 s. An upload can sit QUEUED behind another file, and
+#: a preview that closed after five seconds would report a waiting upload as dead.
+PREVIEW_IDLE_TIMEOUT_S = 20.0
 
 # The FSD quotes these strings and says "failures return exact messages", so they
 # are transcribed from FS-801/FS-802 verbatim — including the em dash — rather than
@@ -343,3 +351,69 @@ def upload_result(upload_id: int, db: Session = DbSession) -> dict:
         "status": row.status,
         "net_count": session.net_count if session else None,
     }
+
+
+@router.get("/{upload_id}/preview.mjpeg")
+async def upload_preview(upload_id: int, db: Session = DbSession) -> StreamingResponse:
+    """The analysis as it happens — annotated frames of an in-progress upload.
+
+    The same relay as the live camera tiles (`/api/live/stream/{id}.mjpeg`), pointed
+    at `uframes:{upload_id}` instead of `frames:{camera_id}`. Reusing the transport
+    is deliberate: one MJPEG implementation to be right about, and the browser needs
+    no player, no websocket and no polling loop — just an `<img src>`.
+
+    It ends by itself. The worker's key carries a TTL, so when the analysis finishes
+    or the worker dies the frames stop arriving and the response closes, which is
+    what lets the page swap the preview for the finished video rather than leaving a
+    frozen still that still looks live.
+    """
+    import asyncio
+
+    from app.api.deps import get_settings
+    from app.core.redisbus import upload_frames_key
+
+    row = db.get(Upload, upload_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="upload not found")
+
+    settings = get_settings()
+    interval = 1.0 / max(1, settings.stream_out.mjpeg_fps)
+    key = upload_frames_key(upload_id)
+
+    async def frames():  # noqa: ANN202
+        import redis.asyncio as aioredis
+
+        client = aioredis.Redis.from_url(settings.redis_url)
+        last: bytes | None = None
+        idle_since: float | None = None
+        try:
+            while True:
+                newest = await client.get(key)
+                now = asyncio.get_running_loop().time()
+                if isinstance(newest, bytes) and newest != last:
+                    last, idle_since = newest, None
+                    yield (
+                        b"--" + PREVIEW_BOUNDARY.encode() + b"\r\n"
+                        b"Content-Type: image/jpeg\r\n"
+                        b"Content-Length: "
+                        + str(len(newest)).encode()
+                        + b"\r\n\r\n"
+                        + newest
+                        + b"\r\n"
+                    )
+                else:
+                    # A QUEUED upload has not started, so give it longer than a
+                    # running one before giving up: closing immediately would make
+                    # a queued file look like a failed one.
+                    idle_since = now if idle_since is None else idle_since
+                    if now - idle_since >= PREVIEW_IDLE_TIMEOUT_S:
+                        return
+                await asyncio.sleep(interval)
+        except asyncio.CancelledError:  # pragma: no cover - the viewer navigated away
+            raise
+        finally:
+            await client.aclose()
+
+    return StreamingResponse(
+        frames(), media_type=f"multipart/x-mixed-replace; boundary={PREVIEW_BOUNDARY}"
+    )

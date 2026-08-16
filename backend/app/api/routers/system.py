@@ -22,7 +22,13 @@ from fastapi.responses import FileResponse
 from sqlalchemy import func, select, text, update
 from sqlalchemy.orm import Session
 
-from app.api.deps import AppSettings, DbSession, active_model, is_bring_up
+from app.api.deps import (
+    AppSettings,
+    DbSession,
+    active_model,
+    is_bring_up,
+    show_bring_up_banner,
+)
 from app.core.settings import Settings
 from app.models import Alert, Camera, LoadingArea, MediaAsset, ModelVersion, SessionRow
 from app.schemas.api import (
@@ -534,7 +540,7 @@ def health(db: Session = DbSession, settings: Settings = AppSettings) -> HealthO
         redis=_redis_ok(settings),
         workers=workers,
         model_version_name=model.name if model else None,
-        bring_up_model=is_bring_up(model),
+        bring_up_model=show_bring_up_banner(model, settings),
     )
 
 

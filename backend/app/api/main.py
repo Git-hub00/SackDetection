@@ -75,6 +75,19 @@ def create_app() -> FastAPI:
     @app.on_event("startup")
     def _startup() -> None:
         settings = load_settings()  # fail loudly here rather than per request
+        # Name the model we are actually running. Without this the registry stays
+        # empty on every install, the dashboard reports "Active model: none", and
+        # the workers count anyway using the shipped weights — the UI contradicting
+        # the running system. Never overrides an operator's own activation.
+        from app.api import deps
+        from app.services.model_bootstrap import ensure_registered
+
+        # Through `deps`, not straight to `load_settings`/`make_session_factory`:
+        # those are the seams the app is wired on, and reaching around them means
+        # startup writes to a different database than the one the requests use.
+        live = deps.get_settings()
+        if live.model.autoregister:
+            ensure_registered(deps._session_factory(), live.model.active)  # noqa: SLF001
         log.info(
             "api_started",
             bind=settings.server.bind,

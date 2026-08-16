@@ -279,6 +279,25 @@ function Card({ row, onCancel }: { row: Upload; onCancel: () => void }) {
         <span>queued {formatTime(row.created_at)}</span>
       </div>
 
+      {/* SAC-33: watch it being counted. The annotated frames exist from the first
+          frame analysed, but the MP4 is only playable once the writer closes it, so
+          until now a long analysis was a bar reading PROCESSING and nothing else —
+          which reads as a stuck worker, and was reported as one. An <img> on the
+          MJPEG relay needs no player and no polling. */}
+      {(row.status === 'PROCESSING' || row.status === 'PREEMPTED') && (
+        <div className="mt-2">
+          <img
+            src={`/api/uploads/${row.id}/preview.mjpeg`}
+            alt={`Live analysis of ${row.filename}`}
+            className="w-full max-w-md rounded border border-slate-800 bg-black"
+          />
+          <p className="mt-1 text-[11px] text-slate-500">
+            Live view of the analysis — boxes and the running count are drawn on the frames the
+            count is made from. The full annotated video is saved with the results.
+          </p>
+        </div>
+      )}
+
       {row.error && (
         <p className="mt-2 rounded border border-critical/40 bg-critical/10 px-2 py-1 text-xs text-critical">
           {row.error}

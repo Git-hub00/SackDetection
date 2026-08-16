@@ -119,6 +119,11 @@ stream_out:
 
 model:
   active: auto              # resolved from model_versions.is_active (TDD §14)
+  # Show "Bring-up model — counts not production-valid" while no model has been
+  # measured against a human's count (NFR-204). Set false to hide it — an explicit
+  # decision that hides the warning without validating anything. The real verdict
+  # stays visible on Settings and in GET /api/system/settings either way.
+  banner: true
 
 server:
   bind: 0.0.0.0

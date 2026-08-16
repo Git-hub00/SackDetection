@@ -87,3 +87,25 @@ def is_bring_up(model: ModelVersion | None) -> bool:
     if isinstance(precision, (int, float)) and isinstance(recall, (int, float)):
         return not (precision >= ACCURACY_FLOOR and recall >= ACCURACY_FLOOR)
     return True
+
+
+def show_bring_up_banner(model: ModelVersion | None, settings: Settings | None = None) -> bool:
+    """Whether the dashboard should *display* the bring-up warning.
+
+    Kept separate from `is_bring_up`, which stays the question of fact: has any model
+    cleared NFR-204. This is the question of display, and the two must not be the
+    same function — every other caller of `is_bring_up` (the model list's `validated`
+    column, the evaluation harness, the tests) needs the truth regardless of what an
+    operator has chosen to put on screen.
+
+    `model.banner: false` in config.yaml suppresses it. That is deliberately an
+    explicit, named, operator-owned setting rather than something a code path can
+    switch off as a side effect: it hides a warning about numbers without changing a
+    single number, and `GET /api/system/settings` continues to report the model's
+    real recorded verdict either way.
+    """
+    if not is_bring_up(model):
+        return False
+    if settings is None:
+        settings = get_settings()
+    return bool(settings.model.banner)

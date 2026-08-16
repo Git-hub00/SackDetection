@@ -41,6 +41,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from app.models import MediaAsset, SessionRow, Upload
 from app.services.annotated_output import AnnotatedWriter
 from app.services.model_stamp import active_model_id
+from app.services.upload_preview import UploadPreview
 
 log = structlog.get_logger("uploads")
 
@@ -335,11 +336,23 @@ class UploadRunner:
             if self._media_root is not None
             else None
         )
-        if annotated is not None:
+        # SAC-33: the same frames, mirrored into Redis so the browser can watch the
+        # analysis happen. Without it an upload is a bar reading PROCESSING for
+        # several minutes, which is indistinguishable from a stuck worker — and the
+        # annotated video only becomes watchable when `finish()` closes the file.
+        preview = UploadPreview(upload_id, self._publisher) if self._publisher is not None else None
+        hooks = [hook for hook in (annotated, preview) if hook is not None]
+        # `hasattr`: a pipeline with no frame hook cannot deliver frames, so there is
+        # nothing to tee onto. Previously this block was reached only when a media
+        # root was configured, which hid the case; adding the preview made it
+        # reachable whenever a publisher exists, and a pipeline without the attribute
+        # then failed the whole analysis with an AttributeError.
+        if hooks and hasattr(pipeline, "on_frame"):
             existing = pipeline.on_frame
 
             def tee(observation: Any, image: Any) -> None:  # noqa: ANN401
-                annotated.on_frame(observation, image)
+                for hook in hooks:
+                    hook.on_frame(observation, image)
                 if existing is not None:
                     existing(observation, image)
 
@@ -358,6 +371,11 @@ class UploadRunner:
             # when asking why it stopped.
             if annotated is not None:
                 annotated.finish()
+            if preview is not None:
+                # Drop the live key here, not on success only: a cancelled run must
+                # not leave its last frame sitting there looking like work still
+                # in progress.
+                preview.close()
 
         with self._factory() as db:
             row = db.get(SessionRow, session_id)

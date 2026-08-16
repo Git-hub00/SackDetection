@@ -55,7 +55,17 @@ def client(engine: sa.engine.Engine, tmp_path: Path, monkeypatch: pytest.MonkeyP
     media.mkdir()
     # Settings is frozen on purpose (a config that can be mutated at runtime is a
     # config nobody can reason about), so the test builds a modified copy.
-    settings = deps.load_settings().model_copy(update={"media_root": str(media)})
+    base = deps.load_settings()
+    # `autoregister` off: the API now registers the shipped detector at startup when
+    # nothing is active (SAC-34), which would make "no active model" untestable —
+    # constructing the app would itself create one. Tests that want the registration
+    # behaviour exercise `ensure_registered` directly, in test_model_bootstrap.py.
+    settings = base.model_copy(
+        update={
+            "media_root": str(media),
+            "model": base.model.model_copy(update={"autoregister": False}),
+        }
+    )
     factory = make_session_factory(engine)
     # The engine is module-scoped, and `model_versions` is the one table whose rows
     # change what OTHER endpoints answer: an active model switches `bring_up_model`

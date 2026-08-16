@@ -15,7 +15,7 @@ from fastapi import APIRouter, HTTPException, Query
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.api.deps import DbSession, active_model, is_bring_up
+from app.api.deps import DbSession, active_model, show_bring_up_banner
 from app.models import Alert, Correction, CountEvent, Gap, MediaAsset, ModelVersion, SessionRow
 from app.schemas.api import (
     AlertOut,
@@ -229,7 +229,7 @@ def get_session(session_id: int, db: Session = DbSession) -> SessionDetail:
     ]
     model = db.get(ModelVersion, row.model_version_id) if row.model_version_id else active_model(db)
     detail.model_version_name = model.name if model else None
-    detail.bring_up_model = is_bring_up(model)
+    detail.bring_up_model = show_bring_up_banner(model)
     return detail
 
 

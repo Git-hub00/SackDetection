@@ -164,6 +164,26 @@ class StreamOutCfg(_Section):
 
 class ModelCfg(_Section):
     active: str
+    #: Show the "counts not production-valid" banner while no model has cleared
+    #: NFR-204. Default true, and it should stay true until a model has been
+    #: measured against a human's count.
+    #:
+    #: This exists as a setting rather than a hidden flag because switching it off
+    #: is a decision somebody makes and owns: the counts do not become validated,
+    #: the warning about them just stops being shown. `GET /api/system/settings`
+    #: still reports the real `bring_up_model` state and the model's recorded
+    #: verdict, so nothing is hidden from an operator who looks — only from the
+    #: banner. Turning this off does not alter a single stored number.
+    banner: bool = True
+    #: Register the resolved detector in `model_versions` at API start when nothing
+    #: is active yet, so the dashboard names the model the workers are running.
+    #:
+    #: An operator who manages the registry by hand (`register.py --activate`) can
+    #: turn this off; it never overwrites an existing active row either way. Tests
+    #: that assert behaviour with an EMPTY registry set it false, because otherwise
+    #: starting the app is itself a write and there is no such thing as an empty
+    #: registry to test against.
+    autoregister: bool = True
 
 
 class ServerCfg(_Section):

@@ -27,7 +27,12 @@ from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import StreamingResponse
 from sqlalchemy import select
 
-from app.api.deps import _session_factory, active_model, get_settings, is_bring_up
+from app.api.deps import (
+    _session_factory,
+    active_model,
+    get_settings,
+    show_bring_up_banner,
+)
 from app.core.redisbus import frames_key
 from app.models import Camera
 
@@ -148,7 +153,7 @@ async def websocket(socket: WebSocket) -> None:
                 "t": "hello",
                 "resync": ["/api/sessions?status=ACTIVE", "/api/alerts?unreviewed=true"],
                 "model_version_name": model.name if model else None,
-                "bring_up_model": is_bring_up(model),
+                "bring_up_model": show_bring_up_banner(model),
                 "cameras": cameras,
                 "ts": datetime.now(UTC).isoformat(),
             }
