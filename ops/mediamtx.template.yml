@@ -43,6 +43,14 @@ authMethod: internal
 authInternalUsers:
   # The phone. Publish only, and only to the one declared path — a stolen credential
   # cannot then be used to read the footage back or to invent new streams.
+  #
+  # `make-ingest-config -Open` replaces these two lines with `user: any` / empty pass,
+  # for the case where a client cannot authenticate at all. MediaMTX accepts RTMP
+  # credentials ONLY as ?user=&pass= query parameters — it has no challenge-response
+  # handshake for RTMP the way it does for RTSP — so some publishers simply cannot
+  # send them. When that happens the control has to move to the network: restrict the
+  # ingest port to the publisher's address instead. `-Open` prints that instruction
+  # and refuses to be silent about it.
   - user: __PUBLISH_USER__
     pass: __PUBLISH_PASS__
     ips: []

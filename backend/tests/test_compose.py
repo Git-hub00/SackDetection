@@ -394,6 +394,15 @@ class TestTheDocumentedRtmpUrl:
     in the template, and the scope of the publish permission. Two of the three
     authenticates and is then refused for an unconfigured path — credentials correct,
     firewall correct, nothing obviously wrong.
+
+    Third correction, from the same server: `?user=…&pass=…` written after the SECOND
+    segment never reaches MediaMTX at all. 1.9.3 builds the path as
+    ``createURL`` → ``url.ParseRequestURI("/" + app + "/" + play)`` and then reads the
+    credentials from *that* URL's query string. A logged path of `live` for a URL of
+    `/live/phone` is only possible if `play` arrived empty — so anything attached to it,
+    the query included, arrived with it. The server saw no credentials and said
+    `authentication failed` while the password was correct. Hence
+    `test_credentials_ride_on_the_first_segment_or_nowhere`.
     """
 
     @staticmethod
@@ -430,11 +439,29 @@ class TestTheDocumentedRtmpUrl:
         )
 
     def test_the_publish_url_has_an_app_and_a_stream_segment(self) -> None:
-        urls = self._real_urls()
+        """Larix refuses a single-segment URL. Only checked for the URLs that carry no
+        query string: a credential-bearing URL has to be single-segment for the
+        opposite reason (see the next test), and ffmpeg accepts one happily."""
+        urls = [u for u in self._real_urls() if "?" not in u]
         assert urls, "the guide must give an rtmp:// URL to publish to"
         for url in urls:
             assert len(self._segments(url)) >= 2, (
                 f"{url} has one path segment; RTMP clients require app AND stream"
+            )
+
+    def test_credentials_ride_on_the_first_segment_or_nowhere(self) -> None:
+        """MediaMTX reads `user`/`pass` from the query of the URL it composes as
+        `/app/stream`, and only the app segment arrives from a phone. So any URL in
+        this guide that carries credentials must put them on the FIRST segment —
+        `/phone?user=…`, never `/phone/live?user=…`, which is the form that produced
+        `authentication failed` against a correct password."""
+        for url in self._real_urls():
+            if "?" not in url:
+                continue
+            before_query = self._segments(url)
+            assert len(before_query) == 1, (
+                f"{url} attaches credentials after segment {len(before_query)}; "
+                "MediaMTX only ever sees a query on the app segment"
             )
 
     def test_the_first_segment_is_the_declared_mediamtx_path(self) -> None:
@@ -470,3 +497,152 @@ class TestTheDocumentedRtmpUrl:
             assert self._first_segment(url) in rtsp, (
                 f"{url} publishes to a path the guide never reads back from {rtsp}"
             )
+
+
+class TestTheIngestConfigGeneratorRuns:
+    """SAC-37 follow-up: run `ops/make-ingest-config.sh` for real, both modes.
+
+    Every defect this feature has shipped got past tests that *inspected* the
+    template and never rendered it. The first one wrote settings MediaMTX 1.x
+    removed, and the test passed because it searched the file for a string. The
+    file that reaches a public port is the RENDERED one, so that is what these
+    tests produce and then parse.
+
+    `-Open` mode exists because MediaMTX accepts RTMP credentials only as query
+    parameters on the app segment, which a phone publisher does not send (see
+    TestTheDocumentedRtmpUrl). The control moves to the firewall — but the
+    *other* safety properties must survive the rewrite, which is the point of
+    `test_open_mode_keeps_the_publish_scope`: an anonymous publisher that could
+    also read the footage back, or invent paths, would be a much worse trade
+    than the one being made deliberately.
+    """
+
+    GOOD_PASS = "aVeryLongRandomPass"
+
+    @staticmethod
+    def _tree(tmp_path: Path, env_lines: str) -> Path:
+        """A throwaway copy of ops/, because the script writes ops/mediamtx.yml
+        beside itself and must not touch the working tree."""
+        import shutil
+
+        (tmp_path / "ops").mkdir(parents=True)
+        for name in ("mediamtx.template.yml", "make-ingest-config.sh"):
+            shutil.copy(REPO_ROOT / "ops" / name, tmp_path / "ops" / name)
+        (tmp_path / ".env").write_text(env_lines, encoding="utf-8")
+        return tmp_path / "ops" / "make-ingest-config.sh"
+
+    @classmethod
+    def _run(
+        cls, tmp_path: Path, *args: str, env_lines: str | None = None
+    ) -> tuple[int, str, Path]:
+        import subprocess
+
+        if env_lines is None:
+            env_lines = f"MTX_PUBLISH_USER=phone\nMTX_PUBLISH_PASS={cls.GOOD_PASS}\n"
+        script = cls._tree(tmp_path, env_lines)
+        done = subprocess.run(  # noqa: S603
+            ["bash", str(script), *args],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        return done.returncode, done.stdout + done.stderr, tmp_path / "ops" / "mediamtx.yml"
+
+    def test_password_mode_renders_the_configured_credentials(self, tmp_path: Path) -> None:
+        code, output, rendered = self._run(tmp_path)
+        assert code == 0, output
+        config = yaml.safe_load(rendered.read_text(encoding="utf-8"))
+        publisher = config["authInternalUsers"][0]
+        assert (publisher["user"], publisher["pass"]) == ("phone", self.GOOD_PASS)
+
+    def test_no_placeholder_survives_either_mode(self, tmp_path: Path) -> None:
+        """A leftover `__PUBLISH_PASS__` would BE the password, on a public port."""
+        for args in ((), ("--open",)):
+            code, output, rendered = self._run(tmp_path / f"m{len(args)}", *args)
+            assert code == 0, output
+            assert "__PUBLISH_" not in rendered.read_text(encoding="utf-8"), args
+
+    def test_open_mode_publishes_anonymously(self, tmp_path: Path) -> None:
+        code, output, rendered = self._run(tmp_path, "--open")
+        assert code == 0, output
+        publisher = yaml.safe_load(rendered.read_text(encoding="utf-8"))["authInternalUsers"][0]
+        assert publisher["user"] == "any"
+        assert publisher["pass"] in (None, "")
+
+    def test_open_mode_leaves_no_copy_of_the_password(self, tmp_path: Path) -> None:
+        """Someone who switches to `-Open` because the password never worked should
+        not still be shipping it in a file they now think is credential-free."""
+        _, _, rendered = self._run(tmp_path, "--open")
+        assert self.GOOD_PASS not in rendered.read_text(encoding="utf-8")
+
+    def test_open_mode_keeps_the_publish_scope(self, tmp_path: Path) -> None:
+        """Anonymous *publish to one path* is the deliberate trade. Anonymous read,
+        or anonymous anything-goes, is not."""
+        _, _, rendered = self._run(tmp_path, "--open")
+        users = yaml.safe_load(rendered.read_text(encoding="utf-8"))["authInternalUsers"]
+        assert users[0]["permissions"] == [{"action": "publish", "path": "phone"}]
+        assert users[1]["permissions"] == [{"action": "read", "path": "phone"}]
+
+    def test_open_mode_says_what_replaces_the_password(self, tmp_path: Path) -> None:
+        """Silently removing the only access control would be the worst outcome
+        here — the operator has to be told the firewall is now the control."""
+        _, output, _ = self._run(tmp_path, "--open")
+        lowered = output.lower()
+        assert "anonymous" in lowered
+        assert "ip" in lowered and "firewall" in lowered
+
+    def test_both_modes_require_the_variables_compose_checks(self, tmp_path: Path) -> None:
+        """docker-compose.yml marks MTX_PUBLISH_* with `:?`, so an unset value stops
+        `up` before anything is mounted. If `--open` accepted an empty .env the
+        failure would move from here to there, where the message tells you to run
+        this script — which you just did."""
+        for i, args in enumerate(((), ("--open",))):
+            code, output, rendered = self._run(
+                tmp_path / f"e{i}", *args, env_lines="MTX_PUBLISH_USER=phone\n"
+            )
+            assert code != 0, f"{args} accepted a .env compose will reject: {output}"
+            assert not rendered.exists()
+
+    def test_password_mode_refuses_a_password_that_cannot_work(self, tmp_path: Path) -> None:
+        """':' splits the credential in an rtmp:// URL and '&' '=' '?' break the query
+        string it has to travel in; the example value and a short one are simply
+        weak. Each of these would otherwise fail later, as `authentication failed`,
+        which is indistinguishable from every other cause of that message."""
+        rejected = ("change-me-long-and-random", "short", "has:colon", "has=equals")
+        for i, password in enumerate(rejected):
+            code, output, rendered = self._run(
+                tmp_path / f"p{i}",
+                env_lines=f"MTX_PUBLISH_USER=phone\nMTX_PUBLISH_PASS={password}\n",
+            )
+            assert code != 0, f"{password!r} was accepted: {output}"
+            assert not rendered.exists()
+
+    def test_it_writes_the_file_compose_mounts(self, tmp_path: Path) -> None:
+        """The generator's output path and the bind mount's source have to be the
+        same string, or compose creates a DIRECTORY there and mediamtx exits."""
+        mounts = _compose()["services"]["mediamtx"]["volumes"]
+        assert any(str(m).startswith("./ops/mediamtx.yml:") for m in mounts), mounts
+        _, _, rendered = self._run(tmp_path)
+        assert rendered.is_file()
+
+    def test_the_powershell_twin_rewrites_a_block_that_exists(self) -> None:
+        """The operator this was built for is on Windows, and PowerShell cannot run
+        here. `-Open` works by replacing an exact two-line block; if the template is
+        ever reformatted, the .sh guard catches it and the .ps1 silently would not —
+        so check the literal it looks for against the template now."""
+        template = (REPO_ROOT / "ops" / "mediamtx.template.yml").read_text(encoding="utf-8")
+        script = (REPO_ROOT / "ops" / "make-ingest-config.ps1").read_text(encoding="utf-8")
+
+        import re
+
+        literals = [
+            lit.replace("`r`n", "\n").replace("`n", "\n")
+            for lit in re.findall(r'"([^"]*__PUBLISH_[^"]*)"', script)
+        ]
+        assert literals, "the .ps1 no longer names the placeholders it substitutes"
+        assert any(lit in template for lit in literals), (
+            "no string the .ps1 replaces appears in the template; -Open would "
+            f"silently leave the placeholders in place. Tried: {literals}"
+        )
+        assert "-Open" in script and "user: any" in script

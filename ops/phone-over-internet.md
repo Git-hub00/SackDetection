@@ -52,38 +52,80 @@ ingest port does not create that problem, but it is a good moment to face it:
 
 - **Anyone who can reach port 8080 can see your footage and post corrections.** Not just
   the ingest port — the dashboard and API too.
-- Put the VM's firewall / cloud security group in front of everything: allow **1935**
-  from anywhere (your phone's IP changes on mobile data), and allow **80** and **8080**
-  **only from your own IP**.
-- The publish password below is what stops strangers feeding video *into* your counter.
-  It is not what protects the rest of the system. Nothing currently does.
+- Put the VM's firewall / cloud security group in front of everything, and give **each**
+  port the narrowest source you can (step 3).
 
 If this ever holds real production counts, that has to be solved properly rather than
 worked around here.
 
 ---
 
+## Which of the two modes you want
+
+There are two ways to keep strangers out of the ingest port, and **which one you can use
+depends on your phone app, not on your preference.**
+
+| | **Address-restricted** (`-Open`) | **Password** |
+|---|---|---|
+| What stops strangers | Cloud firewall: only your phone's IP may connect | A publish password |
+| Works with **Larix Broadcaster** | **Yes** | **No** — see below |
+| Works with ffmpeg / OBS | Yes | Yes |
+| Cost | Re-check the IP when it changes on mobile data | None |
+
+**If you are using Larix Broadcaster on a phone — which is what this guide recommends —
+use the address-restricted mode.** Not as a shortcut. The password mode *cannot* work
+with that client, for a reason that is in the server's source code:
+
+> MediaMTX builds the stream path by joining the two segments of your URL —
+> `"/" + app + "/" + stream` — and reads the publish credentials from the **query string
+> of that same joined URL**. Larix sends the first segment and not the second: proof is
+> that a URL of `…/live/phone` made the server log `path 'live' is not configured`, when
+> a server that had received both segments would have said `path 'live/phone'`. A
+> `?user=…&pass=…` written after the second segment therefore travels with the segment
+> that never arrives. The server sees no credentials at all and answers
+> `authentication failed` — with the correct password typed correctly.
+>
+> There is also no fallback: MediaMTX implements the challenge-response handshake that
+> Larix's "RTMP authorization" target type performs for **RTSP only, not for RTMP**. So
+> that mode fails too, and for a different reason.
+>
+> This cost a real operator several rounds of re-checking a password that was never the
+> problem. The address restriction is the control that actually holds here.
+
+---
+
 ## Setup
 
-### 1. On the VM — set the publish credentials and render the config
+### 1. On the VM — render the ingest server's config
 
-Edit `.env`:
+Edit `.env` — both keys must be present even in `-Open` mode, because compose checks for
+them before it mounts anything:
 
 ```
 MTX_PUBLISH_USER=phone
-MTX_PUBLISH_PASS=<long random string, no ":" or "#">
+MTX_PUBLISH_PASS=change-me-long-and-random
 ```
 
-Then render the ingest server's config:
+Then render the config. **Larix users, use this:**
+
+```powershell
+.\ops\make-ingest-config.ps1 -Open
+```
+
+macOS/Linux: `./ops/make-ingest-config.sh --open`
+
+It prints a warning and the address-restriction step, because in this mode the firewall
+*is* the security. The values in `.env` are ignored; nothing else in the file changes.
+
+For ffmpeg, OBS or any client that puts the query string on the **first** URL segment,
+drop the flag and use a password instead:
 
 ```powershell
 .\ops\make-ingest-config.ps1
 ```
 
-macOS/Linux: `./ops/make-ingest-config.sh`
-
-It refuses a missing, example, short or malformed password, and writes `ops/mediamtx.yml`
-— **gitignored**, because it now holds the secret.
+That mode refuses a missing, example, short or malformed password. Either way the output
+is `ops/mediamtx.yml` — **gitignored**, because in password mode it holds the secret.
 
 > **Why a generator and not just environment variables.** MediaMTX does not expand
 > `${VAR}` inside its YAML. An earlier version of this guide told you to set the
@@ -92,16 +134,18 @@ It refuses a missing, example, short or malformed password, and writes `ops/medi
 > were removed from MediaMTX in 1.x. Substituting the value here is the version that
 > can be checked before it reaches a public port.
 
-Re-run the generator whenever you change the password.
+Re-run the generator whenever you change modes or the password.
 
 ### 2. On the VM — start the ingest service
 
 ```powershell
-docker compose --profile ingest up -d
+docker compose --profile ingest up -d --force-recreate mediamtx
 ```
 
 The `--profile ingest` is required every time; without it the service is simply not
 started, which is the right default for anyone not in this situation.
+`--force-recreate` matters: MediaMTX reads its config **once at startup**, so a container
+that is already running keeps the old file.
 
 Check it:
 ```powershell
@@ -109,54 +153,74 @@ docker compose --profile ingest ps mediamtx
 docker compose logs mediamtx --tail 5
 ```
 
-Expect `Up …` and a **fresh** `configuration loaded from /mediamtx.yml` line. MediaMTX
-reads that file once at startup, so after changing the password the timestamp on that
-line is the only proof the new one is in effect.
+Expect `Up …` and a **fresh** `configuration loaded from /mediamtx.yml` line. The
+timestamp on that line is the only proof the file you just rendered is in effect.
 
-To see the credentials the server is using, read the file **on the host**:
+To see what the server is actually using, read the file **on the host**:
 
 ```powershell
 Select-String -Path ops\mediamtx.yml -Pattern "user:|pass:"
 ```
+
+In `-Open` mode the first entry reads `user: any` with an empty `pass:`. That is correct
+and is what makes the phone work.
 
 Not `docker compose exec mediamtx cat …` — the image is minimal and has no `cat`, so
 that returns nothing at all and reads like an empty config rather than a missing
 command. The file is bind-mounted, so the copy on disk *is* the copy the container
 reads.
 
-### 3. On the VM — open the port
+### 3. On the VM — open the port, to your phone only
 
-Windows Firewall **and** your cloud provider's security group need inbound **TCP 1935**.
-A cloud VM usually blocks everything by default, and this is the step people forget —
-the phone will just say "connection failed" with no other clue.
+Two firewalls, both needed: **Windows Firewall** on the VM *and* your cloud provider's
+security group. A cloud VM blocks everything inbound by default, and this is the step
+people forget — the phone just says "connection failed" with no other clue.
+
+Windows Firewall, in an **Administrator** PowerShell:
+
+```powershell
+New-NetFirewallRule -DisplayName "RTMP ingest 1935" -Direction Inbound `
+  -Protocol TCP -LocalPort 1935 -Action Allow
+```
+
+Cloud security group (Azure: **Networking → Network security group → Inbound rules**):
+
+| Port | Source | Why |
+|---|---|---|
+| 1935 | **your phone's public IP** | In `-Open` mode this is the only thing stopping strangers publishing into your counter |
+| 80, 8080 | your own IP | Dashboard and API. There is no login on either |
+
+Find the phone's public address by opening **ifconfig.me** in the phone's browser, on
+the same connection it will stream over. **On mobile data it changes**; when publishing
+suddenly stops working, re-check it here first. Wi-Fi with a fixed office address is
+easier to live with.
 
 ### 4. On the phone — install a *push* app
 
 **Larix Broadcaster** (Play Store, free). IP Webcam will not do: it serves, it does not
 push, and serving is the direction that cannot work here.
 
-New connection:
+**Settings → Connections → New connection:**
 
 | Field | Value |
 |---|---|
-| URL | `rtmp://<VM-public-IP>:1935/phone/live?user=USER&pass=PASS` |
+| Name | anything, e.g. `Mill VM` |
+| URL | `rtmp://<VM-public-IP>:1935/phone/live` |
 | Mode | Publish (Video+Audio is fine) |
-| Target type | **RTMP** — *not* "RTMP authorization" |
+| Target type | **Default (no authorization)** |
 | Login | leave empty |
 | Password | leave empty |
 
-> **Credentials go in the URL. Do NOT use "RTMP authorization".**
+> **"Default (no authorization)" — the dropdown has no plain "RTMP" entry.** The five
+> options are `Default (no authorization)`, `RTMP authorization`, `Akamai/Dacast`,
+> `Limelight Networks` and `Telegram`. Earlier versions of this guide named "RTMP
+> authorization" and then "RTMP"; the first performs a handshake MediaMTX does not
+> implement over RTMP, and the second does not exist. `Default (no authorization)` is
+> the one that publishes a plain RTMP stream — and, unlike "RTMP authorization", it
+> will save with the credential fields blank.
 >
-> MediaMTX accepts RTMP credentials **only** as the `user` and `pass` query
-> parameters. It does not implement the Adobe/librtmp challenge-response handshake,
-> which is what Larix's "RTMP authorization" target type performs — so that mode is
-> rejected with `authentication failed` however correct the password is. Larix also
-> refuses to save an "RTMP authorization" connection with the fields blank, so the
-> two settings have to change together.
->
-> An earlier version of this guide said to use "RTMP authorization" with the fields
-> filled. That cost a real operator several rounds of checking a password that was
-> never the problem.
+> **No `?user=…&pass=…` on the URL.** In `-Open` mode there is nothing to authenticate
+> with, and as explained above the server would not receive it anyway.
 
 > **Two segments, and the FIRST one is the path.** RTMP addresses are
 > `rtmp://host:port/APP/STREAM`, and Larix refuses to save a URL with only one —
@@ -167,21 +231,27 @@ New connection:
 > `/phone/anything` behaves identically. **The first segment is what must be `phone`.**
 >
 > This was established from a real server, not from the documentation. An earlier
-> version of this guide said the LAST segment was the path and gave
-> `/live/phone`; MediaMTX answered
-> `closed: path 'live' is not configured`, five times, while the credentials and the
-> firewall were both already correct. If the docs and the log disagree, believe the
-> log.
+> version of this guide said the LAST segment was the path and gave `/live/phone`;
+> MediaMTX answered `closed: path 'live' is not configured`, five times, while the
+> credentials and the firewall were both already correct. If the docs and the log
+> disagree, believe the log.
 >
 > **Take the path name from the log rather than from here.** When it connects,
 > MediaMTX prints `is publishing to path 'X'`. Whatever `X` is, that is what goes in
 > the camera's RTSP URL: `rtsp://mediamtx:8554/X`.
 
-
 Settings → Video: **1280x720**, **15 fps**, bitrate **2 Mbps**. Higher costs mobile data
 and adds delay for no counting benefit — the pipeline samples 12 fps anyway.
 
-Press the big record button. It should say *Connected*.
+Press the big record button. It should say *Connected*, and on the VM:
+
+```powershell
+docker compose logs mediamtx --tail 5
+```
+
+must show `is publishing to path 'phone'`. **Do not go to step 5 until you have seen
+that line** — it is the one message that proves the phone, both firewalls, the port and
+the config are all right.
 
 ### 5. On the VM dashboard — add the camera, once ever
 
@@ -199,8 +269,8 @@ Press the big record button. It should say *Connected*.
 > the video out to the internet and back for no reason, and port 8554 is not published
 > anyway.
 
-The form **tests the stream before saving**. Start the phone broadcasting *first*: if
-nothing is publishing, there is nothing to open and the camera will be refused.
+The form **tests the stream before saving**. Keep the phone broadcasting: if nothing is
+publishing, there is nothing to open and the camera will be refused.
 
 ### 6. Calibrate and watch
 
@@ -223,25 +293,43 @@ Only step 4: open Larix and press record. The camera row, calibration and area a
 persist. While the phone is not broadcasting the camera reads **OFFLINE** with *"No
 worker is processing this camera"* — correct, and deliberate.
 
+On mobile data, also re-check the phone's IP against the firewall rule from step 3.
+
 ---
 
 ## When it does not work
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| Larix: *connection failed* | Port 1935 closed | Open it in **both** Windows Firewall and the cloud security group |
-| MediaMTX log: `authentication failed` | Target type is "RTMP authorization" — MediaMTX does not support that handshake | Switch to plain **RTMP** and move the credentials into the URL as `?user=…&pass=…` |
-| Still `authentication failed` on plain RTMP | The values disagree, or the service never reloaded | `Select-String -Path ops\mediamtx.yml -Pattern "pass:"` for what the server has, and `docker compose logs mediamtx \| Select-String "configuration loaded"` for whether it re-read the file after your change |
-| Larix will not save with the fields empty | Target type is still "RTMP authorization" | That mode requires them; change the type first, then clear them |
+| Larix: *connection failed* / *unknown connection failure* | Port 1935 closed, or the rule does not list the phone's current IP | Open it in **both** Windows Firewall and the cloud security group; re-check **ifconfig.me** on the phone |
+| MediaMTX log: `authentication failed` | The config still has a publish password. Larix cannot send one — the credentials ride on a URL segment MediaMTX never receives | Re-render with `-Open` and `--force-recreate`, then restrict port 1935 to the phone's IP |
+| Larix will not save with the credential fields empty | Target type is "RTMP authorization" | Change it to **Default (no authorization)** first, then clear them |
+| You cannot find a "RTMP" target type | There isn't one | **Default (no authorization)** is the plain-RTMP option |
+| `authentication failed` persists after re-rendering | The container was reused and kept the old config | `docker compose --profile ingest up -d --force-recreate mediamtx`, then check the timestamp on `configuration loaded` |
 | `Select-String` on the config prints nothing | You ran it inside the container | Read the host file; the image has no `cat` |
-| `docker compose` errors before starting anything | `MTX_PUBLISH_*` unset in `.env` | Set them, then run the generator. The refusal is deliberate and happens before any mount |
+| `docker compose` errors before starting anything | `MTX_PUBLISH_*` unset in `.env` | Set them, then run the generator. Required in `-Open` mode too, though the values are ignored |
 | `mediamtx` exits immediately | `ops/mediamtx.yml` missing or stale | Run `ops/make-ingest-config` and start again |
 | MediaMTX log: `path 'X' is not configured` | The FIRST URL segment is not `phone` | Use `rtmp://<IP>:1935/phone/live` — app segment first |
 | MediaMTX log: `no one is publishing to path 'phone'` | Correct and expected before the phone starts | Start broadcasting, then add the camera |
 | Camera refuses to save | Nothing is publishing | Start the phone broadcasting first, then add the camera |
-| Camera saves then goes OFFLINE | Phone stopped, or mobile signal dropped | Reopen Larix and press record |
+| Camera saves then goes OFFLINE | Phone stopped, mobile signal dropped, or the IP changed | Reopen Larix and press record; re-check the firewall source IP |
 | Video is far behind | Bitrate too high for the uplink | Drop to 1 Mbps / 720p in Larix |
 | Everything green, count 0 | Wrong calibration mode, or no session | See step 6 |
+
+### If you must keep a password
+
+Only worth trying with a client that puts the query string on the **first** URL
+segment. ffmpeg does:
+
+```
+ffmpeg -re -i input.mp4 -c copy -f flv "rtmp://<IP>:1935/phone?user=USER&pass=PASS"
+```
+
+**Untested from a phone.** Larix might be coaxed into it by writing the URL as
+`rtmp://<IP>:1935/phone?user=USER&pass=PASS&x=/live`, so that the query lands on the app
+segment and `/live` is swallowed by a throwaway parameter. If the log then says
+`is publishing to path 'phone'`, it worked. If it says anything else, stop and use
+`-Open`; the address restriction is a real control, not a weaker one.
 
 ---
 
@@ -249,7 +337,7 @@ worker is processing this camera"* — correct, and deliberate.
 
 If the VM is not actually required, run the stack **on the laptop the phone is plugged
 into** and follow `ops/usb-camera.md` instead. No public port, no ingest server, no
-password to manage, and none of the exposure described above. Worth ten seconds'
+firewall rule to maintain, and none of the exposure described above. Worth ten seconds'
 thought before setting all this up.
 
 ---
@@ -257,17 +345,27 @@ thought before setting all this up.
 ## What has not been tested
 
 No VM, no phone, no Docker daemon and no public IP exist in the environment this was
-built in, so **nobody has run this end to end**. What is verified: the compose file
-parses with the profile, refuses to start without the credentials and publishes only
-1935; the config template parses as YAML against MediaMTX 1.9.x's actual auth schema,
-carries no secret, scopes the publish credential to the one declared path and turns
-every other listener off; the generator renders it with no placeholders left; and the
-camera URL is the same RTSP form the worker already accepts and probes. Eleven tests in
-`backend/tests/test_compose.py`.
+built in, so **nobody has run this end to end from here**.
+
+What is verified by tests: the compose file parses with the profile, refuses to start
+without the credentials and publishes only 1935; both generator modes render valid YAML
+against MediaMTX 1.9.x's actual auth schema, leave no placeholder behind, keep the
+publish permission scoped to the one declared path, turn every other listener off, and
+in `-Open` mode leave no copy of the password in the file; and the camera URL is the same
+RTSP form the worker already accepts and probes.
+
+What is verified by a real operator's server logs: the path comes from the first URL
+segment; a single-segment URL is refused by Larix; `authentication failed` survives a
+correct password. The claim about *why* it survives comes from MediaMTX 1.9.3's own
+source — `createURL` joins `"/" + app + "/" + play` and the credentials are read from
+that URL's query string — combined with a logged path of `live` for a URL of
+`/live/phone`, which is only possible if the second segment arrived empty.
 
 The first version of this shipped a config using settings that **do not exist in this
 version of MediaMTX**, and the tests passed because they searched the file for a string
-instead of parsing it. That is why the tests now parse.
+instead of parsing it. That is why the tests now parse, and why the generator is
+exercised for real in `backend/tests/test_compose.py` rather than inspected.
 
-The step that tells you the truth is **adding the camera** — the form opens the stream
-before writing the row, so a camera that saves is a camera that works.
+The step that tells you the truth is **`is publishing to path 'phone'` in the log**, and
+then **adding the camera** — the form opens the stream before writing the row, so a
+camera that saves is a camera that works.
