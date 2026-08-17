@@ -139,11 +139,24 @@ New connection:
 
 | Field | Value |
 |---|---|
-| URL | `rtmp://<VM-public-IP>:1935/phone/live` |
+| URL | `rtmp://<VM-public-IP>:1935/phone/live?user=USER&pass=PASS` |
 | Mode | Publish (Video+Audio is fine) |
-| Target type | RTMP authorization |
-| Login | the `MTX_PUBLISH_USER` you set |
-| Password | the `MTX_PUBLISH_PASS` you set |
+| Target type | **RTMP** — *not* "RTMP authorization" |
+| Login | leave empty |
+| Password | leave empty |
+
+> **Credentials go in the URL. Do NOT use "RTMP authorization".**
+>
+> MediaMTX accepts RTMP credentials **only** as the `user` and `pass` query
+> parameters. It does not implement the Adobe/librtmp challenge-response handshake,
+> which is what Larix's "RTMP authorization" target type performs — so that mode is
+> rejected with `authentication failed` however correct the password is. Larix also
+> refuses to save an "RTMP authorization" connection with the fields blank, so the
+> two settings have to change together.
+>
+> An earlier version of this guide said to use "RTMP authorization" with the fields
+> filled. That cost a real operator several rounds of checking a password that was
+> never the problem.
 
 > **Two segments, and the FIRST one is the path.** RTMP addresses are
 > `rtmp://host:port/APP/STREAM`, and Larix refuses to save a URL with only one —
@@ -163,10 +176,7 @@ New connection:
 > **Take the path name from the log rather than from here.** When it connects,
 > MediaMTX prints `is publishing to path 'X'`. Whatever `X` is, that is what goes in
 > the camera's RTSP URL: `rtsp://mediamtx:8554/X`.
->
-> If the Login/Password fields do not authenticate, the credentials can go in the URL
-> instead — `rtmp://<VM-IP>:1935/phone/live?user=USER&pass=PASS` — and leave both
-> fields empty.
+
 
 Settings → Video: **1280x720**, **15 fps**, bitrate **2 Mbps**. Higher costs mobile data
 and adds delay for no counting benefit — the pipeline samples 12 fps anyway.
@@ -220,7 +230,9 @@ worker is processing this camera"* — correct, and deliberate.
 | Symptom | Cause | Fix |
 |---|---|---|
 | Larix: *connection failed* | Port 1935 closed | Open it in **both** Windows Firewall and the cloud security group |
-| MediaMTX log: `authentication failed` | Credentials disagree, or the service was not restarted after the change | `Select-String -Path ops\mediamtx.yml -Pattern "pass:"` to see what the server has; then put them in the URL — `?user=…&pass=…` — with the Login/Password fields left empty |
+| MediaMTX log: `authentication failed` | Target type is "RTMP authorization" — MediaMTX does not support that handshake | Switch to plain **RTMP** and move the credentials into the URL as `?user=…&pass=…` |
+| Still `authentication failed` on plain RTMP | The values disagree, or the service never reloaded | `Select-String -Path ops\mediamtx.yml -Pattern "pass:"` for what the server has, and `docker compose logs mediamtx \| Select-String "configuration loaded"` for whether it re-read the file after your change |
+| Larix will not save with the fields empty | Target type is still "RTMP authorization" | That mode requires them; change the type first, then clear them |
 | `Select-String` on the config prints nothing | You ran it inside the container | Read the host file; the image has no `cat` |
 | `docker compose` errors before starting anything | `MTX_PUBLISH_*` unset in `.env` | Set them, then run the generator. The refusal is deliberate and happens before any mount |
 | `mediamtx` exits immediately | `ops/mediamtx.yml` missing or stale | Run `ops/make-ingest-config` and start again |
