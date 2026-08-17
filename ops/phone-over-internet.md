@@ -105,9 +105,24 @@ started, which is the right default for anyone not in this situation.
 
 Check it:
 ```powershell
-docker compose ps mediamtx
-docker compose logs mediamtx
+docker compose --profile ingest ps mediamtx
+docker compose logs mediamtx --tail 5
 ```
+
+Expect `Up …` and a **fresh** `configuration loaded from /mediamtx.yml` line. MediaMTX
+reads that file once at startup, so after changing the password the timestamp on that
+line is the only proof the new one is in effect.
+
+To see the credentials the server is using, read the file **on the host**:
+
+```powershell
+Select-String -Path ops\mediamtx.yml -Pattern "user:|pass:"
+```
+
+Not `docker compose exec mediamtx cat …` — the image is minimal and has no `cat`, so
+that returns nothing at all and reads like an empty config rather than a missing
+command. The file is bind-mounted, so the copy on disk *is* the copy the container
+reads.
 
 ### 3. On the VM — open the port
 
@@ -205,7 +220,8 @@ worker is processing this camera"* — correct, and deliberate.
 | Symptom | Cause | Fix |
 |---|---|---|
 | Larix: *connection failed* | Port 1935 closed | Open it in **both** Windows Firewall and the cloud security group |
-| Larix: *authentication failed* | Credentials disagree | They must match `.env` exactly; restart the service after editing |
+| MediaMTX log: `authentication failed` | Credentials disagree, or the service was not restarted after the change | `Select-String -Path ops\mediamtx.yml -Pattern "pass:"` to see what the server has; then put them in the URL — `?user=…&pass=…` — with the Login/Password fields left empty |
+| `Select-String` on the config prints nothing | You ran it inside the container | Read the host file; the image has no `cat` |
 | `docker compose` errors before starting anything | `MTX_PUBLISH_*` unset in `.env` | Set them, then run the generator. The refusal is deliberate and happens before any mount |
 | `mediamtx` exits immediately | `ops/mediamtx.yml` missing or stale | Run `ops/make-ingest-config` and start again |
 | MediaMTX log: `path 'X' is not configured` | The FIRST URL segment is not `phone` | Use `rtmp://<IP>:1935/phone/live` — app segment first |
