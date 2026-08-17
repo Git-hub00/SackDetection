@@ -34,7 +34,7 @@ Verification from a non-operator subnet is a release checklist item (TDD §19.6)
 ## 3. Bring-up
 
 ```bash
-cp .env.example .env         # set POSTGRES_PASSWORD etc.
+cp .env.example .env         # set POSTGRES_PASSWORD etc. — read the note below first
 # Pre-create the media root OWNED BY uid 10001 (containers are non-root); a
 # root-owned bind mount auto-created by Docker breaks all media writes:
 media_root="$(grep ^MEDIA_ROOT .env | cut -d= -f2)"
@@ -42,6 +42,23 @@ mkdir -p "${media_root:-data}"
 sudo chown 10001:10001 "${media_root:-data}"
 docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d --build
 ```
+
+> **The database password is written twice, and not the same way both times.**
+> `POSTGRES_PASSWORD` takes it literally. `DATABASE_URL` is a URL, so `: / ? # @ %`
+> in the password must be percent-encoded there — `@` becomes `%40`. Leaving a raw
+> `@` makes the host read as `<rest-of-password>@postgres`, and every service then
+> reports `failed to resolve host`, which looks like a broken network and is not
+> one. The stack refuses that URL with an explanation now, but the easiest route is
+> **a password of letters and digits only**. `.env.example` has the full table.
+>
+> Changing `POSTGRES_PASSWORD` after the first `up` does **nothing** to the running
+> database — PostgreSQL only reads it when the data volume is created. To change it
+> later: `docker compose exec postgres psql -U sackcount -d sackcount -c "ALTER
+> USER sackcount WITH PASSWORD 'new';"`, then update both `.env` lines and
+> `docker compose up -d --force-recreate`.
+>
+> `.env` changes need `up -d --force-recreate`, not `restart`; `restart` reuses the
+> container's existing environment.
 
 Then open the dashboard → add cameras → calibrate zones (loading-zone polygon
 + vehicle-bed band per camera) → verify the live overlay. The bring-up model
