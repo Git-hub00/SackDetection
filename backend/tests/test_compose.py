@@ -373,36 +373,53 @@ class TestPhoneOverInternetIngest:
 class TestTheDocumentedRtmpUrl:
     """SAC-37 follow-up: the URL the operator types into the phone.
 
-    The guide said `rtmp://<IP>:1935/phone`. RTMP addresses are
-    `rtmp://host:port/APP/STREAM`, and Larix Broadcaster refuses to save a
-    single-segment URL outright — "Can't find rtmp app and stream". The guide was
-    unusable at the one step it exists for, and nothing caught it because no test
-    had an opinion about that URL.
+    Two corrections landed here, both found on a real device rather than by anything
+    in this repository.
 
-    MediaMTX takes the LAST segment as the path name and ignores the app, so
-    `/live/phone` resolves to path `phone` — the one the config declares and the one
-    the publish credential is scoped to. Three things must agree: the URL, the
-    declared path, and the permission. Two out of three authenticates and then fails
-    on an undeclared path, with nothing obviously wrong.
+    First: the guide gave `rtmp://<IP>:1935/phone`. RTMP addresses are
+    `rtmp://host:port/APP/STREAM` and Larix Broadcaster refuses a single-segment URL
+    outright — "Can't find rtmp app and stream".
+
+    Second, and worse: the replacement was `/live/phone`, written on the belief that
+    MediaMTX reads the LAST segment as the path name. It does not. The running server
+    answered, five times::
+
+        [RTMP] closed: path 'live' is not configured
+
+    It resolves the path from the **app** — the FIRST segment. So the URL must be
+    `/phone/live`, and this test asserts that, because the belief that produced the
+    wrong version came from reading documentation while a real log said otherwise.
+
+    Three things have to agree: the first path segment of the URL, the declared path
+    in the template, and the scope of the publish permission. Two of the three
+    authenticates and is then refused for an unconfigured path — credentials correct,
+    firewall correct, nothing obviously wrong.
     """
 
     @staticmethod
-    def _last_segment(url: str) -> str:
-        return [s for s in url.split("?")[0].split("/") if s][-1]
+    def _first_segment(url: str) -> str:
+        """The RTMP *app*, which is what MediaMTX matches against `paths`."""
+        after_scheme = url.split("://", 1)[1]
+        return [s for s in after_scheme.split("?")[0].split("/")[1:] if s][0]
+
+    @staticmethod
+    def _segments(url: str) -> list[str]:
+        after_scheme = url.split("://", 1)[1]
+        return [s for s in after_scheme.split("?")[0].split("/")[1:] if s]
 
     @classmethod
     def _real_urls(cls) -> list[str]:
         """The URLs an operator types, not the schema illustration.
 
         The guide quotes `rtmp://host:port/APP/STREAM` to explain the shape RTMP
-        clients demand. Placeholders are capitalised throughout, so a final segment
-        in capitals marks a form to read rather than an address to use.
+        clients demand. Placeholders are capitalised throughout, so an all-caps
+        segment marks a form to read rather than an address to use.
         """
         import re
 
         guide = (REPO_ROOT / "ops" / "phone-over-internet.md").read_text(encoding="utf-8")
         found = re.findall(r"rtmp://[^\s`'\"]+", guide)
-        return [u for u in found if not cls._last_segment(u).isupper()]
+        return [u for u in found if not any(s.isupper() for s in cls._segments(u))]
 
     @staticmethod
     def _template() -> dict:
@@ -416,23 +433,40 @@ class TestTheDocumentedRtmpUrl:
         urls = self._real_urls()
         assert urls, "the guide must give an rtmp:// URL to publish to"
         for url in urls:
-            after_host = url.split("://", 1)[1].split("/", 1)
-            assert len(after_host) == 2, f"{url} has no path at all"
-            segments = [s for s in after_host[1].split("?")[0].split("/") if s]
-            assert len(segments) >= 2, (
+            assert len(self._segments(url)) >= 2, (
                 f"{url} has one path segment; RTMP clients require app AND stream"
             )
 
-    def test_the_last_segment_matches_the_declared_mediamtx_path(self) -> None:
+    def test_the_first_segment_is_the_declared_mediamtx_path(self) -> None:
+        """MediaMTX matches the APP against `paths`. Observed, not assumed: with
+        `/live/phone` it rejected the connection with `path 'live' is not
+        configured`."""
         declared = set(self._template()["paths"])
         for url in self._real_urls():
-            last = self._last_segment(url)
-            assert last in declared, f"{url} publishes to {last!r}, not in {declared}"
+            first = self._first_segment(url)
+            assert first in declared, (
+                f"{url} publishes to app {first!r}, which is not in {declared} — "
+                "MediaMTX will refuse it as an unconfigured path"
+            )
 
     def test_the_publish_permission_covers_that_path(self) -> None:
         users = self._template()["authInternalUsers"]
         publisher = next(u for u in users if u["user"] == "__PUBLISH_USER__")
         allowed = {p["path"] for p in publisher["permissions"] if p["action"] == "publish"}
         for url in self._real_urls():
-            last = self._last_segment(url)
-            assert last in allowed, f"{url} targets {last!r}; publish allows {allowed}"
+            first = self._first_segment(url)
+            assert first in allowed, f"{url} targets {first!r}; publish allows {allowed}"
+
+    def test_the_rtsp_readback_names_the_same_path(self) -> None:
+        """The camera reads back what the phone published. If the RTMP app and the
+        RTSP path ever diverge, the phone streams happily into a path nobody reads
+        and the camera reports OFFLINE."""
+        import re
+
+        guide = (REPO_ROOT / "ops" / "phone-over-internet.md").read_text(encoding="utf-8")
+        rtsp = set(re.findall(r"rtsp://mediamtx:8554/(\w+)", guide))
+        assert rtsp, "the guide must give the RTSP URL the camera uses"
+        for url in self._real_urls():
+            assert self._first_segment(url) in rtsp, (
+                f"{url} publishes to a path the guide never reads back from {rtsp}"
+            )

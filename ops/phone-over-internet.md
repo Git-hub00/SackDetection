@@ -124,21 +124,33 @@ New connection:
 
 | Field | Value |
 |---|---|
-| URL | `rtmp://<VM-public-IP>:1935/live/phone` |
+| URL | `rtmp://<VM-public-IP>:1935/phone/live` |
 | Mode | Publish (Video+Audio is fine) |
 | Target type | RTMP authorization |
 | Login | the `MTX_PUBLISH_USER` you set |
 | Password | the `MTX_PUBLISH_PASS` you set |
 
-> **Two path segments, not one.** RTMP addresses are
+> **Two segments, and the FIRST one is the path.** RTMP addresses are
 > `rtmp://host:port/APP/STREAM`, and Larix refuses to save a URL with only one —
-> *"Can't find rtmp app and stream"*. MediaMTX takes the **last** segment as the path
-> name and ignores the app, so `/live/phone` lands on path `phone`, which is the one
-> declared in the config. `live` is a throwaway word; `/anything/phone` works
-> identically. What must not change is the final segment.
+> *"Can't find rtmp app and stream"*.
+>
+> MediaMTX resolves the path from the **app** segment, so `/phone/live` lands on path
+> `phone` — the one this config declares. The second segment is a throwaway;
+> `/phone/anything` behaves identically. **The first segment is what must be `phone`.**
+>
+> This was established from a real server, not from the documentation. An earlier
+> version of this guide said the LAST segment was the path and gave
+> `/live/phone`; MediaMTX answered
+> `closed: path 'live' is not configured`, five times, while the credentials and the
+> firewall were both already correct. If the docs and the log disagree, believe the
+> log.
+>
+> **Take the path name from the log rather than from here.** When it connects,
+> MediaMTX prints `is publishing to path 'X'`. Whatever `X` is, that is what goes in
+> the camera's RTSP URL: `rtsp://mediamtx:8554/X`.
 >
 > If the Login/Password fields do not authenticate, the credentials can go in the URL
-> instead — `rtmp://<VM-IP>:1935/live/phone?user=USER&pass=PASS` — and leave both
+> instead — `rtmp://<VM-IP>:1935/phone/live?user=USER&pass=PASS` — and leave both
 > fields empty.
 
 Settings → Video: **1280x720**, **15 fps**, bitrate **2 Mbps**. Higher costs mobile data
@@ -196,6 +208,8 @@ worker is processing this camera"* — correct, and deliberate.
 | Larix: *authentication failed* | Credentials disagree | They must match `.env` exactly; restart the service after editing |
 | `docker compose` errors before starting anything | `MTX_PUBLISH_*` unset in `.env` | Set them, then run the generator. The refusal is deliberate and happens before any mount |
 | `mediamtx` exits immediately | `ops/mediamtx.yml` missing or stale | Run `ops/make-ingest-config` and start again |
+| MediaMTX log: `path 'X' is not configured` | The FIRST URL segment is not `phone` | Use `rtmp://<IP>:1935/phone/live` — app segment first |
+| MediaMTX log: `no one is publishing to path 'phone'` | Correct and expected before the phone starts | Start broadcasting, then add the camera |
 | Camera refuses to save | Nothing is publishing | Start the phone broadcasting first, then add the camera |
 | Camera saves then goes OFFLINE | Phone stopped, or mobile signal dropped | Reopen Larix and press record |
 | Video is far behind | Bitrate too high for the uplink | Drop to 1 Mbps / 720p in Larix |
