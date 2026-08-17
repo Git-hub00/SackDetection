@@ -1582,3 +1582,74 @@ class TestFixedBedCalibration:
         created = client.post("/api/areas", json={"name": f"fresh-{uuid4().hex[:8]}"})
         assert created.status_code == 201
         assert created.json()["auto_sessions_possible"] is True
+
+
+class TestRemovingACamera:
+    """SAC-43: there was no way to delete a camera.
+
+    Reported from the deployed VM, where a camera created to hold a calibration
+    pointed at `file:///…mp4`. `RtspSource` refuses a non-RTSP scheme, so its worker
+    died on every restart: a row that was permanently OFFLINE, permanently red, and
+    permanently un-removable.
+    """
+
+    @staticmethod
+    def _allow_probe(monkeypatch) -> None:  # noqa: ANN001
+        """The create endpoint opens the stream before it saves (FS-101). No RTSP
+        server exists here, so the probe is faked exactly as every other camera test
+        in this file fakes it."""
+        from app.vision import stream
+
+        monkeypatch.setattr(
+            stream,
+            "probe_stream",
+            lambda url, **kwargs: {"ok": True, "width": 1920, "height": 1080, "fps": 25.0},
+        )
+
+    def test_a_camera_can_be_deleted(self, client, monkeypatch) -> None:  # noqa: ANN001
+        self._allow_probe(monkeypatch)
+        area = client.post("/api/areas", json={"name": "Bay D"}).json()
+        made = client.post(
+            "/api/cameras",
+            json={
+                "name": "Wrong URL",
+                "area_id": area["id"],
+                "stream_url": "rtsp://probe-ok/stream",
+                "is_primary": True,
+            },
+        )
+        assert made.status_code == 201, made.text
+        camera_id = made.json()["id"]
+        assert client.delete(f"/api/cameras/{camera_id}").status_code == 204
+        assert all(c["id"] != camera_id for c in client.get("/api/cameras").json())
+
+    def test_deleting_a_camera_that_is_gone_is_a_404(self, client) -> None:  # noqa: ANN001
+        assert client.delete("/api/cameras/999999").status_code == 404
+
+    def test_deleting_the_primary_promotes_a_survivor(self, client, monkeypatch) -> None:  # noqa: ANN001
+        self._allow_probe(monkeypatch)
+        """FS-501. An area with no Primary commits NO counts, while every remaining
+        camera still shows a green dot — the silent zero this project keeps meeting.
+        """
+        area = client.post("/api/areas", json={"name": "Bay E"}).json()
+        first = client.post(
+            "/api/cameras",
+            json={
+                "name": "Cam one",
+                "area_id": area["id"],
+                "stream_url": "rtsp://probe-ok/one",
+                "is_primary": True,
+            },
+        ).json()
+        second = client.post(
+            "/api/cameras",
+            json={
+                "name": "Cam two",
+                "area_id": area["id"],
+                "stream_url": "rtsp://probe-ok/two",
+                "is_primary": False,
+            },
+        ).json()
+        assert client.delete(f"/api/cameras/{first['id']}").status_code == 204
+        survivor = next(c for c in client.get("/api/cameras").json() if c["id"] == second["id"])
+        assert survivor["is_primary"] is True, "the area would count nothing"

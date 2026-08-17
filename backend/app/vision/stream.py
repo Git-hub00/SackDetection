@@ -439,7 +439,27 @@ class RtspSource(_CaptureBase):
                 self._capture = None
                 opened = False
             if opened:
+                before = self.health.last_frame_ts
                 yield from self._read_until_failure()
+                if self.health.last_frame_ts != before:
+                    # SAC-43. A connection that DELIVERED FRAMES resets the backoff.
+                    #
+                    # Without this, `attempt` only ever rises. A phone switched off for
+                    # ten minutes drives the delay to its 60 s ceiling, and it stays
+                    # there for the life of the worker — so when the phone comes back
+                    # the camera can sit OFFLINE for another minute, and every later
+                    # dropout waits a full minute too, however brief.
+                    #
+                    # The operator's report was "the camera was on again and it didn't
+                    # show online". It did come back; a minute late, for ever, which is
+                    # indistinguishable from never coming back at all.
+                    #
+                    # Keyed on frames delivered, not on `isOpened()`: a URL that opens
+                    # and yields nothing is the failure that must KEEP backing off,
+                    # or a wrong address becomes a 2-second reconnect storm — the exact
+                    # thing the backoff exists to prevent.
+                    attempt = 0
+                    self.health.reconnect_attempts = 0
             self.close()
             self._mark_offline_if_stale()
             attempt += 1

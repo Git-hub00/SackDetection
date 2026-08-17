@@ -666,7 +666,7 @@ describe('calibration editor', () => {
           onCancel={() => {}}
         />,
       )
-      await userEvent.click(screen.getByRole('button', { name: /Draw fixed bed/ }))
+      await userEvent.click(screen.getByRole('button', { name: /points into the truck/i }))
       const frame = screen.getByRole('presentation')
       // fireEvent, not userEvent: userEvent synthesises its own pointer coordinates
       // and would send every click to (0, 0), which passes the "did it append?" half
@@ -842,5 +842,75 @@ describe('honesty survives the reduction (SAC-42)', () => {
       </MemoryRouter>,
     )
     expect(await screen.findByText(/pre-existing sacks/i)).toBeInTheDocument()
+  })
+})
+
+describe('managing a camera (SAC-43)', () => {
+  /**
+   * Reported from the deployed VM: "it shows one camera and there is no remove
+   * button". A camera pointing at a URL that can never open leaves a worker
+   * crash-looping behind a permanently red row, and there was no way to remove it.
+   */
+  it('removes a camera, but only on a second click', async () => {
+    let deleted: number | null = null
+    routes['DELETE /api/cameras/1'] = () => {
+      deleted = 1
+      return null
+    }
+    const { connect } = fakeSocket()
+    render(
+      <MemoryRouter initialEntries={['/cameras']}>
+        <LiveProvider connect={connect}>
+          <App />
+        </LiveProvider>
+      </MemoryRouter>,
+    )
+    await userEvent.click(await screen.findByRole('button', { name: 'Remove' }))
+    expect(deleted).toBeNull()
+    await userEvent.click(screen.getByRole('button', { name: 'Remove — confirm' }))
+    await waitFor(() => expect(deleted).toBe(1))
+  })
+
+  it('lets a mistaken click back out', async () => {
+    let deleted: number | null = null
+    routes['DELETE /api/cameras/1'] = () => {
+      deleted = 1
+      return null
+    }
+    const { connect } = fakeSocket()
+    render(
+      <MemoryRouter initialEntries={['/cameras']}>
+        <LiveProvider connect={connect}>
+          <App />
+        </LiveProvider>
+      </MemoryRouter>,
+    )
+    await userEvent.click(await screen.findByRole('button', { name: 'Remove' }))
+    await userEvent.click(screen.getByRole('button', { name: 'Keep' }))
+    expect(screen.getByRole('button', { name: 'Remove' })).toBeInTheDocument()
+    expect(deleted).toBeNull()
+  })
+
+  /**
+   * "what is calibration and bed options idk what was that". The buttons named
+   * internal concepts and left the operator to map them onto their own camera. They
+   * are named by where the camera POINTS now — the only thing the operator knows
+   * without reading the FSD.
+   */
+  it('names the counting area by where the camera points', async () => {
+    const { connect } = fakeSocket()
+    render(
+      <MemoryRouter initialEntries={['/cameras']}>
+        <LiveProvider connect={connect}>
+          <App />
+        </LiveProvider>
+      </MemoryRouter>,
+    )
+    await userEvent.click(await screen.findByRole('button', { name: 'Set counting area' }))
+    expect(await screen.findByRole('button', { name: /whole truck/i })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /points into the truck/i })).toBeInTheDocument()
+    for (const jargon of [/loading zone/i, /fixed bed/i, /bed band/i]) {
+      expect(screen.queryByRole('button', { name: jargon })).toBeNull()
+    }
   })
 })

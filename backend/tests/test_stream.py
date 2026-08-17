@@ -362,3 +362,104 @@ class TestRtspCleanup:
         )
         list(source.frames())
         assert delays == [1.0, 2.0, 4.0]  # doubling, capped at the configured max
+
+
+class TestTheCameraComesBackWhenThePhoneDoes:
+    """SAC-43: "the mobile camera is off and again the camera was on … it didnt show
+    the online".
+
+    It did come back — up to a minute late, for ever, which is indistinguishable from
+    never coming back. `attempt` only ever rose: a phone off for ten minutes drove the
+    delay to its 60 s ceiling and left it there for the life of the worker, so every
+    later dropout, however brief, also waited a full minute.
+
+    The reset is keyed on FRAMES DELIVERED rather than on `isOpened()`, because a URL
+    that opens and yields nothing is exactly the case that must keep backing off — a
+    wrong address must not become a two-second reconnect storm.
+    """
+
+    @staticmethod
+    def _source(scripted: list[list[bool]], sleeps: list[float]):  # noqa: ANN205
+        """A capture whose reads follow `scripted`, one inner list per open()."""
+        import numpy as np
+
+        from app.vision.stream import RtspSource, Sampler
+
+        frame = np.zeros((4, 4, 3), dtype=np.uint8)
+        opens = iter(scripted)
+
+        class Capture:
+            def __init__(self) -> None:
+                self._reads = iter(next(opens, [False]))
+
+            @staticmethod
+            def isOpened() -> bool:  # noqa: N802 - the cv2 name
+                return True
+
+            def read(self):  # noqa: ANN202
+                return (True, frame) if next(self._reads, False) else (False, None)
+
+            @staticmethod
+            def release() -> None:
+                return None
+
+        return RtspSource(
+            "rtsp://phone/live",
+            sampler=Sampler(12),
+            capture_factory=lambda _url: Capture(),
+            sleep=sleeps.append,
+            max_reconnects=len(scripted) - 1,
+        )
+
+    def test_a_dropout_after_good_frames_retries_from_the_floor(self) -> None:
+        """Two failures climb to 4 s; a connection that delivers a frame then drops
+        goes back to 2 s instead of continuing to 8 s."""
+        sleeps: list[float] = []
+        source = self._source([[False], [False], [True, False], [False]], sleeps)
+        list(source.frames())
+        assert sleeps[:3] == [2.0, 4.0, 2.0], (
+            f"got {sleeps[:3]}; without the reset this climbs 2, 4, 8 and the camera "
+            "stays OFFLINE for longer after every dropout"
+        )
+
+    def test_a_url_that_never_delivers_keeps_backing_off(self) -> None:
+        """The property that makes the reset safe. A wrong address must not turn into
+        a two-second reconnect storm against a host that cannot serve it."""
+        sleeps: list[float] = []
+        source = self._source([[False], [False], [False], [False]], sleeps)
+        list(source.frames())
+        assert sleeps == [2.0, 4.0, 8.0], sleeps
+
+    def test_frames_after_a_long_outage_reset_the_ceiling(self) -> None:
+        """The operator's exact sequence: a phone off long enough to pin the delay at
+        its 60 s ceiling, then switched back on, then off again. That last wait is the
+        one that used to be another full minute."""
+        sleeps: list[float] = []
+        source = self._source([[False]] * 7 + [[True, False], [False]], sleeps)
+        list(source.frames())
+        assert sleeps[:8] == [2.0, 4.0, 8.0, 16.0, 32.0, 60.0, 60.0, 2.0], sleeps
+
+    def test_recovery_clears_the_reported_attempt_count(self) -> None:
+        """`health.reconnect_attempts` is what the dashboard reports. Left high after
+        a successful reconnect it tells an operator the camera is still struggling
+        while it streams fine.
+
+        Sampled AT each backoff rather than at the end, because the end of a run says
+        nothing about whether the counter was ever cleared in the middle of one.
+        """
+        from app.vision.stream import Sampler
+
+        seen: list[int] = []
+        source: object = None
+        sleeps: list[float] = []
+
+        def record(_delay: float) -> None:
+            assert source is not None
+            seen.append(source.health.reconnect_attempts)
+            sleeps.append(_delay)
+
+        source = self._source([[False], [False], [True, False], [False]], sleeps)
+        source._sleep = record  # noqa: SLF001
+        assert isinstance(source.sampler, Sampler)
+        list(source.frames())
+        assert seen[:3] == [1, 2, 1], f"{seen} — the count never returned to 1"

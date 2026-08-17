@@ -262,6 +262,9 @@ export const api = {
     request<Area>(`/api/areas/${id}/mode`, { method: 'PUT', body: JSON.stringify({ mode }) }),
 
   cameras: () => request<Camera[]>('/api/cameras'),
+  /** SAC-43: there was no way to remove a camera, so every wrong URL was permanent. */
+  deleteCamera: (id: number) =>
+    request<void>(`/api/cameras/${id}`, { method: 'DELETE' }),
   createCamera: (body: {
     name: string
     area_id: number

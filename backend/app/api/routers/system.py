@@ -268,6 +268,39 @@ def update_camera(camera_id: int, body: CameraPatch, db: Session = DbSession) ->
     return CameraOut.model_validate(row)
 
 
+@router.delete("/cameras/{camera_id}", status_code=204)
+def delete_camera(camera_id: int, db: Session = DbSession) -> Response:
+    """SAC-43. There was no way to remove a camera at all.
+
+    A wrong URL, a phone that moved, a camera created to hold a calibration — every
+    mistake was permanent, and a camera whose stream can never open leaves a worker
+    crash-looping and a red row on the screen for ever.
+
+    Count events are NOT deleted with it. `count_events.camera_id` is `SET NULL`, so
+    an analysis that has already been signed off keeps its number; what disappears is
+    the camera, not the history of what it counted. Deleting the counts to tidy up a
+    row would destroy the only record of a load.
+    """
+    row = db.get(Camera, camera_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="camera not found")
+    was_primary, area_id = row.is_primary, row.area_id
+    db.delete(row)
+    db.flush()
+    if was_primary:
+        # FS-501: exactly one Primary commits counts for an area. Deleting the
+        # Primary without promoting anyone leaves the area counting NOTHING while
+        # every remaining camera still shows a green dot — the silent-zero shape
+        # this project keeps meeting. Promote the oldest survivor.
+        heir = db.execute(
+            select(Camera).where(Camera.area_id == area_id).order_by(Camera.id).limit(1)
+        ).scalar_one_or_none()
+        if heir is not None:
+            heir.is_primary = True
+    db.commit()
+    return Response(status_code=204)
+
+
 @router.put("/cameras/{camera_id}/calibration", response_model=CameraOut)
 def set_calibration(camera_id: int, body: CalibrationIn, db: Session = DbSession) -> CameraOut:
     """FS-103. Versioned in JSONB, and validated before it can silence a camera.

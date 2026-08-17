@@ -116,7 +116,12 @@ export function CalibrationEditor({
   return (
     <div className="space-y-2">
       <p className="text-xs text-slate-400">
-        Click the frame to trace the loading zone. Drag the two orange lines to the top and bottom
+        {/* SAC-43: "what is calibration and bed options idk what was that". The old
+            wording named the internal concepts — loading zone, bed band, fixed bed —
+            and left the operator to work out which applied to their camera. It says
+            what to DO now, and the two modes are named by where the camera points,
+            which is the only thing the operator actually knows. */}
+        Draw around the part of the picture where sacks are loaded. Drag the two orange lines to the top and bottom
         of the vehicle bed.
       </p>
 
@@ -134,15 +139,15 @@ export function CalibrationEditor({
             aria-pressed={drawing === mode}
             onClick={() => setDrawing(mode)}
           >
-            {mode === 'zone' ? 'Draw loading zone' : 'Draw fixed bed (optional)'}
+            {mode === 'zone' ? 'Camera sees the whole truck' : 'Camera points into the truck'}
           </Button>
         ))}
       </div>
 
       <p className="text-xs text-slate-500">
         {drawing === 'zone'
-          ? 'Clicks add points to the blue loading-zone outline.'
-          : 'Clicks add points to the green bed outline. Use this when the camera looks into the bed and never sees the whole vehicle. Leave it empty otherwise.'}
+          ? 'Click around the loading area. Use this when the whole truck is in shot.'
+          : 'Click around the floor of the truck bed. Use this when the camera looks down INTO the truck and never sees the whole vehicle — a phone on a pole, for example. With this mode you press Start loading yourself; the system cannot spot a truck it cannot see.'}
       </p>
 
       <div

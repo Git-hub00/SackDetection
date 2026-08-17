@@ -196,6 +196,7 @@ function Cameras({
 }) {
   const [adding, setAdding] = useState(false)
   const [calibrating, setCalibrating] = useState<number | null>(null)
+  const [confirmRemove, setConfirmRemove] = useState<number | null>(null)
   const [actionError, setActionError] = useState<string | null>(null)
   const [form, setForm] = useState({ name: '', area_id: '', stream_url: '', is_primary: false })
   const [busy, setBusy] = useState(false)
@@ -329,8 +330,31 @@ function Cameras({
                   <Button
                     onClick={() => setCalibrating(calibrating === camera.id ? null : camera.id)}
                   >
-                    {calibrating === camera.id ? 'Close editor' : 'Calibrate'}
+                    {calibrating === camera.id ? 'Close' : 'Set counting area'}
                   </Button>
+                  {/* SAC-43. There was no way to remove a camera. A wrong URL, a phone
+                      that moved, a camera made to hold a calibration — every mistake
+                      was permanent, and one whose stream can never open leaves a worker
+                      crash-looping behind a red row for ever.
+                      Two clicks, because deleting a camera is not undoable and the
+                      button sits beside one that only opens an editor. */}
+                  {confirmRemove === camera.id ? (
+                    <>
+                      <Button
+                        tone="danger"
+                        onClick={async () => {
+                          await api.deleteCamera(camera.id)
+                          setConfirmRemove(null)
+                          onChanged()
+                        }}
+                      >
+                        Remove — confirm
+                      </Button>
+                      <Button onClick={() => setConfirmRemove(null)}>Keep</Button>
+                    </>
+                  ) : (
+                    <Button onClick={() => setConfirmRemove(camera.id)}>Remove</Button>
+                  )}
                 </span>
               </div>
 
