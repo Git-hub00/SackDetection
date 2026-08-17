@@ -1749,3 +1749,55 @@ class TestTheCameraReportsItsAnalysisRate:
         )
         assert entry["analysis_fps"] is None
         assert not any("Analysing at" in banner for banner in entry["banners"])
+
+    def test_every_camera_response_carries_its_warnings(
+        self, client: Any, monkeypatch: Any
+    ) -> None:
+        """A field populated on one response and empty on another for the same row is
+        worse than one that is always absent: it reads as "this camera is fine now".
+
+        Four endpoints built the response directly and returned `banners: []`, so a
+        camera created below the quality floor reported no warning on the response that
+        confirmed its creation, and the same field arrived populated a moment later from
+        the list endpoint.
+        """
+        from app.vision import stream
+
+        monkeypatch.setattr(
+            stream,
+            "probe_stream",
+            # Below the 1920x1080 floor, so this camera has something to warn about.
+            lambda url, **kwargs: {
+                "ok": True,
+                "width": 1280,
+                "height": 720,
+                "fps": 15.0,
+                "below_floor": True,
+            },
+        )
+        area = client.post("/api/areas", json={"name": "rate-banners"}).json()
+        made = client.post(
+            "/api/cameras",
+            json={
+                "name": "phone",
+                "area_id": area["id"],
+                "stream_url": "rtsp://phone/banners",
+                "is_primary": True,
+            },
+        )
+        assert made.status_code == 201, made.text
+        camera_id = made.json()["id"]
+
+        def below_floor_warning(body: dict) -> list[str]:
+            return [line for line in body["banners"] if "Below recommended quality" in line]
+
+        assert below_floor_warning(made.json()), made.json()["banners"]
+        # And on every other response that returns this camera.
+        assert below_floor_warning(
+            client.put(f"/api/cameras/{camera_id}", json={"name": "phone 2"}).json()
+        )
+        assert below_floor_warning(
+            client.post(f"/api/cameras/{camera_id}/recording", json={"policy": "OFF"}).json()
+        )
+        listed = next(row for row in client.get("/api/cameras").json() if row["id"] == camera_id)
+        assert below_floor_warning(listed)

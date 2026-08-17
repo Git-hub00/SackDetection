@@ -167,6 +167,21 @@ def set_area_mode(area_id: int, body: AreaModeIn, db: Session = DbSession) -> Ar
 # ── Cameras ────────────────────────────────────────────────────────────────
 
 
+def _camera_out(row: Camera, settings: Settings) -> CameraOut:
+    """One camera, with the warnings that belong to it.
+
+    Every endpoint that returns a camera goes through here. Four of them used to build
+    the response directly, so `banners` came back empty — the operator's own
+    `below_floor` camera reported no warning right after they created it, and the
+    Cameras screen filled the same field in from the list endpoint a moment later. A
+    field that is populated on one response and empty on another for the same row is
+    worse than one that is always absent: it reads as "this camera is fine now".
+    """
+    camera = CameraOut.model_validate(row)
+    camera.banners = _banners_for(camera, settings)
+    return camera
+
+
 @router.get("/cameras", response_model=list[CameraOut])
 def list_cameras(db: Session = DbSession, settings: Settings = AppSettings) -> list[CameraOut]:
     """The camera list, with `status` corrected for whether a worker is running.
@@ -195,7 +210,9 @@ def list_cameras(db: Session = DbSession, settings: Settings = AppSettings) -> l
 
 
 @router.post("/cameras", response_model=CameraOut, status_code=201)
-def create_camera(body: CameraIn, db: Session = DbSession) -> CameraOut:
+def create_camera(
+    body: CameraIn, db: Session = DbSession, settings: Settings = AppSettings
+) -> CameraOut:
     """FS-101: probe before accepting. A camera that cannot be opened is a 422 with
     the reason, not a row that silently never produces frames."""
     from app.vision.stream import probe_stream
@@ -227,11 +244,16 @@ def create_camera(body: CameraIn, db: Session = DbSession) -> CameraOut:
         )
     db.commit()
     db.refresh(row)
-    return CameraOut.model_validate(row)
+    return _camera_out(row, settings)
 
 
 @router.put("/cameras/{camera_id}", response_model=CameraOut)
-def update_camera(camera_id: int, body: CameraPatch, db: Session = DbSession) -> CameraOut:
+def update_camera(
+    camera_id: int,
+    body: CameraPatch,
+    db: Session = DbSession,
+    settings: Settings = AppSettings,
+) -> CameraOut:
     row = db.get(Camera, camera_id)
     if row is None:
         raise HTTPException(status_code=404, detail="camera not found")
@@ -273,7 +295,7 @@ def update_camera(camera_id: int, body: CameraPatch, db: Session = DbSession) ->
             )
     db.commit()
     db.refresh(row)
-    return CameraOut.model_validate(row)
+    return _camera_out(row, settings)
 
 
 @router.delete("/cameras/{camera_id}", status_code=204)
@@ -310,7 +332,12 @@ def delete_camera(camera_id: int, db: Session = DbSession) -> Response:
 
 
 @router.put("/cameras/{camera_id}/calibration", response_model=CameraOut)
-def set_calibration(camera_id: int, body: CalibrationIn, db: Session = DbSession) -> CameraOut:
+def set_calibration(
+    camera_id: int,
+    body: CalibrationIn,
+    db: Session = DbSession,
+    settings: Settings = AppSettings,
+) -> CameraOut:
     """FS-103. Versioned in JSONB, and validated before it can silence a camera.
 
     **The wire format is normalised 0–1**, which is what the editor draws and what
@@ -409,11 +436,16 @@ def set_calibration(camera_id: int, body: CalibrationIn, db: Session = DbSession
     }
     db.commit()
     db.refresh(row)
-    return CameraOut.model_validate(row)
+    return _camera_out(row, settings)
 
 
 @router.post("/cameras/{camera_id}/recording", response_model=CameraOut)
-def set_recording(camera_id: int, body: RecordingIn, db: Session = DbSession) -> CameraOut:
+def set_recording(
+    camera_id: int,
+    body: RecordingIn,
+    db: Session = DbSession,
+    settings: Settings = AppSettings,
+) -> CameraOut:
     row = db.get(Camera, camera_id)
     if row is None:
         raise HTTPException(status_code=404, detail="camera not found")
@@ -421,7 +453,7 @@ def set_recording(camera_id: int, body: RecordingIn, db: Session = DbSession) ->
     row.recording_retention_days = body.retention_days
     db.commit()
     db.refresh(row)
-    return CameraOut.model_validate(row)
+    return _camera_out(row, settings)
 
 
 # ── Alerts ─────────────────────────────────────────────────────────────────
@@ -665,7 +697,7 @@ class _Bannerable(Protocol):
     def analysis_fps(self) -> float | None: ...
 
 
-def _banners_for(camera: _Bannerable, settings: Settings | None = None) -> list[str]:
+def _banners_for(camera: _Bannerable, settings: Settings) -> list[str]:
     from app.vision.health import (
         BANNER_BELOW_FLOOR,
         BANNER_OFFLINE,
@@ -683,13 +715,16 @@ def _banners_for(camera: _Bannerable, settings: Settings | None = None) -> list[
     # SAC-45. A camera can be OK, in focus, above the quality floor, and still be
     # analysed too slowly to count a dropping sack. That is a separate fact from every
     # status above, so it is a separate banner rather than a status that would hide one.
-    if settings is not None:
-        floor = settings.pipeline.min_analysis_fps
-        measured = camera.analysis_fps
-        # `is not None` explicitly: a measured 0.0 means "analysing nothing at all",
-        # which is the most alarming reading there is and must not be skipped as falsy.
-        if floor > 0 and measured is not None and measured < floor:
-            out.append(low_rate_banner(measured, floor, settings.fsm.t_confirm_in_s))
+    #
+    # `settings` is required rather than optional: as a default-None parameter, a caller
+    # that forgot it got a response with this warning silently missing, which is the
+    # failure mode the warning exists to prevent.
+    floor = settings.pipeline.min_analysis_fps
+    measured = camera.analysis_fps
+    # `is not None` explicitly: a measured 0.0 means "analysing nothing at all", which
+    # is the most alarming reading there is and must not be skipped as falsy.
+    if floor > 0 and measured is not None and measured < floor:
+        out.append(low_rate_banner(measured, floor, settings.fsm.t_confirm_in_s))
     return out
 
 
