@@ -124,10 +124,22 @@ New connection:
 
 | Field | Value |
 |---|---|
-| URL | `rtmp://<VM-public-IP>:1935/phone` |
-| Mode | Publish |
+| URL | `rtmp://<VM-public-IP>:1935/live/phone` |
+| Mode | Publish (Video+Audio is fine) |
+| Target type | RTMP authorization |
 | Login | the `MTX_PUBLISH_USER` you set |
 | Password | the `MTX_PUBLISH_PASS` you set |
+
+> **Two path segments, not one.** RTMP addresses are
+> `rtmp://host:port/APP/STREAM`, and Larix refuses to save a URL with only one —
+> *"Can't find rtmp app and stream"*. MediaMTX takes the **last** segment as the path
+> name and ignores the app, so `/live/phone` lands on path `phone`, which is the one
+> declared in the config. `live` is a throwaway word; `/anything/phone` works
+> identically. What must not change is the final segment.
+>
+> If the Login/Password fields do not authenticate, the credentials can go in the URL
+> instead — `rtmp://<VM-IP>:1935/live/phone?user=USER&pass=PASS` — and leave both
+> fields empty.
 
 Settings → Video: **1280x720**, **15 fps**, bitrate **2 Mbps**. Higher costs mobile data
 and adds delay for no counting benefit — the pipeline samples 12 fps anyway.

@@ -368,3 +368,71 @@ class TestPhoneOverInternetIngest:
         assert config["rtmp"] is True and config["rtsp"] is True
         for off in ("hls", "webrtc", "srt", "api", "metrics", "pprof", "playback"):
             assert config[off] is False, f"{off} should be off on a public address"
+
+
+class TestTheDocumentedRtmpUrl:
+    """SAC-37 follow-up: the URL the operator types into the phone.
+
+    The guide said `rtmp://<IP>:1935/phone`. RTMP addresses are
+    `rtmp://host:port/APP/STREAM`, and Larix Broadcaster refuses to save a
+    single-segment URL outright — "Can't find rtmp app and stream". The guide was
+    unusable at the one step it exists for, and nothing caught it because no test
+    had an opinion about that URL.
+
+    MediaMTX takes the LAST segment as the path name and ignores the app, so
+    `/live/phone` resolves to path `phone` — the one the config declares and the one
+    the publish credential is scoped to. Three things must agree: the URL, the
+    declared path, and the permission. Two out of three authenticates and then fails
+    on an undeclared path, with nothing obviously wrong.
+    """
+
+    @staticmethod
+    def _last_segment(url: str) -> str:
+        return [s for s in url.split("?")[0].split("/") if s][-1]
+
+    @classmethod
+    def _real_urls(cls) -> list[str]:
+        """The URLs an operator types, not the schema illustration.
+
+        The guide quotes `rtmp://host:port/APP/STREAM` to explain the shape RTMP
+        clients demand. Placeholders are capitalised throughout, so a final segment
+        in capitals marks a form to read rather than an address to use.
+        """
+        import re
+
+        guide = (REPO_ROOT / "ops" / "phone-over-internet.md").read_text(encoding="utf-8")
+        found = re.findall(r"rtmp://[^\s`'\"]+", guide)
+        return [u for u in found if not cls._last_segment(u).isupper()]
+
+    @staticmethod
+    def _template() -> dict:
+        import yaml
+
+        return yaml.safe_load(
+            (REPO_ROOT / "ops" / "mediamtx.template.yml").read_text(encoding="utf-8")
+        )
+
+    def test_the_publish_url_has_an_app_and_a_stream_segment(self) -> None:
+        urls = self._real_urls()
+        assert urls, "the guide must give an rtmp:// URL to publish to"
+        for url in urls:
+            after_host = url.split("://", 1)[1].split("/", 1)
+            assert len(after_host) == 2, f"{url} has no path at all"
+            segments = [s for s in after_host[1].split("?")[0].split("/") if s]
+            assert len(segments) >= 2, (
+                f"{url} has one path segment; RTMP clients require app AND stream"
+            )
+
+    def test_the_last_segment_matches_the_declared_mediamtx_path(self) -> None:
+        declared = set(self._template()["paths"])
+        for url in self._real_urls():
+            last = self._last_segment(url)
+            assert last in declared, f"{url} publishes to {last!r}, not in {declared}"
+
+    def test_the_publish_permission_covers_that_path(self) -> None:
+        users = self._template()["authInternalUsers"]
+        publisher = next(u for u in users if u["user"] == "__PUBLISH_USER__")
+        allowed = {p["path"] for p in publisher["permissions"] if p["action"] == "publish"}
+        for url in self._real_urls():
+            last = self._last_segment(url)
+            assert last in allowed, f"{url} targets {last!r}; publish allows {allowed}"
