@@ -33,7 +33,7 @@ VM, and the counting system reads it back from inside Docker.
 [Phone] ──RTMP push over the internet──▶ [VM :1935  mediamtx]
                                               │  (compose network, not public)
                                               ▼
-                                    rtsp://mediamtx:8554/phone
+                                    rtsp://mediamtx:8554/phone/live
                                               │
                                               ▼
                                      camera worker → boxes + count
@@ -62,35 +62,36 @@ worked around here.
 
 ## Which of the two modes you want
 
-There are two ways to keep strangers out of the ingest port, and **which one you can use
-depends on your phone app, not on your preference.**
+There are two ways to keep strangers out of the ingest port.
 
 | | **Address-restricted** (`-Open`) | **Password** |
 |---|---|---|
 | What stops strangers | Cloud firewall: only your phone's IP may connect | A publish password |
-| Works with **Larix Broadcaster** | **Yes** | **No** — see below |
+| Verified to reach the server from Larix | **Yes** | Not yet |
 | Works with ffmpeg / OBS | Yes | Yes |
 | Cost | Re-check the IP when it changes on mobile data | None |
 
-**If you are using Larix Broadcaster on a phone — which is what this guide recommends —
-use the address-restricted mode.** Not as a shortcut. The password mode *cannot* work
-with that client, for a reason that is in the server's source code:
+**Start with `-Open`.** It is the mode a real phone has been observed getting through, and
+it takes the credential question out of the way while you get the path, the firewall and
+the camera row working. Once video is flowing you can try the password mode if you want
+it; the note at the end of this guide says what to expect.
 
-> MediaMTX builds the stream path by joining the two segments of your URL —
-> `"/" + app + "/" + stream` — and reads the publish credentials from the **query string
-> of that same joined URL**. Larix sends the first segment and not the second: proof is
-> that a URL of `…/live/phone` made the server log `path 'live' is not configured`, when
-> a server that had received both segments would have said `path 'live/phone'`. A
-> `?user=…&pass=…` written after the second segment therefore travels with the segment
-> that never arrives. The server sees no credentials at all and answers
-> `authentication failed` — with the correct password typed correctly.
+> **Why the password mode is "not yet" rather than "no".** An earlier version of this
+> guide claimed a phone could never send RTMP credentials at all. That claim rested on
+> reading a partial log — `path 'live' is not configured` — as proof that the second URL
+> segment never reached the server. It does reach the server: with authentication removed,
+> the same setup logged `path 'phone/live' is not configured`, naming **both** segments.
 >
-> There is also no fallback: MediaMTX implements the challenge-response handshake that
-> Larix's "RTMP authorization" target type performs for **RTSP only, not for RTMP**. So
-> that mode fails too, and for a different reason.
+> The likelier explanation for the `authentication failed` that was seen is much duller:
+> the publish permission in the config was scoped to path `phone` while the stream
+> actually arrives on `phone/live`, and MediaMTX reports a permission that does not cover
+> the requested path as an authentication failure. That mismatch is fixed now. Whether
+> Larix then carries `?user=…&pass=…` through to the server is untested, which is why the
+> table says what it says.
 >
-> This cost a real operator several rounds of re-checking a password that was never the
-> problem. The address restriction is the control that actually holds here.
+> One thing about the password mode *is* settled: do not use Larix's **"RTMP
+> authorization"** target type. That performs a challenge-response handshake MediaMTX
+> implements for RTSP only, never for RTMP.
 
 ---
 
@@ -222,23 +223,31 @@ push, and serving is the direction that cannot work here.
 > **No `?user=…&pass=…` on the URL.** In `-Open` mode there is nothing to authenticate
 > with, and as explained above the server would not receive it anyway.
 
-> **Two segments, and the FIRST one is the path.** RTMP addresses are
-> `rtmp://host:port/APP/STREAM`, and Larix refuses to save a URL with only one —
+> **Two segments, and the path is BOTH of them joined.** RTMP addresses are
+> `rtmp://host:port/APP/STREAM`, and Larix refuses a URL with only one —
 > *"Can't find rtmp app and stream"*.
 >
-> MediaMTX resolves the path from the **app** segment, so `/phone/live` lands on path
-> `phone` — the one this config declares. The second segment is a throwaway;
-> `/phone/anything` behaves identically. **The first segment is what must be `phone`.**
+> MediaMTX joins them: `rtmp://…/phone/live` arrives as the stream path
+> **`phone/live`**, which is what this config declares. The second segment is not a
+> throwaway — change it and you are publishing somewhere else.
 >
-> This was established from a real server, not from the documentation. An earlier
-> version of this guide said the LAST segment was the path and gave `/live/phone`;
-> MediaMTX answered `closed: path 'live' is not configured`, five times, while the
-> credentials and the firewall were both already correct. If the docs and the log
-> disagree, believe the log.
+> This took three attempts, all corrected from a real server rather than from the
+> documentation:
 >
-> **Take the path name from the log rather than from here.** When it connects,
-> MediaMTX prints `is publishing to path 'X'`. Whatever `X` is, that is what goes in
-> the camera's RTSP URL: `rtsp://mediamtx:8554/X`.
+> | The guide said | The server answered |
+> |---|---|
+> | `/phone` | Larix: *"Can't find rtmp app and stream"* |
+> | `/live/phone` | `closed: path 'live' is not configured` |
+> | `/phone/live`, with `phone` declared | `closed: path 'phone/live' is not configured` |
+>
+> The second answer was read as "the FIRST segment is the path". It is not, and the
+> mistake survived because the next attempt produced a *different* error — an
+> authentication one — which felt like progress. It was the same fault, hidden by the
+> fact that MediaMTX checks credentials before it looks the path up.
+>
+> **Take the path from the log, not from here.** On success MediaMTX prints
+> `is publishing to path 'X'`. Whatever `X` is, that exact string is what goes in the
+> camera's RTSP URL: `rtsp://mediamtx:8554/X`.
 
 Settings → Video: **1280x720**, **15 fps**, bitrate **2 Mbps**. Higher costs mobile data
 and adds delay for no counting benefit — the pipeline samples 12 fps anyway.
@@ -261,7 +270,7 @@ the config are all right.
 |---|---|
 | Name | `Phone` |
 | Loading area | pick one (create it under **Loading areas** first) |
-| Stream URL | `rtsp://mediamtx:8554/phone` |
+| Stream URL | `rtsp://mediamtx:8554/phone/live` |
 | Primary | ticked |
 
 > **`mediamtx`, not the public IP.** That is the service's name on Docker's internal
@@ -309,29 +318,41 @@ On mobile data, also re-check the phone's IP against the firewall rule from step
 | `Select-String` on the config prints nothing | You ran it inside the container | Read the host file; the image has no `cat` |
 | `docker compose` errors before starting anything | `MTX_PUBLISH_*` unset in `.env` | Set them, then run the generator. Required in `-Open` mode too, though the values are ignored |
 | `mediamtx` exits immediately | `ops/mediamtx.yml` missing or stale | Run `ops/make-ingest-config` and start again |
-| MediaMTX log: `path 'X' is not configured` | The FIRST URL segment is not `phone` | Use `rtmp://<IP>:1935/phone/live` — app segment first |
+| MediaMTX log: `path 'phone/live' is not configured` | Old config declaring `phone` only | `git pull`, re-run the generator, `up -d --force-recreate mediamtx` |
+| MediaMTX log: `path 'X' is not configured` for some other X | The URL path and the declared path differ | Both segments joined must equal `phone/live` |
 | MediaMTX log: `no one is publishing to path 'phone'` | Correct and expected before the phone starts | Start broadcasting, then add the camera |
 | Camera refuses to save | Nothing is publishing | Start the phone broadcasting first, then add the camera |
 | Camera saves then goes OFFLINE | Phone stopped, mobile signal dropped, or the IP changed | Reopen Larix and press record; re-check the firewall source IP |
 | Video is far behind | Bitrate too high for the uplink | Drop to 1 Mbps / 720p in Larix |
 | Everything green, count 0 | Wrong calibration mode, or no session | See step 6 |
 
-### If you must keep a password
+### If you want the password mode
 
-Only worth trying with a client that puts the query string on the **first** URL
-segment. ffmpeg does:
+Now that the declared path is `phone/live`, the publish permission covers the path the
+stream actually arrives on, so this is worth a try — it was not before.
+
+```powershell
+.\ops\make-ingest-config.ps1            # no -Open
+docker compose --profile ingest up -d --force-recreate mediamtx
+```
+
+In Larix, keep Target type on **Default (no authorization)** and append the credentials
+to the URL:
 
 ```
-ffmpeg -re -i input.mp4 -c copy -f flv "rtmp://<IP>:1935/phone?user=USER&pass=PASS"
+rtmp://<VM-public-IP>:1935/phone/live?user=USER&pass=PASS
 ```
 
-**Untested from a phone.** Larix might be coaxed into it by writing the URL as
-`rtmp://<IP>:1935/phone?user=USER&pass=PASS&x=/live`, so that the query lands on the app
-segment and `/live` is swallowed by a throwaway parameter. If the log then says
-`is publishing to path 'phone'`, it worked. If it says anything else, stop and use
-`-Open`; the address restriction is a real control, not a weaker one.
+Then read the log. `is publishing to path 'phone/live'` means it worked and you can
+narrow nothing else. `authentication failed` means Larix is not forwarding the query
+string, in which case go back to `-Open` — the address restriction is a real control, not
+a weaker one, and there is no third option to hunt for.
 
----
+ffmpeg puts the query on the app segment and is known to work:
+
+```
+ffmpeg -re -i input.mp4 -c copy -f flv "rtmp://<IP>:1935/phone/live?user=USER&pass=PASS"
+```
 
 ## The simpler alternative
 
@@ -354,18 +375,31 @@ publish permission scoped to the one declared path, turn every other listener of
 in `-Open` mode leave no copy of the password in the file; and the camera URL is the same
 RTSP form the worker already accepts and probes.
 
-What is verified by a real operator's server logs: the path comes from the first URL
-segment; a single-segment URL is refused by Larix; `authentication failed` survives a
-correct password. The claim about *why* it survives comes from MediaMTX 1.9.3's own
-source — `createURL` joins `"/" + app + "/" + play` and the credentials are read from
-that URL's query string — combined with a logged path of `live` for a URL of
-`/live/phone`, which is only possible if the second segment arrived empty.
+What is verified by a real operator's server logs, in the order it was learned:
+
+- Larix refuses a single-segment URL.
+- With `/live/phone` the server logged `path 'live' is not configured`.
+- With `/phone/live` and `phone` declared, and authentication removed so nothing masked
+  it, the server logged **`path 'phone/live' is not configured`** — so the stream path is
+  both segments joined, exactly as `createURL` in MediaMTX 1.9.3 says
+  (`url.ParseRequestURI("/" + app + "/" + play)`). The config now declares `phone/live`.
+- The phone's packets reach the VM, and anonymous publishing passes authentication.
+
+Not verified: whether Larix forwards `?user=…&pass=…` to the server. The
+`authentication failed` that was seen is most plausibly the publish permission having
+been scoped to `phone` while the stream arrived on `phone/live` — MediaMTX reports a
+permission that does not cover the requested path as an authentication failure, and it
+checks credentials *before* it looks the path up, which is why the real fault stayed
+hidden behind an auth error for two rounds. That mismatch is fixed; the credential
+question is untested and `-Open` does not depend on the answer.
 
 The first version of this shipped a config using settings that **do not exist in this
 version of MediaMTX**, and the tests passed because they searched the file for a string
-instead of parsing it. That is why the tests now parse, and why the generator is
-exercised for real in `backend/tests/test_compose.py` rather than inspected.
+instead of parsing it. That is why the tests now parse, why the generator is exercised
+for real in `backend/tests/test_compose.py`, and why the path assertion there compares
+the WHOLE URL path against the declared one rather than picking a segment — the two
+wrong versions of this guide would both have passed a per-segment check.
 
-The step that tells you the truth is **`is publishing to path 'phone'` in the log**, and
-then **adding the camera** — the form opens the stream before writing the row, so a
+The step that tells you the truth is **`is publishing to path 'phone/live'` in the log**,
+and then **adding the camera** — the form opens the stream before writing the row, so a
 camera that saves is a camera that works.

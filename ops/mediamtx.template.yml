@@ -56,7 +56,7 @@ authInternalUsers:
     ips: []
     permissions:
       - action: publish
-        path: phone
+        path: phone/live
 
   # The camera worker. Anonymous, because the alternative is a second password
   # embedded in the camera's stream URL, which is stored in the database in clear and
@@ -70,13 +70,32 @@ authInternalUsers:
     ips: []
     permissions:
       - action: read
-        path: phone
+        path: phone/live
 
 pathDefaults:
   # Streams arrive from a publisher; nothing is pulled from elsewhere.
   source: publisher
 
 paths:
-  # Declared explicitly. With only this path defined, a publisher cannot create a
-  # stream of its own by pushing to a name nobody configured.
-  phone:
+  # TWO SEGMENTS, AND BOTH OF THEM MATTER — observed on a real server, twice.
+  #
+  # MediaMTX builds the stream path from the RTMP handshake as
+  # `"/" + app + "/" + stream` (createURL, internal/protocols/rtmp/conn.go) with a
+  # trailing slash trimmed. So `rtmp://host:1935/phone/live` arrives as the path
+  # `phone/live`, not `phone`:
+  #
+  #     [RTMP] closed: path 'phone/live' is not configured
+  #
+  # An earlier version of this file declared `phone` on the belief that the FIRST
+  # segment was the path. It is not, and the belief cost an operator a full round
+  # of debugging on a stack where the firewall and the credentials were both
+  # already correct. Larix Broadcaster refuses a single-segment URL outright
+  # ("Can't find rtmp app and stream"), so two segments is not optional and the
+  # declared path has to be the pair.
+  #
+  # Declared explicitly rather than by wildcard: with only this path defined, a
+  # publisher cannot create a stream of its own by pushing to a name nobody
+  # configured.
+  #
+  # The camera reads it back at rtsp://mediamtx:8554/phone/live — same path.
+  phone/live:

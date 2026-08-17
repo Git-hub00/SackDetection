@@ -330,7 +330,11 @@ class TestPhoneOverInternetIngest:
             (REPO_ROOT / "ops" / "mediamtx.template.yml").read_text(encoding="utf-8")
         )
         publisher = next(u for u in config["authInternalUsers"] if u["user"] == "__PUBLISH_USER__")
-        assert publisher["permissions"] == [{"action": "publish", "path": "phone"}]
+        # Derived from `paths`, not hardcoded: the declared path changed from `phone`
+        # to `phone/live` once a real server showed MediaMTX joins both URL segments,
+        # and a hardcoded name here would have had to be edited rather than pass.
+        declared = list(config["paths"])
+        assert publisher["permissions"] == [{"action": "publish", "path": declared[0]}]
 
     def test_the_template_carries_no_real_secret(self) -> None:
         text = (REPO_ROOT / "ops" / "mediamtx.template.yml").read_text(encoding="utf-8")
@@ -355,7 +359,10 @@ class TestPhoneOverInternetIngest:
             (REPO_ROOT / "ops" / "mediamtx.template.yml").read_text(encoding="utf-8")
         )
         assert config["pathDefaults"]["source"] == "publisher"
-        assert list(config["paths"]) == ["phone"]
+        assert list(config["paths"]) == ["phone/live"], (
+            "MediaMTX joins the RTMP app and stream segments, so the declared path "
+            "must be the pair — `phone` alone gets `path 'phone/live' is not configured`"
+        )
 
     def test_only_rtmp_in_and_rtsp_out_are_enabled(self) -> None:
         """Every other listener is a public port serving a playback path nothing
@@ -373,43 +380,49 @@ class TestPhoneOverInternetIngest:
 class TestTheDocumentedRtmpUrl:
     """SAC-37 follow-up: the URL the operator types into the phone.
 
-    Two corrections landed here, both found on a real device rather than by anything
-    in this repository.
+    Three corrections landed here, every one found on a real device and none of them
+    by anything in this repository. The rule this class now encodes is the one
+    MediaMTX 1.9.3 actually implements, in ``createURL``
+    (internal/protocols/rtmp/conn.go)::
 
-    First: the guide gave `rtmp://<IP>:1935/phone`. RTMP addresses are
-    `rtmp://host:port/APP/STREAM` and Larix Broadcaster refuses a single-segment URL
-    outright — "Can't find rtmp app and stream".
+        url.ParseRequestURI("/" + app + "/" + play)
 
-    Second, and worse: the replacement was `/live/phone`, written on the belief that
-    MediaMTX reads the LAST segment as the path name. It does not. The running server
-    answered, five times::
+    followed by ``pathNameAndQuery``, which trims a trailing slash and takes the
+    path. **The stream path is the WHOLE path of the URL, both segments joined.**
 
-        [RTMP] closed: path 'live' is not configured
+    What went wrong on the way to that one sentence:
 
-    It resolves the path from the **app** — the FIRST segment. So the URL must be
-    `/phone/live`, and this test asserts that, because the belief that produced the
-    wrong version came from reading documentation while a real log said otherwise.
+    1. The guide gave `rtmp://<IP>:1935/phone`. Larix Broadcaster refuses a
+       single-segment URL outright — "Can't find rtmp app and stream". So two
+       segments is not a style choice.
+    2. The replacement was `/live/phone`, on the belief that the LAST segment was
+       the path. The server answered `path 'live' is not configured`.
+    3. That log was then read as "the FIRST segment is the path" — wrong again, and
+       wrong in a way that *looked* confirmed, because the next URL (`/phone/live`)
+       stopped producing a path error and started producing an auth error, which
+       auth being checked first fully explains. With authentication removed the
+       server said what it had meant all along::
 
-    Three things have to agree: the first path segment of the URL, the declared path
-    in the template, and the scope of the publish permission. Two of the three
-    authenticates and is then refused for an unconfigured path — credentials correct,
-    firewall correct, nothing obviously wrong.
+           [RTMP] closed: path 'phone/live' is not configured
 
-    Third correction, from the same server: `?user=…&pass=…` written after the SECOND
-    segment never reaches MediaMTX at all. 1.9.3 builds the path as
-    ``createURL`` → ``url.ParseRequestURI("/" + app + "/" + play)`` and then reads the
-    credentials from *that* URL's query string. A logged path of `live` for a URL of
-    `/live/phone` is only possible if `play` arrived empty — so anything attached to it,
-    the query included, arrived with it. The server saw no credentials and said
-    `authentication failed` while the password was correct. Hence
-    `test_credentials_ride_on_the_first_segment_or_nowhere`.
+       Both segments arrive. The path is the pair.
+
+    The lesson worth keeping is not about RTMP. Twice a partial log was treated as
+    confirmation of a theory it did not distinguish, and each time the next symptom
+    was different enough to feel like progress. `_path` below is derived from the
+    source, and the assertion is that the DECLARED path equals the whole thing —
+    not that some segment of it appears somewhere.
     """
 
     @staticmethod
-    def _first_segment(url: str) -> str:
-        """The RTMP *app*, which is what MediaMTX matches against `paths`."""
+    def _path(url: str) -> str:
+        """The stream path MediaMTX resolves: every segment, joined, no query.
+
+        Not "the first segment" and not "the last" — see the class docstring for
+        what each of those beliefs cost.
+        """
         after_scheme = url.split("://", 1)[1]
-        return [s for s in after_scheme.split("?")[0].split("/")[1:] if s][0]
+        return "/".join(s for s in after_scheme.split("?")[0].split("/")[1:] if s)
 
     @staticmethod
     def _segments(url: str) -> list[str]:
@@ -439,64 +452,75 @@ class TestTheDocumentedRtmpUrl:
         )
 
     def test_the_publish_url_has_an_app_and_a_stream_segment(self) -> None:
-        """Larix refuses a single-segment URL. Only checked for the URLs that carry no
-        query string: a credential-bearing URL has to be single-segment for the
-        opposite reason (see the next test), and ffmpeg accepts one happily."""
+        """Larix refuses a single-segment URL — "Can't find rtmp app and stream".
+
+        Skips URLs with a query string: those are the ffmpeg form, which is
+        single-segment on purpose so the query lands where MediaMTX reads it.
+        """
         urls = [u for u in self._real_urls() if "?" not in u]
         assert urls, "the guide must give an rtmp:// URL to publish to"
         for url in urls:
             assert len(self._segments(url)) >= 2, (
-                f"{url} has one path segment; RTMP clients require app AND stream"
+                f"{url} has one path segment; Larix will not save it"
             )
 
-    def test_credentials_ride_on_the_first_segment_or_nowhere(self) -> None:
-        """MediaMTX reads `user`/`pass` from the query of the URL it composes as
-        `/app/stream`, and only the app segment arrives from a phone. So any URL in
-        this guide that carries credentials must put them on the FIRST segment —
-        `/phone?user=…`, never `/phone/live?user=…`, which is the form that produced
-        `authentication failed` against a correct password."""
-        for url in self._real_urls():
-            if "?" not in url:
-                continue
-            before_query = self._segments(url)
-            assert len(before_query) == 1, (
-                f"{url} attaches credentials after segment {len(before_query)}; "
-                "MediaMTX only ever sees a query on the app segment"
-            )
+    def test_the_whole_url_path_is_the_declared_mediamtx_path(self) -> None:
+        """The assertion that the last two corrections both got wrong.
 
-    def test_the_first_segment_is_the_declared_mediamtx_path(self) -> None:
-        """MediaMTX matches the APP against `paths`. Observed, not assumed: with
-        `/live/phone` it rejected the connection with `path 'live' is not
-        configured`."""
+        MediaMTX joins the app and the stream and matches the RESULT against
+        `paths`. Observed on a real server with authentication removed, so nothing
+        masked it::
+
+            [RTMP] closed: path 'phone/live' is not configured
+
+        Declaring only `phone` while the operator publishes to `/phone/live` means
+        the phone connects, authenticates, and is then refused — with the firewall
+        and the credentials both already correct, which is the hardest possible
+        state to debug from.
+        """
         declared = set(self._template()["paths"])
         for url in self._real_urls():
-            first = self._first_segment(url)
-            assert first in declared, (
-                f"{url} publishes to app {first!r}, which is not in {declared} — "
-                "MediaMTX will refuse it as an unconfigured path"
+            path = self._path(url)
+            assert path in declared, (
+                f"{url} publishes to path {path!r}, which is not in {declared} — "
+                "MediaMTX joins both segments and will refuse it as unconfigured"
             )
 
     def test_the_publish_permission_covers_that_path(self) -> None:
+        """A permission scoped to `phone` does not cover `phone/live`. If the two
+        drift apart the symptom is `authentication failed`, which points at the
+        password — the one thing that would not be wrong."""
         users = self._template()["authInternalUsers"]
         publisher = next(u for u in users if u["user"] == "__PUBLISH_USER__")
         allowed = {p["path"] for p in publisher["permissions"] if p["action"] == "publish"}
         for url in self._real_urls():
-            first = self._first_segment(url)
-            assert first in allowed, f"{url} targets {first!r}; publish allows {allowed}"
+            path = self._path(url)
+            assert path in allowed, f"{url} targets {path!r}; publish allows {allowed}"
 
     def test_the_rtsp_readback_names_the_same_path(self) -> None:
-        """The camera reads back what the phone published. If the RTMP app and the
-        RTSP path ever diverge, the phone streams happily into a path nobody reads
-        and the camera reports OFFLINE."""
+        """The camera reads back what the phone published. If the two ever diverge
+        the phone streams happily into a path nobody reads, the camera reports
+        OFFLINE, and both halves look correct in isolation."""
         import re
 
         guide = (REPO_ROOT / "ops" / "phone-over-internet.md").read_text(encoding="utf-8")
-        rtsp = set(re.findall(r"rtsp://mediamtx:8554/(\w+)", guide))
+        # `[\w/]+` deliberately: the path has a slash in it, and a `\w+` pattern
+        # here would have matched `phone` out of `phone/live` and passed while the
+        # camera URL was wrong.
+        rtsp = set(re.findall(r"rtsp://mediamtx:8554/([\w/]+)", guide))
         assert rtsp, "the guide must give the RTSP URL the camera uses"
         for url in self._real_urls():
-            assert self._first_segment(url) in rtsp, (
+            assert self._path(url) in rtsp, (
                 f"{url} publishes to a path the guide never reads back from {rtsp}"
             )
+
+    def test_the_read_permission_covers_the_readback_path(self) -> None:
+        """The camera worker is the anonymous reader. Scoping its permission to a
+        path nobody publishes to gives an OFFLINE camera and a clean log."""
+        users = self._template()["authInternalUsers"]
+        allowed = {p["path"] for u in users for p in u["permissions"] if p["action"] == "read"}
+        for url in self._real_urls():
+            assert self._path(url) in allowed, f"{self._path(url)!r} not readable: {allowed}"
 
 
 class TestTheIngestConfigGeneratorRuns:
@@ -580,9 +604,10 @@ class TestTheIngestConfigGeneratorRuns:
         """Anonymous *publish to one path* is the deliberate trade. Anonymous read,
         or anonymous anything-goes, is not."""
         _, _, rendered = self._run(tmp_path, "--open")
-        users = yaml.safe_load(rendered.read_text(encoding="utf-8"))["authInternalUsers"]
-        assert users[0]["permissions"] == [{"action": "publish", "path": "phone"}]
-        assert users[1]["permissions"] == [{"action": "read", "path": "phone"}]
+        config = yaml.safe_load(rendered.read_text(encoding="utf-8"))
+        users, declared = config["authInternalUsers"], list(config["paths"])
+        assert users[0]["permissions"] == [{"action": "publish", "path": declared[0]}]
+        assert users[1]["permissions"] == [{"action": "read", "path": declared[0]}]
 
     def test_open_mode_says_what_replaces_the_password(self, tmp_path: Path) -> None:
         """Silently removing the only access control would be the worst outcome
