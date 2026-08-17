@@ -18,6 +18,7 @@ used for upload results and catch-up gap windows.
 
 from __future__ import annotations
 
+import os
 from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -206,12 +207,13 @@ class _CaptureBase:
         self._capture: Any = None
         self._index = 0
 
+    #: RTSP transport for this source; None means the module default (tcp).
+    rtsp_transport: str | None = None
+
     def _open(self) -> Any:
         if self._capture_factory is not None:
             return self._capture_factory(self._target())
-        import cv2
-
-        return cv2.VideoCapture(self._target())
+        return open_capture(self._target(), transport=self.rtsp_transport)
 
     def _target(self) -> str:
         raise NotImplementedError
@@ -279,6 +281,63 @@ class FileSource(_CaptureBase):
 
 
 ALLOWED_STREAM_SCHEMES = frozenset({"rtsp", "rtsps"})
+
+#: How RTSP media is carried. `auto` leaves FFmpeg to negotiate, which is what this
+#: code did implicitly and which means **UDP**.
+RTSP_TRANSPORTS = frozenset({"tcp", "udp", "auto"})
+DEFAULT_RTSP_TRANSPORT = "tcp"
+
+
+def open_capture(
+    target: str, *, timeout_s: float | None = None, transport: str | None = None
+) -> Any:
+    """The one place a decoder is opened, so every caller opens it the same way.
+
+    **Why the transport is pinned.** FFmpeg negotiates RTSP over UDP unless told
+    otherwise, and UDP RTP is the case that fails between containers: the RTP ports
+    are negotiated dynamically and arrive at a different place from the RTSP control
+    connection. The symptom is not an error — the stream *opens* and then yields no
+    decodable frame, which `probe_stream` reports as exactly that, and which reads to
+    an operator as "the camera is broken" rather than "the transport is wrong". TCP
+    interleaves the media on the control connection, so there is nothing extra to
+    route. Every IP camera and every RTSP server this could point at supports it.
+
+    Configurable (`pipeline.rtsp_transport`) because a camera that only speaks UDP
+    would be broken by the opposite mistake, and an operator must be able to fix that
+    without waiting for a release.
+
+    **Non-RTSP targets are opened exactly as before** — a local file needs none of
+    this, and routing the whole upload path through a changed constructor to fix a
+    live-stream problem would be trading a known bug for an unknown one.
+    """
+    import cv2
+
+    scheme = urlsplit(target).scheme.lower()
+    if scheme not in ALLOWED_STREAM_SCHEMES:
+        return cv2.VideoCapture(target)
+
+    chosen = transport or DEFAULT_RTSP_TRANSPORT
+    if chosen not in RTSP_TRANSPORTS:
+        raise ValueError(f"rtsp_transport must be one of {sorted(RTSP_TRANSPORTS)}, got {chosen!r}")
+    if chosen != "auto":
+        # FFmpeg reads this from the process environment when the capture is
+        # CONSTRUCTED; there is no per-capture API for it, so it has to be set here
+        # rather than passed as a property afterwards.
+        os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = f"rtsp_transport;{chosen}"
+
+    if timeout_s is None:
+        return cv2.VideoCapture(target, cv2.CAP_FFMPEG)
+    milliseconds = max(1, int(timeout_s * 1000))
+    return cv2.VideoCapture(
+        target,
+        cv2.CAP_FFMPEG,
+        [
+            cv2.CAP_PROP_OPEN_TIMEOUT_MSEC,
+            milliseconds,
+            cv2.CAP_PROP_READ_TIMEOUT_MSEC,
+            milliseconds,
+        ],
+    )
 
 
 def _mask(url: str) -> str:
@@ -407,7 +466,7 @@ class RtspSource(_CaptureBase):
             self._index += 1
 
 
-def probe_stream(url: str, *, timeout_s: float = 8.0) -> dict:
+def probe_stream(url: str, *, timeout_s: float = 8.0, transport: str | None = None) -> dict:
     """Open a stream once and report what it is (FS-101).
 
     Called before a camera row is created, so a URL that cannot be opened is a 422
@@ -428,7 +487,14 @@ def probe_stream(url: str, *, timeout_s: float = 8.0) -> dict:
             "reason": f"unsupported stream scheme {scheme!r}",
             "allowed": sorted(ALLOWED_STREAM_SCHEMES),
         }
-    capture = cv2.VideoCapture(url[len("file://") :] if scheme == "file" else url)
+    # `timeout_s` did nothing before this: it was a parameter that read as a bound
+    # and was never passed to anything, so a dead RTSP address held an API request
+    # for FFmpeg's own default instead of the eight seconds the signature promised.
+    capture = open_capture(
+        url[len("file://") :] if scheme == "file" else url,
+        timeout_s=timeout_s,
+        transport=transport,
+    )
     try:
         if not capture.isOpened():
             return {"ok": False, "reason": "the stream could not be opened"}
