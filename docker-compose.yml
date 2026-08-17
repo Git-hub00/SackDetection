@@ -25,6 +25,14 @@ x-backend: &backend
     # failures because only one of them is visible while you are testing.
     - ./models:/srv/models:ro
     - ${MEDIA_ROOT:-./data}:/data
+  # A phone on the end of a USB cable (ops/usb-camera.md). `adb forward` publishes
+  # the phone's RTSP server on the HOST's localhost, and a container's localhost is
+  # its own — so the camera URL has to name `host.docker.internal`, and that name has
+  # to resolve. Docker Desktop provides it; plain Docker on Linux does not, and
+  # without this line the URL works on Windows and macOS and mysteriously fails on a
+  # Linux install with "the stream could not be opened".
+  extra_hosts:
+    - "host.docker.internal:host-gateway"
   depends_on:
     postgres:
       condition: service_healthy

@@ -184,3 +184,64 @@ class TestTheImageCanRunTheDocumentedSetup:
         """The guide says `docker compose exec api ...`. If that service is renamed
         the instruction breaks in a way that reads as the user's mistake."""
         assert "api" in _compose()["services"]
+
+
+class TestUsbPhoneCamera:
+    """SAC-36: a phone on a USB cable, reached through `adb forward`.
+
+    The cable carries an ordinary RTSP connection — `adb forward` publishes the
+    phone's port on the HOST's localhost, and the camera URL then has to name
+    `host.docker.internal`, because a container's own localhost is the container.
+
+    Docker Desktop resolves that name for free; plain Docker on Linux does not. So
+    without the mapping the identical URL works on Windows and macOS and fails on a
+    Linux install with "the stream could not be opened" — a platform-dependent
+    failure with nothing on screen to suggest the platform is why.
+    """
+
+    @staticmethod
+    def _hosts(service: dict) -> list[str]:
+        return [str(entry) for entry in (service.get("extra_hosts") or [])]
+
+    def test_every_backend_service_can_reach_the_host(self) -> None:
+        for name, svc in _compose()["services"].items():
+            if name not in BACKEND_SERVICES:
+                continue
+            assert any("host.docker.internal" in entry for entry in self._hosts(svc)), (
+                f"{name} cannot resolve host.docker.internal, so a USB-tethered phone "
+                "is unreachable from it on Linux"
+            )
+
+    def test_it_maps_to_the_host_gateway(self) -> None:
+        """`host-gateway` is the docker-provided alias for the host. A literal IP here
+        would work on one machine and break on the next."""
+        for name, svc in _compose()["services"].items():
+            if name not in BACKEND_SERVICES:
+                continue
+            for entry in self._hosts(svc):
+                if entry.startswith("host.docker.internal"):
+                    assert entry.endswith(":host-gateway"), f"{name}: {entry}"
+
+    def test_the_helper_scripts_and_guide_ship(self) -> None:
+        """The URL to paste is not guessable — `host.docker.internal` versus
+        `127.0.0.1` is the whole difference between working and not — so the thing
+        that prints it has to be in the repository, not in a chat message."""
+        for name in ("usb-camera.ps1", "usb-camera.sh", "usb-camera.md"):
+            assert (REPO_ROOT / "ops" / name).is_file(), f"ops/{name} is missing"
+
+    def test_the_guide_and_the_scripts_agree_on_the_url(self) -> None:
+        """Two scripts and a document all print a URL an operator copies verbatim. If
+        they ever disagree, one of them silently teaches the wrong thing — and the
+        difference that matters (`host.docker.internal` versus `127.0.0.1`) is one an
+        operator has no way to reason about.
+
+        The port is normalised because the scripts hold it in a variable, which is
+        right: hard-coding 8080 in three places to satisfy a test would be the test
+        dictating worse code. Everything else is compared literally.
+        """
+        expected = "rtsp://host.docker.internal:8080/h264_ulaw.sdp"
+        for name in ("usb-camera.ps1", "usb-camera.sh", "usb-camera.md"):
+            text = (REPO_ROOT / "ops" / name).read_text(encoding="utf-8")
+            for variable in ("${HOST_PORT}", "$HOST_PORT", "$HostPort"):
+                text = text.replace(variable, "8080")
+            assert expected in text, f"ops/{name} does not name {expected}"
