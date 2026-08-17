@@ -47,6 +47,24 @@ BANNER_OFFLINE = "Camera Offline — Sack Count May Be Incomplete"
 BANNER_POOR_VIEW = "Poor Camera View — Counting Accuracy May Be Affected"
 BANNER_BELOW_FLOOR = "Below recommended quality — accuracy not warranted"
 
+
+def low_rate_banner(fps: float, floor: float, dwell_s: float) -> str:
+    """SAC-45: the analysis rate, stated in the terms that make it matter.
+
+    A rate is not self-explanatory to an operator — "2.1 fps" reads like a detail.
+    What it means is how many times the system looked at a sack during the window it
+    has to decide, so the banner says that instead. Below about five looks the tracker
+    starts losing a dropping sack between frames and the count drifts down silently,
+    which is the failure this exists to make visible.
+    """
+    looks = max(1, round(fps * dwell_s))
+    return (
+        f"Analysing at {fps:.1f} fps — only {looks} look"
+        f"{'' if looks == 1 else 's'} per sack, counts may be low "
+        f"(needs {floor:.0f} fps)"
+    )
+
+
 #: FS-104 defaults, mirrored by the ``health`` section of config.yaml (TDD §13).
 #: These are fallbacks for tests; production values arrive via ``from_config``.
 DEFAULT_BRIGHTNESS_MIN = 40.0  # mean luma
@@ -336,6 +354,10 @@ class CameraHealth:
         self.thresholds = thresholds or QualityThresholds()
         self.camera_name = camera_name
         self.status: CameraStatus = "UNREACHABLE"
+        #: Set by whoever measures the analysis rate; empty when the rate is fine or
+        #: has not been measured. Held rather than computed here because this class is
+        #: a pure state machine over image quality and has no view of throughput.
+        self.low_rate_message = ""
         self.periods: list[HealthPeriod] = []
         self.quality_measured_frames = 0
         self.frames_without_quality = 0
@@ -490,6 +512,12 @@ class CameraHealth:
             out.append(BANNER_POOR_VIEW)
         if self.below_floor:
             out.append(BANNER_BELOW_FLOOR)
+        # SAC-45. Burned into the video as well as shown on the camera card, because
+        # the video is what an operator watches while a truck is loading and a warning
+        # on another screen is a warning nobody sees. A camera can be OK, sharp and
+        # above the quality floor while being analysed too slowly to follow a sack.
+        if self.low_rate_message:
+            out.append(self.low_rate_message)
         return out
 
     def open_periods(self) -> list[HealthPeriod]:

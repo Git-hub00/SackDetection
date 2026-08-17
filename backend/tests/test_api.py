@@ -1653,3 +1653,99 @@ class TestRemovingACamera:
         assert client.delete(f"/api/cameras/{first['id']}").status_code == 204
         survivor = next(c for c in client.get("/api/cameras").json() if c["id"] == second["id"])
         assert survivor["is_primary"] is True, "the area would count nothing"
+
+
+class TestTheCameraReportsItsAnalysisRate:
+    """SAC-45: the rate a camera is actually analysed at, and the warning it earns.
+
+    Here rather than in test_analysis_rate.py because the `client` fixture lives here,
+    and these two are specifically about what the HTTP response says.
+    """
+
+    @staticmethod
+    def _camera(client: Any, monkeypatch: Any, name: str, fps: float | None) -> int:
+        """Create through the API, then set the measured rate the way a worker does.
+
+        Only a running worker writes `analysis_fps`, and there is no worker in a test,
+        so the value is written straight to the row — the alternative would be an
+        endpoint that lets a client claim a rate it has not measured.
+        """
+        from app.vision import stream
+
+        monkeypatch.setattr(
+            stream,
+            "probe_stream",
+            lambda url, **kwargs: {"ok": True, "width": 1920, "height": 1080, "fps": 25.0},
+        )
+        area = client.post("/api/areas", json={"name": f"rate-{name}"}).json()
+        made = client.post(
+            "/api/cameras",
+            json={
+                "name": name,
+                "area_id": area["id"],
+                "stream_url": f"rtsp://phone/{name}",
+                "is_primary": True,
+            },
+        )
+        assert made.status_code == 201, made.text
+        camera_id = int(made.json()["id"])
+        from app.api import deps
+        from app.models import Camera
+
+        with deps._session_factory()() as db:  # noqa: SLF001
+            row = db.get(Camera, camera_id)
+            assert row is not None
+            row.status = "OK"
+            row.analysis_fps = fps
+            db.commit()
+        return camera_id
+
+    def test_the_rate_is_withheld_when_no_worker_is_running(
+        self, client: Any, monkeypatch: Any
+    ) -> None:
+        """The stored number is whatever the worker last managed before it died.
+        Reported as current, it says a camera nobody is decoding is being analysed —
+        and it would carry a "counts may be low" warning about a camera counting
+        nothing at all, which points the operator at the wrong problem.
+        """
+        camera_id = self._camera(client, monkeypatch, "stale", 11.5)
+        entry = next(row for row in client.get("/api/cameras").json() if row["id"] == camera_id)
+        assert entry["status"] == "OFFLINE"
+        assert entry["analysis_fps"] is None
+        assert not any("Analysing at" in banner for banner in entry["banners"])
+        assert any("Camera Offline" in banner for banner in entry["banners"])
+
+    def test_health_reports_the_stored_rate_and_its_warning(
+        self, client: Any, monkeypatch: Any
+    ) -> None:
+        """`/api/health` reports the row as stored — it is the diagnostic surface, and
+        the last measured rate is exactly what somebody investigating wants to see."""
+        camera_id = self._camera(client, monkeypatch, "slow", 2.0)
+        entry = next(
+            row for row in client.get("/api/health").json()["cameras"] if row["id"] == camera_id
+        )
+        assert entry["analysis_fps"] == pytest.approx(2.0)
+        low = [banner for banner in entry["banners"] if "Analysing at" in banner]
+        assert low, entry["banners"]
+        assert "2.0 fps" in low[0]
+        assert "3 looks" in low[0]
+
+    def test_a_healthy_rate_earns_no_warning(self, client: Any, monkeypatch: Any) -> None:
+        camera_id = self._camera(client, monkeypatch, "fast", 12.0)
+        entry = next(
+            row for row in client.get("/api/health").json()["cameras"] if row["id"] == camera_id
+        )
+        assert not any("Analysing at" in banner for banner in entry["banners"])
+
+    def test_an_unmeasured_rate_is_not_reported_as_slow(
+        self, client: Any, monkeypatch: Any
+    ) -> None:
+        """None means "no worker has measured this yet". Treating it as 0 would put the
+        loudest warning in the product on every camera between creation and first frame.
+        """
+        camera_id = self._camera(client, monkeypatch, "fresh", None)
+        entry = next(
+            row for row in client.get("/api/health").json()["cameras"] if row["id"] == camera_id
+        )
+        assert entry["analysis_fps"] is None
+        assert not any("Analysing at" in banner for banner in entry["banners"])

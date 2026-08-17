@@ -26,7 +26,7 @@ import { CameraTile } from '../components/CameraTile'
 import { CalibrationEditor } from '../components/CalibrationEditor'
 import { SessionDetail } from '../pages/SessionDetail'
 import { Uploads, TOO_LARGE } from '../pages/Uploads'
-import { Settings } from '../pages/Settings'
+import { Settings, CamerasOnly } from '../pages/Settings'
 import { App } from '../App'
 
 // ── Fake socket ────────────────────────────────────────────────────────────
@@ -161,6 +161,8 @@ const CAMERA = {
   is_primary: true,
   status: 'OK' as const,
   below_floor: false,
+  analysis_fps: 12,
+  banners: [] as string[],
   probe: { fps: 12 },
   calibration: null,
   recording_policy: 'OFF',
@@ -188,7 +190,16 @@ beforeEach(() => {
     '/api/uploads': [],
     '/api/health': {
       cameras: [
-        { id: 1, name: 'Bay 1 north', status: 'OK', below_floor: false, fps: 12, lag_ms: 80, banners: [] },
+        {
+          id: 1,
+          name: 'Bay 1 north',
+          status: 'OK',
+          below_floor: false,
+          fps: 12,
+          lag_ms: 80,
+          analysis_fps: 12,
+          banners: [],
+        },
       ],
       db: true,
       redis: true,
@@ -912,5 +923,75 @@ describe('managing a camera (SAC-43)', () => {
     for (const jargon of [/loading zone/i, /fixed bed/i, /bed band/i]) {
       expect(screen.queryByRole('button', { name: jargon })).toBeNull()
     }
+  })
+})
+
+// ── The connected camera on screen ─────────────────────────────────────────
+
+describe('the camera screen shows what the camera is doing (SAC-46)', () => {
+  it('shows the annotated stream, large, for a connected camera', async () => {
+    mount(<CamerasOnly />, '/cameras', '/cameras')
+
+    const stream = await screen.findByAltText('Annotated stream from Bay 1 north')
+    expect(stream.getAttribute('src')).toContain('/stream/1.mjpeg')
+    // Reducing the dashboard to two screens deleted the only view of a live camera.
+    // The size is the point: this is watched from across a room while a truck loads.
+    expect(stream.className).toContain('max-h-[70vh]')
+  })
+
+  it('states the rate it is analysing at even when the rate is fine', async () => {
+    mount(<CamerasOnly />, '/cameras', '/cameras')
+    // A number shown only when it is bad is a number nobody can sanity-check, and its
+    // absence would then mean both "healthy" and "never measured".
+    expect(await screen.findByText(/analysing 12.0 frames\/second/)).toBeTruthy()
+  })
+
+  it('says the rate is unmeasured rather than implying zero', async () => {
+    routes['/api/cameras'] = [{ ...CAMERA, analysis_fps: null }]
+    mount(<CamerasOnly />, '/cameras', '/cameras')
+    expect(await screen.findByText(/rate not measured yet/)).toBeTruthy()
+  })
+
+  it('shows the server-built warnings verbatim', async () => {
+    const warning = 'Analysing at 2.0 fps — only 3 looks per sack, counts may be low (needs 4 fps)'
+    routes['/api/cameras'] = [{ ...CAMERA, analysis_fps: 2, banners: [warning] }]
+    mount(<CamerasOnly />, '/cameras', '/cameras')
+    // Verbatim, not re-derived here: two surfaces deriving the same warning from the
+    // same row is how they come to disagree, and one of them is the one being read.
+    expect(await screen.findByText(warning)).toBeTruthy()
+  })
+
+  it('draws a slow-rate warning as an advisory and an outage as critical', async () => {
+    const slow = 'Analysing at 2.0 fps — only 3 looks per sack, counts may be low (needs 4 fps)'
+    const gone = 'Camera Offline — Sack Count May Be Incomplete'
+    routes['/api/cameras'] = [{ ...CAMERA, analysis_fps: 2, banners: [slow, gone] }]
+    mount(<CamerasOnly />, '/cameras', '/cameras')
+
+    // Colouring both red would make a dead camera look like a slow one — the single
+    // distinction an operator most needs from this screen.
+    expect((await screen.findByText(slow)).className).toContain('text-warn')
+    expect((await screen.findByText(gone)).className).toContain('text-critical')
+  })
+
+  it('does not pretend to show a picture from a camera that is not sending', async () => {
+    routes['/api/cameras'] = [{ ...CAMERA, status: 'OFFLINE' as const, analysis_fps: null }]
+    mount(<CamerasOnly />, '/cameras', '/cameras')
+
+    expect(await screen.findByText(/no picture — the camera is not sending/)).toBeTruthy()
+    expect(screen.queryByAltText('Annotated stream from Bay 1 north')).toBeNull()
+  })
+
+  it('puts the counting camera first', async () => {
+    routes['/api/cameras'] = [
+      { ...CAMERA, id: 2, name: 'Spare', is_primary: false },
+      { ...CAMERA, id: 1, name: 'Counting one', is_primary: true },
+    ]
+    mount(<CamerasOnly />, '/cameras', '/cameras')
+
+    await screen.findByAltText('Annotated stream from Counting one')
+    const names = screen.getAllByAltText(/Annotated stream from/).map((node) => node.getAttribute('alt'))
+    // The primary's counts are the ones that reach the record, so it is the one
+    // somebody watching a load has to be looking at.
+    expect(names[0]).toBe('Annotated stream from Counting one')
   })
 })

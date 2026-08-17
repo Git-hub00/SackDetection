@@ -13,6 +13,18 @@ pipeline:
   sustained_shed_s: 60      # shedding longer than this raises a SYSTEM alert
   reconnect_start_s: 2.0    # RTSP backoff first delay
   reconnect_max_s: 60.0     # ...and its cap
+  # SAC-47: how often to look again when the server answers but nothing is publishing
+  # yet — a phone whose owner has not pressed start. That is a wait, not a fault, and
+  # escalating it to reconnect_max_s is what made "I turned the camera on and it
+  # didn't show online" true. This is the delay an operator actually experiences.
+  idle_poll_s: 3.0
+  # SAC-45: below this ANALYSED rate the camera carries a warning. Not the rate the
+  # camera sends — the rate this machine manages to run the detector at. On a CPU-only
+  # host a 15 fps phone was analysed at ~2 fps, which is 3 looks per 1.5 s dwell
+  # window; the tracker loses a dropping sack between frames and the count drifts down
+  # with nothing to show for it. 4 fps is 6 looks, the point where tracking held in
+  # measurement. Lower it only alongside evidence that counts stay right.
+  min_analysis_fps: 4.0
 
 fsm:
   t_confirm_in_s: 1.5

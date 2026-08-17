@@ -73,3 +73,6 @@ ops/mediamtx.yml
 # time — frame payloads, session state — so it is the wrong thing to commit twice
 # over: it is not source, and it is not necessarily free of data.
 dump.rdb
+
+# Fetched by ops/get-mediamtx.sh for the live-stream tests; 30 MB and platform-specific.
+ops/bin/

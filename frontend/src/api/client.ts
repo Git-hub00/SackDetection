@@ -124,6 +124,15 @@ export interface Camera {
   is_primary: boolean
   status: CameraStatus
   below_floor: boolean
+  /**
+   * Frames per second the detector is actually managing on this camera, which on a
+   * CPU-only host is far below the rate the camera sends. `null` means no worker has
+   * measured it — deliberately distinct from a measured low number.
+   */
+  analysis_fps: number | null
+  /** What to tell the operator about this camera right now, built server-side so
+   *  every surface says the same thing about the same camera. */
+  banners: string[]
   probe: Record<string, unknown> | null
   calibration: Record<string, unknown> | null
   recording_policy: string
@@ -148,6 +157,7 @@ export interface CameraHealth {
   below_floor: boolean
   fps: number | null
   lag_ms: number | null
+  analysis_fps: number | null
   banners: string[]
 }
 
@@ -369,7 +379,7 @@ export type LiveMessage =
     }
   | { t: 'session'; session_id: number; status: SessionStatus }
   | { t: 'alert'; id: number; code: string; severity: string; camera_id: number | null; session_id: number | null }
-  | { t: 'camera'; camera_id: number; status: CameraStatus }
+  | { t: 'camera'; camera_id: number; status: CameraStatus; analysis_fps?: number }
   | { t: 'upload'; upload_id: number; status: string; progress: number; eta_seconds: number | null }
 
 /**

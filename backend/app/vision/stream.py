@@ -34,6 +34,16 @@ log = structlog.get_logger("stream")
 
 RECONNECT_START_S = 2.0
 RECONNECT_MAX_S = 60.0
+#: Socket read timeout for a live capture. Bounds how long a camera that goes quiet
+#: mid-stream can hold the reader before it becomes an ordinary read failure and the
+#: reconnect path runs (SAC-44).
+READ_TIMEOUT_S = 10.0
+#: How often to look again when the server answers but nothing is publishing yet
+#: (SAC-47). This is the delay between an operator starting their camera and the
+#: dashboard showing it, so it is short on purpose.
+IDLE_POLL_S = 3.0
+#: Budget for the TCP reachability probe that tells those two cases apart.
+PROBE_TIMEOUT_S = 2.0
 
 
 @dataclass(frozen=True)
@@ -55,6 +65,17 @@ class SourceHealth:
     shedding: bool = False
     shedding_since: float | None = None
     dropped_frames: int = 0
+    #: Frames the drainer decoded and discarded because the consumer was still busy
+    #: with an earlier one (SAC-44). Separate from ``dropped_frames``, which is the
+    #: sampler deliberately thinning to its target rate: one is "the hardware cannot
+    #: keep up", the other is "we asked for fewer". Merging them would make an
+    #: overloaded camera indistinguishable from a correctly configured one.
+    skipped_while_busy: int = 0
+    #: The server answers but nothing is publishing yet — a phone that has not started
+    #: broadcasting, or has been switched off (SAC-47). Distinct from ``offline``,
+    #: which covers "we cannot reach it at all": one is waiting for the operator, the
+    #: other needs somebody to go and look at the network.
+    waiting_for_publisher: bool = False
 
 
 class FrameSource(Protocol):
@@ -351,6 +372,115 @@ def _mask(url: str) -> str:
     return url
 
 
+class _Drainer:
+    """Reads a live capture continuously and keeps only the newest frame (SAC-44).
+
+    **Why a live source cannot be read from the consumer's thread.** A generator that
+    reads, yields, and only reads again once the consumer returns advances the stream
+    by exactly one frame per unit of consumer work. At the measured 0.75 s per
+    inference against a 15 fps camera that is 1.3 frames of video per second of real
+    time, so the analysis falls behind at ~0.9 s per second — linearly, without bound.
+    Measured on a 100-second run against a real RTSP server: behind by 13 s at t=14,
+    54 s at t=60, 82 s at t=90. An hour into loading a truck, the "live" count is
+    being taken from video from the start of the shift.
+
+    It does not even stay connected. The server's per-reader queue fills, and
+    MediaMTX logged ``write queue is full`` and then closed the session on an i/o
+    timeout — so the worker reconnects, falls behind, is disconnected, and repeats,
+    losing the video in between. Everything the operator sees says the camera is OK.
+
+    Sampler shedding cannot fix this, which is the trap: it decides which decoded
+    frames to *process*, and the deficit is in which frames get *read*. Under lag it
+    reports ``shedding`` — a mitigation that cannot touch the cause — so the one
+    signal pointing at the problem describes it as handled.
+
+    Keeping only the newest frame is deliberate. A short queue would preserve
+    consecutive frames for the tracker but reintroduce the lag it is meant to remove;
+    bounded staleness with evenly spaced samples is the honest trade, and how many
+    frames were skipped to get it is reported rather than absorbed.
+    """
+
+    def __init__(self, capture: Any, *, clock: Clock, spawn: Any = None) -> None:
+        import threading
+
+        self._capture = capture
+        self._clock = clock
+        self._cv = threading.Condition()
+        self._latest: tuple[np.ndarray, float] | None = None
+        self._stop = threading.Event()
+        self._failed = False
+        self._thread: Any = None
+        self.skipped = 0
+        if spawn is None:
+
+            def spawn(target: Any) -> Any:  # noqa: ANN401
+                thread = threading.Thread(target=target, name="rtsp-drainer", daemon=True)
+                thread.start()
+                return thread
+
+        self._spawn = spawn
+
+    @property
+    def failed(self) -> bool:
+        with self._cv:
+            return self._failed
+
+    def start(self) -> None:
+        self._thread = self._spawn(self._run)
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            try:
+                ok, image = self._capture.read()
+            except Exception as exc:  # a decoder can raise as well as return False
+                log.warning("rtsp_read_raised", error=str(exc))
+                ok, image = False, None
+            ts = self._clock.now_ts()
+            with self._cv:
+                if not ok:
+                    self._failed = True
+                    self._cv.notify_all()
+                    return
+                if self._latest is not None:
+                    # Overwriting a frame the consumer never asked for. Counted, not
+                    # silent: this number IS the gap between the camera's frame rate
+                    # and what the hardware can actually analyse.
+                    self.skipped += 1
+                self._latest = (image, ts)
+                self._cv.notify_all()
+
+    def take(self, timeout_s: float) -> tuple[np.ndarray, float] | None:
+        """The newest frame, or None on timeout or failure."""
+        with self._cv:
+            if self._latest is None and not self._failed:
+                self._cv.wait(timeout_s)
+            frame, self._latest = self._latest, None
+            return frame
+
+    def stop(self) -> tuple[bool, Any]:
+        """Stop draining. Returns (joined, thread) — the caller must NOT release the
+        capture unless ``joined`` is True.
+
+        ``read()`` on a capture another thread is releasing is undefined behaviour in
+        OpenCV, and the failure mode is a crashed worker rather than an exception, so
+        a drainer that will not come back is leaked on purpose.
+        """
+        self._stop.set()
+        thread = self._thread
+        if thread is None:
+            return True, None
+        thread.join(timeout=self._join_timeout_s)
+        joined = not thread.is_alive()
+        if not joined:
+            log.warning("rtsp_drainer_would_not_stop", join_timeout_s=self._join_timeout_s)
+        return joined, thread
+
+    #: Long enough for a blocked ``read()`` to hit the capture's own read timeout,
+    #: which is why RtspSource sets one — without it a stalled camera blocks here
+    #: for as long as FFmpeg feels like waiting.
+    _join_timeout_s = 15.0
+
+
 class RtspSource(_CaptureBase):
     """Live camera with reconnect backoff and offline detection (FS-104).
 
@@ -372,6 +502,11 @@ class RtspSource(_CaptureBase):
         max_reconnects: int | None = None,
         reconnect_start_s: float = RECONNECT_START_S,
         reconnect_max_s: float = RECONNECT_MAX_S,
+        read_timeout_s: float = READ_TIMEOUT_S,
+        idle_poll_s: float = IDLE_POLL_S,
+        probe_timeout_s: float = PROBE_TIMEOUT_S,
+        reachable: Any = None,
+        spawn: Any = None,
     ) -> None:
         super().__init__(sampler=sampler, clock=clock, capture_factory=capture_factory)
         scheme = urlsplit(url).scheme.lower()
@@ -384,6 +519,15 @@ class RtspSource(_CaptureBase):
         self.max_reconnects = max_reconnects
         self.reconnect_start_s = reconnect_start_s
         self.reconnect_max_s = reconnect_max_s
+        self.read_timeout_s = read_timeout_s
+        self.idle_poll_s = idle_poll_s
+        self.probe_timeout_s = probe_timeout_s
+        #: Overridable so a test driving a fake capture does not also make a real DNS
+        #: lookup and TCP connect — an injected capture and a live socket in the same
+        #: test is a hidden dependency, and a slow resolver would make it flaky.
+        self._reachable = reachable or self.endpoint_reachable
+        #: How the drainer's thread is started; a test substitutes a runner it drives.
+        self._spawn = spawn
         if sleep is None:
             import time
 
@@ -393,6 +537,22 @@ class RtspSource(_CaptureBase):
 
     def _target(self) -> str:
         return self.url
+
+    def _open(self) -> Any:
+        """Live captures get a bounded read timeout; file captures must not.
+
+        Without one, a camera that stops sending mid-stream leaves ``read()`` blocked
+        inside FFmpeg indefinitely: the reconnect logic never runs, the offline
+        detector never fires, and the drainer cannot be joined — so ``close()`` would
+        have to choose between releasing a capture another thread is reading (a crash)
+        and leaking it. A timeout turns an indefinite hang into an ordinary read
+        failure, which every path here already handles.
+        """
+        if self._capture_factory is not None:
+            return self._capture_factory(self._target())
+        return open_capture(
+            self._target(), timeout_s=self.read_timeout_s, transport=self.rtsp_transport
+        )
 
     def _mark_offline_if_stale(self) -> None:
         now = self.clock.now_ts()
@@ -415,6 +575,11 @@ class RtspSource(_CaptureBase):
         self.health.offline_since = None
         self.health.reconnect_attempts = 0
         self.health.last_frame_ts = ts
+        # Cleared on the FRAME, not when the connection ends. The reconnect loop only
+        # revisits this after `_read_until_failure` returns, so a flag left set there
+        # reads "waiting for the camera to start sending" for the whole time the camera
+        # is streaming — which is the entire duration that matters.
+        self.health.waiting_for_publisher = False
 
     def frames(self) -> Iterator[Frame]:
         self._started_ts = self.clock.now_ts()
@@ -426,8 +591,40 @@ class RtspSource(_CaptureBase):
             # an FFmpeg decoder handle per cycle.
             self.close()
 
+    def endpoint_reachable(self) -> bool:
+        """Can we open a TCP connection to the stream's host and port?
+
+        The one question that separates the two reasons a live source produces
+        nothing, which need opposite responses (SAC-47):
+
+        * **unreachable** — wrong address, network down, server stopped. Escalating
+          backoff is right; hammering a bad address every two seconds for the life of
+          the worker is the thing the backoff exists to prevent.
+        * **reachable, nothing publishing** — the phone has not started broadcasting,
+          or was switched off. This is not an error, it is *waiting*, and the thing
+          being waited for is a person about to press a button. Escalating to a 60 s
+          ceiling here is what made "I turned the camera on and it didn't show online"
+          true: the stream was there, and nobody looked for up to a minute.
+
+        A TCP connect answers it without parsing FFmpeg's error strings, which differ
+        by version and by server.
+        """
+        import socket
+
+        parsed = urlsplit(self.url)
+        host = parsed.hostname
+        if not host:
+            return False
+        port = parsed.port or (322 if parsed.scheme == "rtsps" else 554)
+        try:
+            with socket.create_connection((host, port), timeout=self.probe_timeout_s):
+                return True
+        except OSError:
+            return False
+
     def _reconnect_loop(self) -> Iterator[Frame]:
-        attempt = 0
+        attempt = 0  # loop counter: bounds max_reconnects
+        backoff = 0  # delay counter: only failures that deserve escalation raise it
         while True:
             try:
                 self._capture = self._open()
@@ -438,45 +635,73 @@ class RtspSource(_CaptureBase):
                 log.warning("rtsp_open_failed", error=str(exc), camera=_mask(self.url))
                 self._capture = None
                 opened = False
+            delivered = False
             if opened:
                 before = self.health.last_frame_ts
                 yield from self._read_until_failure()
-                if self.health.last_frame_ts != before:
+                delivered = self.health.last_frame_ts != before
+                if delivered:
                     # SAC-43. A connection that DELIVERED FRAMES resets the backoff.
                     #
-                    # Without this, `attempt` only ever rises. A phone switched off for
-                    # ten minutes drives the delay to its 60 s ceiling, and it stays
-                    # there for the life of the worker — so when the phone comes back
-                    # the camera can sit OFFLINE for another minute, and every later
-                    # dropout waits a full minute too, however brief.
-                    #
-                    # The operator's report was "the camera was on again and it didn't
-                    # show online". It did come back; a minute late, for ever, which is
-                    # indistinguishable from never coming back at all.
-                    #
-                    # Keyed on frames delivered, not on `isOpened()`: a URL that opens
-                    # and yields nothing is the failure that must KEEP backing off,
-                    # or a wrong address becomes a 2-second reconnect storm — the exact
-                    # thing the backoff exists to prevent.
+                    # Without this, the delay only ever rises. A phone switched off for
+                    # ten minutes drives it to its 60 s ceiling, and it stays there for
+                    # the life of the worker — so every later dropout waits a full
+                    # minute too, however brief.
                     attempt = 0
+                    backoff = 0
                     self.health.reconnect_attempts = 0
             self.close()
-            self._mark_offline_if_stale()
             attempt += 1
             self.health.reconnect_attempts = attempt
+
+            # A source that produced nothing: which of the two failures was it?
+            waiting = not delivered and self._reachable()
+            self.health.waiting_for_publisher = waiting
+            if waiting:
+                # Deliberately NOT marked offline. FS-104's OFFLINE means the camera
+                # cannot be reached, and reporting that for a phone whose owner has
+                # not pressed start yet sends somebody to check a network that is fine.
+                if backoff == 0:
+                    log.info("stream_waiting_for_publisher", camera=_mask(self.url))
+            else:
+                backoff += 1
+                self._mark_offline_if_stale()
+
             if self.max_reconnects is not None and attempt > self.max_reconnects:
                 return
             self._sleep(
-                backoff_delay(attempt, start_s=self.reconnect_start_s, max_s=self.reconnect_max_s)
+                self.idle_poll_s
+                if waiting
+                else backoff_delay(
+                    backoff, start_s=self.reconnect_start_s, max_s=self.reconnect_max_s
+                )
             )
 
     def _read_until_failure(self) -> Iterator[Frame]:
+        drainer = _Drainer(self._capture, clock=self.clock, spawn=self._spawn)
+        drainer.start()
+        try:
+            yield from self._consume(drainer)
+        finally:
+            joined, _ = drainer.stop()
+            self.health.skipped_while_busy += drainer.skipped
+            if not joined:
+                # close() must not release a capture the drainer may still be inside.
+                self._capture = None
+
+    def _consume(self, drainer: _Drainer) -> Iterator[Frame]:
         while True:
-            ok, image = self._capture.read()
-            if not ok:
+            taken = drainer.take(self.read_timeout_s)
+            if taken is None:
+                if drainer.failed:
+                    self._mark_offline_if_stale()
+                    return
+                # No frame within a whole read timeout while the drainer is still
+                # alive: treat it as a stall rather than spinning, so the reconnect
+                # path can run and FS-104 sees the outage.
                 self._mark_offline_if_stale()
                 return
-            ts = self.clock.now_ts()
+            image, ts = taken
             video_ts = ts - (self._started_ts if self._started_ts is not None else ts)
             self._mark_online(ts)
             if not self.sampler.should_emit(video_ts):

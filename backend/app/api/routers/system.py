@@ -16,6 +16,7 @@ from __future__ import annotations
 import shutil
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Protocol
 
 from fastapi import APIRouter, HTTPException, Query, Response
 from fastapi.responses import FileResponse
@@ -182,6 +183,13 @@ def list_cameras(db: Session = DbSession, settings: Settings = AppSettings) -> l
         camera = CameraOut.model_validate(row)
         if not workers.get(f"camera-worker:{row.id}", False):
             camera.status = "OFFLINE"
+            # A camera nobody is decoding has no current rate. Leaving the last one it
+            # reported makes a dead worker's stale reading look like a live measurement.
+            camera.analysis_fps = None
+        # Built from the CORRECTED status, not the stored one: the no-worker override
+        # above is exactly the case where the two disagree, and banners derived from
+        # the row would say OK for a camera this response reports as OFFLINE.
+        camera.banners = _banners_for(camera, settings)
         out.append(camera)
     return out
 
@@ -548,7 +556,8 @@ def health(db: Session = DbSession, settings: Settings = AppSettings) -> HealthO
             status=row.status,  # type: ignore[arg-type]
             below_floor=row.below_floor,
             fps=(row.probe or {}).get("fps"),
-            banners=_banners_for(row),
+            analysis_fps=row.analysis_fps,
+            banners=_banners_for(row, settings),
         )
         for row in db.execute(select(Camera).order_by(Camera.id)).scalars()
     ]
@@ -634,8 +643,35 @@ def list_models(db: Session = DbSession) -> list[ModelVersionOut]:
     return out
 
 
-def _banners_for(camera: Camera) -> list[str]:
-    from app.vision.health import BANNER_BELOW_FLOOR, BANNER_OFFLINE, BANNER_POOR_VIEW
+class _Bannerable(Protocol):
+    """What a banner is derived from — an ORM row or a response model.
+
+    Callers pass whichever carries the status this response will actually report. The
+    two differ exactly where it matters: `list_cameras` overrides the stored status for
+    a camera with no worker, so banners built from the row would contradict the status
+    beside them.
+    """
+
+    # Read-only members, so a narrower type satisfies them. Declared as mutable
+    # attributes they are invariant, and `CameraOut.status` — a Literal of the four
+    # statuses — would not match a plain `str`.
+    @property
+    def status(self) -> str: ...
+
+    @property
+    def below_floor(self) -> bool: ...
+
+    @property
+    def analysis_fps(self) -> float | None: ...
+
+
+def _banners_for(camera: _Bannerable, settings: Settings | None = None) -> list[str]:
+    from app.vision.health import (
+        BANNER_BELOW_FLOOR,
+        BANNER_OFFLINE,
+        BANNER_POOR_VIEW,
+        low_rate_banner,
+    )
 
     out: list[str] = []
     if camera.status in ("OFFLINE", "UNREACHABLE"):
@@ -644,6 +680,16 @@ def _banners_for(camera: Camera) -> list[str]:
         out.append(BANNER_POOR_VIEW)
     if camera.below_floor:
         out.append(BANNER_BELOW_FLOOR)
+    # SAC-45. A camera can be OK, in focus, above the quality floor, and still be
+    # analysed too slowly to count a dropping sack. That is a separate fact from every
+    # status above, so it is a separate banner rather than a status that would hide one.
+    if settings is not None:
+        floor = settings.pipeline.min_analysis_fps
+        measured = camera.analysis_fps
+        # `is not None` explicitly: a measured 0.0 means "analysing nothing at all",
+        # which is the most alarming reading there is and must not be skipped as falsy.
+        if floor > 0 and measured is not None and measured < floor:
+            out.append(low_rate_banner(measured, floor, settings.fsm.t_confirm_in_s))
     return out
 
 

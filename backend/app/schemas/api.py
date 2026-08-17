@@ -122,6 +122,12 @@ class CameraOut(Model):
     is_primary: bool
     status: CameraStatusName
     below_floor: bool
+    #: Frames per second the detector is actually managing on this camera (SAC-45).
+    #: None until a worker has measured it — which is not the same as "slow".
+    analysis_fps: float | None = None
+    #: What the operator should be told about this camera right now, ready to render.
+    #: Built server-side so every surface says the same thing about the same camera.
+    banners: list[str] = Field(default_factory=list)
     probe: dict | None = None
     calibration: dict | None = None
     recording_policy: str
@@ -303,6 +309,7 @@ class CameraHealthOut(Model):
     below_floor: bool
     fps: float | None = None
     lag_ms: int | None = None
+    analysis_fps: float | None = None
     banners: list[str] = Field(default_factory=list)
 
 

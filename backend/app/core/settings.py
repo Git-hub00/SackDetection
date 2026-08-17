@@ -54,6 +54,8 @@ class PipelineCfg(_Section):
     sustained_shed_s: float = Field(gt=0)
     reconnect_start_s: float = Field(gt=0)
     reconnect_max_s: float = Field(gt=0)
+    idle_poll_s: float = Field(gt=0)
+    min_analysis_fps: float = Field(ge=0)
 
 
 class FsmCfg(_Section):

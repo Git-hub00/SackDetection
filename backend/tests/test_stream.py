@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 
 import numpy as np
@@ -20,7 +21,15 @@ FRAME = np.zeros((4, 4, 3), dtype=np.uint8)
 
 
 class FakeCapture:
-    """Scripted VideoCapture: a list of (ok, image) reads, then failures."""
+    """Scripted VideoCapture: a list of (ok, image) reads, then failures.
+
+    ``gate`` paces production. A real camera emits frames at its own rate and the
+    reader keeps up; an ungated fake emits its whole script the instant it is asked,
+    which since SAC-44 means the drainer overwrites frames the consumer never sees.
+    Passing a gate makes the fake produce one frame per frame consumed, so a test
+    about *which* frames arrive is testing the source rather than the fake's speed.
+    Leave it unset when the point IS a producer that outruns the consumer.
+    """
 
     def __init__(
         self,
@@ -29,17 +38,25 @@ class FakeCapture:
         opened: bool = True,
         clock: FakeClock | None = None,
         tick: float = 0.0,
+        gate: threading.Semaphore | None = None,
     ) -> None:
         self._reads = list(reads)
         self._opened = opened
         self.released = False
         self._clock = clock
         self._tick = tick
+        self._gate = gate
 
     def isOpened(self) -> bool:  # noqa: N802 — OpenCV API name
         return self._opened
 
     def read(self):
+        # Only a read that will PRODUCE waits for the gate. A read that reports the
+        # stream has ended must not need a permit, or a test spanning a reconnect
+        # would deadlock on the failure that triggers the reconnect.
+        if self._reads and self._gate is not None and not self._gate.acquire(timeout=5.0):
+            # A hung test is far harder to read than a failing one.
+            raise AssertionError("FakeCapture gate was never released")
         if self._clock is not None and self._tick:
             self._clock.advance(self._tick)
         if not self._reads:
@@ -52,6 +69,15 @@ class FakeCapture:
 
     def get(self, prop: int) -> float:
         return 0.0
+
+
+def paced(source, gate: threading.Semaphore) -> list:
+    """Consume a gated source: one frame produced per frame consumed."""
+    frames = []
+    for frame in source.frames():
+        frames.append(frame)
+        gate.release()
+    return frames
 
 
 class TestBackoff:
@@ -160,18 +186,22 @@ class TestFileSource:
 class TestRtspSource:
     def test_yields_frames_and_tracks_last_frame_ts(self) -> None:
         clock = FakeClock(500.0)
+        gate = threading.Semaphore(1)
         source = RtspSource(
             "rtsp://cam/1",
             sampler=Sampler(pipeline_fps=10),
             clock=clock,
-            capture_factory=lambda _: FakeCapture([True] * 5, clock=clock, tick=0.1),
+            capture_factory=lambda _: FakeCapture([True] * 5, clock=clock, tick=0.1, gate=gate),
+            reachable=lambda: False,
             sleep=lambda _: None,
             max_reconnects=0,
         )
-        frames = list(source.frames())
+        frames = paced(source, gate)
         assert len(frames) == 5
         assert source.health.last_frame_ts == pytest.approx(500.5)
         assert source.health.offline is False
+        # Nothing was overwritten: the camera produced one frame per frame analysed.
+        assert source.health.skipped_while_busy == 0
 
     def test_unreachable_url_goes_offline_after_threshold_and_backs_off(self) -> None:
         clock = FakeClock(0.0)
@@ -187,6 +217,7 @@ class TestRtspSource:
             offline_after_s=10.0,
             clock=clock,
             capture_factory=lambda _: FakeCapture([], opened=False),
+            reachable=lambda: False,
             sleep=sleep,
             max_reconnects=4,
         )
@@ -206,6 +237,7 @@ class TestRtspSource:
             offline_after_s=10.0,
             clock=clock,
             capture_factory=lambda _: FakeCapture([], opened=False),
+            reachable=lambda: False,
             sleep=lambda s: clock.advance(s),
             max_reconnects=1,  # 2 s + 4 s of backoff — still under 10 s
         )
@@ -214,19 +246,21 @@ class TestRtspSource:
 
     def test_mid_stream_drop_reconnects_and_resumes(self) -> None:
         clock = FakeClock(100.0)
+        gate = threading.Semaphore(1)
         captures = [
-            FakeCapture([True, True], clock=clock, tick=0.2),
-            FakeCapture([True], clock=clock, tick=0.2),
+            FakeCapture([True, True], clock=clock, tick=0.2, gate=gate),
+            FakeCapture([True], clock=clock, tick=0.2, gate=gate),
         ]
         source = RtspSource(
             "rtsp://flaky/1",
             sampler=Sampler(pipeline_fps=5),
             clock=clock,
             capture_factory=lambda _: captures.pop(0) if captures else FakeCapture([]),
+            reachable=lambda: False,
             sleep=lambda s: clock.advance(s),
             max_reconnects=2,
         )
-        frames = list(source.frames())
+        frames = paced(source, gate)
         assert len(frames) == 3
         assert source.health.reconnect_attempts >= 1
 
@@ -340,6 +374,7 @@ class TestRtspCleanup:
             sampler=Sampler(pipeline_fps=10),
             clock=clock,
             capture_factory=lambda _: capture,
+            reachable=lambda: False,
             sleep=lambda _: None,
         )
         frames = source.frames()
@@ -355,6 +390,7 @@ class TestRtspCleanup:
             sampler=Sampler(pipeline_fps=12),
             clock=clock,
             capture_factory=lambda _: FakeCapture([], opened=False),
+            reachable=lambda: False,
             sleep=lambda s: (delays.append(s), clock.advance(s)),
             max_reconnects=3,
             reconnect_start_s=1.0,
@@ -407,6 +443,7 @@ class TestTheCameraComesBackWhenThePhoneDoes:
             "rtsp://phone/live",
             sampler=Sampler(12),
             capture_factory=lambda _url: Capture(),
+            reachable=lambda: False,
             sleep=sleeps.append,
             max_reconnects=len(scripted) - 1,
         )
@@ -463,3 +500,142 @@ class TestTheCameraComesBackWhenThePhoneDoes:
         assert isinstance(source.sampler, Sampler)
         list(source.frames())
         assert seen[:3] == [1, 2, 1], f"{seen} — the count never returned to 1"
+
+
+class TestWaitingForACameraToStartSending:
+    """SAC-47: switching a camera on must be noticed in seconds.
+
+    SAC-43 reset the backoff once frames were DELIVERED, which fixed the case where a
+    phone had come and gone. It left the case that produced the original complaint: a
+    phone that has simply not started yet. The server answers, the path exists, no
+    frames arrive, so the delay escalated to its 60 s ceiling — and the log from the
+    deployment VM shows precisely that, retrying at 19:05:51, 19:06:51, 19:07:51,
+    exactly a minute apart, while the operator waited for the camera to appear.
+
+    "Reachable but nothing publishing" is not a failure, it is waiting for a person to
+    press a button, and it needs the opposite response from a wrong address: poll
+    briskly and say what is being waited for. The two are told apart by whether a TCP
+    connection to the stream's host and port succeeds, which is why the probe is a
+    seam here — a fake capture beside a real socket would make these tests depend on
+    the sandbox's DNS.
+    """
+
+    @staticmethod
+    def _source(scripted: list[list[bool]], sleeps: list[float], *, reachable: bool):  # noqa: ANN205
+        frame = np.zeros((4, 4, 3), dtype=np.uint8)
+        opens = iter(scripted)
+
+        class Capture:
+            def __init__(self) -> None:
+                self._reads = iter(next(opens, [False]))
+
+            @staticmethod
+            def isOpened() -> bool:  # noqa: N802 — the cv2 name
+                return True
+
+            def read(self):  # noqa: ANN202
+                return (True, frame) if next(self._reads, False) else (False, None)
+
+            @staticmethod
+            def release() -> None:
+                return None
+
+        return RtspSource(
+            "rtsp://mediamtx:8554/phone/live",
+            sampler=Sampler(12),
+            capture_factory=lambda _url: Capture(),
+            reachable=lambda: reachable,
+            sleep=sleeps.append,
+            max_reconnects=len(scripted) - 1,
+            idle_poll_s=3.0,
+        )
+
+    def test_a_reachable_server_with_no_publisher_is_polled_not_backed_off(self) -> None:
+        sleeps: list[float] = []
+        source = self._source([[False]] * 6, sleeps, reachable=True)
+        list(source.frames())
+        assert sleeps == [3.0] * 5, (
+            f"got {sleeps}; escalating here is what made 'I turned the camera on and "
+            "it didn't show online' true — the sixth wait was a full minute"
+        )
+
+    def test_it_says_it_is_waiting_rather_than_reporting_the_camera_unreachable(self) -> None:
+        """OFFLINE means "cannot be reached". Reporting it for a phone whose owner has
+        not started broadcasting sends somebody to investigate a network that is fine."""
+        sleeps: list[float] = []
+        source = self._source([[False]] * 5, sleeps, reachable=True)
+        list(source.frames())
+        assert source.health.waiting_for_publisher is True
+        assert source.health.offline is False
+
+    def test_an_unreachable_server_still_escalates(self) -> None:
+        """The property that keeps the brisk poll safe: a wrong address, or a network
+        that is genuinely down, must not be hammered every three seconds for ever."""
+        sleeps: list[float] = []
+        source = self._source([[False]] * 5, sleeps, reachable=False)
+        list(source.frames())
+        assert sleeps == [2.0, 4.0, 8.0, 16.0]
+        assert source.health.waiting_for_publisher is False
+
+    def test_frames_arriving_clear_the_waiting_flag(self) -> None:
+        """What the dashboard reads. Left set, the camera says "waiting for the camera
+        to start sending" while it is streaming.
+
+        Sampled AS the frame is delivered, not at the end of the run: the fake keeps
+        offering an idle server afterwards, so by the end the flag is legitimately set
+        again — the camera really has stopped a second time. Asserting on the end state
+        would be asserting that a camera which stopped is not reported as stopped.
+        """
+        sleeps: list[float] = []
+        source = self._source([[False], [False], [True, False]], sleeps, reachable=True)
+        while_streaming: list[bool] = []
+        for _ in source.frames():
+            while_streaming.append(source.health.waiting_for_publisher)
+        assert while_streaming == [False], (
+            "the camera was delivering frames and still reported as waiting for a publisher"
+        )
+
+    def test_waiting_does_not_charge_the_backoff_for_a_later_genuine_outage(self) -> None:
+        """A camera that waits, streams, then becomes unreachable starts its backoff
+        from the floor. The two waiting polls must not have advanced it: had they
+        counted, the first real failure would wait 8 s rather than 2 s, and every
+        outage after a long wait would inherit a penalty for the waiting."""
+        sleeps: list[float] = []
+        reachable = [True]
+        frame = np.zeros((4, 4, 3), dtype=np.uint8)
+        opens = iter([[False], [False], [True, False], [False], [False]])
+
+        class Capture:
+            def __init__(self) -> None:
+                self._reads = iter(next(opens, [False]))
+
+            @staticmethod
+            def isOpened() -> bool:  # noqa: N802 — the cv2 name
+                return True
+
+            def read(self):  # noqa: ANN202
+                return (True, frame) if next(self._reads, False) else (False, None)
+
+            @staticmethod
+            def release() -> None:
+                return None
+
+        def sleep(delay: float) -> None:
+            sleeps.append(delay)
+            if len(sleeps) >= 3:  # the phone has streamed; now the network goes away
+                reachable[0] = False
+
+        source = RtspSource(
+            "rtsp://mediamtx:8554/phone/live",
+            sampler=Sampler(12),
+            capture_factory=lambda _url: Capture(),
+            reachable=lambda: reachable[0],
+            sleep=sleep,
+            max_reconnects=4,
+            idle_poll_s=3.0,
+        )
+        list(source.frames())
+        assert sleeps == [3.0, 3.0, 2.0, 4.0, 8.0, 16.0], (
+            f"got {sleeps}; two waiting polls, then the floor once frames had arrived "
+            "and the network went away, then ordinary escalation"
+        )

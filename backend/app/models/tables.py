@@ -55,6 +55,10 @@ class Camera(Base):
     below_floor: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default=text("false")
     )  # FS-102
+    # Frames per second this camera is actually being ANALYSED at, which on CPU-only
+    # hardware is far below the frames per second it sends (SAC-45). Nullable because
+    # "not measured yet" and "measured as slow" must not read alike.
+    analysis_fps: Mapped[float | None] = mapped_column(REAL, nullable=True)
     probe: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     calibration: Mapped[dict | None] = mapped_column(JSONB, nullable=True)  # FS-103, versioned
     # OFF | ON | ASK  (FS-902)

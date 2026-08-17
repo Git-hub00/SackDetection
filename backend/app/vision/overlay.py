@@ -67,7 +67,32 @@ COLOR_TEXT = (255, 255, 255)
 #: FS-601 severity per banner: red for an outage or missing evidence, orange for
 #: an advisory. Drawing every chip red made a critical outage indistinguishable
 #: from "accuracy may be affected", which is the whole point of the colour.
-_ORANGE_BANNER_MARKERS = ("Poor Camera View", "Below recommended quality", "Attention")
+_ORANGE_BANNER_MARKERS = (
+    "Poor Camera View",
+    "Below recommended quality",
+    "Attention",
+    # SAC-45's low-rate warning: accuracy is affected, the camera is not down. Red
+    # would put it beside "Camera Offline" and make a real outage ordinary.
+    "Analysing at",
+    # SAC-48 will produce this once a supervisor tick can report it while no frames
+    # are arriving; classified now so it cannot arrive later and default to red.
+    "Waiting for the camera",
+)
+
+
+def banner_color(text: str) -> tuple[int, int, int]:
+    """Orange for an advisory, red for an outage or missing evidence (FS-601).
+
+    Named and exported so the rule can be asserted directly. It used to be an inline
+    conditional inside the render loop, which meant the only way to check that a new
+    banner had been classified was to render a frame and sample its pixels — so in
+    practice nothing checked, and a new advisory would silently draw as red and make a
+    real outage beside it look ordinary.
+    """
+    if any(marker in text for marker in _ORANGE_BANNER_MARKERS):
+        return COLOR_PENDING
+    return COLOR_CRITICAL
+
 
 BANNER_BRING_UP = "Bring-up model — counts not production-valid"
 BANNER_COUNT_NOT_DURABLE = "Count not saved — displayed total may be stale"
@@ -294,11 +319,7 @@ def render(overlay: OverlayInput, style: OverlayStyle | None = None) -> np.ndarr
     else:
         visible = [*banners[: room - 1], f"+{len(banners) - room + 1} more warnings"]
     for index, text in enumerate(visible):
-        colour = (
-            COLOR_PENDING
-            if any(marker in text for marker in _ORANGE_BANNER_MARKERS)
-            else COLOR_CRITICAL
-        )
+        colour = banner_color(text)
         _chip(canvas, text, (12, height - 12 - index * BANNER_PITCH_PX), colour, style, font)
 
     return canvas

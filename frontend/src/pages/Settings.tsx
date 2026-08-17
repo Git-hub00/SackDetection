@@ -23,6 +23,7 @@ import { api, type Area, type Camera } from '../api/client'
 import { useFetch } from '../hooks/useFetch'
 import { useLive } from '../ws/LiveContext'
 import { CalibrationEditor, type Point } from '../components/CalibrationEditor'
+import { LiveCamera } from '../components/LiveCamera'
 import {
   Button,
   Empty,
@@ -50,6 +51,12 @@ export function CamerasOnly() {
   const { resyncKey } = useLive()
   const areas = useFetch(() => api.areas(), [resyncKey])
   const cameras = useFetch(() => api.cameras(), [resyncKey])
+  const list = cameras.data ?? []
+  // The counting camera first: its numbers are the ones that reach the record, so it
+  // is the one somebody watching a load needs on screen.
+  const watching = [...list].sort(
+    (left, right) => Number(right.is_primary) - Number(left.is_primary),
+  )
 
   const reloadAll = () => {
     areas.reload()
@@ -58,12 +65,12 @@ export function CamerasOnly() {
 
   return (
     <div className="space-y-3">
-      <Cameras
-        cameras={cameras.data ?? []}
-        areas={areas.data ?? []}
-        error={cameras.error}
-        onChanged={reloadAll}
-      />
+      {/* SAC-46. Above the configuration, because watching the video is what this
+          screen is for once a camera exists; adding and calibrating happen once. */}
+      {watching.map((camera) => (
+        <LiveCamera key={camera.id} camera={camera} />
+      ))}
+      <Cameras cameras={list} areas={areas.data ?? []} error={cameras.error} onChanged={reloadAll} />
       <Areas areas={areas.data ?? []} error={areas.error} onChanged={reloadAll} />
     </div>
   )

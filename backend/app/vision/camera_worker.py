@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import json
 import time
+from collections import deque
 from pathlib import Path
 
 import structlog
@@ -39,6 +40,7 @@ from app.services.events import CommitSink, EventCommitter
 from app.services.recovery import LAST_FRAME_KEY
 from app.services.session_manager import ASSIGNMENT_CHANNEL, OBSERVATION_CHANNEL
 from app.services.vehicle_images import VehicleImageCapture
+from app.vision.health import low_rate_banner
 
 log = structlog.get_logger("camera-worker")
 
@@ -78,7 +80,16 @@ def build_pipeline(settings: Settings, factory, camera: Camera, session_id: int)
         camera_id=camera.id,
         session_id=session_id,
         vehicle_label="Vehicle 1",
-        source=RtspSource(camera.stream_url, sampler=sampler),
+        source=RtspSource(
+            camera.stream_url,
+            sampler=sampler,
+            # Passed explicitly because they were not before: pipeline.reconnect_* and
+            # idle_poll_s were config keys an operator could retune with no effect on
+            # the live worker, which used the module defaults instead.
+            reconnect_start_s=settings.pipeline.reconnect_start_s,
+            reconnect_max_s=settings.pipeline.reconnect_max_s,
+            idle_poll_s=settings.pipeline.idle_poll_s,
+        ),
         detector=detector,
         tracker=TrackerBundle(
             model_version_name=detector.model_version_name,
@@ -327,7 +338,7 @@ UNCERTAINTY_MESSAGES = {
 class LiveReporter:
     """The side effects a live worker owns, kept out of the pipeline itself."""
 
-    def __init__(self, settings: Settings, factory, camera: Camera) -> None:
+    def __init__(self, settings: Settings, factory, camera: Camera, health=None) -> None:  # noqa: ANN001
         self._factory = factory
         self._redis = make_redis(settings.redis_url)
         self._camera_id = camera.id
@@ -335,6 +346,16 @@ class LiveReporter:
         self._quality = settings.stream_out.jpeg_quality
         self._last_beat = 0.0
         self._status = camera.status
+        #: Rolling window of analysed-frame timestamps behind `observe_rate`. 30 frames
+        #: is ~15 s at the rate that prompted this and ~2.5 s at the configured one, so
+        #: it is responsive when the news is bad and stable when it is not.
+        self._frame_times: deque[float] = deque(maxlen=30)
+        self._reported_fps: float | None = None
+        self._min_fps = settings.pipeline.min_analysis_fps
+        self._dwell_s = settings.fsm.t_confirm_in_s
+        #: The pipeline's CameraHealth, so the low-rate warning is burned into the
+        #: video the operator is actually watching rather than only sent to a card.
+        self._health = health
 
     def on_frame(self, observation, frame_image) -> None:  # noqa: ANN001
         """Publish the annotated frame, the observation, and the heartbeat.
@@ -345,6 +366,7 @@ class LiveReporter:
         """
         if self._status != "OK":
             self.set_status("OK")
+        self.observe_rate(observation.ts)
         self._publish_frame(frame_image)
         self._publish_observation(observation)
         now = time.time()
@@ -438,6 +460,65 @@ class LiveReporter:
         """Back to OK once frames are flowing again — the path that did not exist."""
         self.set_status("OK")
 
+    def observe_rate(self, ts: float) -> None:
+        """Measure how fast this camera is actually being ANALYSED (SAC-45).
+
+        Not the rate the camera sends — the rate this machine manages to run the
+        detector at, which on the CPU-only deployment VM was about 2 fps against a
+        15 fps phone. That is three looks per 1.5 s dwell window, the tracker loses a
+        dropping sack between frames, and the count drifts down. The only trace was a
+        ``shedding: true`` log line inside the worker, so an operator was shown a
+        confident total with no indication of the rate it came from.
+
+        Measured over a window of recent frames rather than frame-to-frame: one slow
+        frame is normal, and a rate that swings per frame is a number nobody can act on.
+        """
+        self._frame_times.append(ts)
+        if len(self._frame_times) < 2:
+            return
+        span = self._frame_times[-1] - self._frame_times[0]
+        if span <= 0:
+            return
+        fps = (len(self._frame_times) - 1) / span
+        # The burned-in banner is refreshed every frame, not only when the database is
+        # written: the overlay is rebuilt per frame, so a message updated on the
+        # throttled path would flicker off between writes.
+        if self._health is not None:
+            self._health.low_rate_message = (
+                low_rate_banner(fps, self._min_fps, self._dwell_s)
+                if self._min_fps > 0 and fps < self._min_fps
+                else ""
+            )
+        # Written only on a material change: this is a database write and a websocket
+        # publish, and the difference between 2.10 and 2.13 fps is not news.
+        if self._reported_fps is not None and abs(fps - self._reported_fps) < 0.25:
+            return
+        self._reported_fps = fps
+        self._write_rate(fps)
+
+    def _write_rate(self, fps: float) -> None:
+        try:
+            with self._factory() as db:
+                row = db.get(Camera, self._camera_id)
+                if row is not None:
+                    row.analysis_fps = fps
+                    db.commit()
+            self._safe(
+                lambda: self._redis.publish(
+                    "ws:cameras",
+                    json.dumps(
+                        {
+                            "t": "camera",
+                            "camera_id": self._camera_id,
+                            "status": self._status,
+                            "analysis_fps": round(fps, 2),
+                        }
+                    ),
+                )
+            )
+        except Exception as exc:  # noqa: BLE001 - reporting a rate must not stop counting
+            log.warning("camera_rate_write_failed", camera_id=self._camera_id, error=str(exc))
+
     def set_status(self, status: str) -> None:
         """Write `Camera.status`, which nothing else writes.
 
@@ -484,7 +565,6 @@ def run(camera_id: int) -> None:  # pragma: no cover - the loop is a process ent
             return
         db.expunge(camera)
 
-    reporter = LiveReporter(settings, factory, camera)
     # `media_root=None` is what turns evidence-clip writing off: AlertService then
     # has nowhere to put a clip, so it records the alert and stores no video
     # (SAC-42, clips.store). The switch is here because this is the only place a
@@ -499,6 +579,9 @@ def run(camera_id: int) -> None:  # pragma: no cover - the loop is a process ent
         clip_retention_days=settings.clips.retention_days,
     )
     pipeline = build_pipeline(settings, factory, camera, session_id=NO_SESSION)
+    # Built after the pipeline so it can be handed the pipeline's own CameraHealth: the
+    # low-rate warning has to reach the burned-in overlay, not only the camera card.
+    reporter = LiveReporter(settings, factory, camera, health=pipeline.health)
     gate = pipeline.sink if isinstance(pipeline.sink, SessionGatedSink) else None
     assignments = AssignmentListener(make_redis(settings.redis_url), camera.area_id)
     # FS-901 stills are taken by the PRIMARY only. A secondary would write a second
