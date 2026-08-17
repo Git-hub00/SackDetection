@@ -66,3 +66,10 @@ work/
 # Rendered from ops/mediamtx.template.yml by ops/make-ingest-config.*
 # Holds the ingest publish password: never commit it.
 ops/mediamtx.yml
+
+# Redis's snapshot. `redis-server` writes dump.rdb into whatever directory it was
+# started from, so anyone who runs one by hand while working in the tree leaves one
+# behind. It is a binary database file that can contain whatever was cached at the
+# time — frame payloads, session state — so it is the wrong thing to commit twice
+# over: it is not source, and it is not necessarily free of data.
+dump.rdb
