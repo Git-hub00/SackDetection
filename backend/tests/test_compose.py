@@ -245,3 +245,56 @@ class TestUsbPhoneCamera:
             for variable in ("${HOST_PORT}", "$HOST_PORT", "$HostPort"):
                 text = text.replace(variable, "8080")
             assert expected in text, f"ops/{name} does not name {expected}"
+
+
+class TestPhoneOverInternetIngest:
+    """SAC-37: a phone that cannot be reached from the Docker host.
+
+    The stack runs on a remote VM; the phone is on someone's desk behind carrier
+    NAT. Nothing can dial it, so the direction inverts — the phone publishes to the
+    VM and the worker reads it back over the compose network.
+
+    These assertions are about the part that is dangerous: this is the only service
+    in the file that listens on a public address, on a system that has no login.
+    """
+
+    @staticmethod
+    def _ingest() -> dict:
+        return _compose()["services"]["mediamtx"]
+
+    def test_it_is_off_unless_asked_for(self) -> None:
+        """Most installs have the camera on the same network and must not get a
+        public listener they never asked for."""
+        assert self._ingest().get("profiles") == ["ingest"]
+
+    def test_publish_credentials_have_no_default(self) -> None:
+        """`:?` makes compose refuse to start rather than substitute an empty string.
+        An anonymous publisher on a public address means anyone who finds the port
+        can feed video into the counting system — and a default password is the same
+        thing with extra steps."""
+        environment = self._ingest()["environment"]
+        for key in ("MTX_PUBLISH_USER", "MTX_PUBLISH_PASS"):
+            assert ":?" in str(environment[key]), f"{key} must be required, not defaulted"
+
+    def test_only_the_ingest_port_is_public(self) -> None:
+        """8554 is the readback port. Publishing it would expose the footage to
+        anyone who found it; containers reach it by service name instead."""
+        published = [str(p) for p in self._ingest().get("ports", [])]
+        assert published == ["1935:1935"], published
+
+    def test_the_config_and_guide_ship(self) -> None:
+        for name in ("mediamtx.yml", "phone-over-internet.md"):
+            assert (REPO_ROOT / "ops" / name).is_file(), f"ops/{name} is missing"
+
+    def test_the_guide_gives_the_internal_url_not_the_public_one(self) -> None:
+        """The camera URL must name the service, not the VM's public IP: sending the
+        video out to the internet and back would add latency for nothing, and 8554
+        is not published anyway. This is the single line an operator copies wrong."""
+        guide = (REPO_ROOT / "ops" / "phone-over-internet.md").read_text(encoding="utf-8")
+        assert "rtsp://mediamtx:8554/phone" in guide
+
+    def test_the_ingest_config_refuses_undeclared_paths(self) -> None:
+        """`source: publisher` on pathDefaults stops a stranger creating their own
+        stream on this server just by publishing to a name nobody declared."""
+        config = (REPO_ROOT / "ops" / "mediamtx.yml").read_text(encoding="utf-8")
+        assert "source: publisher" in config

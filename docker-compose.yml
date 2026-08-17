@@ -80,6 +80,31 @@ services:
     <<: *backend
     command: python -m app.services.upload_worker_main
 
+  # Ingest for a phone that cannot be reached from here — see
+  # ops/phone-over-internet.md. Behind a profile because it is only needed when the
+  # camera and the Docker host are on different networks, and because it is the one
+  # service in this file that listens on a PUBLIC port.
+  #
+  #   docker compose --profile ingest up -d
+  #
+  # Phone publishes to  rtmp://<this-host>:1935/phone
+  # Camera Stream URL   rtsp://mediamtx:8554/phone
+  #
+  # 8554 is deliberately NOT published. Readback is compose-internal only, so the
+  # single reachable port is the authenticated ingest one.
+  mediamtx:
+    image: bluenviron/mediamtx:1.9.3
+    restart: unless-stopped
+    profiles: ["ingest"]
+    environment:
+      MTX_PUBLISH_USER: ${MTX_PUBLISH_USER:?set in .env before exposing an ingest port}
+      MTX_PUBLISH_PASS: ${MTX_PUBLISH_PASS:?set in .env before exposing an ingest port}
+      TZ: ${TZ:-Asia/Kolkata}
+    volumes:
+      - ./ops/mediamtx.yml:/mediamtx.yml:ro
+    ports:
+      - "1935:1935"
+
   catchup-worker:
     <<: *backend
     command: python -m app.services.catchup_worker_main
