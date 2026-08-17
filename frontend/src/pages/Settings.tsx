@@ -33,6 +33,42 @@ import {
   formatTime,
 } from '../components/common'
 
+/**
+ * SAC-41: the two screens the product owner asked to be left with.
+ *
+ * Cameras and loading areas only — no storage, no system panel, no model registry.
+ * Composed from the SAME components the full Settings screen uses rather than
+ * copies of them, because a duplicated camera form is a second place for the
+ * probe-before-save contract to drift out of step, and that form is the one
+ * surface an operator uses to attach a phone or a CCTV stream.
+ *
+ * A loading area is not optional furniture: a camera cannot be created without
+ * one (`area_id` is required and validated server-side), so removing Areas from
+ * this screen would leave an operator unable to add their first camera at all.
+ */
+export function CamerasOnly() {
+  const { resyncKey } = useLive()
+  const areas = useFetch(() => api.areas(), [resyncKey])
+  const cameras = useFetch(() => api.cameras(), [resyncKey])
+
+  const reloadAll = () => {
+    areas.reload()
+    cameras.reload()
+  }
+
+  return (
+    <div className="space-y-3">
+      <Cameras
+        cameras={cameras.data ?? []}
+        areas={areas.data ?? []}
+        error={cameras.error}
+        onChanged={reloadAll}
+      />
+      <Areas areas={areas.data ?? []} error={areas.error} onChanged={reloadAll} />
+    </div>
+  )
+}
+
 export function Settings() {
   const { resyncKey } = useLive()
   const areas = useFetch(() => api.areas(), [resyncKey])

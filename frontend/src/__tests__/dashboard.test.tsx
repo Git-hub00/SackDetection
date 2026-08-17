@@ -895,10 +895,10 @@ describe('calibration editor', () => {
 // ── Shell ──────────────────────────────────────────────────────────────────
 
 describe('application shell', () => {
-  it('stacks active alert banners and badges the nav', async () => {
+  it('stacks active alert banners', async () => {
     const { connect } = fakeSocket()
     render(
-      <MemoryRouter initialEntries={['/live']}>
+      <MemoryRouter initialEntries={['/uploads']}>
         <LiveProvider connect={connect}>
           <App />
         </LiveProvider>
@@ -907,8 +907,61 @@ describe('application shell', () => {
     expect(
       await screen.findByText(/UNCERTAIN_CROSSING: ambiguous crossing at the tailgate/),
     ).toBeInTheDocument()
+  })
+
+  /**
+   * SAC-41. The product owner asked to be left with two things: analyse a video,
+   * and connect a camera. This asserts the reduction rather than trusting it —
+   * a stray `<Route>` or `NAV` entry left behind would put a screen back on a
+   * dashboard that is meant to have two.
+   */
+  it('offers exactly the two screens that were asked for', async () => {
+    const { connect } = fakeSocket()
+    render(
+      <MemoryRouter initialEntries={['/uploads']}>
+        <LiveProvider connect={connect}>
+          <App />
+        </LiveProvider>
+      </MemoryRouter>,
+    )
     const nav = screen.getByRole('navigation')
-    expect(within(nav).getByText('1')).toBeInTheDocument()
+    const links = within(nav)
+      .getAllByRole('link')
+      .map((a) => a.textContent?.trim())
+    expect(links).toEqual(['Analyse video', 'Cameras'])
+    for (const gone of ['Live', 'Grid', 'History', 'Alerts', 'Settings']) {
+      expect(within(nav).queryByText(gone)).toBeNull()
+    }
+  })
+
+  it('lands on the upload screen, because there is no live wall to land on', async () => {
+    const { connect } = fakeSocket()
+    render(
+      <MemoryRouter initialEntries={['/']}>
+        <LiveProvider connect={connect}>
+          <App />
+        </LiveProvider>
+      </MemoryRouter>,
+    )
+    expect(await screen.findByText(/Upload video for analysis/i)).toBeInTheDocument()
+  })
+
+  /**
+   * The result of an analysis is still a session, and its page is still routed —
+   * just unlisted. Removing the route with the nav entry would have deleted the
+   * screen that shows the count, the timeline and the annotated video: the whole
+   * point of uploading.
+   */
+  it('keeps an upload result reachable even though it is not in the nav', async () => {
+    const { connect } = fakeSocket()
+    render(
+      <MemoryRouter initialEntries={['/sessions/7']}>
+        <LiveProvider connect={connect}>
+          <App />
+        </LiveProvider>
+      </MemoryRouter>,
+    )
+    expect(await screen.findByText(/Session #7/i)).toBeInTheDocument()
   })
 
   it('drops a banner whose condition has ended', async () => {

@@ -19,21 +19,26 @@ import { api } from './api/client'
 import { useFetch, useInterval } from './hooks/useFetch'
 import { useLive, useLiveMessages } from './ws/LiveContext'
 import { BannerStrip, BringUpBanner, StaleBadge } from './components/common'
-import { Live } from './pages/Live'
-import { Grid } from './pages/Grid'
-import { History } from './pages/History'
 import { SessionDetail } from './pages/SessionDetail'
-import { Alerts } from './pages/Alerts'
 import { Uploads } from './pages/Uploads'
-import { Settings } from './pages/Settings'
+import { CamerasOnly } from './pages/Settings'
 
+/**
+ * SAC-41: two screens, by request of the product owner — "i only want the upload
+ * video and the camera connection feature".
+ *
+ * Live, Grid, History and Alerts are removed from the dashboard. The BACKEND that
+ * serves them is untouched: sessions, count events, alerts and media are what an
+ * analysed upload is made of, and its result page reads all four. Deleting them
+ * would take the upload feature with them.
+ *
+ * `/sessions/:id` therefore stays routed but unlisted — it is where an upload's
+ * result lives, reached by clicking a finished analysis. That is the "big monitor
+ * and values" screen.
+ */
 const NAV = [
-  { to: '/live', label: 'Live' },
-  { to: '/grid', label: 'Grid' },
-  { to: '/history', label: 'History' },
-  { to: '/alerts', label: 'Alerts' },
-  { to: '/uploads', label: 'Uploads' },
-  { to: '/settings', label: 'Settings' },
+  { to: '/uploads', label: 'Analyse video' },
+  { to: '/cameras', label: 'Cameras' },
 ]
 
 export function App() {
@@ -44,7 +49,10 @@ export function App() {
   // at it" and drives the nav badge. Sharing one request meant marking an alert
   // reviewed deleted the "Camera Offline" banner while the camera was still down.
   const active = useFetch(() => api.alerts({ active: true, limit: 50 }), [resyncKey])
-  const unreviewedAlerts = useFetch(() => api.alerts({ unreviewed: true, limit: 50 }), [resyncKey])
+  // No unreviewed-alert count is fetched any more: the Alerts screen it badged is
+  // gone (SAC-41), and polling an endpoint on an interval to render nothing is the
+  // kind of leftover that reads as an oversight rather than a decision. `active` is
+  // still fetched — it drives the banner strip, which stays.
   const storage = useFetch(() => api.storage(), [resyncKey])
 
   useLiveMessages(
@@ -52,19 +60,16 @@ export function App() {
       (message) => {
         if (message.t === 'alert') {
           active.reload()
-          unreviewedAlerts.reload()
         }
       },
-      [active.reload, unreviewedAlerts.reload],
+      [active.reload],
     ),
   )
   useInterval(() => {
     active.reload()
-    unreviewedAlerts.reload()
     storage.reload()
   }, 30_000)
 
-  const unreviewed = unreviewedAlerts.data?.length ?? 0
   const banners = (active.data ?? [])
     // Belt and braces: the server already filters to ended_at IS NULL, and a banner
     // for a condition that has ended belongs in history, not at the top of a screen
@@ -105,11 +110,6 @@ export function App() {
                   }
                 >
                   {item.label}
-                  {item.label === 'Alerts' && unreviewed > 0 && (
-                    <span className="rounded-full bg-warn px-1.5 text-[10px] font-bold text-white">
-                      {unreviewed}
-                    </span>
-                  )}
                 </NavLink>
               </li>
             ))}
@@ -129,14 +129,12 @@ export function App() {
           )}
 
           <Routes>
-            <Route path="/" element={<Live />} />
-            <Route path="/live" element={<Live />} />
-            <Route path="/grid" element={<Grid />} />
-            <Route path="/history" element={<History />} />
-            <Route path="/sessions/:id" element={<SessionDetail />} />
-            <Route path="/alerts" element={<Alerts />} />
+            {/* Upload IS the landing page now; there is no live wall to land on. */}
+            <Route path="/" element={<Uploads />} />
             <Route path="/uploads" element={<Uploads />} />
-            <Route path="/settings" element={<Settings />} />
+            <Route path="/cameras" element={<CamerasOnly />} />
+            {/* Unlisted, and required: an upload's result page. */}
+            <Route path="/sessions/:id" element={<SessionDetail />} />
             <Route
               path="*"
               element={<p className="text-sm text-slate-400">That screen does not exist.</p>}
