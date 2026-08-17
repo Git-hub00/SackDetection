@@ -8,13 +8,15 @@ import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
+#: SAC-42 removed `catchup-worker` and `retention-worker`. Their whole job was the
+#: features that went: replaying an NVR range into a missed period, and expiring the
+#: evidence clips this build no longer writes. A worker kept for a feature that does
+#: not exist is a container to keep alive, a log to ignore, and a thing to explain.
 BACKEND_SERVICES = {
     "api",
     "session-manager",
     "camera-workers",
     "upload-worker",
-    "catchup-worker",
-    "retention-worker",
 }
 
 
@@ -52,8 +54,16 @@ def test_api_exposes_8080_and_frontend_80() -> None:
     assert "80:80" in services["frontend"]["ports"]
 
 
-def test_catchup_worker_is_on_demand() -> None:
-    assert _compose()["services"]["catchup-worker"].get("profiles") == ["catchup"]
+def test_the_removed_workers_are_really_gone() -> None:
+    """SAC-42. Replaces the test that asserted `catchup-worker` was profile-gated.
+
+    Asserted rather than assumed because a compose file is the one place a deleted
+    feature can keep running: nothing imports it, no test touches it, and it starts
+    on every `up` regardless.
+    """
+    services = _compose()["services"]
+    for gone in ("catchup-worker", "retention-worker"):
+        assert gone not in services, f"{gone} still starts on every `docker compose up`"
 
 
 def test_gpu_overlay_reserves_nvidia_devices() -> None:

@@ -114,14 +114,7 @@ services:
     ports:
       - "1935:1935"
 
-  catchup-worker:
-    <<: *backend
-    command: python -m app.services.catchup_worker_main
-    profiles: ["catchup"]   # 0..1 on demand (TDD §4)
 
-  retention-worker:
-    <<: *backend
-    command: python -m app.services.retention_worker_main
 
   frontend:
     # Built from source in the image (frontend/Dockerfile). It used to bind-mount

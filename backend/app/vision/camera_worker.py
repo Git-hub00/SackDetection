@@ -485,10 +485,15 @@ def run(camera_id: int) -> None:  # pragma: no cover - the loop is a process ent
         db.expunge(camera)
 
     reporter = LiveReporter(settings, factory, camera)
+    # `media_root=None` is what turns evidence-clip writing off: AlertService then
+    # has nowhere to put a clip, so it records the alert and stores no video
+    # (SAC-42, clips.store). The switch is here because this is the only place a
+    # media root is supplied on the live path — one seam, rather than a branch
+    # threaded through the service.
     alerts = AlertService(
         factory,
         make_redis(settings.redis_url),
-        media_root=Path(settings.media_root),
+        media_root=Path(settings.media_root) if settings.clips.store else None,
         clip_pre_s=settings.clips.pre_s,
         clip_post_s=settings.clips.post_s,
         clip_retention_days=settings.clips.retention_days,

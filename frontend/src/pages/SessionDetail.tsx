@@ -522,7 +522,12 @@ function Videos({
             src={mediaUrl(annotated.id)}
             controls
             preload="metadata"
-            className="w-full rounded border border-slate-800"
+            /* SAC-42: this is the screen the operator watches to check a count, so
+               it gets the height. `max-h-[75vh]` stops a tall clip pushing the
+               timeline off-screen; `bg-black` keeps letterboxing from reading as a
+               broken player; pixelated scaling preserves the box edges on a
+               low-resolution CCTV source. */
+            className="max-h-[75vh] w-full rounded border border-slate-800 bg-black [image-rendering:pixelated]"
           />
           <figcaption className="mt-1 text-xs text-slate-500">
             Annotated analysis — the boxes and running count this session was produced from.

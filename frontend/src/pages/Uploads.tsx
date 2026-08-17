@@ -286,10 +286,15 @@ function Card({ row, onCancel }: { row: Upload; onCancel: () => void }) {
           MJPEG relay needs no player and no polling. */}
       {(row.status === 'PROCESSING' || row.status === 'PREEMPTED') && (
         <div className="mt-2">
+          {/* SAC-42: was max-w-md — a 448 px thumbnail of the one thing the
+              operator is actually watching. Tracking boxes on a 352x288 source were
+              a few pixels across at that size. Full width, and pixelated rather than
+              smoothed: a box edge blurred by interpolation is harder to judge than a
+              blocky one. */}
           <img
             src={`/api/uploads/${row.id}/preview.mjpeg`}
             alt={`Live analysis of ${row.filename}`}
-            className="w-full max-w-md rounded border border-slate-800 bg-black"
+            className="w-full rounded border border-slate-800 bg-black [image-rendering:pixelated]"
           />
           <p className="mt-1 text-[11px] text-slate-500">
             Live view of the analysis — boxes and the running count are drawn on the frames the

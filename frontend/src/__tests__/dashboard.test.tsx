@@ -19,17 +19,14 @@ import userEvent from '@testing-library/user-event'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { ReactElement } from 'react'
-import { LiveProvider, SILENCE_TIMEOUT_MS } from '../ws/LiveContext'
+import { LiveProvider } from '../ws/LiveContext'
 import type { ConnectionState, LiveHandlers, LiveMessage } from '../api/client'
 import { BRING_UP_TEXT } from '../components/common'
 import { CameraTile } from '../components/CameraTile'
 import { CalibrationEditor } from '../components/CalibrationEditor'
 import { SessionDetail } from '../pages/SessionDetail'
-import { History } from '../pages/History'
-import { Alerts } from '../pages/Alerts'
 import { Uploads, TOO_LARGE } from '../pages/Uploads'
 import { Settings } from '../pages/Settings'
-import { Live } from '../pages/Live'
 import { App } from '../App'
 
 // ── Fake socket ────────────────────────────────────────────────────────────
@@ -231,117 +228,6 @@ afterEach(() => {
 
 // ── Staleness & resync ─────────────────────────────────────────────────────
 
-describe('honesty about staleness', () => {
-  it('says figures are stale when the socket closes', async () => {
-    const socket = mount(<Live />, '/live')
-    await screen.findByText('Vehicle 3 · Bay 1')
-    expect(screen.queryByText(/figures are stale/)).not.toBeInTheDocument()
-
-    socket.setState('closed')
-    expect(await screen.findByText('Disconnected — figures are stale')).toBeInTheDocument()
-  })
-
-  it('distinguishes reconnecting from disconnected', async () => {
-    const socket = mount(<Live />, '/live')
-    await screen.findByText('Vehicle 3 · Bay 1')
-    socket.setState('connecting')
-    expect(await screen.findByText(/Reconnecting — figures may be stale/)).toBeInTheDocument()
-  })
-
-  it('says figures are stale when the socket is open but has gone quiet', async () => {
-    // The case `readyState` cannot see, and the one that actually happened: the
-    // message bus restarted, thirteen counts were published, none arrived, and every
-    // dashboard kept rendering its last number as current with no badge at all. An
-    // open socket delivering nothing is indistinguishable from a healthy one until
-    // something measures the silence.
-    vi.useFakeTimers()
-    try {
-      const socket = mount(<Live />, '/live')
-      await vi.advanceTimersByTimeAsync(0)
-      expect(screen.queryByText(/stale/)).not.toBeInTheDocument()
-
-      // The socket never closes and never errors. It simply stops.
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(SILENCE_TIMEOUT_MS + 1_000)
-      })
-      expect(screen.getByText('No updates received — figures are stale')).toBeInTheDocument()
-
-      // And it clears again the moment anything arrives, including a bare ping.
-      await act(async () => {
-        socket.emit({ t: 'ping', ts: '2026-08-14T12:00:00Z' })
-      })
-      expect(screen.queryByText(/No updates received/)).not.toBeInTheDocument()
-    } finally {
-      vi.useRealTimers()
-    }
-  })
-
-  it('re-reads the cameras on a timer so a dead worker cannot stay green', async () => {
-    // Live is the default screen and was the only one without this. A worker that
-    // dies publishes no `camera` message, so nothing pushed — the dot stayed green
-    // and the count stayed frozen indefinitely. `/api/cameras` reports OFFLINE when
-    // no worker has beaten recently, so re-reading it is the whole fix.
-    vi.useFakeTimers()
-    try {
-      mount(<Live />, '/live')
-      await vi.advanceTimersByTimeAsync(0)
-      const before = (fetch as unknown as { mock: { calls: unknown[][] } }).mock.calls.filter(
-        (call) => String(call[0]).includes('/api/cameras'),
-      ).length
-
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(16_000)
-      })
-
-      const after = (fetch as unknown as { mock: { calls: unknown[][] } }).mock.calls.filter(
-        (call) => String(call[0]).includes('/api/cameras'),
-      ).length
-      expect(after).toBeGreaterThan(before)
-    } finally {
-      vi.useRealTimers()
-    }
-  })
-
-  it('refetches on reconnect rather than resuming deltas (FS-707)', async () => {
-    const socket = mount(<History />, '/history')
-    await screen.findByText('Vehicle 3')
-    const before = (fetch as unknown as { mock: { calls: unknown[] } }).mock.calls.length
-
-    socket.reconnect()
-
-    await waitFor(() =>
-      expect(
-        (fetch as unknown as { mock: { calls: unknown[] } }).mock.calls.length,
-      ).toBeGreaterThan(before),
-    )
-  })
-
-  it('fetches a session it has never seen instead of rendering the delta alone', async () => {
-    const socket = mount(<Live />, '/live')
-    await screen.findByText('Vehicle 3 · Bay 1')
-    const before = (fetch as unknown as { mock: { calls: unknown[] } }).mock.calls.length
-
-    socket.emit({
-      t: 'count',
-      session_id: 999, // not in the fetched list
-      vehicle: 'Vehicle 9',
-      loaded: 1,
-      removed: 0,
-      net: 1,
-      event: 'LOAD',
-      ts: '2026-08-14T10:00:00Z',
-    })
-
-    await waitFor(() =>
-      expect(
-        (fetch as unknown as { mock: { calls: unknown[] } }).mock.calls.length,
-      ).toBeGreaterThan(before),
-    )
-    // And it must not have invented a card for a session it knows nothing about.
-    expect(screen.queryByText('Vehicle 9')).not.toBeInTheDocument()
-  })
-})
-
 // ── Counts and their caveats ───────────────────────────────────────────────
 
 describe('a count never appears without its caveats', () => {
@@ -366,48 +252,6 @@ describe('a count never appears without its caveats', () => {
     mount(<SessionDetail />, '/sessions/7', '/sessions/:id')
     expect(await screen.findByText('BLIND_WINDOW')).toBeInTheDocument()
     expect(screen.getByText('unwatched for 14 s')).toBeInTheDocument()
-  })
-
-  it('flags pre-existing sacks on the live card (FS-306)', async () => {
-    routes['/api/sessions'] = {
-      items: [{ ...SESSION, status: 'ACTIVE' }],
-      page: { total: 1, page: 1, per_page: 25 },
-    }
-    mount(<Live />, '/live')
-    expect(await screen.findByText(/Pre-existing sacks detected: Yes/)).toBeInTheDocument()
-  })
-
-  it('shows the corrected figure alongside the original in history', async () => {
-    routes['/api/sessions'] = {
-      items: [{ ...SESSION, corrected_net: 38 }],
-      page: { total: 1, page: 1, per_page: 25 },
-    }
-    mount(<History />, '/history')
-    const row = (await screen.findByText('Vehicle 3')).closest('tr')!
-    const netCell = within(row).getByText(/→ 38/).closest('td')!
-    // Both figures in one cell: the AI's net is not replaced by the correction.
-    expect(netCell.textContent).toContain('40')
-    expect(netCell.textContent).toContain('38')
-  })
-
-  it('flags an incomplete count in the history list, not only on the detail page', async () => {
-    // FS-1103/BR-19 in the place it is actually read. History is scanned, not
-    // opened row by row, so a session that went unwatched mid-load must not render
-    // identically to one that was watched end to end — otherwise the number reads
-    // as verified when nothing verified it.
-    routes['/api/sessions'] = {
-      items: [
-        { ...SESSION, id: 7, has_unverified_gap: true },
-        { ...SESSION, id: 8, vehicle_label: 'Vehicle 4', has_unverified_gap: false },
-      ],
-      page: { total: 2, page: 1, per_page: 25 },
-    }
-    mount(<History />, '/history')
-
-    const flagged = (await screen.findByText('Vehicle 3')).closest('tr')!
-    expect(within(flagged).getByText(/unverified \/ missing video/i)).toBeInTheDocument()
-    const clean = screen.getByText('Vehicle 4').closest('tr')!
-    expect(within(clean).queryByText(/unverified \/ missing video/i)).toBeNull()
   })
 
   it('keeps the bring-up banner up when the model is not validated', async () => {
@@ -676,49 +520,6 @@ describe('settings', () => {
 })
 
 // ── Alerts ─────────────────────────────────────────────────────────────────
-
-describe('alert review', () => {
-  it('says so when an alert has no clip instead of showing an empty player', async () => {
-    routes['/api/alerts'] = [{ ...DETAIL.alerts[0], evidence_asset_id: null }]
-    mount(<Alerts />, '/alerts')
-    await userEvent.click(await screen.findByRole('button', { name: 'Evidence' }))
-    expect(screen.getByText(/No evidence clip was saved/)).toBeInTheDocument()
-  })
-
-  it('warns that a clip is partial before the reviewer draws a conclusion from it', async () => {
-    // The review queue is where "the clip shows nothing" becomes "nothing
-    // happened". A 40%-covered clip that plays like any other invites that
-    // inference, so the coverage is stated next to the player rather than left in
-    // the payload.
-    routes['/api/alerts'] = [
-      {
-        ...DETAIL.alerts[0],
-        evidence_asset_id: 3,
-        extra: { clip: 'partial', clip_coverage: 0.4 },
-      },
-    ]
-    mount(<Alerts />, '/alerts')
-    await userEvent.click(await screen.findByRole('button', { name: 'Evidence' }))
-    expect(screen.getByText(/Partial evidence — only 40%/)).toBeInTheDocument()
-  })
-
-  it('shows the all-clear only when the queue is genuinely empty', async () => {
-    routes['/api/alerts'] = []
-    mount(<Alerts />, '/alerts')
-    expect(await screen.findByText('No unreviewed alerts — all clear.')).toBeInTheDocument()
-  })
-
-  it('marks an alert reviewed and stamps the time', async () => {
-    let reviewed = false
-    routes['POST /api/alerts/11/review'] = () => {
-      reviewed = true
-      return { ...DETAIL.alerts[0], reviewed_at: '2026-08-14T12:00:00Z' }
-    }
-    mount(<Alerts />, '/alerts')
-    await userEvent.click(await screen.findByRole('button', { name: 'Mark reviewed' }))
-    await waitFor(() => expect(reviewed).toBe(true))
-  })
-})
 
 // ── Calibration ────────────────────────────────────────────────────────────
 
@@ -1000,25 +801,46 @@ describe('application shell', () => {
   })
 })
 
-// ── Ending a session ───────────────────────────────────────────────────────
+// ── Guarantees that outlived the screens which used to show them ────────────
 
-describe('ending a session', () => {
-  it('requires a second click because finalising is immediate (FS-405)', async () => {
-    routes['/api/sessions'] = {
-      items: [{ ...SESSION, status: 'ACTIVE' }],
-      page: { total: 1, page: 1, per_page: 25 },
-    }
-    let ended = false
-    routes['POST /api/sessions/7/end'] = () => {
-      ended = true
-      return SESSION
-    }
-    mount(<Live />, '/live')
+describe('honesty survives the reduction (SAC-42)', () => {
+  /**
+   * The stale badge was covered by `describe('honesty about staleness')`, which
+   * rendered the Live page. That page is gone; the badge is not — it lives in the
+   * shell, and it is the only thing that tells an operator a figure on screen may
+   * be older than it looks. Losing its test with the page would have left the
+   * dashboard free to show stale numbers silently.
+   */
+  it('still says so when the connection drops', async () => {
+    const { connect, socket } = fakeSocket()
+    render(
+      <MemoryRouter initialEntries={['/uploads']}>
+        <LiveProvider connect={connect}>
+          <App />
+        </LiveProvider>
+      </MemoryRouter>,
+    )
+    await waitFor(() => expect(screen.getByRole('navigation')).toBeInTheDocument())
+    act(() => socket.setState('closed'))
+    expect(await screen.findByText(/figures are stale/i)).toBeInTheDocument()
+  })
 
-    await userEvent.click(await screen.findByRole('button', { name: 'End Loading' }))
-    expect(ended).toBe(false)
-
-    await userEvent.click(screen.getByRole('button', { name: 'Confirm — finalise now' }))
-    await waitFor(() => expect(ended).toBe(true))
+  /**
+   * FS-306. The badge was asserted on the Live card; an upload's result page is
+   * where it has to appear now, because that is the only screen left that reports
+   * a count. Without it, NET reads as "sacks on this truck" when it means "sacks
+   * loaded during this analysis" — the difference the operator is owed.
+   */
+  it('still flags an analysis whose truck arrived with cargo aboard', async () => {
+    routes['/api/sessions/7'] = { ...DETAIL, preexisting_sacks: true }
+    const { connect } = fakeSocket()
+    render(
+      <MemoryRouter initialEntries={['/sessions/7']}>
+        <LiveProvider connect={connect}>
+          <App />
+        </LiveProvider>
+      </MemoryRouter>,
+    )
+    expect(await screen.findByText(/pre-existing sacks/i)).toBeInTheDocument()
   })
 })

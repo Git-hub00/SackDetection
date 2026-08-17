@@ -86,6 +86,9 @@ clips:
   pre_s: 10
   post_s: 10
   retention_days: 90
+  # false = raise the uncertainty, keep no video for it. Set false by request: the
+  # alert stays on the record, the 20-second clip is not written or retained.
+  store: false
 
 ring:
   # Rolling on-disk video window per camera, from which evidence clips are cut.

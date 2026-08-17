@@ -129,6 +129,12 @@ class ClipsCfg(_Section):
     pre_s: float = Field(gt=0)
     post_s: float = Field(gt=0)
     retention_days: int = Field(gt=0)
+    #: SAC-42. False = raise the uncertainty, keep NO video for it. The product owner
+    #: does not want evidence footage retained, and a clip is 20 s of burned-in video
+    #: per uncertainty against a storage guard that stops recording when the disk
+    #: fills. The alert row itself is one line of text and still recorded — an
+    #: uncertain count that nothing flags is the failure this project exists to avoid.
+    store: bool = True
 
 
 class RingCfg(_Section):
