@@ -282,9 +282,62 @@ class TestPhoneOverInternetIngest:
         published = [str(p) for p in self._ingest().get("ports", [])]
         assert published == ["1935:1935"], published
 
-    def test_the_config_and_guide_ship(self) -> None:
-        for name in ("mediamtx.yml", "phone-over-internet.md"):
+    def test_the_template_generator_and_guide_ship(self) -> None:
+        for name in (
+            "mediamtx.template.yml",
+            "make-ingest-config.ps1",
+            "make-ingest-config.sh",
+            "phone-over-internet.md",
+        ):
             assert (REPO_ROOT / "ops" / name).is_file(), f"ops/{name} is missing"
+
+    def test_the_rendered_config_is_never_committed(self) -> None:
+        """It holds the publish password. The template is what belongs in git."""
+        ignore = (REPO_ROOT / ".gitignore").read_text(encoding="utf-8")
+        assert "ops/mediamtx.yml" in ignore
+
+    def test_the_template_uses_the_auth_schema_this_version_actually_has(self) -> None:
+        """The first version of this config used `publishUser`/`publishPass`, which
+        were REMOVED from MediaMTX in 1.x in favour of `authInternalUsers`. The
+        service would have refused the file — and the test that shipped it only
+        checked that a string appeared somewhere, so it passed."""
+        import yaml
+
+        text = (REPO_ROOT / "ops" / "mediamtx.template.yml").read_text(encoding="utf-8")
+        config = yaml.safe_load(text)
+        assert config["authMethod"] == "internal"
+        assert isinstance(config.get("authInternalUsers"), list)
+        # Only in prose, explaining why it is wrong — never as a setting.
+        body = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+        for removed in ("publishUser:", "publishPass:"):
+            assert removed not in body, f"{removed} does not exist in MediaMTX 1.x"
+
+    def test_the_template_does_not_expect_shell_style_substitution(self) -> None:
+        """MediaMTX does not expand `${VAR}` in its YAML. The first version wrote
+        `publishPass: ${MTX_PUBLISH_PASS}`, which would have made the literal string
+        the password — committed to git, on a public port."""
+        text = (REPO_ROOT / "ops" / "mediamtx.template.yml").read_text(encoding="utf-8")
+        body = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+        assert "${" not in body, "MediaMTX will not expand this; render it instead"
+        assert "__PUBLISH_USER__" in body and "__PUBLISH_PASS__" in body
+
+    def test_publishing_is_scoped_to_the_one_declared_path(self) -> None:
+        """A stolen publish credential must not also read the footage back, nor
+        invent new streams on the server."""
+        import yaml
+
+        config = yaml.safe_load(
+            (REPO_ROOT / "ops" / "mediamtx.template.yml").read_text(encoding="utf-8")
+        )
+        publisher = next(u for u in config["authInternalUsers"] if u["user"] == "__PUBLISH_USER__")
+        assert publisher["permissions"] == [{"action": "publish", "path": "phone"}]
+
+    def test_the_template_carries_no_real_secret(self) -> None:
+        text = (REPO_ROOT / "ops" / "mediamtx.template.yml").read_text(encoding="utf-8")
+        import yaml
+
+        for user in yaml.safe_load(text)["authInternalUsers"]:
+            assert user["pass"] in (None, "", "__PUBLISH_PASS__"), user
 
     def test_the_guide_gives_the_internal_url_not_the_public_one(self) -> None:
         """The camera URL must name the service, not the VM's public IP: sending the
@@ -294,7 +347,24 @@ class TestPhoneOverInternetIngest:
         assert "rtsp://mediamtx:8554/phone" in guide
 
     def test_the_ingest_config_refuses_undeclared_paths(self) -> None:
-        """`source: publisher` on pathDefaults stops a stranger creating their own
-        stream on this server just by publishing to a name nobody declared."""
-        config = (REPO_ROOT / "ops" / "mediamtx.yml").read_text(encoding="utf-8")
-        assert "source: publisher" in config
+        """One declared path and `source: publisher`, so a publisher cannot create a
+        stream of its own by pushing to a name nobody configured."""
+        import yaml
+
+        config = yaml.safe_load(
+            (REPO_ROOT / "ops" / "mediamtx.template.yml").read_text(encoding="utf-8")
+        )
+        assert config["pathDefaults"]["source"] == "publisher"
+        assert list(config["paths"]) == ["phone"]
+
+    def test_only_rtmp_in_and_rtsp_out_are_enabled(self) -> None:
+        """Every other listener is a public port serving a playback path nothing
+        here uses."""
+        import yaml
+
+        config = yaml.safe_load(
+            (REPO_ROOT / "ops" / "mediamtx.template.yml").read_text(encoding="utf-8")
+        )
+        assert config["rtmp"] is True and config["rtsp"] is True
+        for off in ("hls", "webrtc", "srt", "api", "metrics", "pprof", "playback"):
+            assert config[off] is False, f"{off} should be off on a public address"

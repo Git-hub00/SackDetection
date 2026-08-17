@@ -65,17 +65,34 @@ worked around here.
 
 ## Setup
 
-### 1. On the VM — set the publish credentials
+### 1. On the VM — set the publish credentials and render the config
 
 Edit `.env`:
 
 ```
 MTX_PUBLISH_USER=phone
-MTX_PUBLISH_PASS=<long random string>
+MTX_PUBLISH_PASS=<long random string, no ":" or "#">
 ```
 
-These have **no defaults**. The stack refuses to start the ingest service without them,
-because an anonymous publisher on a public address is worse than no ingest at all.
+Then render the ingest server's config:
+
+```powershell
+.\ops\make-ingest-config.ps1
+```
+
+macOS/Linux: `./ops/make-ingest-config.sh`
+
+It refuses a missing, example, short or malformed password, and writes `ops/mediamtx.yml`
+— **gitignored**, because it now holds the secret.
+
+> **Why a generator and not just environment variables.** MediaMTX does not expand
+> `${VAR}` inside its YAML. An earlier version of this guide told you to set the
+> password by environment variable; that would have made the literal text
+> `${MTX_PUBLISH_PASS}` the password. It also used `publishUser`/`publishPass`, which
+> were removed from MediaMTX in 1.x. Substituting the value here is the version that
+> can be checked before it reaches a public port.
+
+Re-run the generator whenever you change the password.
 
 ### 2. On the VM — start the ingest service
 
@@ -165,7 +182,8 @@ worker is processing this camera"* — correct, and deliberate.
 |---|---|---|
 | Larix: *connection failed* | Port 1935 closed | Open it in **both** Windows Firewall and the cloud security group |
 | Larix: *authentication failed* | Credentials disagree | They must match `.env` exactly; restart the service after editing |
-| `mediamtx` container will not start | `MTX_PUBLISH_*` unset | Set them in `.env` — this refusal is deliberate |
+| `docker compose` errors before starting anything | `MTX_PUBLISH_*` unset in `.env` | Set them, then run the generator. The refusal is deliberate and happens before any mount |
+| `mediamtx` exits immediately | `ops/mediamtx.yml` missing or stale | Run `ops/make-ingest-config` and start again |
 | Camera refuses to save | Nothing is publishing | Start the phone broadcasting first, then add the camera |
 | Camera saves then goes OFFLINE | Phone stopped, or mobile signal dropped | Reopen Larix and press record |
 | Video is far behind | Bitrate too high for the uplink | Drop to 1 Mbps / 720p in Larix |
@@ -186,9 +204,16 @@ thought before setting all this up.
 
 No VM, no phone, no Docker daemon and no public IP exist in the environment this was
 built in, so **nobody has run this end to end**. What is verified: the compose file
-parses with the profile, refuses to start without the credentials, publishes only 1935,
-and the camera URL is the same RTSP form the worker already accepts and probes
-(four tests in `backend/tests/test_compose.py`).
+parses with the profile, refuses to start without the credentials and publishes only
+1935; the config template parses as YAML against MediaMTX 1.9.x's actual auth schema,
+carries no secret, scopes the publish credential to the one declared path and turns
+every other listener off; the generator renders it with no placeholders left; and the
+camera URL is the same RTSP form the worker already accepts and probes. Eleven tests in
+`backend/tests/test_compose.py`.
+
+The first version of this shipped a config using settings that **do not exist in this
+version of MediaMTX**, and the tests passed because they searched the file for a string
+instead of parsing it. That is why the tests now parse.
 
 The step that tells you the truth is **adding the camera** — the form opens the stream
 before writing the row, so a camera that saves is a camera that works.

@@ -97,10 +97,19 @@ services:
     restart: unless-stopped
     profiles: ["ingest"]
     environment:
-      MTX_PUBLISH_USER: ${MTX_PUBLISH_USER:?set in .env before exposing an ingest port}
-      MTX_PUBLISH_PASS: ${MTX_PUBLISH_PASS:?set in .env before exposing an ingest port}
+      # These are a PRECONDITION CHECK, not the mechanism. MediaMTX does not expand
+      # ${VAR} inside its YAML, so the password is substituted into ops/mediamtx.yml
+      # by ops/make-ingest-config.* before you start this. The `:?` here makes
+      # `docker compose --profile ingest up` fail with a readable message when .env
+      # has not been filled in — which is checked before any mount happens, so it
+      # also prevents Docker silently creating a DIRECTORY named mediamtx.yml when
+      # the generator has not been run.
+      MTX_PUBLISH_USER: ${MTX_PUBLISH_USER:?run ops/make-ingest-config first; set this in .env}
+      MTX_PUBLISH_PASS: ${MTX_PUBLISH_PASS:?run ops/make-ingest-config first; set this in .env}
       TZ: ${TZ:-Asia/Kolkata}
     volumes:
+      # Rendered from ops/mediamtx.template.yml and gitignored — it holds the
+      # publish password.
       - ./ops/mediamtx.yml:/mediamtx.yml:ro
     ports:
       - "1935:1935"

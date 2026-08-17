@@ -62,3 +62,7 @@ work/
 .DS_Store
 .idea/
 .vscode/
+
+# Rendered from ops/mediamtx.template.yml by ops/make-ingest-config.*
+# Holds the ingest publish password: never commit it.
+ops/mediamtx.yml
