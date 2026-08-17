@@ -22,7 +22,7 @@ more faults, every one of them found by that, and not one of them by 1000 tests:
 | SAC-34 | The dashboard read `Active model: none` about a stack that had a model loaded and counting. | Nothing in the running product ever wrote to `model_versions`. |
 | SAC-36/37 | A phone camera could not be attached at all — first over USB, then over the internet to a VM reached by RDP. | Four wrong claims about MediaMTX shipped past tests that **searched a config for a string** instead of parsing it. One would have put a literal `${MTX_PUBLISH_PASS}` on a public port. |
 | SAC-38 | A database password containing `@` made every service report `failed to resolve host 'sack123@postgres'`, and percent-encoding it — the correct fix — then crashed alembic with `invalid interpolation syntax`. | Every other test builds an engine from a fixture URL with no special characters. Meanwhile the `api` container reported green throughout, because it survives a dead database on purpose. |
-| **SAC-39** | **The count was wrong in both directions.** On the operator's own 148-second clip the system reported **11 loads**; four of them were two stationary sacks in the stacked wall at the back of the truck, counted at t=1.8 s, t=3.0 s, t=48.4 s and t=118.5 s. | FS-404 (pre-existing cargo) had **no caller on the upload path** — it is invoked when the session manager assigns a session, which an uploaded file never reaches. And a ghost whose detections stop for longer than `track_buffer_s` returns under a new track id, which is a new sack to every rule downstream. |
+| **SAC-39** | **The count was wrong in both directions.** On the operator's own 148-second clip the system reported **12 loads**; five of them were two stationary sacks in the stacked wall at the back of the truck — both counted at t=3.04 s, then re-counted three more times under new track ids. | FS-404 (pre-existing cargo) had **no caller on the upload path** — it is invoked when the session manager assigns a session, which an uploaded file never reaches. And a ghost whose detections stop for longer than `track_buffer_s` returns under a new track id, which is a new sack to every rule downstream. |
 
 ### SAC-39 in more detail, because it is the one that changes a number
 
@@ -37,8 +37,17 @@ Two independent causes, and the second is the more interesting:
    is actually available — position. A new track whose first box overlaps a known
    ghost's last box by `fsm.ghost_footprint_iou` (0.5) is that ghost, re-detected.
 
-On the same clip the count goes **11 → 7**, with every carried sack still counted and
-two `PREEXISTING_REDETECTED` notes on the session record saying what was withheld.
+On the same clip, measured end to end through the real `CameraPipeline` configured
+exactly as `upload_worker_main` configures it, the count goes **12 → 7**. The arithmetic
+closes: 12 − 2 adopted as pre-existing − 3 recognised as re-detections of those two = 7,
+and the three suppressions appear as `PREEXISTING_REDETECTED` notes on the session record.
+
+> **Two earlier figures in this file were wrong and are corrected above.** The first
+> measurement drove the tracker and FSM from a harness that built its `Sampler` without
+> `may_shed=False`, so it shed a third of the frames on a 4-CPU host — which changes the
+> tracking, which changes the count. It reported 11 → 7. The upload worker does not shed
+> (SAC-25), so the harness was measuring a configuration the product does not run. The
+> figures above come from the pipeline itself.
 
 **7 is not claimed to be correct.** Twelve `UNCERTAIN_CROSSING` alerts were raised for
 tracks that came and went without earning a count — one of them a sack clearly visible

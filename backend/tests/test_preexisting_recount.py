@@ -2,17 +2,17 @@
 
 Both defects here were measured on the operator's own mill footage — a camera looking
 down into a truck bed, fixed-bed calibration, 148 seconds, 18 tracks. The system
-reported **11 loads**. Four of them were two stationary sacks in the stacked wall at
+reported **12 loads**. Five of them were two stationary sacks in the stacked wall at
 the back of the truck:
 
-===============  =========================================================
-`#1` at t=1.84s  visible, unmoving, in frame one. Nothing can have been
-`#2` at t=3.04s  loaded in the first three seconds of the video.
-`#6` at t=48.4s  the SAME pile sack as `#1`, re-detected under a new id
-`#13` at t=118s  after the detector dropped it for longer than
-                 `track_buffer_s`, so the tracker correctly called it a
-                 new object — and a new object earns a new +1.
-===============  =========================================================
+=================  =======================================================
+`#1`, `#2` at      Both visible, unmoving, in frame one. Nothing can have
+t=3.04s            been loaded in the first three seconds of the video.
+three more at      The SAME two pile sacks, re-detected under new ids after
+t=48.3, 110.9,     the detector dropped them for longer than
+t=123.3            `track_buffer_s`. The tracker was right to call each a
+                   new object; a new object earns a new +1.
+=================  =======================================================
 
 Two separate causes:
 
@@ -27,10 +27,20 @@ Two separate causes:
    frame, so nothing is ever observed outside it and the FS-404 discriminator is
    vacuous by construction. `#6` and `#13` come from this.
 
-After both fixes the same clip reports **7 loads** — every carried sack still counted,
-with two `PREEXISTING_REDETECTED` notes on the record saying what was suppressed and
-why. Whether 7 is the true figure needs a human tally (DR-102); what is certain is
-that a count booked against a sack sitting still in the back of the truck is not one.
+After both fixes the same clip reports **7 loads**, measured end to end through the
+real `CameraPipeline` configured as `upload_worker_main` configures it. The arithmetic
+closes exactly: 12 − 2 adopted as pre-existing − 3 recognised as re-detections = 7, and
+the three suppressions appear as `PREEXISTING_REDETECTED` notes on the session record.
+
+Whether 7 is the *true* figure needs a human tally (DR-102). What is certain is that a
+count booked against a sack sitting still in the back of the truck is not one of them.
+
+A note on how the numbers were got, because the first attempt got them wrong: driving
+the tracker and FSM from a hand-built harness reported 11 → 7, because that harness
+constructed its `Sampler` without `may_shed=False` and therefore shed a third of the
+frames on a 4-CPU host. Shedding changes the tracking, which changes the count. The
+upload worker does not shed (SAC-25), so the harness was measuring a configuration the
+product does not run. Anything quoted as a count now comes from the pipeline.
 """
 
 from __future__ import annotations

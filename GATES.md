@@ -126,10 +126,16 @@ the old branch, which is byte-identical to `main`, so the consequence is cosmeti
 ## Counting correctness on real footage (17 August 2026, SAC-39)
 
 The pilot was run on the operator's own VM against their own 148-second clip, and the
-count it produced was wrong in both directions. **11 loads reported; four of them were
-two stationary sacks in the stacked wall at the back of the truck**, counted at t=1.8,
-t=3.0, t=48.4 and t=118.5 seconds. Two independent causes, in
-`docs/release-notes.md` and on SAC-39.
+count it produced was wrong in both directions. **12 loads reported; five of them were
+two stationary sacks in the stacked wall at the back of the truck** — both counted at
+t=3.04 s, then re-counted three more times under new track ids as the detector lost and
+refound them. Two independent causes, in `docs/release-notes.md` and on SAC-39.
+
+Measured end to end through the real pipeline, configured as the upload worker configures
+it: **12 → 7**, and 12 − 2 adopted − 3 re-detections = 7 exactly. An earlier figure of
+11 → 7 was quoted from a harness whose `Sampler` lacked `may_shed=False` and therefore
+shed frames the product does not shed; it was measuring a configuration that does not
+run.
 
 | Field | Value |
 |---|---|
