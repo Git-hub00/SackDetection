@@ -68,6 +68,8 @@ class FsmCfg(_Section):
     iou_ambig_exit_margin: float = Field(ge=0.0, le=1.0)
     alert_cooldown_s: float = Field(ge=0.0)
     lost_retention_s: float = Field(gt=0)
+    #: 0 disables the re-detected-ghost check; see FsmParams.ghost_footprint_iou.
+    ghost_footprint_iou: float = Field(ge=0, le=1)
 
 
 class TrackerCfg(_Section):

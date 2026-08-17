@@ -16,11 +16,15 @@ import time
 from pathlib import Path
 from typing import Any
 
+import structlog
+
 from app.core.db import make_engine, make_session_factory
 from app.core.logging import configure_logging
 from app.core.settings import Settings, load_settings
 from app.services.uploads import UploadRunner
 from app.vision.calibration_store import DEFAULT_BED_BAND
+
+log = structlog.get_logger(__name__)
 
 IDLE_SLEEP_S = 5.0
 #: A camera reporting within this window counts as live work in progress.
@@ -130,6 +134,34 @@ def _upload_calibration(factory, camera_id: int | None, path: Path):  # noqa: AN
     return calibration_from_stored(stored, width, height)
 
 
+def _preexisting_badge(factory, session_id: int):  # noqa: ANN001, ANN202
+    """FS-306: mark the session so NET reads as "loaded during this analysis".
+
+    Without the badge an upload of a truck that arrived half full reports a number
+    that is correct and looks wrong, and the operator has nothing on the screen to
+    tell them which. The live path sets the same flag from `camera_worker`.
+    """
+
+    def mark(adopted: list[int]) -> None:
+        try:
+            from app.models import SessionRow
+
+            with factory() as db:
+                row = db.get(SessionRow, session_id)
+                if row is not None and not row.preexisting_sacks:
+                    row.preexisting_sacks = True
+                    db.commit()
+        except Exception as exc:  # noqa: BLE001 - the ghosts are registered either way
+            log.warning(
+                "preexisting_flag_failed",
+                session_id=session_id,
+                tracks=adopted,
+                error=str(exc),
+            )
+
+    return mark
+
+
 def build_pipeline_factory(settings: Settings, factory):  # noqa: ANN201
     """Return a callable that assembles the shared pipeline for one file."""
 
@@ -184,6 +216,13 @@ def build_pipeline_factory(settings: Settings, factory):  # noqa: ANN201
             retain=None,  # offline runs terminate and need the whole sequence
             measure_health=False,  # a file has no camera health to measure
             sampler=sampler,
+            # FS-404. An upload has no session-open moment for the session manager to
+            # act on, so nothing adopted the cargo already on the bed and the standing
+            # load was counted as fresh — measured at two false +1s inside the first
+            # three seconds of real mill footage. FS-804 promises the identical
+            # pipeline; this is the rule it was missing.
+            adopt_preexisting_on_start=True,
+            on_preexisting=_preexisting_badge(factory, session_id),
         )
 
     return make

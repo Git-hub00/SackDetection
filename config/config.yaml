@@ -28,6 +28,11 @@ fsm:
   iou_ambig_exit_margin: 0.10   # ambiguity hysteresis (enter 0.6, leave 0.5)
   alert_cooldown_s: 5           # one clip-bearing alert per track per cooldown
   lost_retention_s: 1800        # LOST_* tracks evicted after this (ghosts never)
+  # A new track id whose first box overlaps a known ghost's last box by this much
+  # IS that ghost, re-detected after a detector dropout longer than track_buffer_s.
+  # Measured on real mill footage: without it one stationary sack in the stacked
+  # wall behind the bed was counted three times in 148 s. 0 disables the check.
+  ghost_footprint_iou: 0.5
 
 tracker:
   min_iou: 0.2                  # association floor

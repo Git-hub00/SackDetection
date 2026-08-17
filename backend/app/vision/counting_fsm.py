@@ -92,7 +92,13 @@ class FsmAlert:
 
 @dataclass(frozen=True)
 class FsmNote:
-    kind: Literal["GHOST_EXIT", "RELOAD_SUPPRESSED", "REMOVAL_SUPPRESSED", "DWELL_FORFEITED"]
+    kind: Literal[
+        "GHOST_EXIT",
+        "RELOAD_SUPPRESSED",
+        "REMOVAL_SUPPRESSED",
+        "DWELL_FORFEITED",
+        "PREEXISTING_REDETECTED",
+    ]
     track_id: int
     ts: float
     vehicle_key: str | None = None
@@ -119,6 +125,7 @@ class _FsmCfgLike(Protocol):
     iou_ambig_exit_margin: float
     alert_cooldown_s: float
     lost_retention_s: float
+    ghost_footprint_iou: float
 
 
 class _PipelineCfgLike(Protocol):
@@ -160,6 +167,7 @@ class FsmParams:
             iou_ambig_exit_margin=fsm.iou_ambig_exit_margin,
             alert_cooldown_s=fsm.alert_cooldown_s,
             lost_retention_s=fsm.lost_retention_s,
+            ghost_footprint_iou=fsm.ghost_footprint_iou,
         )
 
     t_confirm_in_s: float = 1.5
@@ -191,6 +199,26 @@ class FsmParams:
     # How long a LOST_* track (and its dedup history) is retained; matches the
     # session re-association window so the table cannot grow without bound.
     lost_retention_s: float = 1800.0
+    #: A brand-new track whose first box overlaps a known ghost's last box by at
+    #: least this much IS that ghost, re-detected under a new id. 0 disables it.
+    #:
+    #: Measured on real mill footage: a camera looking into a truck bed sees the
+    #: wall of already-stacked sacks, the detector finds two of them, drops them
+    #: for a few seconds, finds them again — and the tracker, correctly, calls the
+    #: re-detection a new object because the gap exceeded `track_buffer_s`. Each
+    #: new id then earned its own +1. One stationary sack was counted three times
+    #: in 148 seconds (t=1.8, t=48.4, t=118.5).
+    #:
+    #: `seen_outside` cannot catch this: under a fixed-bed calibration the zone is
+    #: the whole frame, so nothing is ever observed outside it and the FS-404
+    #: discriminator is vacuous by construction. Position is the evidence that is
+    #: actually available.
+    #:
+    #: Sized so it cannot swallow a real load: IoU between boxes of very different
+    #: size is bounded by their area ratio, and a carried sack is several times the
+    #: area of one stacked in the wall behind it, so it cannot reach 0.5 against a
+    #: pile footprint however precisely it passes over one.
+    ghost_footprint_iou: float = 0.5
 
 
 @dataclass
@@ -405,7 +433,7 @@ class CountingFsm:
     ) -> None:
         track = self.tracks.get(obs.track_id)
         if track is None:
-            track = _Track(state=OUTSIDE, last_seen_ts=frame.ts)
+            track = self._new_track(obs, frame.ts, result)
             self.tracks[obs.track_id] = track
 
         # Re-identification within the tracker: resume the pre-loss state with
@@ -499,6 +527,51 @@ class CountingFsm:
         track.last_seen_ts = frame.ts
         track.last_bbox = obs.bbox
         track.last_confidence = obs.confidence
+
+    def _new_track(self, obs: SackObservation, ts: float, result: StepResult) -> _Track:
+        """A track id seen for the first time — but not necessarily a new sack.
+
+        A ghost whose detection dropped out for longer than `track_buffer_s` comes
+        back with a fresh id, and a fresh id is a fresh sack as far as every rule
+        downstream is concerned. That turned one stationary sack in the stacked wall
+        at the back of a truck into three counts across a two-minute clip.
+
+        Ghosts are retained forever as `LOST_FROM_GHOST_*` rather than deleted
+        (see `_evict_stale`), precisely so their identity outlives a dropout — which
+        means their last known box is still here to be compared against, and no
+        extra bookkeeping is needed to do it.
+
+        The note is not optional. Suppressing a +1 is a change to the number the
+        mill acts on, and a suppression nobody can see is indistinguishable from a
+        detector that missed the sack.
+        """
+        threshold = self.params.ghost_footprint_iou
+        if threshold > 0.0:
+            for ghost in self.tracks.values():
+                if not ghost.is_ghost or iou(obs.bbox, ghost.last_bbox) < threshold:
+                    continue
+                result.notes.append(
+                    FsmNote(
+                        kind="PREEXISTING_REDETECTED",
+                        track_id=obs.track_id,
+                        ts=ts,
+                        vehicle_key=ghost.vehicle_key,
+                    )
+                )
+                log_state = GHOST_INSIDE if ghost.vehicle_key else GHOST_OUTSIDE
+                return _Track(
+                    state=log_state,
+                    is_ghost=True,
+                    vehicle_key=ghost.vehicle_key,
+                    last_seen_ts=ts,
+                    last_bbox=obs.bbox,
+                    # Inherited so a chain of re-detections cannot launder the
+                    # identity: ghost -> new id -> new id must stay a ghost, and
+                    # each link is compared against the one before it.
+                    committed=set(ghost.committed),
+                    seen_outside=ghost.seen_outside,
+                )
+        return _Track(state=OUTSIDE, last_seen_ts=ts)
 
     def _observable_owner_zone(
         self, track: _Track, zones: dict[str, VehicleZone]

@@ -337,6 +337,24 @@ class CameraPipeline:
     #: Called with the closed health periods to persist (BR-17/BR-18). Without a
     #: consumer the list grows for the worker's lifetime.
     persist_health_periods: Callable[[int, list[HealthPeriod]], None] | None = None
+    #: FS-404 for a run that has no separate session-open moment — an uploaded file
+    #: or a catch-up range, where the session begins with the footage.
+    #:
+    #: The live worker adopts pre-existing cargo when the session manager assigns a
+    #: session (camera_worker._adopt_preexisting). An upload never reaches that call,
+    #: so nothing did it there, and every sack already on the bed in the first frame
+    #: was counted as a fresh load. Measured on real mill footage: two sacks in the
+    #: stacked wall at the back of the truck were counted at t=1.8 s and t=3.0 s —
+    #: both fully visible in frame one, so nothing could have been loaded yet.
+    #:
+    #: FS-804 promises an uploaded video is analysed by the identical pipeline. It
+    #: was not: it was analysed by a pipeline missing one rule, in the direction that
+    #: inflates the number a dispute is being settled with.
+    adopt_preexisting_on_start: bool = False
+    #: Called with the ids adopted, so the caller can set the session's
+    #: `preexisting_sacks` badge — the operator's cue that NET means "loaded during
+    #: this session" and not "sacks on this truck" (FS-306).
+    on_preexisting: Callable[[list[int]], None] | None = None
     on_frame: Callable[[FrameObservation, object], None] | None = None
     #: (code, message, wall_ts) for every SYSTEM condition the loop detects.
     on_alert: Callable[[str, str, float], None] | None = None
@@ -401,6 +419,8 @@ class CameraPipeline:
         self._consecutive_skips = 0
         self._static_mask: tuple[tuple[tuple[int, int], int, int], np.ndarray] | None = None
         self._adopted_reference = False
+        self._preexisting_done = False
+        self._first_media_ts: float | None = None
         self._retry_queue: list[EventDraft] = []
         self._recent_media_ts: list[float] = []
         self._reset_run_state()
@@ -649,6 +669,7 @@ class CameraPipeline:
             vehicles=[self._with_zones(v, zones) for v in vehicles],
         )
         result.observations.append(observation)
+        self._maybe_adopt_preexisting(observation, zones)
         # Media time again: for a live stream video_ts is elapsed wall time so the
         # two agree, but for a file decoded at max speed they do not — wall time
         # here makes dwell thresholds unreachable and every upload session counts
@@ -994,6 +1015,47 @@ class CameraPipeline:
                 center(tracked.bbox)
             )
         return replace(tracked, zones=flags)
+
+    def _maybe_adopt_preexisting(
+        self, observation: FrameObservation, zones: dict[str, VehicleZone]
+    ) -> None:
+        """FS-404 once, at the start of a run that begins with its own footage.
+
+        Runs on the first frame that yields any sack, not on the first frame full
+        stop: a detector that misses the bed on frame one would otherwise skip
+        adoption entirely and count the whole standing load. Bounded by
+        `t_confirm_in_s` from the first frame processed, because past that a sack
+        could legitimately have arrived and earned its count, and adopting it then
+        would suppress a real load instead of a phantom one.
+        """
+        if not self.adopt_preexisting_on_start or self._preexisting_done:
+            return
+        if self._first_media_ts is None:
+            self._first_media_ts = observation.video_ts
+        if observation.video_ts - self._first_media_ts > self.fsm.params.t_confirm_in_s:
+            self._preexisting_done = True
+            return
+        if not observation.sacks:
+            return
+        self._preexisting_done = True
+        inside = {
+            sack.track_id: key
+            for sack in observation.sacks
+            for key, is_inside in sack.zones.items()
+            if is_inside and key in zones
+        }
+        if not inside:
+            return
+        adopted = self.fsm.adopt_preexisting(inside, observation.video_ts)
+        if not adopted:
+            return
+        log.info(
+            "preexisting_sacks_adopted",
+            session_id=self.session_id,
+            source=self.source_tag,
+            tracks=adopted,
+        )
+        self._safe_call(self.on_preexisting, adopted)
 
     def _derive_zones(self, vehicles: list[TrackedObject]) -> dict[str, VehicleZone]:
         """The regions a sack must cross into to be counted (FS-306).

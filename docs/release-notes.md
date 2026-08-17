@@ -10,6 +10,46 @@
 
 ---
 
+## Post-release: what running it on site found (SAC-32 … SAC-39)
+
+The pilot stack was installed on the mill's own VM and driven by the operator. Eight
+more faults, every one of them found by that, and not one of them by 1000 tests:
+
+| Ticket | Fault | Why the suite could not see it |
+|---|---|---|
+| SAC-32 | `alembic.ini` and `alembic/` were not copied into the image, so step 5 of the setup guide — the step that creates every table — failed for everyone with `No 'script_location' key found in configuration`. | The suite runs on a host, where the ini is simply present in the working directory. The assertions are now about the **image**. |
+| SAC-33 | An upload showed `PROCESSING` and nothing else for fifteen minutes, indistinguishable from a dead worker. | The annotated frames existed from frame one; there was nowhere to watch them. |
+| SAC-34 | The dashboard read `Active model: none` about a stack that had a model loaded and counting. | Nothing in the running product ever wrote to `model_versions`. |
+| SAC-36/37 | A phone camera could not be attached at all — first over USB, then over the internet to a VM reached by RDP. | Four wrong claims about MediaMTX shipped past tests that **searched a config for a string** instead of parsing it. One would have put a literal `${MTX_PUBLISH_PASS}` on a public port. |
+| SAC-38 | A database password containing `@` made every service report `failed to resolve host 'sack123@postgres'`, and percent-encoding it — the correct fix — then crashed alembic with `invalid interpolation syntax`. | Every other test builds an engine from a fixture URL with no special characters. Meanwhile the `api` container reported green throughout, because it survives a dead database on purpose. |
+| **SAC-39** | **The count was wrong in both directions.** On the operator's own 148-second clip the system reported **11 loads**; four of them were two stationary sacks in the stacked wall at the back of the truck, counted at t=1.8 s, t=3.0 s, t=48.4 s and t=118.5 s. | FS-404 (pre-existing cargo) had **no caller on the upload path** — it is invoked when the session manager assigns a session, which an uploaded file never reaches. And a ghost whose detections stop for longer than `track_buffer_s` returns under a new track id, which is a new sack to every rule downstream. |
+
+### SAC-39 in more detail, because it is the one that changes a number
+
+Two independent causes, and the second is the more interesting:
+
+1. **FS-804 promises an uploaded video is analysed by the identical pipeline.** It was not —
+   it was analysed by a pipeline missing one rule, in the direction that inflates the
+   figure a dispute is being settled with. `adopt_preexisting_on_start` fixes that.
+2. `seen_outside`, the FS-404 discriminator, **cannot work under a fixed-bed
+   calibration**: the interior zone is the whole frame, so nothing is ever observed
+   outside it and the test is vacuous by construction. FS-404a adds the evidence that
+   is actually available — position. A new track whose first box overlaps a known
+   ghost's last box by `fsm.ghost_footprint_iou` (0.5) is that ghost, re-detected.
+
+On the same clip the count goes **11 → 7**, with every carried sack still counted and
+two `PREEXISTING_REDETECTED` notes on the session record saying what was withheld.
+
+**7 is not claimed to be correct.** Twelve `UNCERTAIN_CROSSING` alerts were raised for
+tracks that came and went without earning a count — one of them a sack clearly visible
+on a man's shoulder, which reached 1.47 s of dwell against the 1.5 s threshold and
+missed. Whether the right answer is 7, or 8, or more depends on a human tally of that
+clip, which is **DR-102** and still open. What is settled is that a +1 booked against a
+sack sitting still in the back of the truck is not one of them, and the dwell threshold
+has deliberately **not** been retuned to make one clip come out nicer.
+
+---
+
 ## What changed in 1.0.1 — the first real footage
 
 A 148-second clip from the mill's own "Unload point North" camera was run through the

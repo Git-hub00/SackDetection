@@ -122,3 +122,31 @@ alternative endpoint reaches it. A repository admin flips it in one click at
 **Settings → General → Default branch**. Until then a bare `git clone` still checks out
 the old branch, which is byte-identical to `main`, so the consequence is cosmetic and
 `git checkout main` covers it. The Local Setup page says so at the point it matters.
+
+## Counting correctness on real footage (17 August 2026, SAC-39)
+
+The pilot was run on the operator's own VM against their own 148-second clip, and the
+count it produced was wrong in both directions. **11 loads reported; four of them were
+two stationary sacks in the stacked wall at the back of the truck**, counted at t=1.8,
+t=3.0, t=48.4 and t=118.5 seconds. Two independent causes, in
+`docs/release-notes.md` and on SAC-39.
+
+| Field | Value |
+|---|---|
+| Change | FS-404 wired into the upload path; FS-404a added (a re-detected ghost stays a ghost) |
+| Files | `backend/app/vision/counting_fsm.py`, `backend/app/vision/pipeline.py`, `backend/app/services/upload_worker_main.py`, `config/config.yaml`, `docs/fsd.md`, `docs/traceability.md` |
+| Tests | 20 new in `backend/tests/test_preexisting_recount.py`; 1061 pass; FSM branch coverage still 100% |
+| Independent review | **NOT PERFORMED** — same deviation as SAC-21, same reasons, recorded here rather than glossed |
+| Gate impact | **G5/G6 verdicts unchanged. NFR-204 is not advanced.** |
+
+**What this does NOT do.** It removes four counts that were provably not loads. It does
+not establish that the remaining seven are right: twelve `UNCERTAIN_CROSSING` alerts were
+raised for tracks that came and went without earning a count, one of them a sack plainly
+visible on a man's shoulder that reached 1.47 s of dwell against a 1.5 s threshold.
+
+The dwell threshold was **deliberately not retuned**. Lowering it would make this clip
+report a higher number and there is no evidence here about whether that number would be
+closer to the truth — that is what **DR-102** (one clip with a human tally) is for, and it
+is still open. Tuning a counting threshold against one unlabelled clip is how a system
+acquires an accuracy it cannot defend, which is the failure this whole ledger exists to
+prevent. The bring-up banner stays up.

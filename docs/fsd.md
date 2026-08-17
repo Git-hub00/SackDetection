@@ -124,6 +124,12 @@ Loading pauses of any length with the vehicle still present keep the session ACT
 
 **FS-404 · Pre-existing sacks (FR-505, BR-09, BR-10).** At session start, sack detections already inside the vehicle interior zone set `preexisting_sacks = Yes` and are registered as COUNTED-equivalent *ghost* tracks with count contribution 0 — so their later movement inside the zone is ignored, but a ghost that fully exits the zone emits **no −1** (they were never +1) and instead raises an `INFO` note. Session count starts at 0 and reflects only this session's events.
 
+"Session start" is a different moment on each path, and both are in scope. Live, it is the instant the session manager assigns a session to the camera. For an **uploaded file or a catch-up range the session begins with the footage**, so adoption happens on the first analysed frame that yields any sack, bounded by `t_confirm_in_s` from the start of the run — past that a sack could legitimately have arrived and earned its count, and adopting it would suppress a real load rather than a phantom one.
+
+**FS-404a · Re-detected ghosts (BR-09).** A ghost whose detections stop for longer than `track_buffer_s` returns under a new track id, and a new id is a new sack to every rule downstream. A brand-new track whose first bounding box overlaps a known ghost's last box by at least `fsm.ghost_footprint_iou` is therefore itself registered as a ghost, inheriting the owner vehicle and the FS-304 dedup history so a chain of re-detections cannot launder the identity. Each suppression emits a `PREEXISTING_REDETECTED` note: withholding a +1 changes the number the mill acts on, and a silent withholding is indistinguishable from a detector that missed the sack.
+
+`seen_outside` cannot serve here. Under a fixed-bed calibration (FS-103) the interior zone is the whole frame, so nothing is ever observed outside it and the FS-404 discriminator is vacuous by construction — position is the only evidence available. Measured on real mill footage: one stationary sack in the stacked wall at the back of a truck was counted three times in 148 seconds.
+
 **FS-405 · Manual controls (FR-602).** Start Loading (select area/camera; creates ACTIVE session bound to the present vehicle or "Vehicle —" if none detected), End Loading (immediate COMPLETED, skipping DEPARTING), and a mode selector Automatic / Manual per loading area. In Manual mode, auto-start (FS-402) is disabled; counting rules are otherwise identical.
 
 ---

@@ -1198,6 +1198,7 @@ def test_config_mapping_is_asserted_not_coincidence() -> None:
         iou_ambig_exit_margin = 0.2
         alert_cooldown_s = 9.0
         lost_retention_s = 60.0
+        ghost_footprint_iou = 0.42
 
     class Pipeline:
         fps = 5
@@ -1211,6 +1212,7 @@ def test_config_mapping_is_asserted_not_coincidence() -> None:
     assert params.conf_commit == 0.55 and params.conf_display == 0.3
     assert params.iou_ambig == 0.7 and params.iou_ambig_exit_margin == 0.2
     assert params.alert_cooldown_s == 9.0 and params.lost_retention_s == 60.0
+    assert params.ghost_footprint_iou == 0.42
 
 
 def test_nominal_interval_can_be_updated_when_the_sampler_sheds() -> None:
