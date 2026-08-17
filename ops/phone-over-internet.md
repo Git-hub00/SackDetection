@@ -306,6 +306,23 @@ On mobile data, also re-check the phone's IP against the firewall rule from step
 
 ---
 
+## One command that checks all of it
+
+```powershell
+.\ops\check-ingest.ps1
+```
+
+Runs every check below in the order that eliminates the most, prints the exact Larix URL
+and camera URL **read from the config rather than from this document**, then waits 30
+seconds while you press record and tells you what the server saw.
+
+It stops before the phone step if the VM is not ready — being asked to press record while
+mediamtx is down produces a "nothing arrived" verdict that blames your network.
+
+Its verdict is the fastest thing to paste to anyone helping you.
+
+---
+
 ## When it does not work
 
 | Symptom | Cause | Fix |

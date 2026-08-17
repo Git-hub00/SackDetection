@@ -671,3 +671,74 @@ class TestTheIngestConfigGeneratorRuns:
             f"silently leave the placeholders in place. Tried: {literals}"
         )
         assert "-Open" in script and "user: any" in script
+
+
+class TestTheIngestSelfCheck:
+    """SAC-37 follow-up: `ops/check-ingest.ps1`.
+
+    Getting one phone publishing took six rounds of an operator pasting logs, and
+    five of those went to the wrong suspect — each symptom pointed somewhere
+    plausible and wrong. The script exists so the whole chain is checked in one
+    command, in the order that eliminates the most, and so the *next* person does
+    not repeat the sequence.
+
+    PowerShell cannot run here, so these assertions are about drift: the script
+    prints the URLs an operator types, and if those ever disagree with the template
+    the script becomes a confident source of the wrong answer — worse than no
+    script at all.
+    """
+
+    @staticmethod
+    def _script() -> str:
+        return (REPO_ROOT / "ops" / "check-ingest.ps1").read_text(encoding="utf-8")
+
+    def test_it_ships(self) -> None:
+        assert (REPO_ROOT / "ops" / "check-ingest.ps1").is_file()
+
+    def test_it_reads_the_declared_path_instead_of_hardcoding_one(self) -> None:
+        """The declared path has already changed once (`phone` -> `phone/live`).
+        A script with the name baked in would have kept printing the old URL."""
+        script = self._script()
+        assert "$declared" in script
+        assert "rtmp://${ip}:1935/$declared" in script, (
+            "the Larix URL it prints must come from the config, not from a literal"
+        )
+        assert "rtsp://mediamtx:8554/$declared" in script, (
+            "the camera URL it prints must come from the config, not from a literal"
+        )
+
+    def test_it_names_the_target_type_that_exists(self) -> None:
+        """Two earlier guides named a Larix target type that either performs an
+        unsupported handshake or is not in the dropdown at all."""
+        assert "Default (no authorization)" in self._script()
+
+    def test_it_checks_every_link_that_has_actually_broken(self) -> None:
+        """One missing check is one more round of pasting logs."""
+        script = self._script()
+        for probe, why in (
+            ("--profile ingest ps mediamtx", "the container was down"),
+            (":1935.*LISTENING", "nothing was listening"),
+            ("Get-NetFirewallPortFilter", "Windows Firewall blocked it"),
+            ("configuration loaded", "the container kept a stale config"),
+            ("ifconfig.me", "the VM's public IP had changed"),
+            ("is publishing to path", "the only line that proves success"),
+            ("is not configured", "the declared path did not match"),
+            ("authentication failed", "the config was the password version"),
+        ):
+            assert probe in script, f"no check for: {why}"
+
+    def test_it_distinguishes_nothing_arriving_from_a_server_refusal(self) -> None:
+        """The distinction that took the longest to make. A refusal is a config
+        fault; silence is a firewall or an address fault. Conflating them sent an
+        operator to the migrations and the database while the real fault was a
+        one-word path."""
+        script = self._script()
+        assert "NOTHING ARRIVED" in script
+        assert "network problem, not a server one" in script
+
+    def test_it_stops_before_the_phone_step_when_the_vm_is_not_ready(self) -> None:
+        """Asking someone to press record while mediamtx is down produces a
+        'nothing arrived' verdict that blames their network."""
+        script = self._script()
+        assert "exit 1" in script
+        assert script.index("$fail -gt 0") < script.index("6. Now the phone")
