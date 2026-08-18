@@ -33,6 +33,7 @@ looked for at all — with unselected categories **ignored completely**, not mer
 | SAC-43 | A load cannot start with nothing selected (HTTP 422, no session row created), and the four count figures are the same size. Also: the performance figures in `config/config.yaml` and `models/README.md` were replaced with measured ones — see below. |
 | SAC-48 | A camera that has never sent a frame now reads **"Waiting for the camera to start — no video yet"** instead of "Camera Offline". They are different situations and the operator's next action differs. |
 | SAC-44…SAC-47, SAC-49…SAC-55 | Stream draining, the low-rate banner, the full-size live screen, fast pickup of a camera switched back on, and the assignment-safety work. Each has a solution note on its ticket. |
+| SAC-56 | **The feature above had no requirement id.** The traceability audit reads its ids out of the BRD and the FSD, so it reported nothing at all about the largest change since the pilot — neither covered nor a gap. Repaired: BRD 1.1 and FSD 1.1. Doing it found three real defects, one of them a requirement that is implemented, tested and deployed being reported as a `GAP`. |
 
 ### Two counting questions, kept apart
 

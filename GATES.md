@@ -264,7 +264,7 @@ bring-up banner stays up and **NFR-204 is not advanced.**
 
 ---
 
-## Requirement ids for the four-category feature (2026-08-18)
+## SAC-56 · Requirement ids for the four-category feature (2026-08-18)
 
 **The defect.** The largest change since the pilot — four object categories, per-camera
 selection, presence counting — had tickets, code and 97 tests, and **no requirement id
@@ -310,6 +310,7 @@ matrix does not have to be inferred from.
 | Suite | 1,274 backend + 73 frontend passing. ruff, ruff format, mypy (59 modules) clean. |
 | `tools/traceability.py --check` | Still exits 1 on the 33 pre-existing implemented-but-untested requirements. Unchanged by this work, and not hidden by it. |
 | Independent review | **NOT PERFORMED** — the standing deviation from SAC-21 onwards. What backs this change instead: the audit tool disagreed with me three times and each disagreement was a real defect, which is a weaker check than a second reader but not a rhetorical one. |
+| Confluence | [Amendment 1.1](https://sharpmindlabs.atlassian.net/wiki/spaces/SackDetect1/pages/166232065) · [SAC-40…SAC-55 solution note](https://sharpmindlabs.atlassian.net/wiki/spaces/SackDetect1/pages/166035457) · [Gate Ledger](https://sharpmindlabs.atlassian.net/wiki/spaces/SackDetect1/pages/163053569) (brought current from Gate 1 to 18 August) · mentor log Update 9 |
 | Gate impact | **G1 (requirements) is materially affected**: the BRD and FSD both changed version. G0's approved assumptions are untouched. G5/G6 verdicts unchanged — no behaviour changed. A human should re-approve G1 for BRD 1.1. |
 
 ---
