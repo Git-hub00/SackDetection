@@ -1030,9 +1030,11 @@ describe('the running count is on the screen, not only in the video (SAC-52)', (
     withOpenSession()
     mount(<CamerasOnly />, '/cameras', '/cameras')
 
-    // Loaded, taken off, and on the truck — three separate facts. The burned-in
-    // overlay could only show the net, at video resolution.
-    expect(await screen.findByText('Sacks loaded')).toBeTruthy()
+    // On the truck leads, with loaded and taken-off explaining how it got there —
+    // three separate facts. The burned-in overlay could only show the net, at video
+    // resolution.
+    expect(await screen.findByText('Sacks on the truck')).toBeTruthy()
+    expect(screen.getByText('Taken back off')).toBeTruthy()
     expect(screen.getByText('6')).toBeTruthy()
     expect(screen.getByText('1')).toBeTruthy()
     expect(screen.getByText('5')).toBeTruthy()
@@ -1041,7 +1043,7 @@ describe('the running count is on the screen, not only in the video (SAC-52)', (
   it('advances on a durable count message rather than incrementing locally', async () => {
     withOpenSession()
     const socket = mount(<CamerasOnly />, '/cameras', '/cameras')
-    await screen.findByText('Sacks loaded')
+    await screen.findByText('Sacks on the truck')
 
     // The server publishes the post-commit totals (FS-305). Taking them verbatim means
     // a missed message cannot leave the screen permanently one behind, and nothing

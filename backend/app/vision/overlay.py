@@ -130,6 +130,19 @@ class OverlayStyle:
     flash_ms: int = 800
     show_zones: bool = True
     show_diagnostics: bool = False  # FR-902: business info first
+    #: Burn the running total and the "+1" flash into the frame. True everywhere that
+    #: produces a KEPT artefact — an evidence clip or an annotated upload has to carry
+    #: its own numbers, because it will be looked at away from this dashboard.
+    #:
+    #: False for the live view, where the dashboard shows the same figures beside the
+    #: video in numbers an operator can read across a room (SAC-52). Two copies of one
+    #: number in one glance is not reassurance, it is clutter — and the video copy is
+    #: the one rendered at video resolution inside a moving picture.
+    show_counters: bool = True
+    #: Same reasoning for the degradation banners. They are NOT dropped from the live
+    #: view — the dashboard renders them directly under the video, from the same
+    #: server-built list — only from the pixels, so they appear once instead of twice.
+    show_banners: bool = True
 
 
 @dataclass
@@ -241,6 +254,31 @@ def render(overlay: OverlayInput, style: OverlayStyle | None = None) -> np.ndarr
             )
 
     # 4. Running net count, top-left and largest (UX principle 1).
+    #
+    # Skipped for the live view, where the dashboard prints the same three figures
+    # beside the video at a size an operator can read across a room (SAC-52). The
+    # session status goes with them: it is FR-1307's requirement on SAVED video, and a
+    # frame nobody keeps has a dashboard beside it saying the same thing.
+    if style.show_counters:
+        _draw_counters(canvas, overlay, style, font)
+
+    # 5. Event flashes within the flash window. Sorted like every other
+    # collection here: evidence clips are re-rendered from stored observations
+    # (TDD §9), and a database read without ORDER BY would otherwise change the
+    # bytes when two flashes overlap.
+    if style.show_counters:
+        _draw_flashes(canvas, overlay, style, font)
+
+    # 6. Degradation banners — always visible, never silent (NFR-701).
+    if style.show_banners:
+        _draw_banners(canvas, overlay, style, font)
+
+    return canvas
+
+
+def _draw_counters(canvas, overlay: OverlayInput, style: OverlayStyle, font) -> None:  # noqa: ANN001
+    import cv2
+
     cv2.putText(
         canvas,
         f"NET {overlay.net}",
@@ -275,10 +313,10 @@ def render(overlay: OverlayInput, style: OverlayStyle | None = None) -> np.ndarr
             cv2.LINE_AA,
         )
 
-    # 5. Event flashes within the flash window. Sorted like every other
-    # collection here: evidence clips are re-rendered from stored observations
-    # (TDD §9), and a database read without ORDER BY would otherwise change the
-    # bytes when two flashes overlap.
+
+def _draw_flashes(canvas, overlay: OverlayInput, style: OverlayStyle, font) -> None:  # noqa: ANN001
+    import cv2
+
     window_s = style.flash_ms / 1000.0
     for flash in sorted(overlay.flashes, key=lambda f: (f.ts, f.kind, f.bbox)):
         if not (0 <= overlay.ts - flash.ts <= window_s):
@@ -297,7 +335,13 @@ def render(overlay: OverlayInput, style: OverlayStyle | None = None) -> np.ndarr
             cv2.LINE_AA,
         )
 
-    # 6. Degradation banners — always visible, never silent (NFR-701).
+
+def _draw_banners(canvas, overlay: OverlayInput, style: OverlayStyle, font) -> None:  # noqa: ANN001
+    """The degradation banners. Dropped from the LIVE pixels only — the dashboard
+    renders the identical server-built list directly under the video, so they appear
+    once rather than twice. A saved clip keeps them, because it is looked at away from
+    any dashboard."""
+
     banners = list(overlay.banners)
     if overlay.bring_up_model:
         banners.append(BANNER_BRING_UP)
@@ -321,8 +365,6 @@ def render(overlay: OverlayInput, style: OverlayStyle | None = None) -> np.ndarr
     for index, text in enumerate(visible):
         colour = banner_color(text)
         _chip(canvas, text, (12, height - 12 - index * BANNER_PITCH_PX), colour, style, font)
-
-    return canvas
 
 
 def _count_contradicts_states(overlay: OverlayInput) -> bool:

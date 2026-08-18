@@ -70,15 +70,20 @@ export function CamerasOnly() {
 
   return (
     <div className="space-y-3">
-      {/* Order is the point of this screen: the numbers, then the picture they came
-          from, then the setup that produced it. Configuration happens once; the first
-          two are what somebody stands and watches. */}
-      {list.length > 0 && <LiveCount areaId={areaId} />}
+      {/* The picture, then the count it produced, then the setup. Asked for in this
+          order by the operator, and it is the right one: you look at the video to see
+          whether the camera is aimed properly, and at the number to see the answer. */}
       {watching.map((camera) => (
         <LiveCamera key={camera.id} camera={camera} />
       ))}
+      {list.length > 0 && <LiveCount areaId={areaId} />}
       <Cameras cameras={list} areas={areas.data ?? []} error={cameras.error} onChanged={reloadAll} />
-      <Areas areas={areas.data ?? []} error={areas.error} onChanged={reloadAll} />
+      {/* Only while there are none. A camera cannot be created without an area, so this
+          panel has to exist to bootstrap a fresh install — but once one exists it is
+          furniture on a screen whose job is to show a camera and a count. */}
+      {(areas.data ?? []).length === 0 && (
+        <Areas areas={areas.data ?? []} error={areas.error} onChanged={reloadAll} />
+      )}
     </div>
   )
 }
@@ -372,22 +377,34 @@ function Cameras({
                 </span>
               </div>
 
-              <p className="mt-1 truncate text-xs text-slate-500">{camera.stream_url}</p>
-
-              {camera.probe && (
-                <dl className="mt-2 flex flex-wrap gap-x-4 text-[11px] text-slate-500">
-                  {Object.entries(camera.probe)
-                    .filter(([key]) => key !== 'ok')
-                    .map(([key, value]) => (
-                      <span key={key}>
-                        {key}: <span className="text-slate-300">{String(value)}</span>
-                      </span>
-                    ))}
-                </dl>
-              )}
+              {/* The address and the probe numbers are diagnostics, not operator
+                  information — they were the first thing on the card and they are the
+                  last thing anybody watching a load cares about. Folded away rather
+                  than deleted: they are exactly what somebody needs the moment a
+                  camera will not open, and a detail nobody can find is a support call.
+                  A plain <details> so it survives without any state of its own. */}
+              <details className="mt-1 text-xs">
+                <summary className="cursor-pointer text-slate-500 hover:text-slate-300">
+                  Technical details
+                </summary>
+                <p className="mt-1 break-all text-slate-500">{camera.stream_url}</p>
+                {camera.probe && (
+                  <dl className="mt-1 flex flex-wrap gap-x-4 text-[11px] text-slate-500">
+                    {Object.entries(camera.probe)
+                      .filter(([key]) => key !== 'ok')
+                      .map(([key, value]) => (
+                        <span key={key}>
+                          {key}: <span className="text-slate-300">{String(value)}</span>
+                        </span>
+                      ))}
+                  </dl>
+                )}
+                <span className="mt-1 flex flex-wrap items-center gap-3">
+                  <RecordingControls camera={camera} onError={setActionError} onSaved={onChanged} />
+                </span>
+              </details>
 
               <div className="mt-2 flex flex-wrap items-center gap-3 text-xs">
-                <RecordingControls camera={camera} onError={setActionError} onSaved={onChanged} />
                 {/* Not "counts nothing yet" — that was false and reassuring in the
                     wrong direction. An uncalibrated camera has an empty loading zone,
                     and `Calibration.contains()` answers True for one, so the camera

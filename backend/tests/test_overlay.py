@@ -576,3 +576,100 @@ class TestCountsAndBanners:
             )
         )
         assert digest(default) != digest(labelled)
+
+
+class TestTheLiveViewDoesNotDuplicateTheDashboard:
+    """SAC-52: the running total and the banners leave the LIVE pixels.
+
+    The dashboard prints the same three figures beside the video, at a size readable
+    across a room, and the same server-built banner list directly under it. Two copies
+    of one number in one glance is clutter, and the pixel copy is the one rendered at
+    video resolution inside a moving picture.
+
+    Only the live path. An evidence clip or an annotated upload is looked at away from
+    any dashboard months later, so it must carry its own numbers (FR-1307) — which is
+    why these are style flags rather than a change to the renderer.
+    """
+
+    @staticmethod
+    def _frame():  # noqa: ANN205
+        import numpy as np
+
+        return np.zeros((240, 320, 3), dtype=np.uint8)
+
+    def _render(self, **style_kwargs):  # noqa: ANN003, ANN202
+        from app.vision.overlay import OverlayInput, OverlayStyle, render
+
+        overlay = OverlayInput(
+            frame=self._frame(),
+            ts=10.0,
+            net=7,
+            loaded=9,
+            removed=2,
+            banners=["Poor Camera View — Counting Accuracy May Be Affected"],
+        )
+        return render(overlay, OverlayStyle(**style_kwargs))
+
+    def test_by_default_everything_is_burned_in(self) -> None:
+        """The default has to stay the full overlay: a saved artefact that silently lost
+        its numbers would be undiagnosable months later."""
+        assert self._render().any(), "nothing was drawn at all"
+
+    def test_the_live_style_draws_less_than_the_default(self) -> None:
+        """Compared as PIXELS, not by inspecting flags. A test that asserted the flag
+        was False would pass while the renderer ignored it."""
+        full = self._render()
+        live = self._render(show_counters=False, show_banners=False)
+        assert int(live.astype(int).sum()) < int(full.astype(int).sum())
+
+    def test_the_top_left_is_clear_without_the_counters(self) -> None:
+        """Where `NET 7` is drawn. An empty region there is the assertion that the text
+        is genuinely absent rather than merely different."""
+        live = self._render(show_counters=False)
+        assert not live[0:70, 0:200].any(), "the counter block is still drawn"
+
+    def test_the_bottom_is_clear_without_the_banners(self) -> None:
+        live = self._render(show_banners=False)
+        assert not live[200:240, 0:320].any(), "a banner chip is still drawn"
+
+    def test_the_live_worker_asks_for_the_stripped_style(self) -> None:
+        """The flags are worthless if the one caller that needs them does not pass them.
+
+        Asserted on the pipeline the live worker actually builds, not on a hand-made
+        style object — the same trap as SAC-25's `may_shed`, where a correct flag went
+        unused because nothing checked the caller.
+        """
+        from app.core.settings import load_settings
+        from app.models import Camera
+        from app.vision.camera_worker import build_pipeline
+
+        camera = Camera(
+            id=1,
+            name="live",
+            area_id=1,
+            stream_url="rtsp://phone/live",
+            is_primary=True,
+            status="OK",
+            below_floor=False,
+        )
+        pipeline = build_pipeline(load_settings(), lambda: None, camera, session_id=0)
+        assert pipeline.overlay_style is not None
+        assert pipeline.overlay_style.show_counters is False
+        assert pipeline.overlay_style.show_banners is False
+        # Boxes and the counting zone STAY: they are what makes the picture worth
+        # watching, and the operator asked to see the detection.
+        assert pipeline.overlay_style.show_zones is True
+
+    def test_the_upload_worker_keeps_them(self) -> None:
+        """The other side of the same coin: an annotated download must be
+        self-describing, so it keeps its burned-in totals."""
+        from pathlib import Path
+
+        from app.core.settings import load_settings
+        from app.services.upload_worker_main import build_pipeline_factory
+
+        pipeline = build_pipeline_factory(load_settings(), lambda: None)(
+            session_id=1, path=Path("unused.mp4")
+        )
+        style = pipeline.overlay_style
+        assert style is None or (style.show_counters and style.show_banners)

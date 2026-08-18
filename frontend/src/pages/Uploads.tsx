@@ -16,7 +16,7 @@ import { Link } from 'react-router-dom'
 import { api, type Upload } from '../api/client'
 import { useFetch, useInterval } from '../hooks/useFetch'
 import { useLive, useLiveMessages } from '../ws/LiveContext'
-import { Button, Empty, ErrorNote, Panel, formatBytes, formatTime } from '../components/common'
+import { Button, ErrorNote, Panel, formatBytes, formatTime } from '../components/common'
 
 /** FS-801: the exact string, shared with the server's own refusal. */
 export const TOO_LARGE = 'File exceeds the 2 GB limit'
@@ -182,28 +182,32 @@ export function Uploads() {
       <ErrorNote error={uploads.error} />
       <ErrorNote error={storage.error} />
 
-      <Panel title={`Queue (${rows.length})`}>
-        {rows.length === 0 ? (
-          <Empty>Nothing uploaded yet.</Empty>
-        ) : (
-          <ul className="space-y-2">
-            {rows.map((row) => (
-              <Card
-                key={row.id}
-                row={row}
-                onCancel={async () => {
-                  try {
-                    await api.cancelUpload(row.id)
-                    uploads.reload()
-                  } catch (exc) {
-                    setError(exc instanceof Error ? exc.message : String(exc))
-                  }
-                }}
-              />
-            ))}
-          </ul>
-        )}
-      </Panel>
+      {/* No "Queue (N)" box. A standing list of everything ever uploaded is not what
+          this screen is for — what matters is the video being analysed now and where
+          its result is. Shown without a panel title or a count, and only when there is
+          something to show; the empty state was a titled box saying nothing.
+
+          Progress is NOT hidden when it is empty-but-processing: an analysis with no
+          visible progress reads as a hang, which is the one thing this list has to
+          prevent. */}
+      {rows.length > 0 && (
+        <ul className="space-y-2">
+          {rows.map((row) => (
+            <Card
+              key={row.id}
+              row={row}
+              onCancel={async () => {
+                try {
+                  await api.cancelUpload(row.id)
+                  uploads.reload()
+                } catch (exc) {
+                  setError(exc instanceof Error ? exc.message : String(exc))
+                }
+              }}
+            />
+          ))}
+        </ul>
+      )}
     </div>
   )
 }

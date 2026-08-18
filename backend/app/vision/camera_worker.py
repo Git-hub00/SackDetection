@@ -59,6 +59,7 @@ def build_pipeline(settings: Settings, factory, camera: Camera, session_id: int)
     from app.services.events import EventDraft  # noqa: F401 - re-exported for typing
     from app.vision.counting_fsm import CountingFsm, FsmParams
     from app.vision.health import CameraHealth
+    from app.vision.overlay import OverlayStyle
     from app.vision.pipeline import CameraPipeline, ShadowSink
     from app.vision.stream import RtspSource, Sampler
     from app.vision.tracker import SackTracker, TrackerBundle, VehicleTracker, params_from_config
@@ -105,6 +106,14 @@ def build_pipeline(settings: Settings, factory, camera: Camera, session_id: int)
         if camera.is_primary
         else ShadowSink(),
         health=CameraHealth(),
+        # SAC-52. The live view carries boxes and zones but NOT the burned-in total or
+        # the banner chips: the dashboard prints both directly beside the video, the
+        # figures at a size readable across a room. Two copies of one number in one
+        # glance is clutter, and the pixel copy is the illegible one.
+        #
+        # Only the live path. An evidence clip or an annotated upload is looked at away
+        # from any dashboard, so it must still carry its own numbers (FR-1307).
+        overlay_style=OverlayStyle(show_counters=False, show_banners=False),
         source_tag="LIVE",
         sampler=sampler,
     )

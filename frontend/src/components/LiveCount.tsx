@@ -23,11 +23,30 @@ import { useFetch } from '../hooks/useFetch'
 import { useLive, useLiveMessages } from '../ws/LiveContext'
 import { Button, ErrorNote } from './common'
 
-function Figure({ label, value, tone }: { label: string; value: number; tone: string }) {
+function Figure({
+  label,
+  value,
+  tone,
+  lead,
+}: {
+  label: string
+  value: number
+  tone: string
+  /** The answer, given the most weight. The other two explain how it was reached. */
+  lead?: boolean
+}) {
   return (
-    <div className="flex-1 rounded-lg border border-slate-800 bg-slate-900/60 px-4 py-3 text-center">
-      <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">{label}</p>
-      <p className={`mt-1 text-4xl font-bold tabular-nums leading-none sm:text-5xl ${tone}`}>
+    <div
+      className={`flex-1 rounded-lg border px-4 py-4 text-center ${
+        lead ? 'border-ok/40 bg-ok/10' : 'border-slate-800 bg-slate-900/60'
+      }`}
+    >
+      <p className="text-xs font-semibold uppercase tracking-wider text-slate-400">{label}</p>
+      <p
+        className={`mt-1 font-bold tabular-nums leading-none ${tone} ${
+          lead ? 'text-6xl sm:text-8xl' : 'text-4xl sm:text-6xl'
+        }`}
+      >
         {value}
       </p>
     </div>
@@ -116,10 +135,10 @@ export function LiveCount({ areaId }: { areaId: number | null }) {
       <ErrorNote error={open.error} />
       <ErrorNote error={actionError} />
 
-      <div className="flex gap-2">
-        <Figure label="Sacks loaded" value={counts.loaded} tone="text-ok" />
+      <div className="flex flex-wrap gap-2">
+        <Figure label="Sacks on the truck" value={counts.net} tone="text-ok" lead />
+        <Figure label="Loaded" value={counts.loaded} tone="text-slate-100" />
         <Figure label="Taken back off" value={counts.removed} tone="text-warn" />
-        <Figure label="On the truck" value={counts.net} tone="text-slate-100" />
       </div>
 
       {session?.has_unverified_gap && (
