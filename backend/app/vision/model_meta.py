@@ -137,3 +137,34 @@ def build_detector(weights: Path, *, min_confidence: float | None = None) -> Any
     if confidence is not None:
         kwargs["min_confidence"] = confidence
     return YoloOnnxDetector(str(weights), **kwargs)
+
+
+def build_counting_detector(settings, factory=None):  # noqa: ANN001, ANN201
+    """The detector both workers run: the mill model, plus the context model if set.
+
+    One function because the live worker and the upload worker each had their own
+    `_detector` doing the same three steps — and the whole point of the sidecar is that
+    a file decodes identically wherever it is opened. A second place to wrap the
+    detector is a second place for them to drift, and the symptom of that drift is an
+    upload and its own live camera disagreeing about the same footage.
+
+    The context model is additive and cannot affect counting: the trackers consume only
+    `sack` and `vehicle`, so `human`, `animal` and `road_vehicle` are drawn and nothing
+    more (SAC-40). A failure to load it is logged and ignored — losing the extra boxes
+    is a cosmetic regression, while refusing to start the worker would stop the count.
+    """
+    from app.vision.detect import CompositeDetector, build_context_detector
+    from app.vision.model_resolve import resolve_model_path
+
+    primary = build_detector(resolve_model_path(settings.model.active, factory))
+    context = None
+    configured = getattr(settings.model, "context", "") or ""
+    if configured:
+        try:
+            context = build_context_detector(
+                str(resolve_model_path(configured, None)),
+                min_confidence=settings.model.context_confidence,
+            )
+        except Exception as exc:  # noqa: BLE001 - context is decoration, counting is not
+            log.warning("context_model_unavailable", path=configured, error=str(exc))
+    return CompositeDetector(primary, context)

@@ -156,3 +156,30 @@ closer to the truth — that is what **DR-102** (one clip with a human tally) is
 is still open. Tuning a counting threshold against one unlabelled clip is how a system
 acquires an accuracy it cannot defend, which is the failure this whole ledger exists to
 prevent. The bring-up banner stays up.
+
+---
+
+## Housekeeping · Thirteen ticket references in the code point at nothing (2026-08-18)
+
+Creating the ticket for the multi-class detection work returned key **SAC-40**, which
+established that the Jira project's real sequence ends at SAC-39. The live-camera work
+delivered since then cites **`SAC-44`, `SAC-45`, `SAC-46`, `SAC-47`, `SAC-48`, `SAC-50`,
+`SAC-51`, `SAC-52` and `SAC-55`** in source comments, config comments, test docstrings and
+component headers. **None of those issues exist.** They were numbered in code without ever
+being created in Jira.
+
+This is a traceability defect, not a cosmetic one. The ledger's own rule is that a change
+is traceable to a ticket carrying its solution note, and a reader following `SAC-47` from
+`stream.py` gets a 404 — so the reasoning those comments promise is only in the code, and
+the audit trail the flow requires is missing for nine changes.
+
+Recorded rather than quietly renamed, for the same reason the SAC-37/38/39 housekeeping
+notes above exist: the discrepancy is the record.
+
+| Field | Value |
+|---|---|
+| Found | 2026-08-18, on creating SAC-40 |
+| Scope | 9 phantom keys across ~15 files; the changes themselves are shipped, tested and working |
+| This change | Uses the real key **SAC-40** throughout — no new phantom reference added |
+| Not done | Creating the nine missing tickets, and correcting the existing references to match. Both are mechanical; neither was done under the operator's active time pressure on the counting work. |
+| Gate impact | **G5/G6 verdicts unchanged.** No behaviour is affected. The traceability matrix in `docs/traceability.md` is keyed on FS/FR identifiers, which are real, so requirement coverage is unaffected — it is the ticket layer that is broken. |

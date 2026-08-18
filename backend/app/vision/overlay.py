@@ -13,6 +13,7 @@ Overlay grammar (UX §2):
   orange  CROSSING / INSIDE_PENDING / EXIT_PENDING (in-flight)
   blue    COUNTED_INSIDE
   vehicle box + label chip; toggleable interior-zone outline
+  cyan    person / animal / road vehicle — seen and labelled, never counted (SAC-40)
   running NET count top-left; "+1"/"−1" flash for flash_ms at commit
   diagnostics (track ids, confidences) hidden unless enabled (FR-902)
 """
@@ -63,6 +64,23 @@ COLOR_COUNTED = bgr(HEX_COUNTED)
 COLOR_CRITICAL = bgr(HEX_CRITICAL)
 COLOR_CHROME = bgr(HEX_CHROME)
 COLOR_TEXT = (255, 255, 255)
+
+#: SAC-40 context classes — a person, an animal, a passing road vehicle. One colour
+#: for all three, not three new ones: the five tokens above each carry a *counting*
+#: meaning, and a seven-colour frame makes "blue means counted" harder to read than
+#: it makes "cyan means dog" easier. What the box is, is on the chip.
+HEX_CONTEXT = "#0891b2"  # cyan-600 — outside the counting palette on purpose
+COLOR_CONTEXT = bgr(HEX_CONTEXT)
+
+#: What the operator is shown for each context class. The COCO vehicle class is
+#: `road_vehicle` internally — never `vehicle`, which the session lifecycle consumes
+#: (SAC-40) — but on screen a lorry is a vehicle, so the internal safety name does
+#: not leak into the loading bay.
+CONTEXT_LABELS: dict[str, str] = {
+    "human": "Person",
+    "animal": "Animal",
+    "road_vehicle": "Vehicle",
+}
 
 #: FS-601 severity per banner: red for an outage or missing evidence, orange for
 #: an advisory. Drawing every chip red made a critical outage indistinguishable
@@ -122,6 +140,20 @@ class FlashEvent:
     bbox: BBox
 
 
+@dataclass(frozen=True)
+class ContextBox:
+    """One person / animal / road vehicle to draw, and nothing else.
+
+    Deliberately not a `TrackedObject`: it has no track id, because nothing about it
+    is remembered between frames and nothing downstream may treat it as countable
+    cargo. The type is the guarantee — you cannot hand one of these to the FSM.
+    """
+
+    bbox: BBox
+    class_name: str
+    confidence: float
+
+
 @dataclass
 class OverlayStyle:
     box_thickness: int = 2
@@ -153,6 +185,11 @@ class OverlayStyle:
     #: having stopped reacting: boxes moved, the number changed a second later, and
     #: nothing connected the two.
     show_flashes: bool = True
+    #: Draw the people, animals and road vehicles the context model finds (SAC-40).
+    #: On everywhere by default, including kept artefacts: "who was standing at the
+    #: tailgate when that count happened" is exactly the question an evidence clip
+    #: gets asked, and a clip that dropped the boxes could not answer it.
+    show_context: bool = True
 
 
 @dataclass
@@ -171,6 +208,10 @@ class OverlayInput:
     flashes: list[FlashEvent] = field(default_factory=list)
     banners: list[str] = field(default_factory=list)
     vehicle_labels: dict[int, str] = field(default_factory=dict)
+    #: SAC-40: raw detections of the context classes, untracked and never counted.
+    #: Untracked on purpose — a person has no identity the count depends on, and
+    #: giving them a track id would put them in the same list the FSM reasons over.
+    context: list[ContextBox] = field(default_factory=list)
     bring_up_model: bool = False
     #: FR-1307 requires the session status on saved video, not only in the UI.
     session_status: str = ""
@@ -237,14 +278,20 @@ def render(overlay: OverlayInput, style: OverlayStyle | None = None) -> np.ndarr
                 cv2.LINE_AA,
             )
 
-    # 2. Vehicles with label chips.
+    # 2. Context objects (SAC-40), UNDER the counting boxes. A worker leaning over
+    #    the bed overlaps the sacks he is loading on almost every frame, and drawing
+    #    him on top would hide the one colour the count depends on.
+    if style.show_context:
+        _draw_context(canvas, overlay, style, font)
+
+    # 3. Vehicles with label chips.
     for vehicle in sorted(overlay.vehicles, key=lambda v: v.track_id):
         x1, y1, x2, y2 = (int(v) for v in vehicle.bbox)
         cv2.rectangle(canvas, (x1, y1), (x2, y2), COLOR_CHROME, style.box_thickness)
         label = overlay.vehicle_labels.get(vehicle.track_id, f"Vehicle {vehicle.track_id}")
         _chip(canvas, label, (x1, max(0, y1 - 6)), COLOR_CHROME, style, font)
 
-    # 3. Sacks, colored by counting state.
+    # 4. Sacks, colored by counting state.
     for sack in sorted(overlay.sacks, key=lambda s: s.track_id):
         state = overlay.track_states.get(sack.track_id)
         if state in GHOST_STATES:
@@ -382,6 +429,38 @@ def _count_contradicts_states(overlay: OverlayInput) -> bool:
     if not overlay.commits_enabled or overlay.loaded > 0:
         return False
     return any(overlay.track_states.get(sack.track_id) in _COUNTED_STATES for sack in overlay.sacks)
+
+
+def _draw_context(
+    canvas: np.ndarray,
+    overlay: OverlayInput,
+    style: OverlayStyle,
+    font: int,
+) -> None:
+    """People, animals and road vehicles: seen, labelled, never counted (SAC-40).
+
+    Thinner boxes than the counting grammar and one colour outside it, because the
+    honest message is "the system can see this, and it is not cargo". A person drawn
+    in the same weight as a sack invites the reading that it was counted, and the one
+    thing this overlay must never do is imply a count that did not happen.
+
+    Sorted, like everything else here: evidence clips are regenerated from stored
+    observations and must come out byte-identical (TDD §9), so draw order cannot
+    depend on whatever order the detector happened to return.
+    """
+    import cv2
+
+    thickness = max(1, style.box_thickness - 1)
+    for box in sorted(overlay.context, key=lambda b: (b.class_name, b.bbox)):
+        x1, y1, x2, y2 = (int(v) for v in box.bbox)
+        cv2.rectangle(canvas, (x1, y1), (x2, y2), COLOR_CONTEXT, thickness)
+        # An unmapped class still gets drawn under its own name rather than skipped:
+        # "there is something here we did not expect" is information, and silently
+        # dropping it would make a mis-mapped model look like a blind one.
+        label = CONTEXT_LABELS.get(box.class_name, box.class_name)
+        if style.show_diagnostics:
+            label = f"{label} {box.confidence:.2f}"
+        _chip(canvas, label, (x1, max(0, y1 - 6)), COLOR_CONTEXT, style, font)
 
 
 def _chip(

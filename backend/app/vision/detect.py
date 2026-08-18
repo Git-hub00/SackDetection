@@ -16,11 +16,86 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 import numpy as np
+import structlog
 
-ClassName = Literal["sack", "vehicle"]
+log = structlog.get_logger("detect")
+
+#: What a detection can be.
+#:
+#: `sack` and `vehicle` are the COUNTING vocabulary — the classes the trained mill
+#: detector produces and the two the trackers consume. Everything else is CONTEXT: it
+#: is drawn on the video so an operator can see what is going on, and no tracker
+#: consumes it, so it can never reach a count (SAC-40).
+#:
+#: `road_vehicle` is deliberately NOT `vehicle`, and the distinction is load-bearing
+#: rather than cosmetic. `VehicleTracker` consumes `vehicle`, and a vehicle sighting
+#: drives the session lifecycle: once one is seen, its later absence for
+#: `t_vehicle_absent_s` moves the session to DEPARTING and then finalises it. A general
+#: COCO model finds trucks in this footage at about 0.25 confidence, intermittently —
+#: so feeding those into the lifecycle would auto-close an operator's open load the
+#: moment a flaky detection stopped. The overlay still LABELS it "vehicle", because
+#: that is what it is to the person looking at it.
+ClassName = Literal["sack", "vehicle", "human", "animal", "road_vehicle"]
+
+#: The classes any tracker consumes, and therefore the only ones that can be counted.
+#: Named so the safety property is stated once and can be asserted, rather than being
+#: an emergent consequence of two string comparisons in tracker.py.
+COUNTING_CLASSES: frozenset[str] = frozenset({"sack", "vehicle"})
+CONTEXT_CLASSES: frozenset[str] = frozenset({"human", "animal", "road_vehicle"})
+
+#: Per-class confidence floor for the context model, **measured on this site's own
+#: footage** (81 frames sampled across the 352x288 "Unload point North out" clip):
+#:
+#:   human        4 real detections at 0.41-0.72, and three boxes covering 42-50% of
+#:                the frame — cargo texture, not people — at 0.17, 0.28 and 0.31.
+#:                A floor of 0.40 keeps all four and drops all three.
+#:   animal       32 detections, every one a false positive on shadowed cargo, peaking
+#:                at 0.59. Nothing true was found at any threshold, so the floor is set
+#:                above the highest observed false positive rather than at a round
+#:                number. A real animal close enough to matter scores far above this.
+#:   road_vehicle nothing at all, even at 0.10, on footage containing a lorry that
+#:                fills the frame — the model does not see a truck it cannot see whole.
+#:                0.50 is a conservative middle with no local evidence either way, and
+#:                that lack of evidence is the reason it is written down here.
+#:
+#: One number for all three would have to be 0.65 to exclude the animal noise, which
+#: would silently discard three of the four real people. A confident wrong label is the
+#: failure this project refuses; a class-blind threshold trades one for the other.
+#: Reported once each. Per-frame at 12 fps this would be millions of identical lines
+#: an hour, and filling the disk is a worse outcome than the mis-configuration it
+#: reports (the same reasoning as the overlay's unknown-state log).
+_UNFLOORED_CLASSES: set[str] = set()
+
+CONTEXT_MIN_CONFIDENCE: dict[str, float] = {
+    "human": 0.40,
+    "animal": 0.65,
+    "road_vehicle": 0.50,
+}
 
 # RF-DETR two-class fine-tune convention (TDD §14): index → class name.
 DEFAULT_CLASS_MAP: dict[int, ClassName] = {1: "sack", 2: "vehicle"}
+
+#: COCO index → context class, for a general-purpose detector run ALONGSIDE the mill
+#: model (SAC-40). Only the classes a loading bay can plausibly contain are listed: an
+#: 80-class map invites "boat" and "cake" onto the video, both of which this model
+#: really does report on 352x288 CCTV — and a confident wrong label is worse than no
+#: label, because it teaches an operator to disbelieve the right ones.
+COCO_CONTEXT_MAP: dict[int, ClassName] = {
+    0: "human",
+    1: "road_vehicle",  # bicycle
+    2: "road_vehicle",  # car
+    3: "road_vehicle",  # motorcycle
+    5: "road_vehicle",  # bus
+    7: "road_vehicle",  # truck
+    14: "animal",  # bird
+    15: "animal",  # cat
+    16: "animal",  # dog
+    17: "animal",  # horse
+    18: "animal",  # sheep
+    19: "animal",  # cow
+    20: "animal",  # elephant
+    21: "animal",  # bear
+}
 
 
 @dataclass(frozen=True)
@@ -386,3 +461,108 @@ def postprocess_yolo(
             continue  # person-shaped: tall and narrow. See the docstring.
         out.append(Detection(bbox=(x1, y1, x2, y2), confidence=confidence, class_name=class_name))
     return nms(out, iou_threshold)
+
+
+class CompositeDetector(Detector):
+    """The mill detector plus a general-purpose one, on the same frame (SAC-40).
+
+    The operator asked for humans, vehicles and animals as well as sacks. Retraining
+    the mill model to four classes needs a labelled four-class dataset of this site,
+    which does not exist — and the sack model's value is precisely that it was
+    fine-tuned on this footage, so widening it risks the one thing that works.
+
+    Running a second, already-trained model beside it costs no data and no training. It
+    also keeps the two answers separable: the mill model owns what gets counted, the
+    context model owns what gets drawn, and neither can affect the other's job.
+
+    **Cost, measured on the deployment VM's CPUs:** the mill model is ~750 ms per frame
+    and yolov8n adds ~95 ms, so about +13%. yolov8s is ~137 ms and yolov8m ~319 ms; the
+    model is a config value because that trade belongs to whoever is watching the count,
+    not to this file.
+
+    **A failure in the context model is not a failure of counting.** Its exceptions are
+    caught and logged: sacks keep being counted with no context boxes, which is exactly
+    the old behaviour. The reverse is not true — if the mill model raises, that
+    propagates, because a frame with no sack detection is not a frame worth counting.
+    """
+
+    def __init__(
+        self,
+        primary: Detector,
+        context: Detector | None,
+        *,
+        class_floors: dict[str, float] | None = None,
+    ) -> None:
+        self._primary = primary
+        self._context = context
+        self._floors = dict(CONTEXT_MIN_CONFIDENCE if class_floors is None else class_floors)
+        # The primary's name, unchanged: this string is stamped on every observation and
+        # on a session's model_version_id, and it must go on identifying the model that
+        # produced the COUNTS. What was drawn beside them is not part of that claim.
+        self.model_version_name = primary.model_version_name
+
+    def detect(self, image: np.ndarray) -> list[Detection]:
+        found = self._primary.detect(image)
+        if self._context is None:
+            return found
+        try:
+            extra = self._context.detect(image)
+        except Exception as exc:  # noqa: BLE001 - context is decoration, counting is not
+            log.warning("context_detector_failed", error=str(exc))
+            return found
+        # Context detections are appended, never merged or de-duplicated against the
+        # primary's. A sack and a person can legitimately overlap almost completely —
+        # a worker carrying one — and suppressing either would delete the very frame the
+        # operator wants to look at.
+        #
+        # The per-class floor is applied HERE and not in the context detector, because
+        # this class is already the boundary that decides what the context model is
+        # allowed to contribute.
+        return [*found, *(d for d in extra if self._admits(d))]
+
+    def _admits(self, detection: Detection) -> bool:
+        """Whether one context detection is trustworthy enough to draw."""
+        if detection.class_name not in CONTEXT_CLASSES:
+            return False
+        floor = self._floors.get(detection.class_name)
+        if floor is None:
+            # A class nobody measured is a class nobody knows the false-positive rate
+            # of, so it is not drawn — but it is SAID, once, because a detection that
+            # vanishes for an unstated reason is indistinguishable from a model that
+            # never found it, and whoever widened CONTEXT_CLASSES needs the clue.
+            if detection.class_name not in _UNFLOORED_CLASSES:
+                _UNFLOORED_CLASSES.add(detection.class_name)
+                log.warning("context_class_has_no_confidence_floor", cls=detection.class_name)
+            return False
+        return detection.confidence >= floor
+
+
+def build_context_detector(
+    path: str | None,
+    *,
+    min_confidence: float,
+    input_size: int = 640,
+) -> Detector | None:
+    """A COCO YOLO as the context detector, or None when it is switched off.
+
+    `min_confidence` is only the MODEL-level floor — the point below which a box is not
+    worth carrying at all. What actually reaches the screen is decided per class by
+    `CONTEXT_MIN_CONFIDENCE`, because the classes are not equally trustworthy on this
+    footage: people are found at 0.41-0.72 while every animal detection up to 0.59 was
+    cargo in shadow. Set this to the LOWEST per-class floor, or the strictest class
+    silently becomes the threshold for all of them.
+
+    Worth stating alongside: this model also reported "boat" at 0.61 on a frame whose
+    real truck scored 0.25. `boat` is absent from `COCO_CONTEXT_MAP` for that reason —
+    a confident wrong label is worse than no label.
+    """
+    if not path:
+        return None
+    return YoloOnnxDetector(
+        path,
+        model_version_name="coco-yolov8n",
+        input_size=input_size,
+        min_confidence=min_confidence,
+        class_map=dict(COCO_CONTEXT_MAP),
+        has_objectness=False,
+    )

@@ -236,12 +236,13 @@ def _detector(settings: Settings, factory=None):  # noqa: ANN001, ANN202
     analysed by a different model than the live session it is being compared
     against would answer the operator's question with the wrong evidence.
     """
-    from app.vision.model_meta import build_detector
-    from app.vision.model_resolve import resolve_model_path
+    from app.vision.model_meta import build_counting_detector
 
     # Same construction as the camera workers, through the same helper — FS-804's
-    # "same model version" has to mean the same decoding too.
-    return build_detector(resolve_model_path(settings.model.active, factory))
+    # "same model version" has to mean the same decoding too, and the same set of
+    # classes: an upload that could not see the person in the frame would answer a
+    # question about a live count with different evidence than the camera had.
+    return build_counting_detector(settings, factory)
 
 
 def main() -> None:  # pragma: no cover - the loop is exercised via UploadRunner

@@ -194,6 +194,11 @@ class ModelCfg(_Section):
     #: starting the app is itself a write and there is no such thing as an empty
     #: registry to test against.
     autoregister: bool = True
+    #: SAC-40: a general-purpose detector run beside the mill model so the video also
+    #: shows people, vehicles and animals. Empty string switches it off. It cannot
+    #: affect the count — the trackers consume only `sack` and `vehicle`.
+    context: str = ""
+    context_confidence: float = Field(default=0.45, ge=0.0, le=1.0)
 
 
 class ServerCfg(_Section):

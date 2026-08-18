@@ -200,15 +200,16 @@ def _detector(settings: Settings, factory=None):  # noqa: ANN001, ANN202
 
     Passing the config string straight through meant the shipped default tried to
     open a file named `auto`: a worker that started, went green and never counted.
-    """
-    from app.vision.model_meta import build_detector
-    from app.vision.model_resolve import resolve_model_path
 
-    # `build_detector`, not YoloOnnxDetector directly: how to decode a model (input
-    # size, objectness column, class map) travels in a sidecar beside the weights,
-    # and both workers must read it the same way or an upload and its own live
-    # camera decode the same file differently.
-    return build_detector(resolve_model_path(settings.model.active, factory))
+    `build_counting_detector`, not `build_detector` directly: how to decode a model
+    (input size, objectness column, class map) travels in a sidecar beside the
+    weights, and the context model that adds people, animals and road vehicles is
+    attached in the same one place — so an upload and its own live camera cannot
+    decode the same file differently or see a different set of classes in it.
+    """
+    from app.vision.model_meta import build_counting_detector
+
+    return build_counting_detector(settings, factory)
 
 
 class SessionGatedSink(CommitSink):

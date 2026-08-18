@@ -53,7 +53,7 @@ from app.vision.counting_fsm import (
     SackObservation,
     VehicleZone,
 )
-from app.vision.detect import Detector
+from app.vision.detect import CONTEXT_CLASSES, Detector
 from app.vision.geometry import (
     Box,
     bottom_center,
@@ -71,7 +71,7 @@ from app.vision.health import (
     static_cell_mask,
 )
 from app.vision.observations import FrameObservation, TrackedObject
-from app.vision.overlay import FlashEvent, OverlayInput, OverlayStyle, render
+from app.vision.overlay import ContextBox, FlashEvent, OverlayInput, OverlayStyle, render
 from app.vision.stream import Frame, FrameSource, Sampler
 from app.vision.tracker import TrackerBundle
 
@@ -653,6 +653,17 @@ class CameraPipeline:
         except Exception as exc:
             raise _FatalPipelineError(f"detector failed: {exc}") from exc
         in_zone = [d for d in detections if self.calibration.contains(d.bbox)]
+        # SAC-40: people, animals and road vehicles are drawn from the WHOLE frame,
+        # not `in_zone`. The calibration crops to the truck bed because that is where
+        # a count is decided, and a person is worth showing precisely when they are
+        # somewhere the count is not — walking behind the vehicle, standing off the
+        # edge of the bed. Cropping them to the counting zone would answer "who was
+        # there" with "only the people who were already in shot".
+        context = [
+            ContextBox(bbox=d.bbox, class_name=d.class_name, confidence=d.confidence)
+            for d in detections
+            if d.class_name in CONTEXT_CLASSES
+        ]
         # Media time: association and expiry are identity questions, and the
         # tracker must see the same intervals the FSM does.
         sacks, vehicles = self.tracker.update(in_zone, ts=frame.video_ts)
@@ -754,6 +765,7 @@ class CameraPipeline:
                     flashes=[f for f in flashes if frame.video_ts - f.ts <= self._flash_window_s],
                     banners=self.health.banners() if self.health else [],
                     vehicle_labels={v.track_id: self.vehicle_label for v in vehicles},
+                    context=context,
                     session_status=self.session_status,
                     commits_enabled=self.sink.commits_events,
                 ),

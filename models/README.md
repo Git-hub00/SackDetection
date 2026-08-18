@@ -8,6 +8,50 @@
 | `sack-detector-north-out-v1.onnx` | The site-tuned detector. YOLO11n, 2 classes (`sack`, `vehicle`), 512×512. Sharper on the North-out camera it was fine-tuned on, effectively blind elsewhere. |
 | `sack-detector-north-out-v1.eval.json` | Its measured accuracy, and the verdict computed from it. |
 | `sack-detector-north-out-v1.export.json` | Proof the ONNX behaves like the weights it came from — including as `YoloOnnxDetector` serves it. |
+| `coco-context-yolov8n.onnx` | **Not a counting model.** COCO-pretrained YOLOv8n, 640x640, run BESIDE the sack detector so the video also shows people, animals and road vehicles (SAC-40). Nothing it outputs can be counted. |
+
+## The context model counts nothing, and that is enforced, not intended
+
+`coco-context-yolov8n.onnx` exists because the operator asked to see people, animals
+and vehicles as well as sacks. It is stock COCO weights — never fine-tuned on this site
+— and it is wired in as a second detector whose output is drawn and then dropped.
+
+The guarantee is structural rather than careful: the classes it emits are `human`,
+`animal` and `road_vehicle`, and both trackers filter on `sack` / `vehicle`, so a
+context detection has no path to the counting FSM. `CompositeDetector` also refuses a
+`sack` or `vehicle` coming *from* this model, so a mis-written class map cannot inject
+countable cargo either.
+
+**`road_vehicle`, never `vehicle`.** COCO's truck maps to `road_vehicle` on purpose. A
+`vehicle` detection drives the session lifecycle — a vehicle leaving ends the load — so
+feeding intermittent 0.25-confidence truck detections into that name would close an
+operator's open session under them. The screen still says "Vehicle"; the internal name
+is a safety boundary, not a label.
+
+### What it actually finds here, measured
+
+81 frames sampled across the site's own 352x288 clip ("Unload point North out"):
+
+| Class | Found | Verdict |
+|---|---|---|
+| `human` | 4 boxes at 0.41–0.72, plus 3 boxes covering 42–50% of the frame at 0.17–0.31 | The four are real people. The three large ones are cargo texture. |
+| `animal` | 32 boxes, peaking at **0.59** | **Every one a false positive** on shadowed cargo. Nothing true at any threshold. |
+| `road_vehicle` | nothing, even at 0.10 | The clip contains a lorry filling the frame. This model does not see a truck it cannot see whole. |
+
+That is why the floors in `CONTEXT_MIN_CONFIDENCE` are per class (human 0.40, animal
+0.65, road_vehicle 0.50) and not one number. A single gate strict enough to exclude the
+animal noise (>0.59) discards three of the four real people; a single gate loose enough
+to keep them labels the load "Animal". At the shipped floors this clip yields 4 people
+and 0 animals.
+
+**Recall is partial and that is not a defect being hidden.** People standing still in
+dark clothing on a sack stack are missed. The honest summary is "the system now shows
+the people it is sure about", not "the system sees everyone".
+
+Cost: ~95 ms per frame on the deployment VM's CPUs, on top of the sack model's ~750 ms
+(+13%). `yolov8s` is ~137 ms and `yolov8m` ~319 ms; both find more. The trade belongs to
+whoever is watching the count, so `model.context` is a config value and `""` switches it
+off entirely.
 
 ## Which one runs, and why that is written down
 
