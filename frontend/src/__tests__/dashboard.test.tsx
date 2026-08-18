@@ -1030,20 +1030,17 @@ describe('the running count is on the screen, not only in the video (SAC-52)', (
     withOpenSession()
     mount(<CamerasOnly />, '/cameras', '/cameras')
 
-    // On the truck leads, with loaded and taken-off explaining how it got there —
-    // three separate facts. The burned-in overlay could only show the net, at video
-    // resolution.
-    expect(await screen.findByText('Sacks on the truck')).toBeTruthy()
-    expect(screen.getByText('Taken back off')).toBeTruthy()
+    // One figure: sacks loaded. The burned-in overlay could only show the net, at
+    // video resolution, and three tiles made the reader pick which one to believe.
+    expect(await screen.findByText('Sacks loaded')).toBeTruthy()
     expect(screen.getByText('6')).toBeTruthy()
-    expect(screen.getByText('1')).toBeTruthy()
-    expect(screen.getByText('5')).toBeTruthy()
+    expect(screen.queryByText('Sacks on the truck')).toBeNull()
   })
 
   it('advances on a durable count message rather than incrementing locally', async () => {
     withOpenSession()
     const socket = mount(<CamerasOnly />, '/cameras', '/cameras')
-    await screen.findByText('Sacks on the truck')
+    await screen.findByText('Sacks loaded')
 
     // The server publishes the post-commit totals (FS-305). Taking them verbatim means
     // a missed message cannot leave the screen permanently one behind, and nothing
@@ -1062,7 +1059,6 @@ describe('the running count is on the screen, not only in the video (SAC-52)', (
     })
 
     expect(await screen.findByText('9')).toBeTruthy()
-    expect(screen.getByText('8')).toBeTruthy()
   })
 
   it('offers Start loading when nothing is open, because a bed camera cannot self-start', async () => {
@@ -1080,6 +1076,22 @@ describe('the running count is on the screen, not only in the video (SAC-52)', (
 
     expect(await screen.findByRole('button', { name: 'End loading' })).toBeTruthy()
     expect(screen.queryByRole('button', { name: 'Start loading' })).toBeNull()
+  })
+
+  it('mentions removals only when there have been some', async () => {
+    // A permanent "0 taken back off" is noise. But a loaded total of 14 with 2 put
+    // back reads as "14 are on the truck" unless something says otherwise, so the
+    // line appears exactly when it changes what the big number means.
+    withOpenSession({ loaded_count: 14, removed_count: 0, net_count: 14 })
+    mount(<CamerasOnly />, '/cameras', '/cameras')
+    await screen.findByText('Sacks loaded')
+    expect(screen.queryByText(/taken back off/)).toBeNull()
+  })
+
+  it('says how many were taken back off when some were', async () => {
+    withOpenSession({ loaded_count: 14, removed_count: 2, net_count: 12 })
+    mount(<CamerasOnly />, '/cameras', '/cameras')
+    expect(await screen.findByText(/2 taken back off — 12 still on the truck/)).toBeTruthy()
   })
 
   it('says so when part of the load went unwatched', async () => {

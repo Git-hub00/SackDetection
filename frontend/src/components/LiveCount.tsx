@@ -23,30 +23,11 @@ import { useFetch } from '../hooks/useFetch'
 import { useLive, useLiveMessages } from '../ws/LiveContext'
 import { Button, ErrorNote } from './common'
 
-function Figure({
-  label,
-  value,
-  tone,
-  lead,
-}: {
-  label: string
-  value: number
-  tone: string
-  /** The answer, given the most weight. The other two explain how it was reached. */
-  lead?: boolean
-}) {
+function Figure({ label, value, tone }: { label: string; value: number; tone: string }) {
   return (
-    <div
-      className={`flex-1 rounded-lg border px-4 py-4 text-center ${
-        lead ? 'border-ok/40 bg-ok/10' : 'border-slate-800 bg-slate-900/60'
-      }`}
-    >
-      <p className="text-xs font-semibold uppercase tracking-wider text-slate-400">{label}</p>
-      <p
-        className={`mt-1 font-bold tabular-nums leading-none ${tone} ${
-          lead ? 'text-6xl sm:text-8xl' : 'text-4xl sm:text-6xl'
-        }`}
-      >
+    <div className="rounded-lg border border-ok/40 bg-ok/10 px-4 py-5 text-center">
+      <p className="text-sm font-semibold uppercase tracking-wider text-slate-400">{label}</p>
+      <p className={`mt-1 font-bold tabular-nums leading-none text-7xl sm:text-9xl ${tone}`}>
         {value}
       </p>
     </div>
@@ -135,11 +116,22 @@ export function LiveCount({ areaId }: { areaId: number | null }) {
       <ErrorNote error={open.error} />
       <ErrorNote error={actionError} />
 
-      <div className="flex flex-wrap gap-2">
-        <Figure label="Sacks on the truck" value={counts.net} tone="text-ok" lead />
-        <Figure label="Loaded" value={counts.loaded} tone="text-slate-100" />
-        <Figure label="Taken back off" value={counts.removed} tone="text-warn" />
-      </div>
+      {/* One figure: sacks loaded. Asked for directly, and it is the number this
+          system exists to produce — three tiles made the reader pick which one to
+          believe.
+
+          "Taken back off" appears ONLY when it is not zero. Removals are rare, and a
+          permanent zero is noise; but a loaded total of 14 with 2 put back reads as
+          "14 are on the truck" unless something says otherwise, and silently letting
+          that stand would be the display misleading the person relying on it. So it is
+          a small line under the number rather than a tile beside it — present when it
+          changes the meaning, absent when it does not. */}
+      <Figure label="Sacks loaded" value={counts.loaded} tone="text-ok" />
+      {counts.removed > 0 && (
+        <p className="mt-2 text-center text-sm text-warn">
+          {counts.removed} taken back off — {counts.net} still on the truck
+        </p>
+      )}
 
       {session?.has_unverified_gap && (
         <p className="mt-2 rounded border border-critical/40 bg-critical/15 px-2 py-1 text-xs font-medium text-critical">
