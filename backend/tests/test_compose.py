@@ -752,3 +752,78 @@ class TestTheIngestSelfCheck:
         script = self._script()
         assert "exit 1" in script
         assert script.index("$fail -gt 0") < script.index("6. Now the phone")
+
+
+class TestPhoneOverUsbToTheCloud:
+    """SAC-49: the phone reaches the VM down a cable instead of through Larix.
+
+    The operator's reason was the watermark: Larix's free tier prints
+    `TEST STREAM POWERED BY LARIX BROADCASTER` across the middle of every frame,
+    which is exactly where the sacks are, and the detector cannot see through it.
+
+    The VM needs no change at all — the relay publishes to the same path under the
+    same credentials, so MediaMTX, the camera row and its calibration cannot tell
+    the difference. Everything here is therefore about the laptop-side scripts, and
+    specifically about the parts an operator copies verbatim or depends on silently.
+    """
+
+    @staticmethod
+    def _text(name: str) -> str:
+        return (REPO_ROOT / "ops" / name).read_text(encoding="utf-8")
+
+    def test_the_scripts_and_guide_ship(self) -> None:
+        for name in ("usb-relay.ps1", "usb-relay.sh", "usb-to-cloud.md"):
+            assert (REPO_ROOT / "ops" / name).is_file(), f"ops/{name} is missing"
+
+    def test_it_publishes_to_the_path_the_worker_reads(self) -> None:
+        """`phone/live` is BOTH URL segments, not the first one.
+
+        MediaMTX builds the path from the whole URL, so `phone/live` is the name —
+        a relay that published to `phone` would be accepted by the server and never
+        seen by the camera, which reads `rtsp://mediamtx:8554/phone/live`.
+        """
+        for name in ("usb-relay.ps1", "usb-relay.sh", "usb-to-cloud.md"):
+            assert "phone/live" in self._text(name), f"ops/{name} does not name phone/live"
+
+    def test_h264_is_copied_rather_than_re_encoded(self) -> None:
+        """Re-encoding on the laptop would cost quality and CPU for nothing: the phone
+        already produces H264, which is what RTMP carries. Verified against a real
+        MediaMTX — `-c:v copy` from RTSP to FLV publishes cleanly."""
+        for name in ("usb-relay.ps1", "usb-relay.sh"):
+            text = self._text(name)
+            assert "copy" in text, f"ops/{name} never copies the stream through"
+            assert "libx264" in text, f"ops/{name} has no fallback for a non-H264 phone"
+
+    def test_the_stream_url_is_probed_not_assumed(self) -> None:
+        """IP Webcam's endpoints differ between versions. A hard-coded guess fails as
+        a blank screen with nothing to point at, so the script tries each and reports
+        which one answered."""
+        for name in ("usb-relay.ps1", "usb-relay.sh"):
+            text = self._text(name)
+            assert "h264_ulaw.sdp" in text
+            assert "h264_pcm.sdp" in text, f"ops/{name} has only one RTSP candidate"
+            assert "/video" in text, f"ops/{name} has no MJPEG fallback"
+            assert "ffprobe" in text, f"ops/{name} does not actually test the stream"
+
+    def test_the_publish_password_is_never_printed(self) -> None:
+        """This window gets screenshotted into chats. The target is echoed so an
+        operator can see where the video is going, which means the password in it has
+        to be masked at the point of printing rather than trusted not to appear."""
+        for name in ("usb-relay.ps1", "usb-relay.sh"):
+            assert "pass=" in self._text(name)
+            assert "***" in self._text(name), f"ops/{name} prints the target unmasked"
+
+    def test_it_reconnects_rather_than_exiting(self) -> None:
+        """The operator is walking around holding the phone. A cable nudge that ends
+        the relay for good would look exactly like the system failing."""
+        assert "reconnecting" in self._text("usb-relay.ps1")
+        assert "reconnecting" in self._text("usb-relay.sh")
+
+    def test_the_guide_does_not_promise_a_speed_fix(self) -> None:
+        """The cable fixes the watermark. It does not touch the ~1.7 fps analysis
+        rate, which is the VM's CPU running the detector — and an operator who
+        believes otherwise will trust a count this system is already warning about.
+        """
+        guide = self._text("usb-to-cloud.md")
+        assert "1.7 frames per second" in guide
+        assert "not for accuracy" in guide or "not a fix for" in guide.lower()
