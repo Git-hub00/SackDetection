@@ -183,3 +183,80 @@ notes above exist: the discrepancy is the record.
 | This change | Uses the real key **SAC-40** throughout — no new phantom reference added |
 | Not done | Creating the nine missing tickets, and correcting the existing references to match. Both are mechanical; neither was done under the operator's active time pressure on the counting work. |
 | Gate impact | **G5/G6 verdicts unchanged.** No behaviour is affected. The traceability matrix in `docs/traceability.md` is keyed on FS/FR identifiers, which are real, so requirement coverage is unaffected — it is the ticket layer that is broken. |
+
+---
+
+## Deployment record · SAC-40/41/42/43 to the VM, and a resize (2026-08-18)
+
+**Target:** `sackcount` VM, `sackcount-rg`, subscription `Azure subscription 1`
+(`1c9c813c-…`), Central India, Ubuntu 22.04, stack at `/opt/sackcount/SackDetection`.
+It is in the same subscription the operator was looking at; it was absent from their
+portal view because that view was the **Recent** blade, which lists only resources
+opened in the portal.
+
+**Resized 4 vCPU → 16 vCPU** (`Standard_D4as_v5` → `Standard_D16as_v5`, 64 GB), at the
+operator's request and their explicit choice of size after being shown the cost ladder
+($0.111 → $0.444/hr). **No GPU was possible:** every GPU family in Central India shows
+quota `0 / 0` on this subscription, which needs a Microsoft support request.
+
+### How the code got there, and why it is worth writing down
+
+The repository is private and this host holds **no git credential** — deliberately, and
+that is preserved: a long-lived token in `~/.git-credentials` on a publicly-addressed VM
+is a standing liability. So the change was applied as a **git patch through the Azure
+managed run-command channel** (83 KB gzipped), and the 103 MB context model was **rebuilt
+on the VM** from Ultralytics' public weights with the pinned version, inside a throwaway
+container, rather than pushed through a side channel.
+
+The rebuilt file does **not** hash-match the committed one — ONNX exports embed producer
+metadata, so byte equality was never the right test. Equivalence was established by
+running one deterministic input (fixed seed, no file transfer) through both and comparing
+the raw output tensor: shape `(1, 84, 8400)` on both, sums `6732326.4558` and
+`6732326.4843` — a relative difference of 4e-9, which is cross-CPU float noise.
+
+### Three faults the deploy surfaced, all real
+
+1. **Bind-mounted config outran the baked-in image.** `config/` is mounted read-only while
+   the code is in the image, so applying the patch put `model.context` in front of a
+   settings loader that did not know the key. Every backend service crash-looped. It
+   **refused to start rather than ignoring the unknown keys**, which is the intended
+   behaviour and the reason the fault was visible in seconds instead of becoming a worker
+   that silently never loaded the context model.
+2. **`docker compose build api` builds one image.** The four backend services share a build
+   context but each has its own image, so three of them kept running old code. Fixed by
+   naming all four.
+3. **Migrations are not automatic.** `session-manager` failed on
+   `column sessions.human_count does not exist` until `alembic upgrade head` was run
+   (`f5a8cbbe6d74` → `a6b9dcc0e185` → `b7cae1d1f296`).
+
+The **frontend is a separate image** and was initially missed; the served bundle was
+verified to contain the new endpoint before this was called done.
+
+### Verified against the running deployment
+
+| Check | Result |
+|---|---|
+| All 8 containers | Up |
+| Alembic | `b7cae1d1f296 (head)`; all four new columns present |
+| `GET /api/detection-categories` | four categories, 3 s apply delay |
+| `PUT /api/cameras/2` per-camera selection | stored in canonical order; unknown name dropped; name/URL/primary untouched |
+| Start a load with `[]` | **422**, and no session row created |
+| Frontend bundle | contains the new endpoint; page renders four equal counters + per-camera checkboxes |
+| WebSocket | 101 externally and internally |
+| Inference, in the api container, 1280x720 | **275 ms** sacks only (3.6 fps); **470 ms** with yolov8m (2.1 fps) |
+
+**A projection this corrects.** The pre-deploy estimate was ~1.2 s/frame for yolov8m on
+the VM and a drop to ~0.5 fps. Measured, it is 195 ms added to a 275 ms frame — 2.1 fps.
+The estimate was extrapolated from a 4-vCPU host and was badly wrong. Config and
+`models/README.md` now carry the measured figures instead.
+
+**Not verified:** nothing has been counted end to end on the deployed stack. The camera
+reads OFFLINE because the phone is not publishing, so the live rate, the per-category
+counts and the presence tracking on real frames remain unmeasured on this hardware. The
+bring-up banner stays up and **NFR-204 is not advanced.**
+
+| Field | Value |
+|---|---|
+| Commits deployed | `03e41f2`, `d1902bc`, `77a7506`, `870178c`, `98aeafc` (as a squashed working-tree patch; the VM's git HEAD still reads `16660a4` and its tree is dirty by 34 files) |
+| Independent review | **NOT PERFORMED** — same deviation as SAC-21/39, recorded rather than glossed |
+| Gate impact | **G5/G6 verdicts unchanged.** |

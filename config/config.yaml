@@ -184,18 +184,24 @@ model:
   #   yolov8s   40 (top 0.84)     12 (top 0.30)      47 (top 0.69)   274
   #   yolov8m   55 (top 0.82)     59 (top 0.55)      24 (top 0.53)   408
   #
-  #   * on this build host. The deployment VM measures the sack model at ~750 ms against
-  #     ~254 ms here, so it is roughly 3x slower — expect ~1.2 s/frame for yolov8m there.
+  #   * on the build host. MEASURED ON THE DEPLOYMENT VM after it was resized to 16 vCPU
+  #     (Standard_D16as_v5), inside the api container, on a 1280x720 frame:
+  #       sack model alone   275 ms/frame  -> 3.6 fps ceiling
+  #       sack + yolov8m     470 ms/frame  -> 2.1 fps ceiling
+  #     The earlier estimate of ~1.2 s/frame for yolov8m there was extrapolated from a
+  #     4-vCPU host and was badly wrong; ONNX Runtime scales well across cores on this
+  #     model. Numbers measured beat numbers projected, which is why these replace them.
   #
   # yolov8n cannot see a lorry AT ALL on this camera, so shipping it while an operator has
   # a Vehicles checkbox would be shipping a counter that never moves. yolov8m also finds
   # 6.5x more people and, usefully, FEWER false animals.
   #
-  # **The cost is real and is not hidden.** With people/vehicles/animals ticked, expect the
-  # analysis rate to drop from about 1.5 fps to about 0.5 fps on the VM, and the SAC-45
-  # banner to say so. Unticking those categories skips this model entirely and gives the
-  # rate straight back; unticking Sacks skips the ~750 ms mill model instead. That is the
-  # point of the checkboxes being per camera.
+  # **The cost is real and is not hidden**, but it is smaller than first estimated: on the
+  # 16-vCPU VM the context model adds 195 ms to a 275 ms frame, so ticking all four
+  # categories costs about 40% of the rate rather than the 3x first projected. The SAC-45
+  # banner still fires below 4 fps and will stay up. Unticking the context categories skips
+  # this model entirely; unticking Sacks skips the mill model instead. That is the point of
+  # the checkboxes being per camera.
   #
   # There is NO accuracy-for-speed trade available by shrinking the model. Measured over the
   # same 60 seconds of the clip at 2.0 / 1.0 / 0.5 fps, yolov8m counted 4/3/1 people and

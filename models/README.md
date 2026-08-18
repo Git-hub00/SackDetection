@@ -39,8 +39,17 @@ is a safety boundary, not a label.
 | yolov8s | 40 (top 0.84) | 12 (top 0.30) | 47 (top 0.69) | 274 |
 | **yolov8m** | **55 (top 0.82)** | **59 (top 0.55)** | 24 (top 0.53) | 408 |
 
-\* on the build host. The deployment VM measures the sack model at ~750 ms against ~254 ms
-here, so it is roughly 3x slower — expect ~1.2 s/frame for yolov8m there.
+\* on the build host. **Measured on the deployment VM** after resizing it to 16 vCPU
+(Standard_D16as_v5), inside the running api container on a 1280x720 frame:
+
+| | ms/frame | fps ceiling |
+|---|---|---|
+| sack model alone | 275 | 3.6 |
+| sack + yolov8m context | 470 | 2.1 |
+
+An earlier estimate of ~1.2 s/frame for yolov8m on the VM was extrapolated from a 4-vCPU
+host and was badly wrong — ONNX Runtime scales well across cores here. These measured
+figures replace it.
 
 **yolov8n cannot see a lorry at all on this camera.** Shipping it while the operator has a
 Vehicles checkbox would be shipping a counter that never moves. yolov8m also finds 6.5x
@@ -71,11 +80,11 @@ it is sure about", not "the system sees everyone".
 
 ### The cost, stated plainly
 
-With People / Vehicles / Animals ticked, expect the analysis rate on the VM to fall from
-about 1.5 fps to about 0.5 fps, and the SAC-45 low-rate banner to say so. That matters for
-sacks as well as for presence, which is why the checkboxes are per camera: unticking the
-context categories skips this model entirely and gives the rate back, and unticking Sacks
-skips the ~750 ms mill model instead.
+With People / Vehicles / Animals ticked, the 16-vCPU VM runs at about 2.1 fps against 3.6
+fps for sacks alone — the context model adds 195 ms to a 275 ms frame. The SAC-45 low-rate
+banner still fires (its floor is 4 fps) and stays up either way. Unticking the context
+categories skips this model entirely and gives the rate back; unticking Sacks skips the mill
+model instead. That is why the checkboxes are per camera.
 
 Presence counting also needs the rate to be fast enough that one individual is seen on
 `MIN_HITS` (3) *consecutive analysed frames* inside the tracker's 2.5 s buffer. Measured
