@@ -827,3 +827,58 @@ class TestPhoneOverUsbToTheCloud:
         guide = self._text("usb-to-cloud.md")
         assert "1.7 frames per second" in guide
         assert "not for accuracy" in guide or "not a fix for" in guide.lower()
+
+
+class TestTheProxySurvivesAnApiRestart:
+    """SAC-51: the dashboard returned 502 for everything after a routine api rebuild.
+
+    `proxy_pass http://api:8080` resolves the name ONCE, when nginx loads its config.
+    Rebuild the api container and it returns on a different address while nginx keeps
+    sending to the old one, so every page and every API call answers 502 Bad Gateway —
+    with the api itself logging "Application startup complete". Nothing suggests the
+    frontend is the thing at fault, and the operator sees a dead product.
+
+    Observed on the deployed VM straight after `docker compose build api && up -d`.
+    """
+
+    @staticmethod
+    def _conf() -> str:
+        return (REPO_ROOT / "ops" / "nginx.conf").read_text(encoding="utf-8")
+
+    def test_a_resolver_is_configured(self) -> None:
+        """Without one, nginx cannot re-resolve at all and refuses to start with a
+        variable upstream."""
+        assert "resolver 127.0.0.11" in self._conf()
+
+    def test_no_upstream_is_resolved_only_once(self) -> None:
+        """A literal `proxy_pass http://api:8080` is the defect. Every proxied location
+        has to go through a variable, because that is the only form nginx re-resolves."""
+        conf = self._conf()
+        for line in conf.splitlines():
+            stripped = line.strip()
+            if not stripped.startswith("proxy_pass"):
+                continue
+            assert "$" in stripped, f"{stripped} pins the address at config load"
+
+    def test_the_forwarded_path_is_explicit(self) -> None:
+        """A variable proxy_pass changes how nginx decides what path to forward, and
+        the implicit form is the subtle one. Spelling out `$request_uri` forwards the
+        original path and query exactly as the literal form did — getting this wrong
+        breaks every route while looking like a small edit."""
+        for line in self._conf().splitlines():
+            stripped = line.strip()
+            if stripped.startswith("proxy_pass"):
+                assert "$request_uri" in stripped, stripped
+
+    def test_every_proxied_location_is_covered(self) -> None:
+        """API, websocket and MJPEG. Missing one leaves a route that dies on restart
+        while the other two recover, which is harder to diagnose than all three."""
+        conf = self._conf()
+        # Directive lines only. The prose above them quotes `proxy_pass http://api:8080`
+        # to explain why it is wrong, and a plain substring count picks that up too.
+        directives = [
+            line.strip() for line in conf.splitlines() if line.strip().startswith("proxy_pass")
+        ]
+        assert len(directives) == 3, f"a proxied location was added or removed: {directives}"
+        for location in ("location /api/", "location /ws", "location /stream/"):
+            assert location in conf
