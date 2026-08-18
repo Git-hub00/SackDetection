@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import abc
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Literal
 
 import numpy as np
@@ -45,33 +46,41 @@ ClassName = Literal["sack", "vehicle", "human", "animal", "road_vehicle"]
 COUNTING_CLASSES: frozenset[str] = frozenset({"sack", "vehicle"})
 CONTEXT_CLASSES: frozenset[str] = frozenset({"human", "animal", "road_vehicle"})
 
-#: Per-class confidence floor for the context model, **measured on this site's own
-#: footage** (81 frames sampled across the 352x288 "Unload point North out" clip):
+#: Per-class confidence floor for the context model, **re-measured for yolov8m** on this
+#: site's own footage (81 frames sampled across the 352x288 "Unload point North out" clip).
+#: Re-measured, not inherited: these numbers were first taken from yolov8n, and carrying
+#: them onto a different model would be exactly the mistake of using figures that were
+#: honestly measured — just not on the thing they are now applied to.
 #:
-#:   human        4 real detections at 0.41-0.72, and three boxes covering 42-50% of
-#:                the frame — cargo texture, not people — at 0.17, 0.28 and 0.31.
-#:                A floor of 0.40 keeps all four and drops all three.
-#:   animal       32 detections, every one a false positive on shadowed cargo, peaking
-#:                at 0.59. Nothing true was found at any threshold, so the floor is set
-#:                above the highest observed false positive rather than at a round
-#:                number. A real animal close enough to matter scores far above this.
-#:   road_vehicle nothing at all, even at 0.10, on footage containing a lorry that
-#:                fills the frame — the model does not see a truck it cannot see whole.
-#:                0.50 is a conservative middle with no local evidence either way, and
-#:                that lack of evidence is the reason it is written down here.
+#:   human        55 detections, 26 of them at 0.40 or above, top 0.82. Every box is small
+#:                (0.6%-10% of the frame), so yolov8n's frame-filling "people" — cargo
+#:                texture at 0.17-0.31 — are simply gone. 0.40 is where the dense run of
+#:                detections ends; below it they thin out from 0.38 to 0.11 with no clean
+#:                break, so this floor is a judgement about diminishing returns rather than
+#:                a measured cliff, and it is written down as such.
+#:   animal       24 detections, **all false**. Peaks at 0.53, and the 0.49 one is a person
+#:                in dark clothing standing on the sack stack. The floor sits above the
+#:                highest observed false positive rather than at a round number. A real
+#:                animal close enough to matter scores far above this.
+#:   road_vehicle 59 detections of the lorry, 0.31-0.55, and every box covers 92%+ of the
+#:                frame — correct, because this camera looks INTO the truck bed. Aligned
+#:                with the tracker's `activation_confidence` (0.40) on purpose: a floor
+#:                below it admits boxes the tracker then refuses to track, so they would be
+#:                drawn on the video and never counted. Drawn-but-uncountable is worse than
+#:                absent, because it looks like the count itself is broken.
 #:
-#: One number for all three would have to be 0.65 to exclude the animal noise, which
-#: would silently discard three of the four real people. A confident wrong label is the
-#: failure this project refuses; a class-blind threshold trades one for the other.
-#: Reported once each. Per-frame at 12 fps this would be millions of identical lines
-#: an hour, and filling the disk is a worse outcome than the mis-configuration it
-#: reports (the same reasoning as the overlay's unknown-state log).
+#: One number for all three would have to exceed 0.53 to exclude the animal noise, which
+#: would discard most of the real people and the whole vehicle. A confident wrong label is
+#: the failure this project refuses; a class-blind threshold trades one for the other.
+#: Reported once each. Per-frame at 12 fps this would be millions of identical lines an
+#: hour, and filling the disk is a worse outcome than the mis-configuration it reports
+#: (the same reasoning as the overlay's unknown-state log).
 _UNFLOORED_CLASSES: set[str] = set()
 
 CONTEXT_MIN_CONFIDENCE: dict[str, float] = {
     "human": 0.40,
     "animal": 0.65,
-    "road_vehicle": 0.50,
+    "road_vehicle": 0.40,
 }
 
 # RF-DETR two-class fine-tune convention (TDD §14): index → class name.
@@ -615,7 +624,10 @@ def build_context_detector(
         return None
     return YoloOnnxDetector(
         path,
-        model_version_name="coco-yolov8n",
+        # From the filename, not a literal. It was hard-coded to "coco-yolov8n", so
+        # switching `model.context` to any other file would have gone on reporting the
+        # old name — a provenance string quietly describing a model nobody is running.
+        model_version_name=Path(path).stem,
         input_size=input_size,
         min_confidence=min_confidence,
         class_map=dict(COCO_CONTEXT_MAP),

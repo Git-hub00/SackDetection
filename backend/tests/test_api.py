@@ -2057,13 +2057,36 @@ class TestStartingALoadPinsItsCategories:
         assert "CATEGORIES_CHOSEN" in kinds
         assert kinds["CATEGORIES_CHOSEN"] == "counting sack"
 
-    def test_choosing_nothing_is_recorded_as_nothing(
+    def test_a_load_must_count_something(self, client: TestClient, area_id: int) -> None:
+        # SAC-43. A load counting nothing produces an empty record while the video looks
+        # like it is working — the exact shape of failure this project refuses. Refused by
+        # the API, not only greyed out in one client.
+        refused = client.post(
+            "/api/sessions/start", json={"area_id": area_id, "detect_categories": []}
+        )
+        assert refused.status_code == 422
+        assert "at least one" in refused.json()["detail"]
+
+    def test_the_refusal_does_not_leave_a_load_behind(
         self, client: TestClient, area_id: int
     ) -> None:
-        created = client.post(
-            "/api/sessions/start", json={"area_id": area_id, "detect_categories": []}
-        ).json()
-        assert created["detect_categories"] == []
-        detail = client.get(f"/api/sessions/{created['id']}").json()
-        kinds = {note["kind"]: note["message"] for note in detail["notes"]}
-        assert kinds["CATEGORIES_CHOSEN"] == "counting nothing"
+        # A 422 that had already inserted the row would leave an area with an open load
+        # counting nothing, and the next legitimate Start would 409 against it.
+        client.post("/api/sessions/start", json={"area_id": area_id, "detect_categories": []})
+        open_loads = client.get("/api/sessions", params={"status": "ACTIVE"}).json()["items"]
+        assert [row for row in open_loads if row["area_id"] == area_id] == []
+
+    def test_only_unknown_names_is_the_same_as_none(self, client: TestClient, area_id: int) -> None:
+        # `["dragon"]` narrows to empty, so it must be refused for the same reason — not
+        # accepted as "something was sent" and then silently counted as nothing.
+        refused = client.post(
+            "/api/sessions/start", json={"area_id": area_id, "detect_categories": ["dragon"]}
+        )
+        assert refused.status_code == 422
+
+    def test_a_camera_may_still_be_set_to_nothing(self, client: TestClient, camera_id: int) -> None:
+        # The rule is about LOADS. Setting a camera to nothing is how you stop one counting
+        # without deleting it, and that stays allowed.
+        saved = client.put(f"/api/cameras/{camera_id}", json={"detect_categories": []})
+        assert saved.status_code == 200
+        assert saved.json()["detect_categories"] == []

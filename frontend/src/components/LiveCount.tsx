@@ -24,31 +24,28 @@ import { useLive, useLiveMessages } from '../ws/LiveContext'
 import { Button, ErrorNote } from './common'
 import { CategoryChecks, words } from './DetectionCategories'
 
-/** One figure. `big` is reserved for sacks — the number this system exists to produce
- *  and the one an operator is accountable for (UX principle 1). Making all four the same
- *  size would leave the reader to decide which matters, which is a decision the screen
- *  should already have made. */
+/** One figure. Every category gets the same size, asked for directly by the operator.
+ *
+ *  Sacks were larger at first, on the UX principle that the number somebody is accountable
+ *  for should dominate. With four independently-selectable categories that stops being
+ *  true: whoever ticked only People is watching People, and a screen that decided in
+ *  advance which figure matters is wrong for every selection except one. Colour still
+ *  distinguishes them, and it matches the box drawn on the video. */
 function Figure({
   label,
   value,
   tone,
   frame,
-  big = false,
 }: {
   label: string
   value: number
   tone: string
   frame: string
-  big?: boolean
 }) {
   return (
     <div className={`rounded-lg border px-4 py-5 text-center ${frame}`}>
       <p className="text-sm font-semibold uppercase tracking-wider text-slate-400">{label}</p>
-      <p
-        className={`mt-1 font-bold tabular-nums leading-none ${
-          big ? 'text-7xl sm:text-9xl' : 'text-4xl sm:text-5xl'
-        } ${tone}`}
-      >
+      <p className={`mt-1 font-bold tabular-nums leading-none text-5xl sm:text-6xl ${tone}`}>
         {value}
       </p>
     </div>
@@ -61,10 +58,21 @@ function Figure({
  *  kind: 0 means "none were there", and the truth is "nobody asked". An absent tile
  *  cannot be misread that way, and the checkbox panel directly above says which ones are
  *  off — so the reason for the absence is on the same screen. */
-type PresenceKey = 'human' | 'vehicle' | 'animal'
+type FigureKey = 'sack' | 'human' | 'vehicle' | 'animal'
 
-const PRESENCE: { key: PresenceKey; label: string; tone: string; frame: string }[] = [
-  { key: 'human', label: 'People seen', tone: 'text-person', frame: 'border-person/40 bg-person/10' },
+/** All four, in one table and one size.
+ *
+ *  "loaded" for sacks and "seen" for the rest, and the wording is load-bearing: a sack
+ *  total counts loading events, a people total counts different individuals who appeared.
+ *  Calling both "count" would invite adding them up. */
+const FIGURES: { key: FigureKey; label: string; tone: string; frame: string }[] = [
+  { key: 'sack', label: 'Sacks loaded', tone: 'text-ok', frame: 'border-ok/40 bg-ok/10' },
+  {
+    key: 'human',
+    label: 'People seen',
+    tone: 'text-person',
+    frame: 'border-person/40 bg-person/10',
+  },
   {
     key: 'vehicle',
     label: 'Vehicles seen',
@@ -79,8 +87,8 @@ const PRESENCE: { key: PresenceKey; label: string; tone: string; frame: string }
   },
 ]
 
-/** Every figure key, for the "selection not known yet" fallback above. */
-const ALL_KEYS: string[] = ['sack', ...PRESENCE.map((p) => p.key)]
+/** Every figure key, for the "selection not known yet" fallback below. */
+const ALL_KEYS: string[] = FIGURES.map((f) => f.key)
 
 export function LiveCount({
   areaId,
@@ -113,7 +121,7 @@ export function LiveCount({
     [resyncKey],
   )
   const [live, setLive] = useState<{
-    loaded: number
+    sack: number
     removed: number
     net: number
     human: number
@@ -142,7 +150,7 @@ export function LiveCount({
           // post-commit totals, and adding locally would drift the moment one
           // message is missed.
           setLive({
-            loaded: message.loaded,
+            sack: message.loaded,
             removed: message.removed,
             net: message.net,
             human: message.human_count,
@@ -159,8 +167,12 @@ export function LiveCount({
     ),
   )
 
+  const shown = FIGURES.filter((figure) => counting.includes(figure.key))
+
+  // Keyed by CATEGORY name, so `FIGURES` can be driven straight off the selection with no
+  // second mapping from 'sack' to 'loaded' for one of the four.
   const counts = live ?? {
-    loaded: session?.loaded_count ?? 0,
+    sack: session?.loaded_count ?? 0,
     removed: session?.removed_count ?? 0,
     net: session?.net_count ?? 0,
     human: session?.human_count ?? 0,
@@ -236,10 +248,20 @@ export function LiveCount({
             This choice applies to this load only. The camera's own settings are used for the
             next one.
           </p>
+          {/* At least one is required (SAC-43). A load that counts nothing produces an
+              empty record while the video looks like it is working, so the button is
+              disabled rather than the operator being allowed to start and then wonder why
+              no number ever moves. The server refuses it too — a rule enforced only in one
+              client is a rule the next client will not have. */}
+          {asking.length === 0 && (
+            <p className="text-xs font-medium text-warn">
+              Tick at least one category — a load has to count something.
+            </p>
+          )}
           <div className="flex flex-wrap gap-2">
             <Button
               tone="primary"
-              disabled={busy || areaId === null}
+              disabled={busy || areaId === null || asking.length === 0}
               onClick={() =>
                 act(async () => {
                   await api.startSession(areaId as number, asking)
@@ -247,7 +269,9 @@ export function LiveCount({
                 })
               }
             >
-              Start counting {asking.length === 0 ? 'nothing' : asking.map((c) => words(c).label).join(', ')}
+              {asking.length === 0
+                ? 'Start counting'
+                : `Start counting ${asking.map((c) => words(c).label).join(', ')}`}
             </Button>
             <Button disabled={busy} onClick={() => setAsking(null)}>
               Cancel
@@ -269,38 +293,32 @@ export function LiveCount({
           that stand would be the display misleading the person relying on it. So it is
           a small line under the number rather than a tile beside it — present when it
           changes the meaning, absent when it does not. */}
-      {counting.includes('sack') && (
-        <>
-          <Figure
-            label="Sacks loaded"
-            value={counts.loaded}
-            tone="text-ok"
-            frame="border-ok/40 bg-ok/10"
-            big
-          />
-          {counts.removed > 0 && (
-            <p className="mt-2 text-center text-sm text-warn">
-              {counts.removed} taken back off — {counts.net} still on the truck
-            </p>
-          )}
-        </>
-      )}
-
-      {/* "seen", not "counted", and it is the whole point of the wording. A sack total is
-          a number of loading events; a people total is a number of different individuals
-          who appeared. Labelling both "count" would invite adding them up. */}
-      {PRESENCE.some((p) => counting.includes(p.key)) && (
-        <div className="mt-3 grid gap-2 sm:grid-cols-3">
-          {PRESENCE.filter((p) => counting.includes(p.key)).map((p) => (
+      {/* One grid, every tile the same size. `sm:grid-cols-2` rather than a column count
+          computed from how many are selected: a tile that changed width depending on what
+          else was ticked would make the figures jump around as an operator experimented,
+          and a wide lone tile reads as a different kind of thing from a narrow one. */}
+      {shown.length > 0 && (
+        <div className="grid gap-2 sm:grid-cols-2">
+          {shown.map((figure) => (
             <Figure
-              key={p.key}
-              label={p.label}
-              value={counts[p.key]}
-              tone={p.tone}
-              frame={p.frame}
+              key={figure.key}
+              label={figure.label}
+              value={counts[figure.key]}
+              tone={figure.tone}
+              frame={figure.frame}
             />
           ))}
         </div>
+      )}
+
+      {/* Only when it is not zero. Removals are rare and a permanent 0 is noise, but 14
+          loaded with 2 put back reads as "14 are on the truck" unless something says
+          otherwise — and letting that stand would be the display misleading the person
+          relying on it. */}
+      {counting.includes('sack') && counts.removed > 0 && (
+        <p className="mt-2 text-center text-sm text-warn">
+          {counts.removed} taken back off — {counts.net} still on the truck
+        </p>
       )}
 
       {counting.length === 0 && (

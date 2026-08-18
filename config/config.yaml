@@ -172,22 +172,40 @@ model:
   # decision that hides the warning without validating anything. The real verdict
   # stays visible on Settings and in GET /api/system/settings either way.
   banner: true
-  # SAC-40. A second, general-purpose detector run BESIDE the mill model so the video
-  # also shows people, vehicles and animals. It never touches the count: the trackers
-  # consume only `sack` and `vehicle`, so a context class cannot reach one.
+  # SAC-40/43. A second, general-purpose detector run BESIDE the mill model so the video
+  # also shows people, vehicles and animals, each with its own counter. It never touches
+  # the sack count: the trackers consume only `sack` and `vehicle`, so a context class
+  # cannot reach one.
   #
-  # Cost measured on the deployment VM: the mill model is ~750 ms per frame, yolov8n
-  # adds ~95 ms (+13%). yolov8s is ~137 ms and yolov8m ~319 ms — both find more, and
-  # both cost frame rate the counting cannot spare on CPU. Set `context: ""` to switch
-  # it off entirely and get the previous behaviour back.
-  context: models/coco-context-yolov8n.onnx
-  # The MODEL-level floor only: below this a box is not worth carrying at all. What
-  # reaches the screen is decided per class by CONTEXT_MIN_CONFIDENCE in detect.py,
-  # because the classes are not equally trustworthy on this footage — measured over 81
-  # frames of the site's own clip, people scored 0.41-0.72 while every single animal
-  # detection up to 0.59 turned out to be cargo in shadow. Keep this equal to the
-  # LOWEST per-class floor there (currently human, 0.40); raise it and you silently
-  # raise the floor for people too.
+  # **yolov8m, chosen by measurement on this site's own clip** (81 frames, 352x288):
+  #
+  #             people found      lorry found        false animals   ms/frame*
+  #   yolov8n   4  (top 0.72)     0  — none at all   32 (top 0.59)   137
+  #   yolov8s   40 (top 0.84)     12 (top 0.30)      47 (top 0.69)   274
+  #   yolov8m   55 (top 0.82)     59 (top 0.55)      24 (top 0.53)   408
+  #
+  #   * on this build host. The deployment VM measures the sack model at ~750 ms against
+  #     ~254 ms here, so it is roughly 3x slower — expect ~1.2 s/frame for yolov8m there.
+  #
+  # yolov8n cannot see a lorry AT ALL on this camera, so shipping it while an operator has
+  # a Vehicles checkbox would be shipping a counter that never moves. yolov8m also finds
+  # 6.5x more people and, usefully, FEWER false animals.
+  #
+  # **The cost is real and is not hidden.** With people/vehicles/animals ticked, expect the
+  # analysis rate to drop from about 1.5 fps to about 0.5 fps on the VM, and the SAC-45
+  # banner to say so. Unticking those categories skips this model entirely and gives the
+  # rate straight back; unticking Sacks skips the ~750 ms mill model instead. That is the
+  # point of the checkboxes being per camera.
+  #
+  # Set to `models/coco-context-yolov8n.onnx` to trade people and vehicles for speed, or
+  # `""` to switch context detection off completely.
+  context: models/coco-context-yolov8m.onnx
+  # The MODEL-level floor only: below this a box is not worth carrying at all. What reaches
+  # the screen is decided per class by CONTEXT_MIN_CONFIDENCE in detect.py, because the
+  # classes are not equally trustworthy here — measured over those same 81 frames, people
+  # scored up to 0.82 with no large false boxes, while every one of 24 animal detections was
+  # cargo or a person in dark clothing. Keep this equal to the LOWEST per-class floor there
+  # (currently 0.40); raise it and you silently raise the floor for people too.
   context_confidence: 0.40
 
 server:

@@ -1376,6 +1376,30 @@ describe('starting a load asks what to count', () => {
     expect(JSON.parse(sent[0])).toEqual({ area_id: 1, detect_categories: ['sack', 'animal'] })
   })
 
+  it('will not start a load that counts nothing', async () => {
+    NO_SESSION()
+    routes['/api/cameras'] = [{ ...CAMERA, detect_categories: ['sack'] }]
+    const sent: string[] = []
+    routes['POST /api/sessions/start'] = (body?: string) => {
+      sent.push(body ?? '')
+      return SESSION
+    }
+    mount(<CamerasOnly />, '/cameras', '/cameras')
+
+    await userEvent.click(await screen.findByText('Start loading'))
+    const prompt = screen.getByText('What should this load count?').parentElement!
+    // Untick the only one that was ticked.
+    await userEvent.click(within(prompt).getByLabelText('Sacks'))
+
+    expect(await screen.findByText(/Tick at least one category/)).toBeTruthy()
+    // Disabled rather than allowed-then-confused: a load counting nothing produces an
+    // empty record while the video looks like it is working.
+    const confirm = screen.getByText('Start counting').closest('button')!
+    expect(confirm.hasAttribute('disabled')).toBe(true)
+    await userEvent.click(confirm)
+    expect(sent).toEqual([])
+  })
+
   it('can be cancelled without opening a load', async () => {
     NO_SESSION()
     const sent: string[] = []

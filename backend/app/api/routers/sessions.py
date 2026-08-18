@@ -391,6 +391,23 @@ def start_session(
     # load against settings the operator may have been about to fix. Every existing caller
     # of this endpoint omits it and means exactly that.
     selection = None if body.detect_categories is None else narrow(body.detect_categories)
+    if selection is not None and not selection:
+        # SAC-43. A load must count SOMETHING. Asked for directly, and right: an operator
+        # presses Start to begin counting, so a load that counts nothing is a load that
+        # will produce an empty record while the video looks like it is working — the exact
+        # shape of failure this project refuses.
+        #
+        # Enforced here rather than only in the dashboard. The API is what a load is created
+        # through, and a rule that lives only in one client is a rule the next client will
+        # not have. A CAMERA may still be set to nothing (that is how you stop one counting
+        # without deleting it); a LOAD may not.
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "select at least one category to count — a load that counts nothing "
+                "would produce an empty record while the cameras appear to be working"
+            ),
+        )
     if selection is not None:
         # Noted on the record, not only stored in a column. A load that counted no people
         # because the operator unticked People at the start must say so on its own history

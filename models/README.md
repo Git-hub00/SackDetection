@@ -8,7 +8,8 @@
 | `sack-detector-north-out-v1.onnx` | The site-tuned detector. YOLO11n, 2 classes (`sack`, `vehicle`), 512×512. Sharper on the North-out camera it was fine-tuned on, effectively blind elsewhere. |
 | `sack-detector-north-out-v1.eval.json` | Its measured accuracy, and the verdict computed from it. |
 | `sack-detector-north-out-v1.export.json` | Proof the ONNX behaves like the weights it came from — including as `YoloOnnxDetector` serves it. |
-| `coco-context-yolov8n.onnx` | **Not a counting model.** COCO-pretrained YOLOv8n, 640x640, run BESIDE the sack detector so the video also shows people, animals and road vehicles (SAC-40). Nothing it outputs can be counted. |
+| `coco-context-yolov8m.onnx` | **The context model, and not a counting model.** COCO-pretrained YOLOv8m, 640x640, run BESIDE the sack detector so the video also shows people, vehicles and animals, each with its own counter (SAC-40/41). Nothing it outputs can increment the sack count. |
+| `coco-context-yolov8n.onnx` | The same job, 8x smaller and 3x faster, and materially blinder — kept as the speed option. See the table below before choosing it. |
 
 ## The context model counts nothing, and that is enforced, not intended
 
@@ -28,30 +29,69 @@ feeding intermittent 0.25-confidence truck detections into that name would close
 operator's open session under them. The screen still says "Vehicle"; the internal name
 is a safety boundary, not a label.
 
-### What it actually finds here, measured
+### Which context model, decided by measurement
 
 81 frames sampled across the site's own 352x288 clip ("Unload point North out"):
 
+| | people found | lorry found | false animals | ms/frame\* |
+|---|---|---|---|---|
+| yolov8n | 4 (top 0.72) | **0 — none at all** | 32 (top 0.59) | 137 |
+| yolov8s | 40 (top 0.84) | 12 (top 0.30) | 47 (top 0.69) | 274 |
+| **yolov8m** | **55 (top 0.82)** | **59 (top 0.55)** | 24 (top 0.53) | 408 |
+
+\* on the build host. The deployment VM measures the sack model at ~750 ms against ~254 ms
+here, so it is roughly 3x slower — expect ~1.2 s/frame for yolov8m there.
+
+**yolov8n cannot see a lorry at all on this camera.** Shipping it while the operator has a
+Vehicles checkbox would be shipping a counter that never moves. yolov8m also finds 6.5x
+more people, and — usefully — fewer false animals. Upscaling the frame 2x before inference
+was measured too and helped nothing at any size.
+
+### What yolov8m actually finds, and what it gets wrong
+
 | Class | Found | Verdict |
 |---|---|---|
-| `human` | 4 boxes at 0.41–0.72, plus 3 boxes covering 42–50% of the frame at 0.17–0.31 | The four are real people. The three large ones are cargo texture. |
-| `animal` | 32 boxes, peaking at **0.59** | **Every one a false positive** on shadowed cargo. Nothing true at any threshold. |
-| `road_vehicle` | nothing, even at 0.10 | The clip contains a lorry filling the frame. This model does not see a truck it cannot see whole. |
+| `human` | 55, of which 26 at ≥0.40, top 0.82, **every box small** (0.6–10% of frame) | Real people. yolov8n's frame-filling "people" — cargo texture at 0.17–0.31 — are gone. |
+| `road_vehicle` | 59 at 0.31–0.55, **every box covering 92%+ of the frame** | Correct: this camera looks *into* the truck bed, so the lorry fills it. Useful as "a vehicle is present", not as a headcount of passing traffic. |
+| `animal` | 24, top 0.53 | **All false.** The 0.49 one is a person in dark clothing standing on the sack stack. |
 
-That is why the floors in `CONTEXT_MIN_CONFIDENCE` are per class (human 0.40, animal
-0.65, road_vehicle 0.50) and not one number. A single gate strict enough to exclude the
-animal noise (>0.59) discards three of the four real people; a single gate loose enough
-to keep them labels the load "Animal". At the shipped floors this clip yields 4 people
-and 0 animals.
+Hence the per-class floors in `CONTEXT_MIN_CONFIDENCE` — human 0.40, animal 0.65,
+road_vehicle 0.40 — rather than one number. A single gate strict enough to exclude the
+animal noise would have to exceed 0.53, which discards most of the real people and the
+entire vehicle.
 
-**Recall is partial and that is not a defect being hidden.** People standing still in
-dark clothing on a sack stack are missed. The honest summary is "the system now shows
-the people it is sure about", not "the system sees everyone".
+The vehicle floor is deliberately equal to the tracker's `activation_confidence`. A
+presence floor *below* it admits boxes the tracker then refuses to track, so they are drawn
+on the video and never counted — which looks exactly like the counter being broken, and is
+the hardest version of this to diagnose because both halves behave as written.
 
-Cost: ~95 ms per frame on the deployment VM's CPUs, on top of the sack model's ~750 ms
-(+13%). `yolov8s` is ~137 ms and `yolov8m` ~319 ms; both find more. The trade belongs to
-whoever is watching the count, so `model.context` is a config value and `""` switches it
-off entirely.
+**Recall is partial and is not being dressed up.** Roughly half the people in this clip
+score below 0.40 and are not counted. The honest summary is "the system counts the people
+it is sure about", not "the system sees everyone".
+
+### The cost, stated plainly
+
+With People / Vehicles / Animals ticked, expect the analysis rate on the VM to fall from
+about 1.5 fps to about 0.5 fps, and the SAC-45 low-rate banner to say so. That matters for
+sacks as well as for presence, which is why the checkboxes are per camera: unticking the
+context categories skips this model entirely and gives the rate back, and unticking Sacks
+skips the ~750 ms mill model instead.
+
+Presence counting also needs the rate to be fast enough that one individual is seen on
+`MIN_HITS` (3) *consecutive analysed frames* inside the tracker's 2.5 s buffer. Measured
+over the first 60 seconds of the clip, with the shipped model and floors:
+
+| analysed at | people counted | vehicles counted | animals |
+|---|---|---|---|
+| 2.0 fps | 4 | 2 | 0 |
+| 1.0 fps | 3 | 1 | 0 |
+| 0.5 fps | 1 | 0 | 0 |
+
+**The rate is not a detail — it is most of the answer.** Below about 0.4 fps every track
+expires between frames and nothing is counted at all. The low-rate banner is the only thing
+that says so, and it is up long before that point.
+
+Zero animals at every rate, which is the floor doing its job.
 
 ## Which one runs, and why that is written down
 

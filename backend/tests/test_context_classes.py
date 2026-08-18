@@ -167,22 +167,44 @@ class TestEachContextClassHasItsOwnConfidenceFloor:
         return CompositeDetector(ScriptedDetector([[]], loop_last=True), context).detect(frame())
 
     def test_the_highest_observed_false_animal_does_not_pass(self) -> None:
-        # 0.59 is not an arbitrary number: it is the top score of a box drawn over
-        # shadowed cargo on this camera. If the floor ever drops below it, the screen
-        # starts labelling the load "Animal".
-        assert self._composite("animal", 0.59) == []
+        # 0.53 is not an arbitrary number: it is the top score of a false animal on this
+        # camera with the shipped model, and the 0.49 one is a person in dark clothing. If
+        # the floor ever drops below these, the screen starts labelling the load "Animal"
+        # and a worker "Animal".
+        assert self._composite("animal", 0.53) == []
+        assert self._composite("animal", 0.49) == []
         assert self._composite("animal", 0.66) != []
 
     def test_a_real_person_at_the_measured_low_end_does_pass(self) -> None:
-        # 0.41 is the weakest of the four true people found. An animal-safe single
-        # threshold would have thrown it away.
+        # 0.41 and 0.40 are real people in the measured set. An animal-safe single threshold
+        # (which would have to exceed 0.53) would throw away most of them.
         assert self._composite("human", 0.41) != []
+        assert self._composite("human", 0.40) != []
 
-    def test_the_frame_filling_blobs_labelled_human_do_not_pass(self) -> None:
-        # 0.31, 0.28 and 0.17 were boxes covering 42-50% of the frame — the model
-        # latching onto cargo texture. All three sit below the human floor.
-        for score in (0.17, 0.28, 0.31):
-            assert self._composite("human", score) == [], f"a {score} blob was drawn"
+    def test_the_lorry_at_its_measured_confidence_does_pass(self) -> None:
+        # The lorry is found 59 times at 0.31-0.55. A floor of 0.50 admitted 2 of those, so
+        # a Vehicles counter would have looked broken; 0.40 admits the detections the
+        # tracker can actually use.
+        assert self._composite("road_vehicle", 0.55) != []
+        assert self._composite("road_vehicle", 0.44) != []
+
+    def test_the_vehicle_floor_is_not_below_what_the_tracker_will_track(self) -> None:
+        """A box admitted here and refused by the tracker is drawn and never counted.
+
+        `TrackerParams.activation_confidence` is the tracker's own cutoff. If a presence
+        floor sits below it, those detections reach the overlay and then vanish from the
+        counting path — which on screen looks exactly like the counter being broken, and is
+        the hardest version of this bug to diagnose because both halves are behaving as
+        written.
+        """
+        from app.vision.tracker import TrackerParams
+
+        activation = TrackerParams().activation_confidence
+        for category, floor in CONTEXT_MIN_CONFIDENCE.items():
+            assert floor >= activation, (
+                f"{category} is admitted at {floor} but the tracker only tracks from "
+                f"{activation} — those boxes would be drawn and never counted"
+            )
 
     def test_every_context_class_has_a_measured_floor(self) -> None:
         # A class added to CONTEXT_CLASSES without a floor would fall to the strictest
