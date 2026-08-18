@@ -3,8 +3,8 @@
 
 | Field | Value |
 |---|---|
-| Document version | 1.0.1 |
-| Date | 14 August 2026 (errata 15 August 2026) |
+| Document version | 1.1 |
+| Date | 14 August 2026 (errata 15 August; scope addition 18 August 2026) |
 | Status | Draft — pending resolution of Open Questions (Section 15) |
 | Project stage | MVP requirements |
 | Deployment scope | Single mill location |
@@ -21,6 +21,20 @@
 
 - FR-105 cited `FR-1102` for poor-view detection. No such requirement is defined anywhere in this document, and the traceability audit flagged it as a dangling cross-reference. Corrected to FR-1003 (Poor-view alert), which lists camera movement among its triggers and is what FR-105's sentence describes.
 <!-- traceability:ignore-end -->
+
+**Scope addition (1.0.1 → 1.1), 18 August 2026.** The product owner asked for three
+things this document did not contain: recognition of people, road vehicles and animals
+alongside sacks; a separate count for each; and operator control over which of the four
+are looked for at all. That is new scope, not a clarification of existing scope, so it is
+written here as requirements (Section 10.14, BR-26…BR-28, NFR-205) rather than left to
+live only in the tickets and the code.
+
+The reason for writing it down at all is mechanical: the traceability audit reads its
+requirement ids out of this document. A feature with no id here is a feature the audit
+reports nothing about — it cannot be covered and it cannot be a gap — so the matrix would
+have gone on claiming a complete picture while saying nothing whatever about the largest
+change since the pilot. Silence that reads as coverage is the failure this project is
+built to avoid, and a requirements document is not exempt from it.
 
 ---
 
@@ -73,11 +87,11 @@ M3 exists because the business accepted that errors will occur (Q10, Q60): the s
 
 ## 4.1 In Scope (MVP)
 
-AI sack detection; individual sack tracking; net counting per vehicle; loading and removal event detection; vehicle detection with temporary IDs (Vehicle 1, 2, 3…); multiple simultaneous vehicles; multiple cameras with cross-camera sack de-duplication; automatic and manual session start/end; 24/7 automatic mode and manual mode; live web dashboard with annotated CCTV video and session details; camera health monitoring; AI uncertainty detection with evidence clips; loading-session history with search and filters; first/final vehicle images; optional full-session recording with operator-chosen retention and download; annotated (overlay) saved/downloaded video; manual count correction with audit trail; server-restart session recovery; catch-up analysis from recorded NVR footage where technically available; **uploaded-video analysis (≤ 2 GB per file) with counting results and annotated playback**; one mill location.
+AI sack detection; individual sack tracking; net counting per vehicle; loading and removal event detection; vehicle detection with temporary IDs (Vehicle 1, 2, 3…); multiple simultaneous vehicles; multiple cameras with cross-camera sack de-duplication; automatic and manual session start/end; 24/7 automatic mode and manual mode; live web dashboard with annotated CCTV video and session details; camera health monitoring; AI uncertainty detection with evidence clips; loading-session history with search and filters; first/final vehicle images; optional full-session recording with operator-chosen retention and download; annotated (overlay) saved/downloaded video; manual count correction with audit trail; server-restart session recovery; catch-up analysis from recorded NVR footage where technically available; **uploaded-video analysis (≤ 2 GB per file) with counting results and annotated playback**; **recognition and separate counting of people, road vehicles and animals, under operator control per camera and per session (Section 10.14)**; one mill location.
 
 ## 4.2 Out of Scope (MVP)
 
-Mobile application and mobile monitoring; vehicle number-plate recognition; vehicle-type classification (lorry/tempo/mini-truck); user login and multi-role access (Admin/Supervisor/Manager); downloadable PDF reports; daily summary dashboards and analytics; sack type/brand/size/weight classification; multi-mill management; audible alarms; estimation of the quantity of pre-existing sacks already inside a vehicle.
+Mobile application and mobile monitoring; vehicle number-plate recognition; vehicle-type classification (lorry/tempo/mini-truck) — FR-1501's `vehicle` category answers *how many road vehicles were seen*, and deliberately not *what kind*; user login and multi-role access (Admin/Supervisor/Manager); downloadable PDF reports; daily summary dashboards and analytics; sack type/brand/size/weight classification; multi-mill management; audible alarms; estimation of the quantity of pre-existing sacks already inside a vehicle.
 
 ---
 
@@ -293,6 +307,44 @@ Each requirement lists a MoSCoW priority and its source: a question number (Qn) 
 
 ---
 
+## 10.14 Object Categories & Selective Counting
+
+*Added in 1.1 on the product owner's request of 18 August 2026. Sources are that
+request rather than the Q&A transcript, and are cited as **Req 18/08** below.*
+
+**FR-1501 · Four object categories · Must · Req 18/08.** The system shall recognise four
+categories of object in the monitored view — `sack`, `human`, `vehicle` (road vehicle) and
+`animal` — and shall hold a separate, independently reported count for each.
+
+**FR-1502 · Nothing unselected is looked for · Must · Req 18/08.** Which categories are
+recognised is the operator's choice. A category that is not selected shall produce no
+detection, no overlay box, no event and no count: it is absent from the system's output
+entirely, not merely hidden from the screen. The stated test of this requirement is the
+operator's own: with `sack` alone selected, people, animals and road vehicles moving through
+the frame are ignored completely.
+
+**FR-1503 · Counters do not interact · Must · Req 18/08.** Each selected category increments
+only its own counter. No category's count is derived from, or altered by, another's, and the
+four are never summed into a single figure.
+
+**FR-1504 · Selection is per camera and per session · Must · Req 18/08.** The selection is
+not an installation-wide setting. Each camera carries one, and starting a session asks for
+one and records the answer against that session; the camera's own selection applies whenever
+no session has answered. The recorded answer is what the session was counted under, and it is
+kept with the session so a past count can be read against the rules that produced it.
+
+**FR-1505 · A session must be able to count something · Must · Req 18/08.** A session cannot
+be started with no category selected. The system refuses the start, with a reason, rather
+than opening a session that is by construction incapable of counting anything.
+
+**FR-1506 · Presence counting for people, vehicles and animals · Must · Req 18/08.** For
+`human`, `vehicle` and `animal` the quantity counted is **distinct individuals seen** — each
+is counted exactly once, whether it crosses the view or stays in it. This is a different
+question from the one `sack` answers, which is loading *events* (BR-01…BR-07), and the two
+are reported separately for that reason.
+
+---
+
 # 11. Business Rules
 
 1. **BR-01** Sack confirmed entering and remaining inside the vehicle boundary → **+1** (Q19, Q20).
@@ -320,6 +372,9 @@ Each requirement lists a MoSCoW priority and its source: a question number (Qn) 
 23. **BR-23** Corrections preserve the original AI count with full audit trail (Q29).
 24. **BR-24** Only the Operator corrects counts in MVP; no login (Q30, Q31).
 25. **BR-25** Upload-session results never automatically alter live sessions (Derived).
+26. **BR-26** A human, road vehicle or animal is counted **once**, on first confirmation of its track — staying in view, being briefly occluded, or being re-detected under the same track adds nothing further (Req 18/08). The identity is scoped to (session, camera, track): one individual seen by two cameras is two, and one individual whose track is lost and re-acquired under a new id is two. Both are stated limits, not defects to be silently absorbed — see FS-1203.
+27. **BR-27** An unselected category is not detected at all (FR-1502). Changing the selection takes effect on subsequent frames and never rewrites counts already recorded: the numbers a session already reported stand, because they were true of the rules in force when they were made (Req 18/08).
+28. **BR-28** Sack counting rules BR-01…BR-07 are untouched by the presence categories. A presence count is not evidence about a sack count and cannot be used to correct one (Req 18/08).
 
 ---
 
@@ -337,6 +392,7 @@ Each requirement lists a MoSCoW priority and its source: a question number (Qn) 
 **NFR-202 · Exactness · Should.** Meet metric M2.
 **NFR-203 · Flagged-error coverage · Must.** Meet metric M3 — miscounts must overwhelmingly occur inside flagged periods.
 **NFR-204 · Detection quality gate · Must [Proposed — confirm].** Fine-tuned detector reaches ≥ 0.97 precision and recall for the sack class on a held-out validation set from this mill's cameras before live pilot begins.
+**NFR-205 · Presence-count rate floor · Must · Req 18/08.** A presence count (FR-1506) is a function of the analysed frame rate, because an individual has to be seen on enough analysed frames to be confirmed as a track. Measured on the pilot VM against one 50-second clip: at 2.0 fps analysed, 4 people and 2 vehicles; at 1.0 fps, 3 and 1; at 0.5 fps, 1 and 0. Below roughly 0.4 fps the count is zero regardless of what is in the frame. The system shall therefore state the analysed rate alongside a presence count and shall not present the number as complete when the rate is below the floor. **Not met as of 18 August 2026:** the rate is surfaced (FR-1002 low-rate banner) but no floor is enforced, and the accuracy of a presence count is unvalidated for the same reason NFR-204 is — there is no hand-counted clip (DR-102).
 
 ## Reliability & Availability
 **NFR-301 · Continuous operation · Must · Q53.** 24/7 operation with automatic recovery (FR-1201) and durable events (FR-1202).

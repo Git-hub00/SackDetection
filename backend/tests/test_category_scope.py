@@ -1,4 +1,6 @@
-"""SAC-42: per camera, and pinned when a load starts.
+"""FS-1205 — the resolution order, per camera and per session.
+
+SAC-42: per camera, and pinned when a load starts.
 
 Three layers — open session, then the camera, then everything — and the tests here are
 mostly about the boundaries between them, because that is where this can go quietly wrong:

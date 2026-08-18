@@ -1,5 +1,6 @@
 /**
- * SAC-52: the running count, on the screen, in numbers you can read across a room.
+ * SAC-52 / SAC-43 · FS-1206: the running counts, on the screen, in numbers you can read
+ * across a room — four of them, one per category, all one size.
  *
  * The count existed only burned into the video pixels. That is right for evidence — a
  * saved clip has to carry its own numbers — but it is wrong as the only place: the

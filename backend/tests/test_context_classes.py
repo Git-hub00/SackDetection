@@ -1,4 +1,6 @@
-"""SAC-40: the system sees people, animals and road vehicles — and counts none of them.
+"""FS-1204 — the measured per-class floors.
+
+SAC-40: the system sees people, animals and road vehicles — and counts none of them.
 
 The operator asked for the model to recognise more than sacks. The risk in granting
 that is not that a person goes unseen; it is that a person gets *counted*. A loading

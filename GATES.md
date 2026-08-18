@@ -181,7 +181,8 @@ notes above exist: the discrepancy is the record.
 | Found | 2026-08-18, on creating SAC-40 |
 | Scope | 9 phantom keys across ~15 files; the changes themselves are shipped, tested and working |
 | This change | Uses the real key **SAC-40** throughout — no new phantom reference added |
-| Not done | Creating the nine missing tickets, and correcting the existing references to match. Both are mechanical; neither was done under the operator's active time pressure on the counting work. |
+| Not done *(at the time of writing)* | Creating the nine missing tickets, and correcting the existing references to match. Both are mechanical; neither was done under the operator's active time pressure on the counting work. |
+| **Closed 2026-08-18** | **Done.** SAC-41 … SAC-55 were created in numeric order — so that each existing code reference resolves to the change it describes — each with a full solution note, and each transitioned to Done. SAC-38, SAC-39 and SAC-40 were finished work carrying stale statuses and were closed too. Every ticket key appearing anywhere in this repository now resolves. |
 | Gate impact | **G5/G6 verdicts unchanged.** No behaviour is affected. The traceability matrix in `docs/traceability.md` is keyed on FS/FR identifiers, which are real, so requirement coverage is unaffected — it is the ticket layer that is broken. |
 
 ---
@@ -259,4 +260,78 @@ bring-up banner stays up and **NFR-204 is not advanced.**
 |---|---|
 | Commits deployed | `03e41f2`, `d1902bc`, `77a7506`, `870178c`, `98aeafc` (as a squashed working-tree patch; the VM's git HEAD still reads `16660a4` and its tree is dirty by 34 files) |
 | Independent review | **NOT PERFORMED** — same deviation as SAC-21/39, recorded rather than glossed |
+| Gate impact | **G5/G6 verdicts unchanged.** |
+
+---
+
+## Requirement ids for the four-category feature (2026-08-18)
+
+**The defect.** The largest change since the pilot — four object categories, per-camera
+selection, presence counting — had tickets, code and 97 tests, and **no requirement id
+anywhere**. The traceability audit reads its ids out of the BRD and the FSD, so a feature
+absent from those documents is a feature the audit reports nothing about: it can be neither
+covered nor a gap. The matrix would have gone on presenting a complete-looking picture
+while saying nothing whatever about the newest and largest part of the product.
+
+That is the failure shape this project is built to refuse, applied to its own paperwork:
+**a report that is silent about something reads as a report that found nothing wrong with
+it.** Being a documentation defect rather than a code one makes it easier to miss, not less
+serious — the audit is what a gate reads.
+
+**The repair.**
+
+| Document | Change |
+|---|---|
+| `programs/sack-detection/brd.md` | 1.0.1 → **1.1**. New Section 10.14 with **FR-1501…FR-1506**; **BR-26…BR-28**; **NFR-205**. Section 4.1 in-scope amended; 4.2 clarified so the new `vehicle` category is not read as the vehicle-*type* classification that remains out of scope. The scope addition is labelled as new scope from the 18 August request, not as a clarification of old scope. |
+| `docs/fsd.md` | 1.0 → **1.1**. New module **M12** with **FS-1201…FS-1206**, numbered as Section 12a rather than renumbering Sections 13–15, because those numbers are cited from the TDD, the tickets and this ledger and moving them would break references that currently resolve. Three rows added to the error-handling matrix. |
+| Code and tests | The FS ids annotated onto the modules and test files that implement and demonstrate them. |
+| `docs/traceability.md` | Regenerated. |
+
+**Three real findings came out of doing it**, which is the argument for the exercise:
+
+1. **`FS-1205`'s heading wrapped onto a second line**, and the audit's heading regex
+   requires the citation on the heading's own line. Its citation was therefore never read
+   and **FR-1504 reported as a GAP** — a requirement that is implemented, tested and
+   deployed. Fixed by putting the heading on one line.
+2. **BR-28 was written into the BRD with nothing citing it**, so it reported as a genuine
+   gap. FS-1203 now cites it.
+3. **BR-26 reported UNTESTED** because a module named it and no test did. The end-to-end
+   test is what actually demonstrates it and now says so.
+
+A fourth thing the regeneration surfaced, which is not a defect but had never been
+recorded: the four dashboard screens deleted on 17 August at the operator's request took
+**FS-702, FS-704 and FS-1103's only user interface** with them. Those requirements were
+never withdrawn — their UI was. Written into the FSD's traceability section so a shrinking
+matrix does not have to be inferred from.
+
+| Field | Value |
+|---|---|
+| Matrix | **202 requirement ids**, up from 186. All 16 new ids covered by code and test. 1 gap (FR-102, additional cameras — needs the mill), 33 implemented-but-untested, both unchanged from before. |
+| Suite | 1,274 backend + 73 frontend passing. ruff, ruff format, mypy (59 modules) clean. |
+| `tools/traceability.py --check` | Still exits 1 on the 33 pre-existing implemented-but-untested requirements. Unchanged by this work, and not hidden by it. |
+| Independent review | **NOT PERFORMED** — the standing deviation from SAC-21 onwards. What backs this change instead: the audit tool disagreed with me three times and each disagreement was a real defect, which is a weaker check than a second reader but not a rhetorical one. |
+| Gate impact | **G1 (requirements) is materially affected**: the BRD and FSD both changed version. G0's approved assumptions are untouched. G5/G6 verdicts unchanged — no behaviour changed. A human should re-approve G1 for BRD 1.1. |
+
+---
+
+## SAC-48 · a fix of mine that flooded the log, found on the VM (2026-08-18)
+
+Deployed SAC-48 logged `stream_waiting_for_publisher` **every three seconds for as long as
+a camera stayed unpublished** — roughly 29,000 lines a day per camera. The guard it
+inherited from SAC-47, `if backoff == 0`, never closes for a camera that never connects at
+all, which is precisely the case SAC-48 exists to handle.
+
+Made edge-triggered on the waiting→not-waiting transition. Measured on the running VM:
+**1 line in 40 seconds, down from 13.**
+
+Worth the ledger entry because of where it was found. It is not a failure the test suite
+could have caught by accident and none of the 1,274 tests did: nothing asserted on log
+*volume*, only on log *content*. It was found by watching a real deployment's logs, which
+is the fourth time on this project that real hardware found what tests could not.
+
+| Field | Value |
+|---|---|
+| Commit | `591944a` |
+| Verified | Banner reads "Waiting for the camera to start — no video yet"; clearing the row returns "Camera Offline"; 1 log line in 40 s |
+| Independent review | **NOT PERFORMED** — standing deviation |
 | Gate impact | **G5/G6 verdicts unchanged.** |

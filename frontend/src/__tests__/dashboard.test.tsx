@@ -1165,7 +1165,7 @@ describe('a camera that has not been started reads differently from one that is 
   })
 })
 
-// ── SAC-41/42: choosing what is counted, per camera and per load ───────────
+// ── SAC-41/42 · FS-1206: choosing what is counted, per camera and per load ──
 
 describe('the operator chooses which categories are counted', () => {
   const OPEN_LOAD = {

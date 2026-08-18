@@ -1,4 +1,7 @@
-"""SAC-41: the four things an operator can ask this system to count.
+"""SAC-41 · FS-1201: the four things an operator can ask this system to count.
+
+FS-1201 requires that the class, event type, session column and label of each
+category be declared together, which is what this module is.
 
 Every surface that has to know about a category — the detector, the trackers, the
 overlay, the event committer, the session row, the API, the dashboard — reads it from

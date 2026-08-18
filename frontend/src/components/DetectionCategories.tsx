@@ -1,5 +1,5 @@
 /**
- * SAC-41/42: the checkboxes that decide what a camera looks for.
+ * SAC-41/42 · FS-1206: the checkboxes that decide what a camera looks for.
  *
  * The operator's requirement was emphatic and negative: an unticked category must be
  * ignored *completely* — not detected, not drawn, not counted. So this does not filter a

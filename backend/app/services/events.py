@@ -28,8 +28,9 @@ from app.models import Alert, CountEvent, SessionRow
 log = structlog.get_logger("events")
 
 #: LOAD/REMOVE are sack loading events. HUMAN/VEHICLE/ANIMAL are one-per-individual
-#: presence events (SAC-41) — the table's UNIQUE (session, camera, track, type) is what
-#: makes them one-per-individual, so no second dedup mechanism exists to disagree.
+#: presence events (SAC-41, FS-1203) — the table's UNIQUE (session, camera, track, type)
+#: is what makes them one-per-individual, so no second dedup mechanism exists to
+#: disagree. BR-26 states the scope that constraint gives, and its two consequences.
 EventType = Literal["LOAD", "REMOVE", "HUMAN", "VEHICLE", "ANIMAL"]
 
 #: Event type → the `sessions` column it increments. A dict rather than a chain of

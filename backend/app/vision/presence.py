@@ -1,4 +1,8 @@
-"""SAC-41: counting distinct people, vehicles and animals rather than frames.
+"""SAC-41 · FS-1203: counting distinct people, vehicles and animals, not frames.
+
+One increment per individual, whether it crosses the view or stays in it. The two
+overcounts this accepts — two cameras seeing one person, and a track lost beyond the
+buffer and re-acquired — are stated in the FSD rather than hidden here.
 
 A sack is counted when it is loaded. There is no equivalent event for a person, so the
 only defensible thing "3 people" can mean is *three different people were seen*. Which

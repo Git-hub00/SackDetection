@@ -1,4 +1,6 @@
-"""SAC-41 end to end: durable rows, through the real pipeline and the real committer.
+"""FS-1203 and FS-1206 end to end — BR-26, one increment per individual.
+
+SAC-41 end to end: durable rows, through the real pipeline and the real committer.
 
 The unit tests next door prove the detector and the presence counter behave. This file
 exists because that is not the same claim. The operator's requirement is about what ends

@@ -1,12 +1,110 @@
-# Release notes — v1.0.1-pilot
+# Release notes — v1.1-pilot
 
 | Field | Value |
 |---|---|
-| Version | `1.0.1-pilot` |
-| Date | 15–16 August 2026 |
+| Version | `1.1-pilot` (supersedes `1.0.1-pilot`) |
+| Date | 18 August 2026 |
 | Branch | `main` (see GATES.md — the repository *default* still needs one admin click) |
+| Running at | `http://20.219.133.103/cameras` — Azure VM `SackDetection`, `Standard_D16as_v5` |
 | Intended use | **Pilot installation in bring-up mode.** Not a replacement for manual tally counting. |
 | Gates | G0, G1, G3 approved. G5 conditional pass (`docs/security-verdict.md`). G6 is this document. G7 needs a person. |
+
+**Version history.** `1.0-pilot` was the first build; `1.0.1-pilot` (15–16 August) was the
+first contact with real mill footage; `1.1-pilot` (17–18 August) adds the four object
+categories and is the first build to run on a deployed VM rather than a laptop. Every
+section below is cumulative — the earlier findings are kept, not overwritten, because a
+release note that deletes last week's fault list reads as a product that never had one.
+
+---
+
+## v1.1-pilot — four categories, and a VM (SAC-40 … SAC-55)
+
+The product owner asked for three things: recognise people, road vehicles and animals as
+well as sacks; count each separately; and let the operator choose which of the four are
+looked for at all — with unselected categories **ignored completely**, not merely hidden.
+
+### What was built
+
+| Ticket | Change |
+|---|---|
+| SAC-40 | A second detector runs beside the mill model: COCO YOLOv8**m**, exported to ONNX, mapped down to the three classes a loading bay can plausibly contain. An 80-class map puts "boat" and "cake" on mill CCTV — both of which this model really does report at 352×288 — and a confident wrong label is worse than no label. |
+| SAC-41 | Four categories, four counters, one source of truth. `backend/app/vision/categories.py` declares the class, event type, session column and operator-facing label of each together, because those four facts have to agree and the way they stop agreeing is one of them being edited where the others are not. |
+| SAC-42 | The selection is **per camera and per session**, not installation-wide. A camera worker reads it from the database through a 3-second watcher rather than waiting for a published message — there is no message to miss, so a worker that was restarted or offline converges on its own. |
+| SAC-43 | A load cannot start with nothing selected (HTTP 422, no session row created), and the four count figures are the same size. Also: the performance figures in `config/config.yaml` and `models/README.md` were replaced with measured ones — see below. |
+| SAC-48 | A camera that has never sent a frame now reads **"Waiting for the camera to start — no video yet"** instead of "Camera Offline". They are different situations and the operator's next action differs. |
+| SAC-44…SAC-47, SAC-49…SAC-55 | Stream draining, the low-rate banner, the full-size live screen, fast pickup of a camera switched back on, and the assignment-safety work. Each has a solution note on its ticket. |
+
+### Two counting questions, kept apart
+
+A sack count answers *how many were loaded* — a physical event, decided by a seven-state
+machine with dwell thresholds, bed geometry and ghost suppression. A person count cannot
+mean that: people walk in and out of shot continuously and never settle onto a bed. So for
+`human`, `vehicle` and `animal` the counted quantity is **distinct individuals seen** —
+one increment per individual, whether it crosses the view or stays in it (FR-1506, BR-26).
+
+The durable guarantee is the `count_events` uniqueness constraint on
+`(session, camera, track, type)`, and it is deliberately the **only** one. Two mechanisms
+that must agree about identity are two mechanisms that can disagree, and a database
+constraint is the one that survives a restart.
+
+That scope has two consequences, and both are stated rather than absorbed: **one person
+seen by two cameras counts twice**, and **one person whose track is lost beyond the
+tracker buffer and re-acquired counts twice**. Cross-camera identity for people is a
+re-identification problem of a different order from FS-503's sack de-duplication, and
+claiming it without evidence would be the same unfalsifiable accuracy claim NFR-204
+exists to prevent.
+
+### Measured, not projected
+
+Three figures in this repository were previously projections, and all three were wrong.
+They have been replaced by measurements on the deployed VM and the replacement is stated
+as such in `models/README.md`:
+
+| Claim previously made | Measured |
+|---|---|
+| yolov8m would cost ~1.2 s/frame and drop the pipeline to 0.5 fps | **470 ms/frame, 2.1 fps** |
+| yolov8n was available as a speed/accuracy trade | **yolov8n cannot see a lorry at all** — 0 detections in 59 frames where yolov8m finds 59. Choosing it is switching the feature off, not tuning it, so it is no longer offered. |
+| — | yolov8m on the same footage: **55 people**, **59 road-vehicle detections**, and **24 animal detections of which every one is false** — the highest being a person in dark clothing at 0.49. The animal floor is 0.65 for that reason: set to exclude what was actually observed. |
+
+**Presence counting is a function of the analysed frame rate**, which is most of the
+answer and is now written down as NFR-205. On one 50-second clip:
+
+| Analysed rate | People | Vehicles |
+|---|---|---|
+| 2.0 fps | 4 | 2 |
+| 1.0 fps | 3 | 1 |
+| 0.5 fps | 1 | 0 |
+| below ~0.4 fps | 0 | 0 |
+
+An individual has to be seen on three confirmed frames before it counts, so a low rate
+does not degrade the number gracefully — it silently loses whole individuals. The rate is
+surfaced (the FR-1002 low-rate banner) but **no floor is enforced yet**; NFR-205 records
+that as not met.
+
+### Deployment
+
+The stack runs on an Azure VM in `Central India`, reached at
+`http://20.219.133.103/cameras`. All eight containers were verified up on 18 August after
+the deploy (see `GATES.md` for the check list); this document does not claim to know the
+VM's state at any later moment. The VM was resized from
+`Standard_D4as_v5` to **`Standard_D16as_v5`** — 4 → 16 vCPU, $0.111 → $0.444/hr — which is
+the largest useful step available: **no GPU size can be allocated on this subscription**,
+every GPU family returning 0/0 quota. That is a subscription limit, not a configuration
+one, and it is the ceiling on the analysed frame rate above.
+
+The context model was not copied to the VM. It was rebuilt there from the public
+Ultralytics weights and proved equivalent **by output tensor** — relative difference
+4 × 10⁻⁹ — rather than by file hash, because an ONNX export embeds producer metadata and
+two byte-different files can be the same model.
+
+### A regression I introduced, found on the VM
+
+SAC-48's first deployed version logged `stream_waiting_for_publisher` every three seconds
+for as long as a camera stayed unpublished — about 29,000 lines a day. The guard it
+inherited from SAC-47 (`if backoff == 0`) never closes for a camera that never connects.
+It is now edge-triggered on the waiting→not-waiting transition: **1 line in 40 seconds,
+down from 13.** Recorded here rather than only in the fix, because it was found by
+watching a real VM's logs and not by any of 1,274 tests.
 
 ---
 
@@ -195,10 +293,15 @@ Each is a decision with a reason, recorded in the TDD deviation register (§2.2)
 
 From `docs/test-exit-report.md` and `docs/acceptance-report.json`:
 
-- **997 automated tests**, all passing (952 backend, 45 frontend), plus a CI gate
-  holding the counting engine at 100% branch coverage.
-- Static analysis clean: ruff, ruff-format, mypy (53 modules), TypeScript; bandit
+- **1,347 automated tests**, all passing (1,274 backend, 73 frontend), plus a CI gate
+  holding the counting engine at 100% branch coverage. *(At 1.0.1-pilot: 997.)*
+- Static analysis clean: ruff, ruff-format, mypy (59 modules), TypeScript; bandit
   clean apart from one informational finding on the intentional ffmpeg subprocess.
+- Traceability (`docs/traceability.md`, regenerated 18 August): **202 requirement ids**,
+  up from 186 — the 16 new ones are BRD 1.1's FR-1501…FR-1506, BR-26…BR-28, NFR-205 and
+  FSD 1.1's FS-1201…FS-1206, and every one of them is covered by code and a test. One
+  gap remains (FR-102, additional cameras — needs the mill) and 33 requirements are
+  implemented but named by no test, unchanged from 1.0.1.
 - `npm audit`: **0 vulnerabilities** at any severity. `pip-audit`: clean.
 - Non-functional requirements: **8 met, 11 not verifiable on the build host, 0
   failed.** Each unverifiable one names why and what would settle it.
@@ -218,9 +321,12 @@ From `docs/test-exit-report.md` and `docs/acceptance-report.json`:
 
 This is the first release, so there is nothing to upgrade from. For future releases:
 
-- **Migrations** are Alembic, forward and backward. Current head `e4f7baad5c63`
-  (five revisions; the head adds `uploads.camera_id` for SAC-24).
-  `alembic downgrade -1` reverses it cleanly.
+- **Migrations** are Alembic, forward and backward. Current head `b7cae1d1f296`
+  (eight revisions; the head adds `cameras.detect_categories` for SAC-42, and the one
+  before it the four per-category session counters). `alembic downgrade -1` reverses each
+  cleanly. **They are not applied automatically**: `session-manager` will die on
+  `column sessions.human_count does not exist` if `alembic upgrade head` is skipped.
+  That is how the 18 August deploy first failed.
 - **Rollback** is `docker compose down && git checkout <previous tag> && docker
   compose up -d --build`, then `alembic downgrade` to that tag's head if the newer
   release added migrations.
@@ -237,6 +343,12 @@ This is the first release, so there is nothing to upgrade from. For future relea
 | Camera-movement detection needs a calibrated loading zone leaving ≥ 16 static grid cells | With no calibration the check reports itself *unavailable* rather than "unmoved". | Calibrate every camera before relying on movement detection. |
 | POOR_VIEW cannot distinguish a covered lens from a dark night | The period is correct; the diagnosis is ambiguous. | Read the snapshot attached to the alert. |
 | `alembic` must run before the first API start | The compose file orders this, but a manual start out of order fails on missing tables. | Use the documented `docker compose up` sequence. |
+| A presence count (people / vehicles / animals) is a function of the analysed frame rate | Below ~1 fps whole individuals are missed silently rather than the number degrading. NFR-205 is **not met**: the rate is shown, no floor is enforced. | Read the analysed rate beside the count; treat a presence count below 1 fps as a lower bound. |
+| One person seen by two cameras counts twice, and a person re-acquired under a new track id counts twice | Presence counts over-report where views overlap or tracking is broken. Stated in BR-26; not a defect being hidden. | Assign one camera per bay for presence counting until cross-camera re-identification exists. |
+| Every animal detection observed on pilot footage so far has been false | The animal counter is the least trustworthy of the four. The 0.65 floor excludes what was actually observed, but nothing validates it. | Leave the Animal box unticked unless animals are a real concern on site. |
+| Four dashboard screens — Live, Grid, History, Alerts — were deleted at the product owner's request on 17 August | FS-702, FS-704 and FS-1103 have **no user interface**; the data and the API routes remain. The requirements were not withdrawn, their UI was. | Restoring any of them is a build, not a fix. The REST endpoints serve the data meanwhile. |
+| No GPU is allocatable on the current Azure subscription | 16 vCPU of CPU inference is the ceiling: ~2.1 fps with both models running. | Request GPU quota, or accept the rate — and read the NFR-205 row above about what a low rate costs. |
+| `docker compose build api` rebuilds one image, not four | Three workers kept running old code after a deploy that looked successful. | Name every service on a rebuild: `api session-manager camera-worker upload-worker`, and the `frontend` image separately. |
 
 ---
 
@@ -251,3 +363,12 @@ This is the first release, so there is nothing to upgrade from. For future relea
       produces no file**.
 - [ ] A pilot plan exists for collecting labelled footage, since that is the only
       thing blocking NFR-204.
+- [ ] Per camera, the category selection set deliberately — remembering that the Animal
+      counter has produced only false positives on the footage seen so far.
+- [ ] The analysed frame rate on the deployed hardware measured with the categories that
+      will actually be ticked, and read against the NFR-205 table. A presence count taken
+      below ~1 fps is a lower bound, not a count.
+- [ ] NSG restricted: 1935 to the publishing phone's address, 80 to the operator subnet.
+      Both are open to the internet as this is written, which is R-06 in the concrete.
+- [ ] Ports 8080 and 5432 confirmed unreachable from outside — this is the port-scan item
+      above, and it has not been done on the deployed VM.

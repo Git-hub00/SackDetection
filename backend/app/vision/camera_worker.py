@@ -83,6 +83,7 @@ def build_pipeline(settings: Settings, factory, camera: Camera, session_id: int)
     # announcement channel, so a worker that was restarted or whose camera was offline
     # converges on its own instead of holding a stale selection with nothing on screen to
     # say so — and starting a load takes effect without touching the worker.
+    # FS-1205: the watcher, not a subscription, is the mechanism.
     watcher = SelectionWatcher(factory, camera_id=camera.id, area_id=camera.area_id)
     return CameraPipeline(
         camera_id=camera.id,

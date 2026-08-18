@@ -1,4 +1,6 @@
-"""SAC-41: four categories, four counters, and nothing counted that was not asked for.
+"""FS-1201, FS-1202, FS-1205, FS-1206.
+
+SAC-41: four categories, four counters, and nothing counted that was not asked for.
 
 The operator's requirement in their own words: *"if I select only Sack, the system should
 detect and count only sacks. Even if humans, animals, or vehicles appear in the video, the

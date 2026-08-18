@@ -1,4 +1,6 @@
-"""SAC-41/42: reading and writing which categories are being counted.
+"""SAC-41/42 · FS-1205: reading and writing which categories are being counted.
+
+The selection is per camera and per session, never installation-wide.
 
 ## Three layers, and NULL is not the same as empty
 

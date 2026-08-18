@@ -1149,6 +1149,8 @@ class CameraPipeline:
     def _apply_selection(self) -> None:
         """Follow the operator's checkboxes, at most once per frame (SAC-41).
 
+        FS-1202 for the detector half, FS-1203 for the counter half.
+
         Both the detector and the presence counter are told, because they enforce
         different halves of the same rule: the detector stops *inferring* an unselected
         category, and the counter stops *tracking* one. Telling only the detector would

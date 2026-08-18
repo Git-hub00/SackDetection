@@ -392,7 +392,8 @@ def start_session(
     # of this endpoint omits it and means exactly that.
     selection = None if body.detect_categories is None else narrow(body.detect_categories)
     if selection is not None and not selection:
-        # SAC-43. A load must count SOMETHING. Asked for directly, and right: an operator
+        # SAC-43 / FS-1206. A load must count SOMETHING. Asked for directly, and
+        # right: an operator
         # presses Start to begin counting, so a load that counts nothing is a load that
         # will produce an empty record while the video looks like it is working — the exact
         # shape of failure this project refuses.

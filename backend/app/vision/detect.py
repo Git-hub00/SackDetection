@@ -77,6 +77,9 @@ CONTEXT_CLASSES: frozenset[str] = frozenset({"human", "animal", "road_vehicle"})
 #: (the same reasoning as the overlay's unknown-state log).
 _UNFLOORED_CLASSES: set[str] = set()
 
+#: FS-1204: a measured floor per context class, not one threshold for all three. The
+#: animal floor is the highest because every animal detection observed on pilot
+#: footage so far has been false. The measurements are in models/README.md.
 CONTEXT_MIN_CONFIDENCE: dict[str, float] = {
     "human": 0.40,
     "animal": 0.65,
@@ -514,7 +517,7 @@ class CompositeDetector(Detector):
         )
 
     def set_categories(self, categories: frozenset[str]) -> None:
-        """Follow the operator's checkboxes (SAC-41).
+        """Follow the operator's checkboxes (SAC-41, FS-1202).
 
         The requirement is that an unselected category is *ignored completely* — not
         detected, not drawn, not counted — so this does not filter results afterwards:
@@ -580,7 +583,7 @@ class CompositeDetector(Detector):
         return [*found, *(d for d in extra if self._admits(d))]
 
     def _admits(self, detection: Detection) -> bool:
-        """Whether one context detection is trustworthy enough to draw."""
+        """Whether one context detection is trustworthy enough to draw (FS-1204)."""
         if detection.class_name not in CONTEXT_CLASSES:
             return False
         # The selection is checked here as well as by `_run_context`, and that is not

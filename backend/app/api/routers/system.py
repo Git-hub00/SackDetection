@@ -83,7 +83,10 @@ def _categories_out(selected: frozenset[str]) -> DetectionCategoriesOut:
 
 @router.get("/detection-categories", response_model=DetectionCategoriesOut)
 def get_detection_categories(db: Session = DbSession) -> DetectionCategoriesOut:
-    """Which of sack / human / vehicle / animal are being detected and counted."""
+    """Which of sack / human / vehicle / animal are being detected and counted.
+
+    FS-1205's middle layer: the camera's standing default, read without a session.
+    """
     return _categories_out(read_selection(db))
 
 

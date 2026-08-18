@@ -80,6 +80,8 @@ COLOR_HUMAN = bgr(HEX_HUMAN)
 COLOR_VEHICLE = bgr(HEX_VEHICLE)
 COLOR_ANIMAL = bgr(HEX_ANIMAL)
 
+#: FS-1206: box colours are defined once, from the same hex values the dashboard
+#: uses, so a box and the figure counting it cannot drift to different colours.
 PRESENCE_COLORS: dict[str, tuple[int, int, int]] = {
     "human": COLOR_HUMAN,
     "vehicle": COLOR_VEHICLE,
@@ -459,6 +461,8 @@ def _draw_presence(
     font: int,
 ) -> None:
     """People, vehicles and animals — each in its own colour, none of them cargo.
+
+    FS-1206.
 
     Thinner boxes than the counting grammar, because the honest message is "the system
     can see this, and it is not a sack". A person drawn at the same weight as a sack

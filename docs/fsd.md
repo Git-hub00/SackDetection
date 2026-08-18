@@ -3,9 +3,9 @@
 
 | Field | Value |
 |---|---|
-| Document version | 1.0 |
-| Date | 14 August 2026 |
-| Status | Draft — implements BRD v1.0 |
+| Document version | 1.1 |
+| Date | 14 August 2026 (M12 added 18 August 2026) |
+| Status | Draft — implements BRD v1.1 |
 | Source documents | BRD v1.0; Requirements Q&A transcript (Q1–Q60) |
 | Companion document | Technical Design Document (TDD) v1.0 |
 
@@ -30,8 +30,9 @@
 | M9 | Recording, Evidence & Retention | FR-1301, FR-1303…FR-1308 |
 | M10 | Corrections, Audit & History | FR-1302, FR-1401, FR-1402, BR-23, BR-24 |
 | M11 | Recovery & Catch-Up | FR-1201…FR-1204, BR-19…BR-22 |
+| M12 | Object Categories & Selective Counting | FR-1501…FR-1506, BR-26…BR-28, NFR-205 |
 
-Data flows: cameras (M1) feed frames to detection/tracking (M2); M2 emits per-frame observations to the counting engine (M3), which commits count events against sessions owned by M4; M5 arbitrates when several cameras cover one area; M6 raises alerts from any module; M7 renders everything live; M8 runs the same M2+M3+M4 pipeline over uploaded files; M9 persists media; M10 records corrections; M11 guarantees durability.
+Data flows: cameras (M1) feed frames to detection/tracking (M2); M2 emits per-frame observations to the counting engine (M3), which commits count events against sessions owned by M4; M5 arbitrates when several cameras cover one area; M6 raises alerts from any module; M7 renders everything live; M8 runs the same M2+M3+M4 pipeline over uploaded files; M9 persists media; M10 records corrections; M11 guarantees durability. M12 sits across M2, M3, M4 and M7 rather than beside them: it decides which classes M2 looks for, holds a second counting rule alongside M3's, is scoped by M4's sessions, and is chosen and displayed in M7.
 
 ---
 
@@ -242,6 +243,97 @@ Loading pauses of any length with the vehicle still present keep the session ACT
 
 ---
 
+# 12a. M12 — Object Categories & Selective Counting
+
+*Added in FSD 1.1 to decompose BRD 1.1 Section 10.14. Numbered 12a rather than renumbering
+Sections 13–15, because the section numbers are cited from the TDD, the tickets and the gate
+ledger, and silently moving them would break references that currently resolve.*
+
+**FS-1201 · The four categories are one list, in one place (FR-1501).** `sack`, `human`,
+`vehicle`, `animal`. The list, the detector class each maps to, the event type each writes, the
+session column each increments and the operator-facing label each carries are all declared
+together in a single module, and every other module reads them from there. The reason is not
+tidiness: these five facts have to agree, and the way they stop agreeing is one of them being
+edited where the others are not.
+
+One mapping in that table is deliberately not the identity. The mill detector's own `vehicle`
+class drives the session lifecycle (FS-401, FS-402) — a `vehicle` detection is what opens a
+loading session — so the operator-facing **Vehicle** category reads the COCO
+`road_vehicle` class instead. Wiring the checkbox to the mill class would have made ticking
+*Vehicle* silently change when sessions start.
+
+**FS-1202 · A selection is obeyed at the detector, not at the display (FR-1502, BR-27).** The
+selection is pushed into the composite detector, which decides *which models run at all*: with
+`sack` unselected the mill model is not invoked, and with `human`, `vehicle` and `animal` all
+unselected the context model is not invoked. Filtering the results instead would satisfy the
+screen and not the requirement — the operator asked for unselected categories to be ignored
+completely, and a system that detects and discards has still detected. It also costs what the
+requirement is partly for: with one model idle the frame budget goes to the other.
+
+Two states must be distinguished and are: **no selection recorded** and **a selection of
+nothing**. The first (`NULL`) means nobody has answered yet, and falls through to the next
+authority — session, then camera, then all four. The second (an explicit empty list) is an
+answer, and is obeyed. Collapsing them would make "count nothing" indistinguishable from
+"not configured", and the safe reading of those two is opposite.
+
+**FS-1203 · Presence counting (FR-1506, BR-26, BR-28, DR-103).** `human`, `vehicle` and `animal`
+tracks are counted by a separate counter from the sack FSM, because they answer a different
+question: *how many distinct individuals were seen*, not *how many loading events occurred*.
+A track increments its category's counter once, on reaching `presence.min_hits` (3) confirmed
+frames, and never again — so an individual that stays in view is one, and an individual that
+walks across the frame is also one.
+
+The durable guarantee is the `count_events` uniqueness constraint on
+`(session, camera, track, type)`, and it is the *only* one. There is deliberately no second
+in-memory de-duplication layer: two mechanisms that must agree about identity are two
+mechanisms that can disagree, and the database constraint is the one that survives a restart.
+
+Its scope is therefore exactly (session, camera, track), with the consequences stated in
+BR-26: the same person seen by two cameras counts twice, and the same person re-acquired
+under a new track id after a loss beyond `track_buffer` counts twice. Neither is fixed here.
+Cross-camera identity for people is a re-identification problem of a different order from
+FS-503's sack de-duplication, and claiming it without the evidence to back it would be the
+same unfalsifiable accuracy claim NFR-204 exists to prevent.
+
+**FS-1204 · Confidence floors are per class, and measured (FR-1501, NFR-205).** Each context
+class carries its own floor, because the same model is not equally good at all three. The
+floors in force were measured on mill footage rather than chosen: `human` 0.40,
+`road_vehicle` 0.40, `animal` 0.65. The animal floor is higher than either other because
+**every animal detection observed on the pilot footage so far has been false** — the highest
+was a person in dark clothing at 0.49 — and the floor is set to exclude what was actually
+observed rather than to express a preference.
+
+A floor must never be lower than the tracker's `activation_confidence` (0.40): below it a box
+is drawn on the overlay and can never be counted, which shows the operator a detection the
+count does not contain. A class with no floor is admitted and logged once by name, so an
+unfloored class is visible in the log rather than silently trusted.
+
+**FS-1205 · Selection resolution and propagation (FR-1504).** Where a selection comes from, and how a running worker learns it changed. Resolution order is: the open session's recorded selection, else the
+camera's, else all four. A camera worker does not receive the selection as a message; it reads
+it from the database through a watcher with a short time-to-live (3 s), and keeps its last
+known value if that read fails.
+
+This is deliberate and it is the fix for a fault that has already happened once on this
+project (SAC-50): a worker that learns about state changes only from a published message is a
+worker that is wrong for as long as it takes someone to notice a message was missed. There is
+no message to miss here — the worker re-asks. The cost is one indexed read every three
+seconds per camera; the benefit is that the failure mode is *three seconds stale*, which is
+recoverable, instead of *silently wrong until restart*, which is not.
+
+**FS-1206 · What the operator sees (FR-1503, FR-1505, FR-902).** Four count figures, one per
+category, **at the same size** — a count rendered smaller reads as a lesser number, and the
+operator asked for four counts, not one count and three annotations. Overlay boxes are
+coloured per category and the colours are defined once against the same hex values the
+dashboard uses, so a box and its figure cannot drift apart.
+
+Start Loading asks for the selection and will not proceed on an empty one (FR-1505); the
+refusal is a rejected request that creates no session, not a disabled button, because a
+disabled button is enforcement in the client only. While the selection is still being read,
+every figure is shown rather than none: an unknown selection must not be rendered as an empty
+one, or a real count disappears from the screen for the duration of a network round-trip.
+
+---
+
 # 13. Error-Handling Matrix
 
 | Condition | System behavior | User-visible result |
@@ -257,6 +349,9 @@ Loading pauses of any length with the vehicle still present keep the session ACT
 | NVR unreachable for catch-up | Retry ×3 then give up | FS-1103 unverified gap |
 | WebSocket drop | Client auto-reconnect; full state resync on reconnect | Brief "reconnecting…" toast |
 | Clock skew > 2 s on a stream | Log + alert | SYSTEM alert naming the camera |
+| Start Loading with no category selected | Request refused (422); no session row created | "Select at least one category" beside the button (FS-1206) |
+| Selection read fails while a worker is running | Watcher keeps its last known selection and retries on the next expiry | No change on screen; the failure is logged (FS-1205) |
+| Context model missing or unloadable | Presence categories are not counted; sack counting continues | SYSTEM alert; the presence figures show no count rather than zero (FS-1203) |
 
 ---
 
@@ -267,5 +362,7 @@ Acceptance is measured against BRD Section 3 metrics on the BRD Section 17 scena
 # 15. Traceability
 
 Module map (Section 1) provides FR→module coverage; each FS cites its FRs/BRs inline. BRD requirements with no FSD behavior: none. FSD behaviors with no BRD source: FS-304 (duplicate suppression — implied by BR-01/BR-07), FS-404 ghost-track mechanism (implements BR-09 precisely), FS-502 failover (implied by FR-702/NFR-302), FS-905 storage guard (NFR-401).
+
+**Coverage lost to descoping, 17 August 2026.** Four dashboard screens — Live, Grid, History, Alerts — were deleted at the product owner's request ("i just need the uplode video and connect camera options"). FS-704's grid view, FS-702's live session view and FS-1103's history mark therefore have no user interface, and the traceability matrix now shows them backed by their API routes alone. This is recorded here rather than left to be inferred from a shrinking matrix: the requirements were not withdrawn, their user interface was, and restoring them is a build rather than a fix.
 
 *End of document.*
