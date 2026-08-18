@@ -197,8 +197,14 @@ model:
   # rate straight back; unticking Sacks skips the ~750 ms mill model instead. That is the
   # point of the checkboxes being per camera.
   #
-  # Set to `models/coco-context-yolov8n.onnx` to trade people and vehicles for speed, or
-  # `""` to switch context detection off completely.
+  # There is NO accuracy-for-speed trade available by shrinking the model. Measured over the
+  # same 60 seconds of the clip at 2.0 / 1.0 / 0.5 fps, yolov8m counted 4/3/1 people and
+  # 2/1/0 vehicles; yolov8n counted NOTHING at any of them. Its handful of per-frame
+  # detections are scattered, and a count needs three CONSECUTIVE frames above the floor.
+  #
+  # So: to get frame rate back, UNTICK CATEGORIES — do not switch to yolov8n, which spends
+  # 137 ms a frame to count nothing. `""` switches context detection off completely and is
+  # the honest way to say "sacks only" in config rather than per camera.
   context: models/coco-context-yolov8m.onnx
   # The MODEL-level floor only: below this a box is not worth carrying at all. What reaches
   # the screen is decided per class by CONTEXT_MIN_CONFIDENCE in detect.py, because the

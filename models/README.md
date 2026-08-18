@@ -9,7 +9,7 @@
 | `sack-detector-north-out-v1.eval.json` | Its measured accuracy, and the verdict computed from it. |
 | `sack-detector-north-out-v1.export.json` | Proof the ONNX behaves like the weights it came from — including as `YoloOnnxDetector` serves it. |
 | `coco-context-yolov8m.onnx` | **The context model, and not a counting model.** COCO-pretrained YOLOv8m, 640x640, run BESIDE the sack detector so the video also shows people, vehicles and animals, each with its own counter (SAC-40/41). Nothing it outputs can increment the sack count. |
-| `coco-context-yolov8n.onnx` | The same job, 8x smaller and 3x faster, and materially blinder — kept as the speed option. See the table below before choosing it. |
+| `coco-context-yolov8n.onnx` | The same job, 8x smaller and 3x faster, and — measured on this camera — it counts **nothing**: no people, no vehicles, at any frame rate. Kept only because the numbers below are the reason not to use it. |
 
 ## The context model counts nothing, and that is enforced, not intended
 
@@ -81,17 +81,25 @@ Presence counting also needs the rate to be fast enough that one individual is s
 `MIN_HITS` (3) *consecutive analysed frames* inside the tracker's 2.5 s buffer. Measured
 over the first 60 seconds of the clip, with the shipped model and floors:
 
-| analysed at | people counted | vehicles counted | animals |
-|---|---|---|---|
-| 2.0 fps | 4 | 2 | 0 |
-| 1.0 fps | 3 | 1 | 0 |
-| 0.5 fps | 1 | 0 | 0 |
+| analysed at | yolov8m: people / vehicles | yolov8n: people / vehicles |
+|---|---|---|
+| 2.0 fps | **4 / 2** | 0 / 0 |
+| 1.0 fps | **3 / 1** | 0 / 0 |
+| 0.5 fps | **1 / 0** | 0 / 0 |
 
-**The rate is not a detail — it is most of the answer.** Below about 0.4 fps every track
-expires between frames and nothing is counted at all. The low-rate banner is the only thing
-that says so, and it is up long before that point.
+**yolov8n counts nothing at any rate**, and that is the measurement that settles the model
+choice. It is not "less accurate but faster": across the same 60 seconds it produced not one
+presence count. Its 4 per-frame detections were scattered, and a count needs three
+CONSECUTIVE analysed frames above the floor — which it never achieves. So there is no
+accuracy-for-speed trade to make here; switching to it turns people and vehicle counting
+off while still spending 137 ms a frame doing it. **If you want the frame rate back, untick
+the categories — do not switch to the smaller model.**
 
-Zero animals at every rate, which is the floor doing its job.
+**The rate is most of the answer even for yolov8m.** Below about 0.4 fps every track expires
+between frames and nothing is counted at all. The low-rate banner is the only thing that
+says so, and it is up long before that point.
+
+Zero animals at every rate and every model, which is the floor doing its job.
 
 ## Which one runs, and why that is written down
 
