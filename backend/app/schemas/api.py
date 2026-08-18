@@ -224,6 +224,12 @@ class SessionSummary(Model):
     loaded_count: int
     removed_count: int
     net_count: int
+    #: SAC-41 per-category totals. These count DISTINCT INDIVIDUALS SEEN, where
+    #: `loaded_count` counts loading events — a different question, so they are never
+    #: summed with it or with each other. The UI labels them "seen" for that reason.
+    human_count: int = 0
+    vehicle_count: int = 0
+    animal_count: int = 0
     #: Aliased to the DDL's `corrected_count` column. The alias is deliberate: the
     #: API speaks of a net figure (it is compared against `net_count`), the schema
     #: column is named `corrected_count`, and writing to a name the table does not
@@ -259,6 +265,31 @@ class SessionDetail(SessionSummary):
 
 class SessionStartIn(Model):
     area_id: int
+
+
+class DetectionCategoriesOut(Model):
+    """Which categories are being detected and counted (SAC-41).
+
+    `available` travels with `selected` so the dashboard renders the checkbox list from
+    the server's own vocabulary rather than a hard-coded copy of it. A fifth category
+    added to the backend would otherwise be countable and invisible.
+    """
+
+    available: list[str]
+    selected: list[str]
+    #: Seconds a change can take to reach the workers. Sent rather than hard-coded in the
+    #: UI because it is the backend's TTL, and a screen that claimed "applied instantly"
+    #: would be lying by up to this much.
+    apply_delay_s: float
+    #: True when sacks are NOT selected. Automatic load start/end is driven by the mill
+    #: model's vehicle class, and that model does not run when sacks are unselected, so
+    #: loads must then be started and ended by hand. Surfaced rather than left for an
+    #: operator to discover when a load fails to open.
+    manual_sessions_required: bool
+
+
+class DetectionCategoriesIn(Model):
+    selected: list[str]
 
 
 class Page(Model):

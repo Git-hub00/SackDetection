@@ -119,6 +119,23 @@ class SessionRow(Base):
     net_count: Mapped[int] = mapped_column(
         Integer, Computed("loaded_count - removed_count", persisted=True)
     )
+    # SAC-41. One counter per operator-selectable category. NOT rolled into `net_count`
+    # or into any total: a person is not a unit of cargo, and a single "objects counted"
+    # figure would be a number nobody could act on.
+    #
+    # These count DISTINCT INDIVIDUALS SEEN, where loaded_count counts loading events.
+    # The difference is not cosmetic — a sack is counted when it settles on the bed,
+    # while a person is counted the first time they are tracked — so the two are labelled
+    # differently everywhere they are shown.
+    human_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    vehicle_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    animal_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
     # Latest correction for display; the original AI counts above never change (BR-23).
     corrected_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
     model_version_id: Mapped[int | None] = mapped_column(

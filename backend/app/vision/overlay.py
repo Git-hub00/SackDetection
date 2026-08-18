@@ -13,7 +13,7 @@ Overlay grammar (UX §2):
   orange  CROSSING / INSIDE_PENDING / EXIT_PENDING (in-flight)
   blue    COUNTED_INSIDE
   vehicle box + label chip; toggleable interior-zone outline
-  cyan    person / animal / road vehicle — seen and labelled, never counted (SAC-40)
+  cyan/fuchsia/yellow  person / vehicle / animal — counted per category, never cargo
   running NET count top-left; "+1"/"−1" flash for flash_ms at commit
   diagnostics (track ids, confidences) hidden unless enabled (FR-902)
 """
@@ -65,21 +65,34 @@ COLOR_CRITICAL = bgr(HEX_CRITICAL)
 COLOR_CHROME = bgr(HEX_CHROME)
 COLOR_TEXT = (255, 255, 255)
 
-#: SAC-40 context classes — a person, an animal, a passing road vehicle. One colour
-#: for all three, not three new ones: the five tokens above each carry a *counting*
-#: meaning, and a seven-colour frame makes "blue means counted" harder to read than
-#: it makes "cyan means dog" easier. What the box is, is on the chip.
-HEX_CONTEXT = "#0891b2"  # cyan-600 — outside the counting palette on purpose
-COLOR_CONTEXT = bgr(HEX_CONTEXT)
+#: SAC-40/41 presence classes — people, animals, road vehicles. Each now has its own
+#: counter, so each gets its own colour: an operator watching "People 3, Animals 1" has
+#: to be able to see which box made which number go up, and one shared colour would make
+#: that impossible without reading every chip.
+#:
+#: All three sit outside the five counting tokens above, which carry sack-state meaning.
+#: Nothing here may reuse green, orange or blue — a person drawn in "counted" blue would
+#: read as cargo.
+HEX_HUMAN = "#0891b2"  # cyan-600
+HEX_VEHICLE = "#c026d3"  # fuchsia-600
+HEX_ANIMAL = "#ca8a04"  # yellow-600
+COLOR_HUMAN = bgr(HEX_HUMAN)
+COLOR_VEHICLE = bgr(HEX_VEHICLE)
+COLOR_ANIMAL = bgr(HEX_ANIMAL)
 
-#: What the operator is shown for each context class. The COCO vehicle class is
-#: `road_vehicle` internally — never `vehicle`, which the session lifecycle consumes
-#: (SAC-40) — but on screen a lorry is a vehicle, so the internal safety name does
-#: not leak into the loading bay.
-CONTEXT_LABELS: dict[str, str] = {
+PRESENCE_COLORS: dict[str, tuple[int, int, int]] = {
+    "human": COLOR_HUMAN,
+    "vehicle": COLOR_VEHICLE,
+    "animal": COLOR_ANIMAL,
+}
+
+#: The chip text. The operator-facing word for `vehicle` is "Vehicle" even though the
+#: detection class behind it is `road_vehicle` — that name is a safety boundary in the
+#: code (it must never reach the session lifecycle) and has no business in a loading bay.
+PRESENCE_LABELS: dict[str, str] = {
     "human": "Person",
+    "vehicle": "Vehicle",
     "animal": "Animal",
-    "road_vehicle": "Vehicle",
 }
 
 #: FS-601 severity per banner: red for an outage or missing evidence, orange for
@@ -141,16 +154,20 @@ class FlashEvent:
 
 
 @dataclass(frozen=True)
-class ContextBox:
-    """One person / animal / road vehicle to draw, and nothing else.
+class PresenceBox:
+    """One person / vehicle / animal to draw, named by its operator-facing category.
 
-    Deliberately not a `TrackedObject`: it has no track id, because nothing about it
-    is remembered between frames and nothing downstream may treat it as countable
-    cargo. The type is the guarantee — you cannot hand one of these to the FSM.
+    Deliberately not a `TrackedObject`, even though a tracked object is where it comes
+    from: it carries no track id and no class name, so nothing downstream can mistake it
+    for cargo or feed it to the counting FSM. The type is the guarantee.
+
+    `category` rather than `class_name` on purpose. This is the boundary between the
+    detector's vocabulary and the operator's, and the crossing happens once, at
+    construction, rather than in every colour and label lookup.
     """
 
     bbox: BBox
-    class_name: str
+    category: str
     confidence: float
 
 
@@ -185,11 +202,15 @@ class OverlayStyle:
     #: having stopped reacting: boxes moved, the number changed a second later, and
     #: nothing connected the two.
     show_flashes: bool = True
-    #: Draw the people, animals and road vehicles the context model finds (SAC-40).
-    #: On everywhere by default, including kept artefacts: "who was standing at the
-    #: tailgate when that count happened" is exactly the question an evidence clip
-    #: gets asked, and a clip that dropped the boxes could not answer it.
-    show_context: bool = True
+    #: Draw the people, vehicles and animals being counted (SAC-41). On everywhere by
+    #: default, including kept artefacts: "who was standing at the tailgate when that
+    #: count happened" is exactly the question an evidence clip gets asked, and a clip
+    #: that dropped the boxes could not answer it.
+    #:
+    #: This is a RENDERING switch, not the operator's checkbox. An unselected category
+    #: never reaches this function at all — it is not detected. Turning this off hides
+    #: boxes for categories that are still being counted, which is why it stays on.
+    show_presence: bool = True
 
 
 @dataclass
@@ -208,10 +229,10 @@ class OverlayInput:
     flashes: list[FlashEvent] = field(default_factory=list)
     banners: list[str] = field(default_factory=list)
     vehicle_labels: dict[int, str] = field(default_factory=dict)
-    #: SAC-40: raw detections of the context classes, untracked and never counted.
-    #: Untracked on purpose — a person has no identity the count depends on, and
-    #: giving them a track id would put them in the same list the FSM reasons over.
-    context: list[ContextBox] = field(default_factory=list)
+    #: SAC-41: the people, vehicles and animals currently tracked, one box each.
+    #: Separate from `sacks`/`vehicles` because those two lists are what the counting FSM
+    #: reasons over, and nothing in here may enter that reasoning.
+    presence: list[PresenceBox] = field(default_factory=list)
     bring_up_model: bool = False
     #: FR-1307 requires the session status on saved video, not only in the UI.
     session_status: str = ""
@@ -278,11 +299,11 @@ def render(overlay: OverlayInput, style: OverlayStyle | None = None) -> np.ndarr
                 cv2.LINE_AA,
             )
 
-    # 2. Context objects (SAC-40), UNDER the counting boxes. A worker leaning over
-    #    the bed overlaps the sacks he is loading on almost every frame, and drawing
-    #    him on top would hide the one colour the count depends on.
-    if style.show_context:
-        _draw_context(canvas, overlay, style, font)
+    # 2. People, vehicles and animals (SAC-41), UNDER the counting boxes. A worker
+    #    leaning over the bed overlaps the sacks he is loading on almost every frame,
+    #    and drawing him on top would hide the one colour the count depends on.
+    if style.show_presence:
+        _draw_presence(canvas, overlay, style, font)
 
     # 3. Vehicles with label chips.
     for vehicle in sorted(overlay.vehicles, key=lambda v: v.track_id):
@@ -431,18 +452,18 @@ def _count_contradicts_states(overlay: OverlayInput) -> bool:
     return any(overlay.track_states.get(sack.track_id) in _COUNTED_STATES for sack in overlay.sacks)
 
 
-def _draw_context(
+def _draw_presence(
     canvas: np.ndarray,
     overlay: OverlayInput,
     style: OverlayStyle,
     font: int,
 ) -> None:
-    """People, animals and road vehicles: seen, labelled, never counted (SAC-40).
+    """People, vehicles and animals — each in its own colour, none of them cargo.
 
-    Thinner boxes than the counting grammar and one colour outside it, because the
-    honest message is "the system can see this, and it is not cargo". A person drawn
-    in the same weight as a sack invites the reading that it was counted, and the one
-    thing this overlay must never do is imply a count that did not happen.
+    Thinner boxes than the counting grammar, because the honest message is "the system
+    can see this, and it is not a sack". A person drawn at the same weight as a sack
+    invites the reading that they were counted as one, and the one thing this overlay
+    must never do is imply a count that did not happen.
 
     Sorted, like everything else here: evidence clips are regenerated from stored
     observations and must come out byte-identical (TDD §9), so draw order cannot
@@ -451,16 +472,17 @@ def _draw_context(
     import cv2
 
     thickness = max(1, style.box_thickness - 1)
-    for box in sorted(overlay.context, key=lambda b: (b.class_name, b.bbox)):
+    for box in sorted(overlay.presence, key=lambda b: (b.category, b.bbox)):
         x1, y1, x2, y2 = (int(v) for v in box.bbox)
-        cv2.rectangle(canvas, (x1, y1), (x2, y2), COLOR_CONTEXT, thickness)
-        # An unmapped class still gets drawn under its own name rather than skipped:
-        # "there is something here we did not expect" is information, and silently
-        # dropping it would make a mis-mapped model look like a blind one.
-        label = CONTEXT_LABELS.get(box.class_name, box.class_name)
+        # An unmapped category still gets drawn, under its own name and in the neutral
+        # chrome: "there is something here we did not expect" is information, and
+        # silently dropping it would make a mis-configured model look like a blind one.
+        colour = PRESENCE_COLORS.get(box.category, COLOR_CHROME)
+        cv2.rectangle(canvas, (x1, y1), (x2, y2), colour, thickness)
+        label = PRESENCE_LABELS.get(box.category, box.category)
         if style.show_diagnostics:
             label = f"{label} {box.confidence:.2f}"
-        _chip(canvas, label, (x1, max(0, y1 - 6)), COLOR_CONTEXT, style, font)
+        _chip(canvas, label, (x1, max(0, y1 - 6)), colour, style, font)
 
 
 def _chip(

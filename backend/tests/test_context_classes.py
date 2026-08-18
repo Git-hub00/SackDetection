@@ -21,6 +21,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
+from app.vision.categories import ALL_CATEGORIES
 from app.vision.counting_fsm import CountingFsm, FsmParams
 from app.vision.detect import (
     COCO_CONTEXT_MAP,
@@ -34,11 +35,12 @@ from app.vision.detect import (
     build_context_detector,
 )
 from app.vision.overlay import (
-    COLOR_CONTEXT,
-    CONTEXT_LABELS,
-    ContextBox,
+    COLOR_HUMAN,
+    PRESENCE_COLORS,
+    PRESENCE_LABELS,
     OverlayInput,
     OverlayStyle,
+    PresenceBox,
     render,
 )
 from app.vision.pipeline import Calibration, CameraPipeline, ShadowSink
@@ -202,27 +204,31 @@ class TestEachContextClassHasItsOwnConfidenceFloor:
 
 class TestTheOperatorCanTellWhatTheBoxesAre:
     def test_a_context_box_is_drawn_in_its_own_colour(self) -> None:
-        boxes = [ContextBox(bbox=(40.0, 40.0, 120.0, 200.0), class_name="human", confidence=0.8)]
-        out = render(OverlayInput(frame=frame(), ts=0.0, context=boxes))
+        boxes = [PresenceBox(bbox=(40.0, 40.0, 120.0, 200.0), category="human", confidence=0.8)]
+        out = render(OverlayInput(frame=frame(), ts=0.0, presence=boxes))
         # Sampled on the box edge, not counted in the abstract: the point is that
         # something visibly different from a sack appears on the pixels.
-        assert tuple(int(v) for v in out[40, 80]) == COLOR_CONTEXT
+        assert tuple(int(v) for v in out[40, 80]) == COLOR_HUMAN
 
     def test_a_road_vehicle_is_labelled_vehicle_for_the_operator(self) -> None:
-        # The internal name exists to keep it away from the session lifecycle. A
-        # loading-bay screen saying "road_vehicle" would be leaking that decision
-        # at the one person it should not concern.
-        assert CONTEXT_LABELS["road_vehicle"] == "Vehicle"
-        assert CONTEXT_LABELS["human"] == "Person"
-        assert set(CONTEXT_LABELS) == set(CONTEXT_CLASSES)
+        # The internal detection class is `road_vehicle`, to keep it away from the
+        # session lifecycle. A loading-bay screen saying "road_vehicle" would be leaking
+        # that decision at the one person it should not concern.
+        assert PRESENCE_LABELS["vehicle"] == "Vehicle"
+        assert PRESENCE_LABELS["human"] == "Person"
+        # Every category that can be drawn has a label and a colour. One without either
+        # renders as an unnamed grey box, which reads as a bug in the detector.
+        drawable = set(ALL_CATEGORIES) - {"sack"}
+        assert drawable <= set(PRESENCE_LABELS)
+        assert drawable <= set(PRESENCE_COLORS)
 
     def test_context_boxes_can_be_switched_off(self) -> None:
-        boxes = [ContextBox(bbox=(40.0, 40.0, 120.0, 200.0), class_name="human", confidence=0.8)]
-        style = OverlayStyle(show_context=False)
+        boxes = [PresenceBox(bbox=(40.0, 40.0, 120.0, 200.0), category="human", confidence=0.8)]
+        style = OverlayStyle(show_presence=False)
         # Against a render of the SAME frame with no context boxes, not against the
         # bare frame: the running total is drawn either way, so comparing to the
         # blank input would pass for the wrong reason if the flag stopped working.
-        plain = render(OverlayInput(frame=frame(), ts=0.0, context=boxes), style)
+        plain = render(OverlayInput(frame=frame(), ts=0.0, presence=boxes), style)
         empty = render(OverlayInput(frame=frame(), ts=0.0), style)
         assert np.array_equal(plain, empty)
 
@@ -231,21 +237,21 @@ class TestTheOperatorCanTellWhatTheBoxesAre:
         # come out byte-identical. Detector output order is not stable, so the draw
         # order cannot depend on it.
         a = [
-            ContextBox(bbox=(10.0, 10.0, 50.0, 90.0), class_name="human", confidence=0.7),
-            ContextBox(bbox=(60.0, 20.0, 140.0, 100.0), class_name="road_vehicle", confidence=0.6),
+            PresenceBox(bbox=(10.0, 10.0, 50.0, 90.0), category="human", confidence=0.7),
+            PresenceBox(bbox=(60.0, 20.0, 140.0, 100.0), category="vehicle", confidence=0.6),
         ]
-        first = render(OverlayInput(frame=frame(), ts=0.0, context=a))
-        second = render(OverlayInput(frame=frame(), ts=0.0, context=list(reversed(a))))
+        first = render(OverlayInput(frame=frame(), ts=0.0, presence=a))
+        second = render(OverlayInput(frame=frame(), ts=0.0, presence=list(reversed(a))))
         assert hashlib.sha256(first.tobytes()).hexdigest() == (
             hashlib.sha256(second.tobytes()).hexdigest()
         )
 
-    def test_an_unmapped_class_is_still_drawn(self) -> None:
-        # A model configured with a class nobody added a label for is a mistake worth
-        # seeing on screen. Skipping the box would make a mis-mapped model
-        # indistinguishable from a model that found nothing.
-        boxes = [ContextBox(bbox=(40.0, 40.0, 120.0, 200.0), class_name="forklift", confidence=0.8)]
-        out = render(OverlayInput(frame=frame(), ts=0.0, context=boxes))
+    def test_an_unmapped_category_is_still_drawn(self) -> None:
+        # A category nobody added a label or colour for is a mistake worth seeing on
+        # screen. Skipping the box would make a mis-configured model indistinguishable
+        # from a model that found nothing.
+        boxes = [PresenceBox(bbox=(40.0, 40.0, 120.0, 200.0), category="forklift", confidence=0.8)]
+        out = render(OverlayInput(frame=frame(), ts=0.0, presence=boxes))
         assert not np.array_equal(out, frame())
 
 
@@ -323,7 +329,7 @@ class TestTheWholePipelineDrawsContextAndCountsNone:
         # box, and a test pinned to a single coordinate would be reporting on the
         # counter's font metrics instead of on whether the person was drawn.
         crop = annotated[-1][10:56, 10:61]
-        assert np.any(np.all(crop == COLOR_CONTEXT, axis=-1)), (
+        assert np.any(np.all(crop == COLOR_HUMAN, axis=-1)), (
             "a person outside the bed was silently discarded"
         )
 

@@ -18,6 +18,8 @@ from typing import Any, Literal
 import numpy as np
 import structlog
 
+from app.vision.categories import ALL_CATEGORIES, DETECTION_CLASS
+
 log = structlog.get_logger("detect")
 
 #: What a detection can be.
@@ -492,18 +494,66 @@ class CompositeDetector(Detector):
         context: Detector | None,
         *,
         class_floors: dict[str, float] | None = None,
+        categories: frozenset[str] | None = None,
     ) -> None:
         self._primary = primary
         self._context = context
         self._floors = dict(CONTEXT_MIN_CONFIDENCE if class_floors is None else class_floors)
-        # The primary's name, unchanged: this string is stamped on every observation and
-        # on a session's model_version_id, and it must go on identifying the model that
-        # produced the COUNTS. What was drawn beside them is not part of that claim.
         self.model_version_name = primary.model_version_name
+        self.set_categories(
+            frozenset(ALL_CATEGORIES) if categories is None else frozenset(categories)
+        )
+
+    def set_categories(self, categories: frozenset[str]) -> None:
+        """Follow the operator's checkboxes (SAC-41).
+
+        The requirement is that an unselected category is *ignored completely* — not
+        detected, not drawn, not counted — so this does not filter results afterwards:
+        it decides which models run at all. That is the only version of the rule that is
+        both true and worth having, because filtering after inference would still spend
+        the frame time and would still put the boxes one bug away from the screen.
+
+        The consequence worth stating: with **Sack** unselected the mill model does not
+        run, and the mill model is the only source of the `vehicle` class that starts and
+        ends loads automatically (FS-401). Loads then have to be started and ended by
+        hand. That is not a loss on a fixed-bed calibration, which derives no vehicle
+        anyway, and the dashboard says so beside the checkboxes rather than leaving an
+        operator to discover it.
+        """
+        self._categories = frozenset(categories)
+        wanted = {DETECTION_CLASS[c] for c in ALL_CATEGORIES if c in self._categories}
+        if self._run_primary_for(self._categories):
+            # The mill model's own `vehicle` class is kept whatever the checkboxes say.
+            # It is not a counted category — `DETECTION_CLASS["vehicle"]` is
+            # `road_vehicle` — it is how FS-401 knows a truck arrived and where its bed
+            # is. Filtering it out because "Vehicle" is unticked would stop sacks being
+            # counted, which is the opposite of what unticking Vehicle asks for.
+            wanted.add("vehicle")
+        self._wanted_classes = frozenset(wanted)
+        # `sack` gates the mill model; anything else gates the context model. Recomputed
+        # here rather than asked per frame, because it is answered once per selection
+        # change and per-frame work in the detector is what costs the count its rate.
+        self._run_primary = self._run_primary_for(self._categories)
+        self._run_context = bool(self._categories - {"sack"})
+
+    @staticmethod
+    def _run_primary_for(categories: frozenset[str]) -> bool:
+        return "sack" in categories
+
+    @property
+    def categories(self) -> frozenset[str]:
+        return self._categories
 
     def detect(self, image: np.ndarray) -> list[Detection]:
-        found = self._primary.detect(image)
-        if self._context is None:
+        # The mill model is skipped entirely when sacks are not being counted. This is
+        # the whole speed argument for the checkboxes: it is ~750 ms of the frame budget
+        # on the deployment VM, against ~95 ms for the context model.
+        found = (
+            [d for d in self._primary.detect(image) if d.class_name in self._wanted_classes]
+            if self._run_primary
+            else []
+        )
+        if self._context is None or not self._run_context:
             return found
         try:
             extra = self._context.detect(image)
@@ -523,6 +573,11 @@ class CompositeDetector(Detector):
     def _admits(self, detection: Detection) -> bool:
         """Whether one context detection is trustworthy enough to draw."""
         if detection.class_name not in CONTEXT_CLASSES:
+            return False
+        # The selection is checked here as well as by `_run_context`, and that is not
+        # redundant: `_run_context` is true when ANY of the three is selected, so with
+        # only People ticked this is what stops an animal reaching the frame.
+        if detection.class_name not in self._wanted_classes:
             return False
         floor = self._floors.get(detection.class_name)
         if floor is None:

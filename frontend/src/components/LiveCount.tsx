@@ -23,18 +23,73 @@ import { useFetch } from '../hooks/useFetch'
 import { useLive, useLiveMessages } from '../ws/LiveContext'
 import { Button, ErrorNote } from './common'
 
-function Figure({ label, value, tone }: { label: string; value: number; tone: string }) {
+/** One figure. `big` is reserved for sacks — the number this system exists to produce
+ *  and the one an operator is accountable for (UX principle 1). Making all four the same
+ *  size would leave the reader to decide which matters, which is a decision the screen
+ *  should already have made. */
+function Figure({
+  label,
+  value,
+  tone,
+  frame,
+  big = false,
+}: {
+  label: string
+  value: number
+  tone: string
+  frame: string
+  big?: boolean
+}) {
   return (
-    <div className="rounded-lg border border-ok/40 bg-ok/10 px-4 py-5 text-center">
+    <div className={`rounded-lg border px-4 py-5 text-center ${frame}`}>
       <p className="text-sm font-semibold uppercase tracking-wider text-slate-400">{label}</p>
-      <p className={`mt-1 font-bold tabular-nums leading-none text-7xl sm:text-9xl ${tone}`}>
+      <p
+        className={`mt-1 font-bold tabular-nums leading-none ${
+          big ? 'text-7xl sm:text-9xl' : 'text-4xl sm:text-5xl'
+        } ${tone}`}
+      >
         {value}
       </p>
     </div>
   )
 }
 
-export function LiveCount({ areaId }: { areaId: number | null }) {
+/** Only the categories being counted get a figure.
+ *
+ *  A tile reading 0 for a category the AI is not looking at is a lie of the most ordinary
+ *  kind: 0 means "none were there", and the truth is "nobody asked". An absent tile
+ *  cannot be misread that way, and the checkbox panel directly above says which ones are
+ *  off — so the reason for the absence is on the same screen. */
+type PresenceKey = 'human' | 'vehicle' | 'animal'
+
+const PRESENCE: { key: PresenceKey; label: string; tone: string; frame: string }[] = [
+  { key: 'human', label: 'People seen', tone: 'text-person', frame: 'border-person/40 bg-person/10' },
+  {
+    key: 'vehicle',
+    label: 'Vehicles seen',
+    tone: 'text-vehicleTint',
+    frame: 'border-vehicleTint/40 bg-vehicleTint/10',
+  },
+  {
+    key: 'animal',
+    label: 'Animals seen',
+    tone: 'text-animalTint',
+    frame: 'border-animalTint/40 bg-animalTint/10',
+  },
+]
+
+/** Every figure key, for the "selection not known yet" fallback above. */
+const ALL_KEYS: string[] = ['sack', ...PRESENCE.map((p) => p.key)]
+
+export function LiveCount({
+  areaId,
+  selected,
+}: {
+  areaId: number | null
+  /** Which categories are being counted, owned by the page so this and the checkbox panel
+   *  cannot hold two different answers. `null` means "not known yet". */
+  selected: string[] | null
+}) {
   const { resyncKey } = useLive()
   const [busy, setBusy] = useState(false)
   const [actionError, setActionError] = useState<string | null>(null)
@@ -52,7 +107,25 @@ export function LiveCount({ areaId }: { areaId: number | null }) {
     () => api.sessions({ status: 'ACTIVE,DEPARTING', per_page: 1 }),
     [resyncKey],
   )
-  const [live, setLive] = useState<{ loaded: number; removed: number; net: number } | null>(null)
+  const [live, setLive] = useState<{
+    loaded: number
+    removed: number
+    net: number
+    human: number
+    vehicle: number
+    animal: number
+  } | null>(null)
+  // Which categories are being counted, so a figure is shown only for something actually
+  // being looked for. Refetched on resync alongside the session for the same reason: a
+  // reconnecting client must not carry a stale idea of what the cameras are doing.
+  // Unknown selection falls back to showing EVERY figure, not none.
+  //
+  // The two failure directions are not equal. Showing a tile for a category nobody is
+  // counting displays a 0 that is arguably misleading — but hiding the sack figure while
+  // that request is in flight or has failed removes the number the operator is actually
+  // watching, mid-load, for a reason nothing on screen explains. A momentary extra zero
+  // is recoverable; a blank where the count was is not.
+  const counting = selected ?? ALL_KEYS
 
   const session: SessionSummary | undefined = open.data?.items?.[0]
 
@@ -63,7 +136,14 @@ export function LiveCount({ areaId }: { areaId: number | null }) {
           // Straight from the message, not `previous + 1`: the server sends the
           // post-commit totals, and adding locally would drift the moment one
           // message is missed.
-          setLive({ loaded: message.loaded, removed: message.removed, net: message.net })
+          setLive({
+            loaded: message.loaded,
+            removed: message.removed,
+            net: message.net,
+            human: message.human_count,
+            vehicle: message.vehicle_count,
+            animal: message.animal_count,
+          })
         }
         if (message.t === 'session') {
           setLive(null)
@@ -78,6 +158,9 @@ export function LiveCount({ areaId }: { areaId: number | null }) {
     loaded: session?.loaded_count ?? 0,
     removed: session?.removed_count ?? 0,
     net: session?.net_count ?? 0,
+    human: session?.human_count ?? 0,
+    vehicle: session?.vehicle_count ?? 0,
+    animal: session?.animal_count ?? 0,
   }
 
   const act = async (run: () => Promise<unknown>) => {
@@ -133,10 +216,43 @@ export function LiveCount({ areaId }: { areaId: number | null }) {
           that stand would be the display misleading the person relying on it. So it is
           a small line under the number rather than a tile beside it — present when it
           changes the meaning, absent when it does not. */}
-      <Figure label="Sacks loaded" value={counts.loaded} tone="text-ok" />
-      {counts.removed > 0 && (
-        <p className="mt-2 text-center text-sm text-warn">
-          {counts.removed} taken back off — {counts.net} still on the truck
+      {counting.includes('sack') && (
+        <>
+          <Figure
+            label="Sacks loaded"
+            value={counts.loaded}
+            tone="text-ok"
+            frame="border-ok/40 bg-ok/10"
+            big
+          />
+          {counts.removed > 0 && (
+            <p className="mt-2 text-center text-sm text-warn">
+              {counts.removed} taken back off — {counts.net} still on the truck
+            </p>
+          )}
+        </>
+      )}
+
+      {/* "seen", not "counted", and it is the whole point of the wording. A sack total is
+          a number of loading events; a people total is a number of different individuals
+          who appeared. Labelling both "count" would invite adding them up. */}
+      {PRESENCE.some((p) => counting.includes(p.key)) && (
+        <div className="mt-3 grid gap-2 sm:grid-cols-3">
+          {PRESENCE.filter((p) => counting.includes(p.key)).map((p) => (
+            <Figure
+              key={p.key}
+              label={p.label}
+              value={counts[p.key]}
+              tone={p.tone}
+              frame={p.frame}
+            />
+          ))}
+        </div>
+      )}
+
+      {counting.length === 0 && (
+        <p className="rounded border border-warn/40 bg-warn/15 px-2 py-3 text-center text-sm font-medium text-warn">
+          Nothing is selected to count — tick a category below.
         </p>
       )}
 

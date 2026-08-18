@@ -1873,3 +1873,56 @@ class TestEndingALoadTellsTheWorkers:
         assert started.status_code == 201, started.text
         ended = client.post(f"/api/sessions/{started.json()['id']}/end")
         assert ended.status_code == 200, ended.text
+
+
+class TestTheOperatorChoosesWhatIsCounted:
+    """SAC-41. The checkbox API, asserted through the app rather than the store."""
+
+    def test_a_fresh_install_counts_everything(self, client: TestClient) -> None:
+        body = client.get("/api/detection-categories").json()
+        assert body["available"] == ["sack", "human", "vehicle", "animal"]
+        assert body["selected"] == ["sack", "human", "vehicle", "animal"]
+
+    def test_the_available_list_comes_from_the_server(self, client: TestClient) -> None:
+        # The dashboard renders its checkboxes from this. A hard-coded copy in the UI
+        # would make a fifth category countable and invisible.
+        from app.vision.categories import ALL_CATEGORIES
+
+        assert client.get("/api/detection-categories").json()["available"] == list(ALL_CATEGORIES)
+
+    def test_a_selection_round_trips(self, client: TestClient) -> None:
+        put = client.put("/api/detection-categories", json={"selected": ["human", "sack"]})
+        assert put.status_code == 200
+        # Echoed in the canonical order, not the order posted: two clients posting the
+        # same set must see the same answer.
+        assert put.json()["selected"] == ["sack", "human"]
+        assert client.get("/api/detection-categories").json()["selected"] == ["sack", "human"]
+
+    def test_an_empty_selection_is_stored_not_rejected(self, client: TestClient) -> None:
+        assert client.put("/api/detection-categories", json={"selected": []}).status_code == 200
+        assert client.get("/api/detection-categories").json()["selected"] == []
+
+    def test_an_unknown_category_is_dropped_and_reported(self, client: TestClient) -> None:
+        # Dropped rather than 422: a client sending a category this build does not have
+        # should see it missing from the answer, not lose the whole request.
+        body = client.put("/api/detection-categories", json={"selected": ["sack", "dragon"]}).json()
+        assert body["selected"] == ["sack"]
+
+    def test_unticking_sack_says_loads_must_be_started_by_hand(self, client: TestClient) -> None:
+        # Automatic load start/end is driven by the mill model's vehicle class, and that
+        # model does not run when sacks are unselected. Surfaced by the API so the screen
+        # can say so, rather than left for an operator to discover when a load will not
+        # open.
+        assert client.put("/api/detection-categories", json={"selected": ["human"]}).json()[
+            "manual_sessions_required"
+        ]
+        assert not client.put("/api/detection-categories", json={"selected": ["sack"]}).json()[
+            "manual_sessions_required"
+        ]
+
+    def test_the_apply_delay_is_stated(self, client: TestClient) -> None:
+        # The workers re-read on a TTL, so a change is not instant. The UI shows this
+        # number rather than implying it was applied the moment the box was ticked.
+        from app.services.detection_settings import SELECTION_TTL_S
+
+        assert client.get("/api/detection-categories").json()["apply_delay_s"] == SELECTION_TTL_S

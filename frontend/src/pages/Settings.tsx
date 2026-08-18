@@ -23,6 +23,7 @@ import { api, type Area, type Camera } from '../api/client'
 import { useFetch } from '../hooks/useFetch'
 import { useLive } from '../ws/LiveContext'
 import { CalibrationEditor, type Point } from '../components/CalibrationEditor'
+import { DetectionCategories } from '../components/DetectionCategories'
 import { LiveCamera } from '../components/LiveCamera'
 import { LiveCount } from '../components/LiveCount'
 import {
@@ -52,6 +53,10 @@ export function CamerasOnly() {
   const { resyncKey } = useLive()
   const areas = useFetch(() => api.areas(), [resyncKey])
   const cameras = useFetch(() => api.cameras(), [resyncKey])
+  // Fetched once, here, and handed to both the counters and the checkboxes. They fetched
+  // it separately at first, and ticking a box then updated the checkbox while the figure
+  // beside it stayed hidden — one fact with two answers on one screen.
+  const categories = useFetch(() => api.detectionCategories(), [resyncKey])
   const list = cameras.data ?? []
   // The counting camera first: its numbers are the ones that reach the record, so it
   // is the one somebody watching a load needs on screen.
@@ -76,7 +81,18 @@ export function CamerasOnly() {
       {watching.map((camera) => (
         <LiveCamera key={camera.id} camera={camera} />
       ))}
-      {list.length > 0 && <LiveCount areaId={areaId} />}
+      {list.length > 0 && (
+        <LiveCount areaId={areaId} selected={categories.data?.selected ?? null} />
+      )}
+      {/* Directly under the counters, not buried in the setup below. The checkboxes and
+          the figures they govern have to be readable together — a tile missing from above
+          is explained by a box unticked here, and putting them on separate screens would
+          make that connection something the operator has to remember. */}
+      <DetectionCategories
+        data={categories.data}
+        error={categories.error}
+        onChanged={categories.reload}
+      />
       <Cameras cameras={list} areas={areas.data ?? []} error={cameras.error} onChanged={reloadAll} />
       {/* Only while there are none. A camera cannot be created without an area, so this
           panel has to exist to bootstrap a fresh install — but once one exists it is

@@ -28,6 +28,12 @@ export interface SessionSummary {
   loaded_count: number
   removed_count: number
   net_count: number
+  /** SAC-41 per-category totals. These count DISTINCT INDIVIDUALS SEEN, where
+   *  `loaded_count` counts loading events — a different question, so they are never
+   *  added to it or to each other. The UI says "seen" for exactly that reason. */
+  human_count: number
+  vehicle_count: number
+  animal_count: number
   corrected_net: number | null
   started_at: string | null
   ended_at: string | null
@@ -351,6 +357,13 @@ export const api = {
   },
 
   health: () => request<Health>('/api/health'),
+
+  detectionCategories: () => request<DetectionCategories>('/api/detection-categories'),
+  setDetectionCategories: (selected: string[]) =>
+    request<DetectionCategories>('/api/detection-categories', {
+      method: 'PUT',
+      body: JSON.stringify({ selected }),
+    }),
   storage: () => request<Storage>('/api/storage'),
   models: () => request<ModelVersion[]>('/api/models'),
 }
@@ -359,6 +372,22 @@ export const mediaUrl = (id: number) => `/api/media/${id}`
 export const streamUrl = (cameraId: number) => `/stream/${cameraId}.mjpeg`
 
 // ── Live socket ────────────────────────────────────────────────────────────
+
+/** SAC-41. What is being detected and counted.
+ *
+ *  `available` comes from the server rather than being a constant here, so the checkbox
+ *  list cannot fall behind the backend's vocabulary — a category the API can count and
+ *  the UI cannot show is a feature that appears not to exist. */
+export interface DetectionCategories {
+  available: string[]
+  selected: string[]
+  /** Seconds before a change reaches the workers. They re-read on a TTL, so a tick is
+   *  not instant; the screen says so rather than implying otherwise. */
+  apply_delay_s: number
+  /** True when Sack is unticked. Automatic load start/end rides on the mill model's
+   *  vehicle class, and that model does not run then. */
+  manual_sessions_required: boolean
+}
 
 export type LiveMessage =
   | { t: 'hello'; resync: string[]; bring_up_model: boolean; model_version_name: string | null }
@@ -374,7 +403,13 @@ export type LiveMessage =
       loaded: number
       removed: number
       net: number
-      event: 'LOAD' | 'REMOVE'
+      // Every total, on every message. The screen advances its figures from this, so a
+      // payload carrying only the sack pair would leave People frozen until a reload —
+      // right in the database and stale on the screen.
+      human_count: number
+      vehicle_count: number
+      animal_count: number
+      event: 'LOAD' | 'REMOVE' | 'HUMAN' | 'VEHICLE' | 'ANIMAL'
       ts: string
     }
   | { t: 'session'; session_id: number; status: SessionStatus }

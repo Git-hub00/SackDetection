@@ -27,7 +27,22 @@ from app.models import Alert, CountEvent, SessionRow
 
 log = structlog.get_logger("events")
 
-EventType = Literal["LOAD", "REMOVE"]
+#: LOAD/REMOVE are sack loading events. HUMAN/VEHICLE/ANIMAL are one-per-individual
+#: presence events (SAC-41) — the table's UNIQUE (session, camera, track, type) is what
+#: makes them one-per-individual, so no second dedup mechanism exists to disagree.
+EventType = Literal["LOAD", "REMOVE", "HUMAN", "VEHICLE", "ANIMAL"]
+
+#: Event type → the `sessions` column it increments. A dict rather than a chain of
+#: conditionals because `commit` must reject a type it has no column for: the invariant
+#: this file exists to protect is that the counters equal the event log, and an event
+#: stored without an increment breaks it just as badly as an increment without an event.
+COUNTER_COLUMN: dict[str, str] = {
+    "LOAD": "loaded_count",
+    "REMOVE": "removed_count",
+    "HUMAN": "human_count",
+    "VEHICLE": "vehicle_count",
+    "ANIMAL": "animal_count",
+}
 EventSource = Literal["LIVE", "CATCHUP", "UPLOAD"]
 
 
@@ -140,15 +155,18 @@ class EventCommitter(CommitSink):
         # Runtime guard, not just typing: CATCHUP/UPLOAD parsers feed this
         # choke point with untrusted data, and an unknown type would silently
         # break the counters == event-log invariant (FS-1101).
-        if draft.type not in ("LOAD", "REMOVE"):
-            error = ValueError(f"invalid event type {draft.type!r} — only LOAD/REMOVE count")
+        if draft.type not in COUNTER_COLUMN:
+            error = ValueError(
+                f"invalid event type {draft.type!r} — countable types are "
+                f"{', '.join(sorted(COUNTER_COLUMN))}"
+            )
             log.error("event_type_invalid", type=str(draft.type), session_id=draft.session_id)
             self._raise_system_alert(draft, error)
             return CommitResult(status="failed")
 
         session = self._factory()
         try:
-            column = SessionRow.loaded_count if draft.type == "LOAD" else SessionRow.removed_count
+            column = getattr(SessionRow, COUNTER_COLUMN[draft.type])
             # SAC-50. Scoped to an OPEN session, and the row count is checked.
             #
             # Observed on the deployed VM: session 3 was finalised at 06:35, then took
@@ -244,30 +262,54 @@ class EventCommitter(CommitSink):
         return CommitResult(
             status="committed",
             event_id=event_id,
-            loaded=counters[0],
-            removed=counters[1],
-            net=counters[2],
+            loaded=counters["loaded"],
+            removed=counters["removed"],
+            net=counters["net"],
         )
 
-    def _read_counters(self, session_id: int) -> tuple[int, int, int]:
+    def _read_counters(self, session_id: int) -> dict[str, int]:
+        """Every counter on the row, read back after the increment.
+
+        All five, not just the sack pair, because the websocket message below is what the
+        dashboard's live figures advance on. A payload carrying only loaded/removed would
+        leave the People figure frozen until the operator reloaded the page — and a
+        counter that is right in the database and stale on screen is the failure this
+        project is least willing to ship.
+        """
         with self._factory() as session:
             row = session.execute(
                 select(
-                    SessionRow.loaded_count, SessionRow.removed_count, SessionRow.net_count
+                    SessionRow.loaded_count,
+                    SessionRow.removed_count,
+                    SessionRow.net_count,
+                    SessionRow.human_count,
+                    SessionRow.vehicle_count,
+                    SessionRow.animal_count,
                 ).where(SessionRow.id == session_id)
             ).one()
-            return (row.loaded_count, row.removed_count, row.net_count)
+            # The presence keys are suffixed `_count` and the sack keys are not, which
+            # looks inconsistent and is deliberate. `loaded`/`removed`/`net` are the
+            # existing wire names and renaming them would break every client mid-upgrade.
+            # `vehicle` is ALREADY TAKEN on this message by the vehicle *label*
+            # ("Vehicle 1"), so a counter published under that name would silently
+            # overwrite a string with a number — the message would still parse, and the
+            # session label on screen would become an integer.
+            return {
+                "loaded": row.loaded_count,
+                "removed": row.removed_count,
+                "net": row.net_count,
+                "human_count": row.human_count,
+                "vehicle_count": row.vehicle_count,
+                "animal_count": row.animal_count,
+            }
 
-    def _publish(self, draft: EventDraft, counters: tuple[int, int, int]) -> None:
-        loaded, removed, net = counters
+    def _publish(self, draft: EventDraft, counters: dict[str, int]) -> None:
         message = json.dumps(
             {
                 "t": "count",
                 "session_id": draft.session_id,
                 "vehicle": draft.vehicle_label,
-                "loaded": loaded,
-                "removed": removed,
-                "net": net,
+                **counters,
                 "event": draft.type,
                 "ts": draft.ts.isoformat(),
             }
@@ -304,26 +346,34 @@ class EventCommitter(CommitSink):
             log.error("system_alert_write_failed", session_id=draft.session_id)
 
 
-def recompute_counters(session: Session, session_id: int) -> tuple[int, int]:
-    """Loaded/removed derived purely from the event log (FS-1101 source of truth)."""
+def recompute_all_counters(session: Session, session_id: int) -> dict[str, int]:
+    """Every counter derived purely from the event log (FS-1101 source of truth).
+
+    Keyed by column name and covering all five types, so a category added to
+    `COUNTER_COLUMN` is reconciled on restart without a second edit here. Recovery that
+    restored only loaded/removed would leave a session's people count at whatever
+    survived the crash while its sack count was rebuilt — one row half-derived and half-
+    remembered, with nothing to show which half.
+    """
     events = session.execute(
         select(CountEvent.type).where(CountEvent.session_id == session_id)
     ).scalars()
-    loaded = removed = 0
+    totals = {column: 0 for column in COUNTER_COLUMN.values()}
     for event_type in events:
-        if event_type == "LOAD":
-            loaded += 1
-        elif event_type == "REMOVE":
-            removed += 1
-    return loaded, removed
+        column = COUNTER_COLUMN.get(event_type)
+        if column is not None:
+            totals[column] += 1
+    return totals
+
+
+def recompute_counters(session: Session, session_id: int) -> tuple[int, int]:
+    """Loaded/removed only — the pair FS-1101's sack reconciliation is written against."""
+    totals = recompute_all_counters(session, session_id)
+    return totals["loaded_count"], totals["removed_count"]
 
 
 def restore_counters_from_events(session: Session, session_id: int) -> tuple[int, int]:
-    """Overwrite stored counters with event-derived truth; returns the pair."""
-    loaded, removed = recompute_counters(session, session_id)
-    session.execute(
-        update(SessionRow)
-        .where(SessionRow.id == session_id)
-        .values(loaded_count=loaded, removed_count=removed)
-    )
-    return loaded, removed
+    """Overwrite stored counters with event-derived truth; returns the loaded/removed pair."""
+    totals = recompute_all_counters(session, session_id)
+    session.execute(update(SessionRow).where(SessionRow.id == session_id).values(**totals))
+    return totals["loaded_count"], totals["removed_count"]

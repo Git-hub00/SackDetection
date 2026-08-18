@@ -173,6 +173,16 @@ class _GreedyIouTracker:
     def live_track_ids(self) -> list[int]:
         return sorted(self._slots)
 
+    def hits(self, track_id: int) -> int:
+        """How many frames this track has been seen on; 0 if it is not live.
+
+        Exposed because SAC-41 counts a person only after a few sightings, and the
+        alternative was for the caller to reach into `_slots`. A private attribute read
+        from another module is the same coupling with none of the documentation.
+        """
+        slot = self._slots.get(track_id)
+        return slot.hits if slot is not None else 0
+
 
 class SackTracker(_GreedyIouTracker):
     def __init__(self, params: TrackerParams | None = None) -> None:

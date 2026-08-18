@@ -42,15 +42,57 @@ from app.schemas.api import (
     CameraIn,
     CameraOut,
     CameraPatch,
+    DetectionCategoriesIn,
+    DetectionCategoriesOut,
     HealthOut,
     ModelVersionOut,
     RecordingIn,
     StorageOut,
 )
+from app.services.detection_settings import SELECTION_TTL_S, read_selection, write_selection
 from app.services.retention import storage_verdict
+from app.vision.categories import ALL_CATEGORIES, narrow
 from app.vision.geometry import polygon_area
 
 router = APIRouter(prefix="/api", tags=["system"])
+
+
+def _categories_out(selected: frozenset[str]) -> DetectionCategoriesOut:
+    """One builder, so GET and PUT cannot describe the same state differently.
+
+    They had every reason to diverge: PUT knows what it just wrote and GET reads the row
+    back, and a PUT that echoed its own input while GET reported the stored value would
+    make a rejected category look accepted until the next reload.
+    """
+    return DetectionCategoriesOut(
+        available=list(ALL_CATEGORIES),
+        selected=[c for c in ALL_CATEGORIES if c in selected],
+        apply_delay_s=SELECTION_TTL_S,
+        manual_sessions_required="sack" not in selected,
+    )
+
+
+@router.get("/detection-categories", response_model=DetectionCategoriesOut)
+def get_detection_categories(db: Session = DbSession) -> DetectionCategoriesOut:
+    """Which of sack / human / vehicle / animal are being detected and counted."""
+    return _categories_out(read_selection(db))
+
+
+@router.put("/detection-categories", response_model=DetectionCategoriesOut)
+def put_detection_categories(
+    body: DetectionCategoriesIn, db: Session = DbSession
+) -> DetectionCategoriesOut:
+    """Set the selection.
+
+    An unknown name is dropped rather than rejected with a 422, and the response says
+    what was actually stored — so a client sending a category this build does not have
+    sees it missing from `selected` instead of losing the whole request. Storing an empty
+    selection is allowed: "detect nothing" is a legitimate instruction, and refusing it
+    would be the system overruling the operator.
+    """
+    stored = write_selection(db, narrow(body.selected))
+    return _categories_out(stored)
+
 
 #: A loading zone smaller than this cannot contain a sack, so a camera calibrated
 #: with one counts nothing while reporting healthy. Roughly a 100x100 px region.

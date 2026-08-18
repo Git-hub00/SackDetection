@@ -56,6 +56,7 @@ LAST_FRAME_INTERVAL_S = 1.0
 
 def build_pipeline(settings: Settings, factory, camera: Camera, session_id: int):  # noqa: ANN201
     """Assemble the live pipeline for one camera."""
+    from app.services.detection_settings import SelectionWatcher
     from app.services.events import EventDraft  # noqa: F401 - re-exported for typing
     from app.vision.counting_fsm import CountingFsm, FsmParams
     from app.vision.health import CameraHealth
@@ -77,6 +78,11 @@ def build_pipeline(settings: Settings, factory, camera: Camera, session_id: int)
     # observation must be the model that actually produced it, not the config string
     # `auto`, which is what a session's `model_version_id` used to end up meaning.
     detector = _detector(settings, factory)
+    # SAC-41. The live worker follows the operator's checkboxes; the DB is the authority
+    # on a short TTL rather than an announcement channel, so a worker that was restarted
+    # or whose camera was offline converges on its own instead of holding a stale
+    # selection with nothing on screen to say so.
+    watcher = SelectionWatcher(factory)
     return CameraPipeline(
         camera_id=camera.id,
         session_id=session_id,
@@ -92,6 +98,7 @@ def build_pipeline(settings: Settings, factory, camera: Camera, session_id: int)
             idle_poll_s=settings.pipeline.idle_poll_s,
         ),
         detector=detector,
+        categories=lambda: watcher.current,
         tracker=TrackerBundle(
             model_version_name=detector.model_version_name,
             sacks=SackTracker(params),
