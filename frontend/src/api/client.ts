@@ -42,6 +42,15 @@ export interface SessionSummary {
   started_at: string | null
   ended_at: string | null
   finalized_at: string | null
+  /** SAC-58. Whole seconds, derived by the database from start and end.
+   *
+   *  `null` while the load is open — and that must be rendered as a running clock from
+   *  `started_at`, never as `0`. A zero here would read as "the load took no time" on a
+   *  load that has been running for an hour. */
+  duration_s: number | null
+  /** SAC-58. When the most recent count landed. Answers the question a total cannot:
+   *  is this load still counting, or has it gone quiet? */
+  last_count_at: string | null
   alert_count: number
   unreviewed_alert_count: number
   /** Some window of this session went unwatched — the count may be incomplete. */
@@ -109,6 +118,10 @@ export interface MediaAsset {
   id: number
   kind: string
   size_bytes: number
+  /** Where the bytes are: a path under the media root, or `s3://bucket/key` for a
+   *  SAC-59 session archive. The scheme is how a client knows which endpoint serves it —
+   *  `/api/media/{id}` cannot serve an object-store asset and answers 409 if asked. */
+  path: string
   camera_id: number | null
   ts_start: string | null
   ts_end: string | null
@@ -382,9 +395,31 @@ export const api = {
     }),
   storage: () => request<Storage>('/api/storage'),
   models: () => request<ModelVersion[]>('/api/models'),
+
+  /** SAC-59. Build this session's zip and put it in the object store.
+   *
+   *  Separate from the download on purpose: this is the call that can fail, and it fails
+   *  with a reason (409 no store configured, 502 store unreachable). A download link that
+   *  built the archive on demand would hide both. */
+  archiveSession: (id: number) =>
+    request<SessionArchive>(`/api/sessions/${id}/archive`, { method: 'POST' }),
+}
+
+/** SAC-59. What `archiveSession` reports back. */
+export interface SessionArchive {
+  session_id: number
+  key: string
+  uri: string
+  size_bytes: number
+  raw_bytes: number
+  videos: number
 }
 
 export const mediaUrl = (id: number) => `/api/media/${id}`
+/** The stored zip. A plain href rather than a fetch: the browser's own download UI
+ *  handles a large file better than anything this app would build, and there is nothing
+ *  to render. Returns 404 until the archive has been created. */
+export const sessionArchiveUrl = (id: number) => `/api/sessions/${id}/archive.zip`
 export const streamUrl = (cameraId: number) => `/stream/${cameraId}.mjpeg`
 
 // ── Live socket ────────────────────────────────────────────────────────────

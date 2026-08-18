@@ -115,7 +115,7 @@ export function CalibrationEditor({
 
   return (
     <div className="space-y-2">
-      <p className="text-xs text-slate-400">
+      <p className="text-xs text-inkMuted">
         {/* SAC-43: "what is calibration and bed options idk what was that". The old
             wording named the internal concepts — loading zone, bed band, fixed bed —
             and left the operator to work out which applied to their camera. It says
@@ -144,7 +144,7 @@ export function CalibrationEditor({
         ))}
       </div>
 
-      <p className="text-xs text-slate-500">
+      <p className="text-xs text-inkFaint">
         {drawing === 'zone'
           ? 'Click around the loading area. Use this when the whole truck is in shot.'
           : 'Click around the floor of the truck bed. Use this when the camera looks down INTO the truck and never sees the whole vehicle — a phone on a pole, for example. With this mode you press Start loading yourself; the system cannot spot a truck it cannot see.'}
@@ -157,7 +157,7 @@ export function CalibrationEditor({
         onMouseMove={move}
         onMouseUp={() => setDrag(null)}
         onMouseLeave={() => setDrag(null)}
-        className="relative select-none overflow-hidden rounded border border-slate-700 bg-black"
+        className="relative select-none overflow-hidden rounded border border-lineStrong bg-black"
       >
         {/* `h-auto`, not `aspect-video object-cover`.
          *
@@ -259,7 +259,7 @@ export function CalibrationEditor({
           Undo point
         </Button>
         <Button onClick={onCancel}>Cancel</Button>
-        <span className="text-xs text-slate-500">
+        <span className="text-xs text-inkFaint">
           zone {zone.length} point{zone.length === 1 ? '' : 's'} · bed outline {bed.length} point
           {bed.length === 1 ? '' : 's'} · band {(band.y1 * 100).toFixed(0)}% →{' '}
           {(band.y2 * 100).toFixed(0)}%

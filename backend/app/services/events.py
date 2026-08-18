@@ -18,7 +18,7 @@ from datetime import datetime
 from typing import Any, Literal, Protocol, cast
 
 import structlog
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
@@ -188,7 +188,16 @@ class EventCommitter(CommitSink):
                         SessionRow.id == draft.session_id,
                         SessionRow.status.in_(OPEN_SESSION_STATUSES),
                     )
-                    .values({column: column + 1})
+                    # SAC-58. `last_count_at` moves in the SAME statement as the
+                    # counter. Two statements would be two chances for one of them to
+                    # be rolled back on its own, and a "last counted at" that disagrees
+                    # with the count beside it is worse than not having one: it would
+                    # say a load had gone quiet while its total was still climbing.
+                    #
+                    # `draft.ts` and not now(): the question is when the sack crossed,
+                    # not when the row was written. Those differ by the retry queue's
+                    # depth, and on a catch-up replay they differ by hours.
+                    .values({column: column + 1, "last_count_at": draft.ts})
                 ),
             )
             if outcome.rowcount != 1:
@@ -374,7 +383,21 @@ def recompute_counters(session: Session, session_id: int) -> tuple[int, int]:
 
 
 def restore_counters_from_events(session: Session, session_id: int) -> tuple[int, int]:
-    """Overwrite stored counters with event-derived truth; returns the loaded/removed pair."""
+    """Overwrite stored counters with event-derived truth; returns the loaded/removed pair.
+
+    `last_count_at` is rebuilt in the same statement, for the reason the docstring above
+    gives about the category counters: a row half-derived from the event log and half
+    remembered from before the crash is a row nobody can tell which half of. A restored
+    session whose totals came from its events but whose "last counted at" survived the
+    crash would name a moment its own event log does not contain.
+    """
     totals = recompute_all_counters(session, session_id)
-    session.execute(update(SessionRow).where(SessionRow.id == session_id).values(**totals))
+    last_ts = session.execute(
+        select(func.max(CountEvent.ts)).where(CountEvent.session_id == session_id)
+    ).scalar_one_or_none()
+    session.execute(
+        update(SessionRow)
+        .where(SessionRow.id == session_id)
+        .values(**totals, last_count_at=last_ts)
+    )
     return totals["loaded_count"], totals["removed_count"]

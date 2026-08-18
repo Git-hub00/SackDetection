@@ -102,7 +102,7 @@ export function CameraTile({
   return (
     <div
       className={`relative overflow-hidden rounded-lg border bg-black ${
-        active ? 'border-info' : 'border-slate-800'
+        active ? 'border-info' : 'border-line'
       }`}
     >
       <button
@@ -126,8 +126,8 @@ export function CameraTile({
           className={`aspect-video w-full object-cover ${degraded ? 'hidden' : 'block'}`}
         />
         {degraded && !frozenAt && (
-          <div className="flex aspect-video w-full items-center justify-center bg-slate-950">
-            <span className="text-xs text-slate-600">no picture available</span>
+          <div className="flex aspect-video w-full items-center justify-center bg-surfaceMuted">
+            <span className="text-xs text-inkFaint">no picture available</span>
           </div>
         )}
       </button>
@@ -141,8 +141,8 @@ export function CameraTile({
         </div>
       )}
 
-      <div className="flex items-center justify-between gap-2 bg-slate-900/90 px-2 py-1">
-        <span className={`truncate ${compact ? 'text-xs' : 'text-sm'} text-slate-200`}>{name}</span>
+      <div className="flex items-center justify-between gap-2 bg-surface/95 px-2 py-1">
+        <span className={`truncate ${compact ? 'text-xs' : 'text-sm'} text-ink`}>{name}</span>
         <span className="flex shrink-0 items-center gap-2">
           {belowFloor && (
             <span className="rounded bg-warn/20 px-1.5 py-0.5 text-[10px] font-semibold text-warn">

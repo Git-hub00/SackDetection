@@ -40,9 +40,9 @@ export function LiveCamera({ camera }: { camera: Camera }) {
   const rate = camera.analysis_fps
 
   return (
-    <div className="overflow-hidden rounded-lg border border-slate-800 bg-slate-950">
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 px-3 py-2">
-        <span className="flex items-center gap-2 text-sm font-semibold text-slate-100">
+    <div className="overflow-hidden rounded-lg border border-line bg-surfaceMuted">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-3 py-2">
+        <span className="flex items-center gap-2 text-sm font-semibold text-ink">
           {camera.name}
           {camera.is_primary && (
             <span className="rounded bg-info/20 px-1.5 py-0.5 text-[10px] font-semibold text-info">
@@ -50,7 +50,7 @@ export function LiveCamera({ camera }: { camera: Camera }) {
             </span>
           )}
         </span>
-        <span className="flex items-center gap-3 text-xs text-slate-400">
+        <span className="flex items-center gap-3 text-xs text-inkMuted">
           {/* Stated even when it is fine: a rate shown only when bad is a rate an
               operator cannot sanity-check, and "no number" then means both "good"
               and "not measured". */}
@@ -69,7 +69,7 @@ export function LiveCamera({ camera }: { camera: Camera }) {
               next action differs. "Waiting" means press start on the phone; anything else
               means go and look at the network. The banner below says it too, but this is
               the space they are already staring at. */}
-          <span className="text-sm text-slate-500">
+          <span className="text-sm text-inkFaint">
             {camera.banners.some((b) => b.includes('Waiting for the camera'))
               ? 'waiting for the camera to start — press start on the phone'
               : 'no picture — the camera is not sending'}

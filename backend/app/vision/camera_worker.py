@@ -25,7 +25,6 @@ from __future__ import annotations
 import json
 import time
 from collections import deque
-from pathlib import Path
 
 import structlog
 
@@ -635,19 +634,9 @@ def run(camera_id: int) -> None:  # pragma: no cover - the loop is a process ent
             return
         db.expunge(camera)
 
-    # `media_root=None` is what turns evidence-clip writing off: AlertService then
-    # has nowhere to put a clip, so it records the alert and stores no video
-    # (SAC-42, clips.store). The switch is here because this is the only place a
-    # media root is supplied on the live path — one seam, rather than a branch
-    # threaded through the service.
-    alerts = AlertService(
-        factory,
-        make_redis(settings.redis_url),
-        media_root=Path(settings.media_root) if settings.clips.store else None,
-        clip_pre_s=settings.clips.pre_s,
-        clip_post_s=settings.clips.post_s,
-        clip_retention_days=settings.clips.retention_days,
-    )
+    # SAC-57: no media root, no clip knobs. An uncertainty is a sentence on a row
+    # now, not twenty seconds of video, so AlertService has nothing to configure.
+    alerts = AlertService(factory, make_redis(settings.redis_url))
     pipeline = build_pipeline(settings, factory, camera, session_id=NO_SESSION)
     # Built after the pipeline so it can be handed the pipeline's own CameraHealth: the
     # low-rate warning has to reach the burned-in overlay, not only the camera card.
@@ -713,7 +702,6 @@ def run(camera_id: int) -> None:  # pragma: no cover - the loop is a process ent
                 session_id=session,
                 camera_id=camera_id,
                 message=f"{message} (track {track_id})",
-                trigger_ts=wall_ts,
             )
         except Exception as exc:  # noqa: BLE001 - a flag failing must not stop counting
             log.error("uncertainty_alert_failed", code=code, session_id=session, error=str(exc))

@@ -127,23 +127,6 @@ class QualityFloorCfg(_Section):
     min_fps: int = Field(gt=0)
 
 
-class ClipsCfg(_Section):
-    pre_s: float = Field(gt=0)
-    post_s: float = Field(gt=0)
-    retention_days: int = Field(gt=0)
-    #: SAC-42. False = raise the uncertainty, keep NO video for it. The product owner
-    #: does not want evidence footage retained, and a clip is 20 s of burned-in video
-    #: per uncertainty against a storage guard that stops recording when the disk
-    #: fills. The alert row itself is one line of text and still recorded — an
-    #: uncertain count that nothing flags is the failure this project exists to avoid.
-    store: bool = True
-
-
-class RingCfg(_Section):
-    window_s: float = Field(gt=0)
-    segment_len_s: float = Field(gt=0)
-
-
 class UploadsCfg(_Section):
     max_bytes: int = Field(gt=0)
     containers: list[str]
@@ -201,6 +184,35 @@ class ModelCfg(_Section):
     context_confidence: float = Field(default=0.45, ge=0.0, le=1.0)
 
 
+class ObjectStoreCfg(_Section):
+    """SAC-59. MinIO (or any S3-compatible store) for session archives.
+
+    Credentials are NOT here. They come from the environment, because this file is
+    committed and bind-mounted; a key written here is a key in git history. `enabled` is
+    a deployment decision and belongs in config, the keys do not.
+    """
+
+    enabled: bool = False
+    endpoint: str = "minio:9000"
+    bucket: str = "sackcount-sessions"
+    secure: bool = False
+    region: str = ""
+    #: Deflate level applied inside the zip, 0-9.
+    #:
+    #: **Measured on this site's own footage, because the intuition is wrong.** Eight
+    #: files from the media volume, 4.7-6.2 MB each: the video deflates to
+    #: **99.46%-99.87%** of its original size at 116-232 ms per file, while the event CSV
+    #: beside it compresses **12x**. H.264 is already entropy-coded — there is nothing
+    #: for deflate to find.
+    #:
+    #: So the default compresses the text members and stores the video, and
+    #: `compress_video` is off. Raise either if a site would rather spend the CPU.
+    compress_level: int = Field(default=6, ge=0, le=9)
+    #: Deflate the video member too. On the figures above that is minutes of CPU across
+    #: a day of sessions to save a fraction of a percent. It corrupts nothing, it costs.
+    compress_video: bool = False
+
+
 class ServerCfg(_Section):
     bind: str
     port: int = Field(gt=0, lt=65536)
@@ -221,24 +233,12 @@ class FileConfig(_Section):
     sessions: SessionsCfg
     health: HealthCfg
     quality_floor: QualityFloorCfg
-    clips: ClipsCfg
-    ring: RingCfg
     uploads: UploadsCfg
     storage: StorageCfg
     stream_out: StreamOutCfg
     model: ModelCfg
+    object_store: ObjectStoreCfg
     server: ServerCfg
-
-    @model_validator(mode="after")
-    def _ring_window_holds_a_whole_clip(self) -> FileConfig:
-        required = self.clips.pre_s + self.clips.post_s + self.ring.segment_len_s
-        if self.ring.window_s < required:
-            raise ValueError(
-                f"ring.window_s ({self.ring.window_s}) must be at least "
-                f"clips.pre_s + clips.post_s + ring.segment_len_s ({required}); a shorter "
-                "window truncates every evidence clip's pre-roll with no warning"
-            )
-        return self
 
 
 class Settings(_Section):
@@ -250,18 +250,21 @@ class Settings(_Section):
     sessions: SessionsCfg
     health: HealthCfg
     quality_floor: QualityFloorCfg
-    clips: ClipsCfg
-    ring: RingCfg
     uploads: UploadsCfg
     storage: StorageCfg
     stream_out: StreamOutCfg
     model: ModelCfg
+    object_store: ObjectStoreCfg
     server: ServerCfg
 
     database_url: str
     redis_url: str
     media_root: str
     tz: str
+    #: SAC-59. Empty when object storage is off. `build_object_store` refuses a store
+    #: that is enabled with these unset rather than starting and failing on first use.
+    minio_access_key: str = ""
+    minio_secret_key: str = ""
 
 
 def _env(name: str) -> str | None:
@@ -306,4 +309,6 @@ def load_settings(path: str | os.PathLike[str] | None = None) -> Settings:
         redis_url=_required_env("REDIS_URL"),
         media_root=_env("MEDIA_ROOT") or file_cfg.storage.root,
         tz=_env("TZ") or "UTC",
+        minio_access_key=_env("MINIO_ACCESS_KEY") or "",
+        minio_secret_key=_env("MINIO_SECRET_KEY") or "",
     )

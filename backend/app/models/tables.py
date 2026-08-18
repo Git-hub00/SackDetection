@@ -155,6 +155,33 @@ class SessionRow(Base):
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     finalized_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # SAC-58. How long the load ran, in whole seconds, DERIVED by the database rather
+    # than written by the application.
+    #
+    # A generated column cannot drift from the two timestamps it is computed from, and
+    # an application-set duration can: the finalize path is reached from four places
+    # (manual end, automatic finalize, restart recovery, upload completion) and one of
+    # them forgetting the write would leave a row whose duration disagreed with its own
+    # start and end. Nobody would notice, because a wrong duration looks exactly like a
+    # right one.
+    #
+    # NULL while the load is open, and that is correct rather than a gap: the duration
+    # of something still happening is not a fact, it is a stopwatch reading. The live
+    # elapsed time is computed in the UI from `started_at`, where it is obviously a
+    # moving number.
+    duration_s: Mapped[int | None] = mapped_column(
+        Integer,
+        Computed("floor(extract(epoch from (ended_at - started_at)))::int", persisted=True),
+    )
+    # SAC-58. When the most recent count landed on this session. Written in the SAME
+    # transaction as the count itself (see services/events.py), so it cannot be stale
+    # with respect to the counters beside it.
+    #
+    # The question it answers is one an operator asks constantly and could not
+    # previously get without scanning the event log: *is this load still counting, or
+    # has it gone quiet?* A count total on its own cannot distinguish a finished load
+    # from a camera that stopped seeing sacks ten minutes ago.
+    last_count_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     upload_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     # returned-vehicle, failover, restart notes (FS-403/502, FS-1101)
     notes: Mapped[list] = mapped_column(

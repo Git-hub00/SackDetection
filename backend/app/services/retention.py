@@ -46,7 +46,17 @@ EXPIRABLE_KINDS = frozenset({"CLIP", "FULL_VIDEO", "ANNOTATED"})
 #: FS-808 for the uploads. A stray retention date on one of these is treated as a
 #: mistake rather than an instruction.
 PROTECTED_KINDS = frozenset(
-    {"IMAGE_FIRST", "IMAGE_FINAL", "UPLOAD_SRC", "UPLOAD_ANNOTATED", "REF_FRAME"}
+    {
+        "IMAGE_FIRST",
+        "IMAGE_FINAL",
+        "UPLOAD_SRC",
+        "UPLOAD_ANNOTATED",
+        "REF_FRAME",
+        # SAC-59. A session archive lives in the object store, not on this disk, so the
+        # sweep could not delete the bytes even if it tried — but it could delete the ROW
+        # that says where they are, leaving an orphan in the bucket nothing points at.
+        "SESSION_ARCHIVE",
+    }
 )
 
 Level = str  # "OK" | "WARN" | "ALERT" | "STOP"

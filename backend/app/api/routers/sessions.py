@@ -13,11 +13,17 @@ import json
 from datetime import UTC, datetime
 
 import structlog
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Response
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.api.deps import AppSettings, DbSession, active_model, show_bring_up_banner
+from app.api.deps import (
+    AppSettings,
+    DbSession,
+    MaybeObjectStore,
+    active_model,
+    show_bring_up_banner,
+)
 from app.core.settings import Settings
 from app.models import Alert, Correction, CountEvent, Gap, MediaAsset, ModelVersion, SessionRow
 from app.schemas.api import (
@@ -28,12 +34,15 @@ from app.schemas.api import (
     GapOut,
     MediaOut,
     Page,
+    SessionArchiveOut,
     SessionDetail,
     SessionPage,
     SessionStartIn,
     SessionSummary,
 )
+from app.services.object_store import ObjectStore, ObjectStoreError
 from app.services.recovery import NOT_VERIFIED
+from app.services.session_archive import ArchiveError, archive_key, archive_session
 from app.vision.categories import narrow, to_payload
 
 log = structlog.get_logger("sessions-api")
@@ -435,3 +444,123 @@ def start_session(
     db.refresh(row)
     _announce_assignment(settings, row.area_id, int(row.id))
     return SessionSummary.model_validate(row)
+
+
+# ── Session archive (SAC-59) ───────────────────────────────────────────────
+#
+# Two endpoints and the split is the point. `POST` builds the zip and puts it in the
+# object store; `GET` streams the stored object back. Building on the GET path instead
+# would rebuild identical bytes on every click, on the box whose CPU is already the
+# bottleneck — and would mean the thing the operator downloads had never been proved to
+# be in the store at all.
+
+archive_router = APIRouter(prefix="/api/sessions", tags=["sessions"])
+
+
+def _store_or_409(store: ObjectStore | None) -> ObjectStore:
+    """The store, or a 409 explaining that there is not one.
+
+    409 rather than 500: an installation with no MinIO is not broken, it just cannot
+    offer archives, and the message says which. Never a silent success — an operator
+    told "archived" about bytes that went nowhere is the failure this whole project is
+    built to avoid.
+    """
+    if store is None:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "object storage is not configured — set object_store.enabled in "
+                "config.yaml and MINIO_ACCESS_KEY / MINIO_SECRET_KEY in the environment"
+            ),
+        )
+    return store
+
+
+def _session_or_404(db: Session, session_id: int) -> SessionRow:
+    row = db.get(SessionRow, session_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="session not found")
+    return row
+
+
+@archive_router.post("/{session_id}/archive", response_model=SessionArchiveOut)
+def create_session_archive(
+    session_id: int,
+    db: Session = DbSession,
+    settings: Settings = AppSettings,
+    store: ObjectStore | None = MaybeObjectStore,
+) -> SessionArchiveOut:
+    """Build this session's zip and store it in MinIO.
+
+    Idempotent by key: re-archiving overwrites the session's own object rather than
+    adding another. That matters after a correction — the archive should be able to be
+    refreshed, and two archives for one session would leave "which is current" with no
+    answer.
+
+    Allowed on an open session deliberately. A load that has been running for six hours
+    is exactly when somebody wants a copy of it, and the manifest records the status, so
+    a reader can see it was taken mid-load.
+    """
+    _session_or_404(db, session_id)
+    store = _store_or_409(store)
+    try:
+        result = archive_session(
+            db,
+            session_id,
+            store=store,
+            media_root=settings.media_root,
+            compress_level=settings.object_store.compress_level,
+            compress_video=settings.object_store.compress_video,
+        )
+    except ArchiveError as exc:
+        # 502: the request was fine and the dependency was not. The session already
+        # carries a note saying so, written by `archive_session` before it raised.
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    return SessionArchiveOut(
+        session_id=session_id,
+        key=result.key,
+        uri=result.uri,
+        size_bytes=result.size,
+        videos=result.videos,
+        raw_bytes=result.raw_bytes,
+    )
+
+
+@archive_router.get("/{session_id}/archive.zip")
+def download_session_archive(
+    session_id: int,
+    db: Session = DbSession,
+    store: ObjectStore | None = MaybeObjectStore,
+) -> Response:
+    """Stream the stored zip.
+
+    404 when no archive has been made yet, with a message naming the POST that makes
+    one. Building it here on demand would hide whether the object store is working: the
+    download would succeed while nothing had ever been stored, and the first anyone knew
+    of a broken MinIO would be the day they needed a six-month-old load.
+    """
+    _session_or_404(db, session_id)
+    store = _store_or_409(store)
+    key = archive_key(session_id)
+    try:
+        if not store.exists(key):
+            raise HTTPException(
+                status_code=404,
+                detail=(
+                    f"no archive has been stored for session {session_id} — "
+                    f"POST /api/sessions/{session_id}/archive to create one"
+                ),
+            )
+        payload = store.get(key)
+    except ObjectStoreError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    name = f"session-{session_id:06d}.zip"
+    return Response(
+        content=payload,
+        media_type="application/zip",
+        headers={
+            "Content-Disposition": f'attachment; filename="{name}"',
+            "Content-Length": str(len(payload)),
+        },
+    )

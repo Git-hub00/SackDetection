@@ -12,6 +12,10 @@ x-backend: &backend
     REDIS_URL: ${REDIS_URL}
     MEDIA_ROOT: /data
     TZ: ${TZ:-Asia/Kolkata}
+    # SAC-59. Session archives. Keys come from the environment and never from
+    # config.yaml, which is committed and mounted read-only above.
+    MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:-}
+    MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:-}
   volumes:
     - ./config:/srv/config:ro
     # The shipped bring-up detector. Mounted rather than baked into the image so a
@@ -38,6 +42,8 @@ x-backend: &backend
       condition: service_healthy
     redis:
       condition: service_started
+    minio:
+      condition: service_healthy
 
 services:
   postgres:
@@ -55,6 +61,36 @@ services:
       interval: 5s
       timeout: 3s
       retries: 10
+
+  # SAC-59. Object storage for session archives.
+  #
+  # A different failure domain from the media volume on purpose: PostgreSQL keeps the
+  # counts, and until now the video they were derived from lived on one machine's disk.
+  # The console port is published for an operator to browse the bucket; the API port is
+  # published so `ops/` scripts and a laptop on the operator subnet can reach it. Both
+  # are inside the same trusted-segment assumption as the dashboard (NFR-501, R-06) —
+  # there is no authentication on this stack and MinIO's own keys are the only control
+  # on this one, which is why they are required rather than defaulted.
+  minio:
+    image: minio/minio:RELEASE.2025-09-07T16-13-09Z
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ACCESS_KEY:?set MINIO_ACCESS_KEY in .env}
+      MINIO_ROOT_PASSWORD: ${MINIO_SECRET_KEY:?set MINIO_SECRET_KEY in .env}
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - miniodata:/data
+    healthcheck:
+      # `mc ready local` rather than curling /minio/health/live: the image has no curl,
+      # and a healthcheck that silently always fails would hold every backend service
+      # in `depends_on` for ever.
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
 
   redis:
     image: redis:7
@@ -132,3 +168,4 @@ services:
 
 volumes:
   pgdata:
+  miniodata:

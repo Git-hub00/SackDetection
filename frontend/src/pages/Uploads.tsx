@@ -93,7 +93,7 @@ export function Uploads() {
         title="Upload video for analysis"
         actions={
           storage.data && (
-            <span className="text-xs text-slate-400">
+            <span className="text-xs text-inkMuted">
               uploads using {formatBytes(storage.data.by_kind.UPLOAD_SRC ?? 0)} · disk{' '}
               {storage.data.used_pct.toFixed(0)}% used
             </span>
@@ -112,21 +112,21 @@ export function Uploads() {
             void send(event.dataTransfer.files)
           }}
           className={`rounded border-2 border-dashed px-4 py-8 text-center ${
-            dragging ? 'border-info bg-info/10' : 'border-slate-700'
+            dragging ? 'border-info bg-info/10' : 'border-lineStrong'
           }`}
         >
-          <p className="text-sm text-slate-300">Drop MP4, MKV, AVI or MOV files here</p>
-          <p className="mt-1 text-xs text-slate-500">
+          <p className="text-sm text-inkMuted">Drop MP4, MKV, AVI or MOV files here</p>
+          <p className="mt-1 text-xs text-inkFaint">
             H.264 or H.265 video, up to 2 GB per file. Files queue independently.
           </p>
 
-          <label className="mt-3 flex flex-wrap items-center justify-center gap-2 text-xs text-slate-400">
+          <label className="mt-3 flex flex-wrap items-center justify-center gap-2 text-xs text-inkMuted">
             <span>Footage from</span>
             <select
               aria-label="Camera this footage came from"
               value={cameraId ?? ''}
               onChange={(event) => setCameraId(event.target.value ? Number(event.target.value) : null)}
-              className="rounded border border-slate-700 bg-slate-900 px-2 py-1 text-slate-200"
+              className="rounded border border-lineStrong bg-surface px-2 py-1 text-ink"
             >
               <option value="">no particular camera</option>
               {(cameras.data ?? []).map((camera) => (
@@ -140,7 +140,7 @@ export function Uploads() {
           {/* Said plainly, because the consequence is invisible otherwise: the
               counting region comes from the calibration, and analysing a
               bed-mounted camera's footage without it counts nothing at all. */}
-          <p className="mt-1 text-xs text-slate-500">
+          <p className="mt-1 text-xs text-inkFaint">
             {cameraId === null
               ? 'Counted against the whole frame. Pick the camera to use its calibrated zone instead.'
               : "Counted against that camera's calibrated loading zone and bed, exactly as the live view does."}
@@ -213,12 +213,12 @@ export function Uploads() {
 }
 
 const STATUS_STYLE: Record<string, string> = {
-  QUEUED: 'text-slate-300',
+  QUEUED: 'text-inkMuted',
   PROCESSING: 'text-info',
   PREEMPTED: 'text-warn',
   COMPLETED: 'text-ok',
   FAILED: 'text-critical',
-  CANCELLED: 'text-slate-500',
+  CANCELLED: 'text-inkFaint',
 }
 
 function Card({ row, onCancel }: { row: Upload; onCancel: () => void }) {
@@ -234,11 +234,11 @@ function Card({ row, onCancel }: { row: Upload; onCancel: () => void }) {
   const stalled = stalledFor >= STALL_WARN_S
 
   return (
-    <li className="rounded border border-slate-800 bg-slate-950/60 px-3 py-2">
+    <li className="rounded border border-line bg-surfaceMuted/70 px-3 py-2">
       <div className="flex flex-wrap items-center gap-3">
-        <span className="truncate font-medium text-slate-100">{row.filename}</span>
-        <span className="text-xs text-slate-400">{formatBytes(row.size_bytes)}</span>
-        <span className={`text-xs font-semibold ${STATUS_STYLE[row.status] ?? 'text-slate-300'}`}>
+        <span className="truncate font-medium text-ink">{row.filename}</span>
+        <span className="text-xs text-inkMuted">{formatBytes(row.size_bytes)}</span>
+        <span className={`text-xs font-semibold ${STATUS_STYLE[row.status] ?? 'text-inkMuted'}`}>
           {/* NFR-105: live cameras preempt uploads. Saying so stops "stuck at 40%"
               being read as a crash. */}
           {row.status === 'PREEMPTED' ? 'Processing (yielding to live)' : row.status}
@@ -253,7 +253,7 @@ function Card({ row, onCancel }: { row: Upload; onCancel: () => void }) {
         </span>
       </div>
 
-      <div className="mt-2 h-1.5 overflow-hidden rounded bg-slate-800">
+      <div className="mt-2 h-1.5 overflow-hidden rounded bg-surfaceSunken">
         <div
           className={`h-full ${
             row.status === 'FAILED' ? 'bg-critical' : stalled ? 'bg-warn' : 'bg-info'
@@ -274,7 +274,7 @@ function Card({ row, onCancel }: { row: Upload; onCancel: () => void }) {
         </p>
       )}
 
-      <div className="mt-1 flex flex-wrap gap-x-4 text-[11px] text-slate-500">
+      <div className="mt-1 flex flex-wrap gap-x-4 text-[11px] text-inkFaint">
         <span className="tabular-nums">{pct}%</span>
         {row.total_frames !== null && <span>{row.total_frames} frames</span>}
         <span>elapsed {elapsed}s</span>
@@ -298,9 +298,9 @@ function Card({ row, onCancel }: { row: Upload; onCancel: () => void }) {
           <img
             src={`/api/uploads/${row.id}/preview.mjpeg`}
             alt={`Live analysis of ${row.filename}`}
-            className="w-full rounded border border-slate-800 bg-black [image-rendering:pixelated]"
+            className="w-full rounded border border-line bg-black [image-rendering:pixelated]"
           />
-          <p className="mt-1 text-[11px] text-slate-500">
+          <p className="mt-1 text-[11px] text-inkFaint">
             Live view of the analysis — boxes and the running count are drawn on the frames the
             count is made from. The full annotated video is saved with the results.
           </p>

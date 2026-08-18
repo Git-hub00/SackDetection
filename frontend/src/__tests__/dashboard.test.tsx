@@ -107,6 +107,9 @@ const SESSION = {
   started_at: '2026-08-14T09:00:00Z',
   ended_at: '2026-08-14T09:40:00Z',
   finalized_at: '2026-08-14T09:41:00Z',
+  // SAC-58. 40 minutes, as the database would derive it.
+  duration_s: 2400,
+  last_count_at: '2026-08-14T09:38:00Z',
   alert_count: 1,
   unreviewed_alert_count: 1,
 }
@@ -482,6 +485,7 @@ describe('uploaded-session playback', () => {
     id: 55,
     kind: 'UPLOAD_ANNOTATED',
     size_bytes: 1024,
+    path: 'sessions/7/annotated.mp4',
     camera_id: null,
     ts_start: null,
     ts_end: null,
@@ -1452,5 +1456,112 @@ describe('starting a load asks what to count', () => {
     // Nothing was started. A prompt whose Cancel still opened the load would be worse than
     // no prompt at all.
     expect(sent).toEqual([])
+  })
+})
+
+// ── SAC-58/59 · the stored duration, and the session archive ────────────────
+
+describe('what a session row says about its own time', () => {
+  it('shows the stored duration rather than recomputing it', async () => {
+    // 2400 s. Recomputing from the timestamps would give the same answer HERE, which is
+    // exactly why the fixture makes them disagree below.
+    mount(<SessionDetail />, '/sessions/7', '/sessions/:id')
+    expect(await screen.findByText('Duration')).toBeTruthy()
+    expect(screen.getByText('40m 0s')).toBeTruthy()
+  })
+
+  it('prefers the database figure when it disagrees with the timestamps', async () => {
+    // A load whose end time was corrected after the fact: the generated column follows
+    // the correction, and the screen must show what is stored rather than its own sum.
+    // If the UI recomputed, this would read 40m and be wrong about the record.
+    routes['/api/sessions/7'] = { ...DETAIL, duration_s: 754 }
+    mount(<SessionDetail />, '/sessions/7', '/sessions/:id')
+    expect(await screen.findByText('12m 34s')).toBeTruthy()
+    expect(screen.queryByText('40m 0s')).toBeNull()
+  })
+
+  it('shows a running clock for an open load, never a zero duration', async () => {
+    // `duration_s` is null while a load is open. Rendering that as "0m 0s" would say a
+    // load that has been running for half an hour took no time at all.
+    routes['/api/sessions/7'] = {
+      ...DETAIL,
+      status: 'ACTIVE',
+      duration_s: null,
+      ended_at: null,
+    }
+    mount(<SessionDetail />, '/sessions/7', '/sessions/:id')
+    expect(await screen.findByText('Running for')).toBeTruthy()
+    expect(screen.queryByText('Duration')).toBeNull()
+    expect(screen.queryByText('0m 0s')).toBeNull()
+  })
+
+  it('says when the last count landed', async () => {
+    mount(<SessionDetail />, '/sessions/7', '/sessions/:id')
+    // The question a total cannot answer: still counting, or gone quiet?
+    expect(await screen.findByText('Last count')).toBeTruthy()
+  })
+})
+
+describe('storing a session as a zip', () => {
+  const ARCHIVE = {
+    id: 77,
+    kind: 'SESSION_ARCHIVE',
+    size_bytes: 5_242_880,
+    path: 's3://sackcount-sessions/sessions/000007/session-000007.zip',
+    camera_id: null,
+    ts_start: null,
+    ts_end: null,
+    retention_until: null,
+  }
+
+  it('offers no download until an archive actually exists', async () => {
+    // The failure being ruled out: a download button that 404s. That is the same class
+    // of fault as a count on screen that was never stored — the UI promising something
+    // the record does not contain.
+    mount(<SessionDetail />, '/sessions/7', '/sessions/:id')
+    expect(await screen.findByRole('button', { name: /Store in object storage/ })).toBeTruthy()
+    expect(screen.queryByText(/Download zip/)).toBeNull()
+    expect(screen.getByText(/Not stored yet/)).toBeTruthy()
+  })
+
+  it('links to the stored zip once there is one', async () => {
+    routes['/api/sessions/7'] = { ...DETAIL, media: [ARCHIVE] }
+    mount(<SessionDetail />, '/sessions/7', '/sessions/:id')
+
+    const link = (await screen.findByText(/Download zip/)) as HTMLAnchorElement
+    expect(link.getAttribute('href')).toBe('/api/sessions/7/archive.zip')
+    // The size is shown so a 5 MB download is not a surprise on a mill connection.
+    expect(link.textContent).toContain('5.0 MB')
+    // And where it went, so an operator can find it in the bucket.
+    expect(screen.getByText(/s3:\/\/sackcount-sessions/)).toBeTruthy()
+  })
+
+  it('says a store failed, in the words the server used', async () => {
+    // The whole reason storing is its own button. A one-click "download" that archived
+    // first would report an unreachable object store as a failed download, and send the
+    // operator to look at their browser.
+    routes['POST /api/sessions/7/archive'] = () => {
+      throw new Error('object storage is not configured')
+    }
+    mount(<SessionDetail />, '/sessions/7', '/sessions/:id')
+    const button = await screen.findByRole('button', { name: /Store in object storage/ })
+    fireEvent.click(button)
+    expect(await screen.findByText(/object storage is not configured/)).toBeTruthy()
+  })
+
+  it('says plainly when the archive contains no video', async () => {
+    // Live-session recording writes no file on this build. An operator who downloads a
+    // zip and finds no video must not have to guess whether the archive is broken.
+    routes['POST /api/sessions/7/archive'] = () => ({
+      session_id: 7,
+      key: 'sessions/000007/session-000007.zip',
+      uri: 's3://b/k',
+      size_bytes: 2048,
+      raw_bytes: 2100,
+      videos: 0,
+    })
+    mount(<SessionDetail />, '/sessions/7', '/sessions/:id')
+    fireEvent.click(await screen.findByRole('button', { name: /Store in object storage/ }))
+    expect(await screen.findByText(/no video was recorded for this session/)).toBeTruthy()
   })
 })

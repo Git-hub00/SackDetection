@@ -208,7 +208,7 @@ function RecordingControls({
   return (
     <>
       <label className="flex items-center gap-2">
-        <span className="text-slate-400">Recording</span>
+        <span className="text-inkMuted">Recording</span>
         <select
           value={policy}
           onChange={(event) => {
@@ -223,7 +223,7 @@ function RecordingControls({
         </select>
       </label>
       <label className="flex items-center gap-2">
-        <span className="text-slate-400">Retention days</span>
+        <span className="text-inkMuted">Retention days</span>
         <input
           type="number"
           min={1}
@@ -302,9 +302,9 @@ function Cameras({
       <ErrorNote error={actionError} />
 
       {adding && (
-        <div className="mb-4 grid gap-2 rounded border border-slate-800 p-3 text-xs sm:grid-cols-2">
+        <div className="mb-4 grid gap-2 rounded border border-line p-3 text-xs sm:grid-cols-2">
           <label className="block">
-            <span className="mb-1 block text-slate-400">Name</span>
+            <span className="mb-1 block text-inkMuted">Name</span>
             <input
               value={form.name}
               onChange={(event) => setForm({ ...form, name: event.target.value })}
@@ -313,7 +313,7 @@ function Cameras({
             />
           </label>
           <label className="block">
-            <span className="mb-1 block text-slate-400">Loading area</span>
+            <span className="mb-1 block text-inkMuted">Loading area</span>
             <select
               value={form.area_id}
               onChange={(event) => setForm({ ...form, area_id: event.target.value })}
@@ -328,7 +328,7 @@ function Cameras({
             </select>
           </label>
           <label className="block sm:col-span-2">
-            <span className="mb-1 block text-slate-400">RTSP URL</span>
+            <span className="mb-1 block text-inkMuted">RTSP URL</span>
             <input
               value={form.stream_url}
               onChange={(event) => setForm({ ...form, stream_url: event.target.value })}
@@ -336,7 +336,7 @@ function Cameras({
               placeholder="rtsp://user:password@10.0.0.20:554/Streaming/Channels/101"
             />
           </label>
-          <label className="flex items-center gap-2 text-slate-300">
+          <label className="flex items-center gap-2 text-inkMuted">
             <input
               type="checkbox"
               checked={form.is_primary}
@@ -361,9 +361,9 @@ function Cameras({
       ) : (
         <ul className="space-y-3">
           {cameras.map((camera) => (
-            <li key={camera.id} className="rounded border border-slate-800 p-3">
+            <li key={camera.id} className="rounded border border-line p-3">
               <div className="flex flex-wrap items-center gap-3">
-                <span className="font-medium text-slate-100">{camera.name}</span>
+                <span className="font-medium text-ink">{camera.name}</span>
                 <StatusDot status={camera.status} />
                 {camera.is_primary ? (
                   <span className="rounded bg-info/20 px-1.5 py-0.5 text-[10px] font-semibold uppercase text-info">
@@ -422,17 +422,17 @@ function Cameras({
                   camera will not open, and a detail nobody can find is a support call.
                   A plain <details> so it survives without any state of its own. */}
               <details className="mt-1 text-xs">
-                <summary className="cursor-pointer text-slate-500 hover:text-slate-300">
+                <summary className="cursor-pointer text-inkFaint hover:text-inkMuted">
                   Technical details
                 </summary>
-                <p className="mt-1 break-all text-slate-500">{camera.stream_url}</p>
+                <p className="mt-1 break-all text-inkFaint">{camera.stream_url}</p>
                 {camera.probe && (
-                  <dl className="mt-1 flex flex-wrap gap-x-4 text-[11px] text-slate-500">
+                  <dl className="mt-1 flex flex-wrap gap-x-4 text-[11px] text-inkFaint">
                     {Object.entries(camera.probe)
                       .filter(([key]) => key !== 'ok')
                       .map(([key, value]) => (
                         <span key={key}>
-                          {key}: <span className="text-slate-300">{String(value)}</span>
+                          {key}: <span className="text-inkMuted">{String(value)}</span>
                         </span>
                       ))}
                   </dl>
@@ -450,7 +450,7 @@ function Cameras({
                     crossing the yard behind the truck is inside the zone. Doing nothing
                     would be safe; counting everything is not, and an operator who reads
                     "counts nothing yet" has no reason to hurry. */}
-                <span className={camera.calibration ? 'text-slate-500' : 'text-warn'}>
+                <span className={camera.calibration ? 'text-inkFaint' : 'text-warn'}>
                   {camera.calibration
                     ? 'calibrated'
                     : 'not calibrated — counting the whole frame, not the loading zone'}
@@ -467,7 +467,7 @@ function Cameras({
               )}
 
               {calibrating === camera.id && (
-                <div className="mt-3 border-t border-slate-800 pt-3">
+                <div className="mt-3 border-t border-line pt-3">
                   <CalibrationEditor
                     cameraId={camera.id}
                     initialZone={
@@ -574,7 +574,7 @@ function Areas({
               </>
             ) : (
               <>
-                <span className="text-slate-100">{area.name}</span>
+                <span className="text-ink">{area.name}</span>
                 <button
                   type="button"
                   className="text-xs text-info underline"
@@ -598,7 +598,7 @@ function Areas({
         ))}
       </ul>
 
-      <div className="mt-3 flex gap-2 border-t border-slate-800 pt-3">
+      <div className="mt-3 flex gap-2 border-t border-line pt-3">
         <input
           value={name}
           onChange={(event) => setName(event.target.value)}
@@ -645,7 +645,7 @@ function Storage({
         <Empty>Loading…</Empty>
       ) : (
         <>
-          <div className="relative h-4 overflow-hidden rounded bg-slate-800">
+          <div className="relative h-4 overflow-hidden rounded bg-surfaceSunken">
             <div
               className={`h-full ${
                 storage.level === 'STOP' || storage.level === 'ALERT'
@@ -663,17 +663,17 @@ function Storage({
                 key={mark}
                 title={`${mark}%`}
                 style={{ left: `${mark}%` }}
-                className="absolute top-0 h-full w-px bg-slate-950"
+                className="absolute top-0 h-full w-px bg-surfaceMuted"
               />
             ))}
           </div>
-          <div className="mt-1 flex flex-wrap gap-x-4 text-xs text-slate-400">
+          <div className="mt-1 flex flex-wrap gap-x-4 text-xs text-inkMuted">
             <span className="tabular-nums">{storage.used_pct.toFixed(1)}% used</span>
             <span>{formatBytes(storage.free_bytes)} free</span>
             <span>{formatBytes(storage.total_bytes)} total</span>
             <span
               className={
-                storage.level === 'OK' ? 'text-slate-400' : 'font-semibold text-warn'
+                storage.level === 'OK' ? 'text-inkMuted' : 'font-semibold text-warn'
               }
             >
               {storage.level}: {LEVEL_TEXT[storage.level]}
@@ -681,9 +681,9 @@ function Storage({
           </div>
           <ul className="mt-3 grid gap-1 text-xs sm:grid-cols-2 lg:grid-cols-3">
             {Object.entries(storage.by_kind).map(([kind, bytes]) => (
-              <li key={kind} className="flex justify-between border-b border-slate-800/60 py-0.5">
-                <span className="text-slate-400">{kind}</span>
-                <span className="tabular-nums text-slate-200">{formatBytes(bytes)}</span>
+              <li key={kind} className="flex justify-between border-b border-line/70 py-0.5">
+                <span className="text-inkMuted">{kind}</span>
+                <span className="tabular-nums text-ink">{formatBytes(bytes)}</span>
               </li>
             ))}
           </ul>
@@ -726,9 +726,9 @@ function SystemHealth({
               .map(([name, ok]) => (
                 <Chip key={name} label={name} ok={ok} />
               ))}
-            <span className="text-slate-400">
+            <span className="text-inkMuted">
               Active model:{' '}
-              <span className="text-slate-200">{health.model_version_name ?? 'none'}</span>
+              <span className="text-ink">{health.model_version_name ?? 'none'}</span>
               {health.bring_up_model && (
                 <span className="ml-2 rounded bg-warn/20 px-1.5 py-0.5 font-semibold text-warn">
                   bring-up
@@ -738,7 +738,7 @@ function SystemHealth({
           </div>
 
           <table className="mt-3 w-full text-left text-xs">
-            <thead className="uppercase tracking-wide text-slate-500">
+            <thead className="uppercase tracking-wide text-inkFaint">
               <tr>
                 <th className="py-1 pr-3">Camera</th>
                 <th className="py-1 pr-3">Status</th>
@@ -749,15 +749,15 @@ function SystemHealth({
             </thead>
             <tbody>
               {health.cameras.map((camera) => (
-                <tr key={camera.id} className="border-t border-slate-800">
-                  <td className="py-1 pr-3 text-slate-200">{camera.name}</td>
+                <tr key={camera.id} className="border-t border-line">
+                  <td className="py-1 pr-3 text-ink">{camera.name}</td>
                   <td className="py-1 pr-3">
                     <StatusDot status={camera.status} />
                   </td>
-                  <td className="py-1 pr-3 text-right tabular-nums text-slate-300">
+                  <td className="py-1 pr-3 text-right tabular-nums text-inkMuted">
                     {camera.fps?.toFixed(1) ?? '—'}
                   </td>
-                  <td className="py-1 pr-3 text-right tabular-nums text-slate-300">
+                  <td className="py-1 pr-3 text-right tabular-nums text-inkMuted">
                     {camera.lag_ms ?? '—'}
                   </td>
                   <td className="py-1 text-warn">{camera.banners.join('; ') || '—'}</td>
@@ -768,7 +768,7 @@ function SystemHealth({
         </>
       )}
 
-      <h3 className="mt-4 text-xs font-semibold uppercase tracking-wide text-slate-400">
+      <h3 className="mt-4 text-xs font-semibold uppercase tracking-wide text-inkMuted">
         Model versions
       </h3>
       {models.length === 0 ? (
@@ -782,7 +782,7 @@ function SystemHealth({
         </Empty>
       ) : (
         <table className="mt-1 w-full text-left text-xs">
-          <thead className="uppercase tracking-wide text-slate-500">
+          <thead className="uppercase tracking-wide text-inkFaint">
             <tr>
               <th className="py-1 pr-3">Name</th>
               <th className="py-1 pr-3">Registered</th>
@@ -794,16 +794,16 @@ function SystemHealth({
           </thead>
           <tbody>
             {models.map((model) => (
-              <tr key={model.id} className="border-t border-slate-800">
-                <td className="py-1 pr-3 text-slate-200">{model.name}</td>
-                <td className="py-1 pr-3 text-slate-400">{formatTime(model.created_at)}</td>
-                <td className="py-1 pr-3 text-right tabular-nums text-slate-300">
+              <tr key={model.id} className="border-t border-line">
+                <td className="py-1 pr-3 text-ink">{model.name}</td>
+                <td className="py-1 pr-3 text-inkMuted">{formatTime(model.created_at)}</td>
+                <td className="py-1 pr-3 text-right tabular-nums text-inkMuted">
                   {model.precision !== null ? model.precision.toFixed(3) : '—'}
                 </td>
-                <td className="py-1 pr-3 text-right tabular-nums text-slate-300">
+                <td className="py-1 pr-3 text-right tabular-nums text-inkMuted">
                   {model.recall !== null ? model.recall.toFixed(3) : '—'}
                 </td>
-                <td className="py-1 pr-3 text-slate-400">{model.dataset ?? '—'}</td>
+                <td className="py-1 pr-3 text-inkMuted">{model.dataset ?? '—'}</td>
                 <td className="py-1">
                   {model.is_active && (
                     <span className="mr-1 rounded bg-info/20 px-1.5 py-0.5 font-semibold text-info">
@@ -833,7 +833,7 @@ function Chip({ label, ok }: { label: string; ok: boolean }) {
   return (
     <span className="flex items-center gap-1.5">
       <span className={`inline-block h-2.5 w-2.5 rounded-full ${ok ? 'bg-ok' : 'bg-critical'}`} />
-      <span className="text-slate-300">
+      <span className="text-inkMuted">
         {label} {ok ? 'up' : 'down'}
       </span>
     </span>
@@ -841,4 +841,4 @@ function Chip({ label, ok }: { label: string; ok: boolean }) {
 }
 
 const INPUT =
-  'rounded border border-slate-700 bg-slate-950 px-2 py-1 text-slate-100 focus:border-info focus:outline-none'
+  'rounded border border-lineStrong bg-surfaceMuted px-2 py-1 text-ink focus:border-info focus:outline-none'

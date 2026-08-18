@@ -26,7 +26,42 @@ def _compose() -> dict:
 
 def test_all_tdd_services_present() -> None:
     services = set(_compose()["services"])
-    assert services >= BACKEND_SERVICES | {"postgres", "redis", "frontend"}
+    assert services >= BACKEND_SERVICES | {"postgres", "redis", "frontend", "minio"}
+
+
+def test_minio_credentials_are_required_not_defaulted() -> None:
+    """SAC-59. `${VAR:?...}`, not `${VAR:-default}`.
+
+    This stack has no authentication of its own (R-06), so MinIO's keys are the only
+    control in front of the session video. A default would put well-known credentials on
+    a published port, and the operator would have no way to notice: the store would come
+    up and work.
+    """
+    env = _compose()["services"]["minio"]["environment"]
+    for key in ("MINIO_ROOT_USER", "MINIO_ROOT_PASSWORD"):
+        assert ":?" in str(env[key]), f"{key} must be required, not defaulted"
+
+
+def test_minio_has_a_healthcheck_the_backend_waits_on() -> None:
+    """A backend that starts before the store is a backend whose first archive fails.
+
+    The healthcheck is asserted to exist AND to be depended on, because either half
+    alone is useless: an unchecked dependency starts too early, and a check nobody waits
+    for is decoration.
+    """
+    compose = _compose()
+    assert "healthcheck" in compose["services"]["minio"]
+    for name in BACKEND_SERVICES:
+        depends = compose["services"][name]["depends_on"]
+        assert depends["minio"]["condition"] == "service_healthy", name
+
+
+def test_minio_data_is_on_a_named_volume() -> None:
+    """The point of the store is that the video outlives this container. A bind mount
+    into the media volume would put it back in the failure domain it exists to leave."""
+    compose = _compose()
+    assert "miniodata" in compose["volumes"]
+    assert "miniodata:/data" in compose["services"]["minio"]["volumes"]
 
 
 def test_restart_policy_unless_stopped_everywhere() -> None:

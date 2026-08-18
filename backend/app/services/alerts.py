@@ -20,26 +20,35 @@ passed `severity="orange"` for CAMERA_OFFLINE would render a red condition as a
 soft warning, and that is exactly the class of mistake that makes a dashboard
 misleading. The catalogue is the single source, and an unknown code is refused.
 
-**Evidence is best-effort but never silently absent.** FS-603 wants 10 s before to
-10 s after the trigger, so the clip can only be cut once that later footage exists.
-The alert row is written immediately (the banner must appear now), and the clip is
-attached when it can be. If the cut fails, or covers only part of the window, the
-alert says so rather than appearing to be fully evidenced.
+**No alert carries video or a still (SAC-57, FR-1001 amended).** The product owner
+withdrew the anomaly snapshot and the anomaly clip: *"i previous requirement i say
+that i need snap shot of the anamoly in the sack and the short clips in anamoly of
+the sack so now i dont want that, now just count the sack and store that in the
+table instantly."* So the ring buffer, the clip cutter and the still writer are gone
+— not disabled behind a flag, removed, because a code path nothing can reach is a
+code path nobody maintains and every reader has to rule out.
+
+**The alert ROW stays, and this is deliberate.** It is one line of text, and it is
+what stops an uncertain count being read as a certain one — the failure this project
+exists to avoid. What changed is that the reviewer now reads a sentence instead of
+watching twenty seconds of video. Every uncertainty row therefore carries
+``evidence: "not_recorded"`` with the reason, so a null evidence column reads as *a
+decision that was taken* rather than *a clip that failed to cut*. Those two are
+indistinguishable from a blank field, and only one of them is a fault.
 """
 
 from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
-from pathlib import Path
+from datetime import UTC, datetime
 from typing import Literal, Protocol
 
 import structlog
 from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
-from app.models import Alert, MediaAsset
+from app.models import Alert
 
 log = structlog.get_logger("alerts")
 
@@ -54,10 +63,6 @@ class AlertSpec:
 
     severity: Severity
     banner: str
-    #: Whether this code carries a video clip. Codes that do not (BELOW_FLOOR is a
-    #: badge, CAMERA_OFFLINE has no footage by definition) must not be reported as
-    #: "clip missing" — there was never going to be one.
-    clip: bool
     #: True when the code describes a CONDITION that lasts until something ends it
     #: (the camera is offline, the view is poor, the disk is full). False when it
     #: describes a MOMENT that has already passed by the time it is written (an
@@ -73,44 +78,31 @@ class AlertSpec:
 #: The FS-601 catalogue, verbatim. Banner strings are the operator-facing text and
 #: are asserted against literals in the tests, because the FSD quotes them.
 CATALOGUE: dict[str, AlertSpec] = {
-    "UNCERTAIN_CROSSING": AlertSpec("orange", "Attention / Possible Counting Issue", True),
-    "UNCERTAIN_EXIT": AlertSpec("orange", "Attention / Possible Counting Issue", True),
-    "UNCERTAIN_ASSIGNMENT": AlertSpec("orange", "Attention / Possible Counting Issue", True),
-    "UNCERTAIN_HANDOVER": AlertSpec("orange", "Attention / Possible Counting Issue", True),
+    "UNCERTAIN_CROSSING": AlertSpec("orange", "Attention / Possible Counting Issue"),
+    "UNCERTAIN_EXIT": AlertSpec("orange", "Attention / Possible Counting Issue"),
+    "UNCERTAIN_ASSIGNMENT": AlertSpec("orange", "Attention / Possible Counting Issue"),
+    "UNCERTAIN_HANDOVER": AlertSpec("orange", "Attention / Possible Counting Issue"),
     # Conditions: they persist until something ends them, so they belong on a banner.
     "CAMERA_OFFLINE": AlertSpec(
-        "red", "Camera Offline — Sack Count May Be Incomplete", False, lasting=True
+        "red", "Camera Offline — Sack Count May Be Incomplete", lasting=True
     ),
     "POOR_VIEW": AlertSpec(
-        "orange", "Poor Camera View — Counting Accuracy May Be Affected", False, lasting=True
+        "orange", "Poor Camera View — Counting Accuracy May Be Affected", lasting=True
     ),
     "BELOW_FLOOR": AlertSpec(
-        "orange", "Below recommended quality — accuracy not warranted", False, lasting=True
+        "orange", "Below recommended quality — accuracy not warranted", lasting=True
     ),
-    "STORAGE": AlertSpec("red", "Storage nearly full", False, lasting=True),
+    "STORAGE": AlertSpec("red", "Storage nearly full", lasting=True),
     # MISSING_VIDEO is deliberately NOT lasting: the window it names has, by
     # definition, already ended by the time the record is written. It stays in the
     # review queue and marks the session; it does not sit on the banner strip.
-    "MISSING_VIDEO": AlertSpec("red", "Unverified / Missing Video", False),
-    "SYSTEM": AlertSpec("red", "System error — counts may be affected", False),
+    "MISSING_VIDEO": AlertSpec("red", "Unverified / Missing Video"),
+    "SYSTEM": AlertSpec("red", "System error — counts may be affected"),
 }
 
 
 class Publisher(Protocol):
     def publish(self, channel: str, message: bytes | str) -> object: ...
-
-
-class ClipSource(Protocol):
-    """Whatever can produce an evidence clip for a moment in time.
-
-    The camera worker owns the ring buffer, so the alert service asks for a clip
-    rather than reaching into it. Returning ``None`` means "no footage available",
-    which is a legitimate answer the caller must record rather than retry forever.
-    """
-
-    def clip_for(
-        self, camera_id: int, trigger_ts: float, *, pre_s: float, post_s: float
-    ) -> tuple[Path, float] | None: ...
 
 
 def spec_for(code: str) -> AlertSpec:
@@ -127,20 +119,9 @@ class AlertService:
         self,
         session_factory: sessionmaker[Session],
         publisher: Publisher | None = None,
-        *,
-        clip_source: ClipSource | None = None,
-        media_root: Path | None = None,
-        clip_pre_s: float = 10.0,
-        clip_post_s: float = 10.0,
-        clip_retention_days: int = 90,
     ) -> None:
         self._factory = session_factory
         self._publisher = publisher
-        self._clips = clip_source
-        self._media_root = media_root
-        self._pre_s = clip_pre_s
-        self._post_s = clip_post_s
-        self._retention_days = clip_retention_days
 
     # ── Opening and closing ────────────────────────────────────────────────
 
@@ -258,75 +239,15 @@ class AlertService:
 
     # ── Evidence ───────────────────────────────────────────────────────────
 
-    def attach_evidence(self, alert_id: int, trigger_ts: float) -> MediaAsset | None:
-        """Cut the FS-603 window and link it to the alert.
-
-        Returns None — and records why on the alert — when no clip could be made.
-        A clip-bearing alert with no clip is a rumour (UX principle 4), so the
-        absence is written down rather than left to be inferred from a null column.
-        """
-        if self._clips is None or self._media_root is None:
-            return None
-        with self._factory() as db:
-            alert = db.get(Alert, alert_id)
-            if alert is None:
-                log.warning("alert_missing_for_evidence", alert_id=alert_id)
-                return None
-            code, camera_id, session_id = alert.code, alert.camera_id, alert.session_id
-        spec = spec_for(code)
-        if not spec.clip or camera_id is None:
-            return None
-
-        try:
-            cut = self._clips.clip_for(
-                camera_id, trigger_ts, pre_s=self._pre_s, post_s=self._post_s
-            )
-        except Exception as exc:  # noqa: BLE001 - evidence failure must not lose the alert
-            log.warning("clip_cut_failed", alert_id=alert_id, error=str(exc))
-            self._note_evidence(alert_id, {"clip": "failed", "reason": str(exc)})
-            return None
-        if cut is None:
-            log.info("clip_unavailable", alert_id=alert_id, camera_id=camera_id)
-            self._note_evidence(alert_id, {"clip": "unavailable"})
-            return None
-
-        path, coverage = cut
-        with self._factory() as db:
-            asset = MediaAsset(
-                kind="CLIP",
-                path=str(path),
-                size_bytes=path.stat().st_size if path.is_file() else 0,
-                camera_id=camera_id,
-                session_id=session_id,
-                ts_start=datetime.fromtimestamp(trigger_ts - self._pre_s, UTC),
-                ts_end=datetime.fromtimestamp(trigger_ts + self._post_s, UTC),
-                retention_until=datetime.now(UTC) + timedelta(days=self._retention_days),
-            )
-            db.add(asset)
-            db.flush()
-            alert = db.get(Alert, alert_id)
-            if alert is not None:
-                alert.evidence_asset_id = asset.id
-                extra = dict(alert.extra or {})
-                # Partial coverage is stated on the alert. A 40%-covered clip that
-                # looks complete is worse than no clip: the reviewer concludes the
-                # sack never crossed, when the frames that show it are missing.
-                extra["clip"] = "partial" if coverage < 0.999 else "complete"
-                extra["clip_coverage"] = round(coverage, 3)
-                alert.extra = extra
-            db.commit()
-            db.refresh(asset)
-            db.expunge(asset)
-        log.info("evidence_attached", alert_id=alert_id, asset_id=asset.id, coverage=coverage)
-        return asset
-
-    def _note_evidence(self, alert_id: int, note: dict) -> None:
-        with self._factory() as db:
-            alert = db.get(Alert, alert_id)
-            if alert is None:
-                return
-            alert.extra = {**(alert.extra or {}), **note}
-            db.commit()
+    #: Written into ``alerts.extra`` on every uncertainty. There is no clip and no
+    #: still to attach any more (SAC-57), and a NULL ``evidence_asset_id`` on its own
+    #: cannot distinguish "no evidence was ever going to be kept" from "the clip
+    #: failed to cut". Those two read identically off a blank column and only one of
+    #: them is a fault, so the decision is written down on the row a reviewer reads.
+    NO_EVIDENCE: dict[str, str] = {  # noqa: RUF012 - a shared constant, not per-instance state
+        "evidence": "not_recorded",
+        "evidence_reason": "anomaly snapshots and clips withdrawn by the product owner",
+    }
 
     # ── Convenience ────────────────────────────────────────────────────────
 
@@ -337,20 +258,26 @@ class AlertService:
         session_id: int,
         camera_id: int | None,
         message: str,
-        trigger_ts: float,
         at: datetime | None = None,
     ) -> Alert:
-        """A point-in-time uncertainty alert: opened and closed at once, with a clip.
+        """A point-in-time uncertainty: opened and closed at once, with no video.
 
         These have no duration — FS-302's ambiguity is about one crossing — so they
         are closed immediately. Leaving them open would pin a banner to the top of
         every screen for a moment that has already passed.
+
+        `trigger_ts` used to be required here to cut the clip window. It is gone with
+        the clip (SAC-57); the moment is already on the row as `started_at`.
         """
         row = self.open_alert(
-            code, message=message, session_id=session_id, camera_id=camera_id, at=at
+            code,
+            message=message,
+            session_id=session_id,
+            camera_id=camera_id,
+            at=at,
+            extra=dict(self.NO_EVIDENCE),
         )
         self.close_alert(code, session_id=session_id, camera_id=camera_id, at=at)
-        self.attach_evidence(row.id, trigger_ts)
         return row
 
     def active(self, *, camera_id: int | None = None) -> list[Alert]:

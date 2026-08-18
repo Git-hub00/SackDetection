@@ -579,7 +579,22 @@ media_router = APIRouter(prefix="/api/media", tags=["media"])
 DELETABLE_KINDS = {"UPLOAD_SRC", "UPLOAD_ANNOTATED", "FULL_VIDEO", "IMAGE_FIRST", "IMAGE_FINAL"}
 
 
+#: SAC-59. A session archive lives in the object store, not on this disk. Its `path` is
+#: an `s3://...` URI, and `_resolved_path` would otherwise resolve it as a relative
+#: filename under the media root and answer 410 "no longer on disk" — which reads as data
+#: loss about an object that is present and correct.
+OBJECT_STORE_SCHEME = "s3://"
+
+
 def _resolved_path(asset: MediaAsset, settings: Settings) -> Path:
+    if asset.path.startswith(OBJECT_STORE_SCHEME):
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"{asset.kind} is stored in the object store, not on this disk — "
+                f"download it from /api/sessions/{asset.session_id}/archive.zip"
+            ),
+        )
     root = Path(settings.media_root).resolve()
     path = Path(asset.path)
     resolved = (path if path.is_absolute() else root / path).resolve()

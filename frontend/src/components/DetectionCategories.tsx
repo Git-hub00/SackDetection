@@ -43,7 +43,7 @@ const WORDS: Record<string, { label: string; hint: string; swatch: string }> = {
 }
 
 export function words(name: string) {
-  return WORDS[name] ?? { label: name, hint: '', swatch: 'bg-slate-500' }
+  return WORDS[name] ?? { label: name, hint: '', swatch: 'bg-inkFaint' }
 }
 
 /** The checkbox row itself, reused by the camera panel and by the Start-loading prompt so
@@ -74,7 +74,7 @@ export function CategoryChecks({
             key={name}
             htmlFor={`${idPrefix}-${name}`}
             className={`flex cursor-pointer items-center gap-3 rounded border px-3 py-2 ${
-              on ? 'border-slate-600 bg-slate-800/60' : 'border-slate-800 bg-slate-900/40'
+              on ? 'border-lineStrong bg-surfaceSunken/70' : 'border-line bg-surface'
             }`}
           >
             <input
@@ -88,8 +88,8 @@ export function CategoryChecks({
             />
             <span className={`h-3 w-3 shrink-0 rounded-sm ${swatch}`} aria-hidden />
             <span className="min-w-0">
-              <span className="block text-sm font-semibold text-slate-100">{label}</span>
-              <span className="block text-xs text-slate-400">{hint}</span>
+              <span className="block text-sm font-semibold text-ink">{label}</span>
+              <span className="block text-xs text-inkMuted">{hint}</span>
             </span>
           </label>
         )
@@ -152,7 +152,7 @@ export function DetectionCategories({
 
   return (
     <div className="space-y-2">
-      <p className="text-xs font-semibold uppercase tracking-wide text-slate-400">
+      <p className="text-xs font-semibold uppercase tracking-wide text-inkMuted">
         What this camera detects
       </p>
       <CategoryChecks
@@ -183,7 +183,7 @@ export function DetectionCategories({
           A load is running with its own selection — changes here apply to the next one.
         </p>
       )}
-      <p className="text-xs text-slate-500">
+      <p className="text-xs text-inkFaint">
         A change reaches this camera within {applyDelayS} seconds. Unticking a category
         makes the video faster, because the AI stops looking for it.
       </p>

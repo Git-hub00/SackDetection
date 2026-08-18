@@ -113,22 +113,6 @@ quality_floor:
   min_height: 1080
   min_fps: 15
 
-clips:
-  pre_s: 10
-  post_s: 10
-  retention_days: 90
-  # false = raise the uncertainty, keep no video for it. Set false by request: the
-  # alert stays on the record, the 20-second clip is not written or retained.
-  store: false
-
-ring:
-  # Rolling on-disk video window per camera, from which evidence clips are cut.
-  # The loader rejects a window shorter than pre_s + post_s + segment_len_s: a
-  # short window silently truncates every clip's pre-roll, because by the time
-  # the post-roll exists the pre-roll has already aged out.
-  window_s: 60
-  segment_len_s: 5
-
 uploads:
   max_bytes: 2147483648     # hard 2 GiB cap (FR-801)
   containers: [mp4, mkv, avi, mov]
@@ -219,6 +203,32 @@ model:
   # cargo or a person in dark clothing. Keep this equal to the LOWEST per-class floor there
   # (currently 0.40); raise it and you silently raise the floor for people too.
   context_confidence: 0.40
+
+# SAC-59. Session archives in MinIO. Credentials come from the environment
+# (MINIO_ACCESS_KEY / MINIO_SECRET_KEY) and never from this file, which is committed
+# and bind-mounted read-only.
+object_store:
+  enabled: true
+  endpoint: minio:9000
+  bucket: sackcount-sessions
+  secure: false           # in-cluster HTTP; TLS terminates at the edge
+  region: ""
+  # Deflate level for the zip's text members.
+  #
+  # MEASURED on this site's own footage — eight files, 4.7-6.2 MB each, the analysed
+  # uploads and annotated outputs already in the media volume:
+  #
+  #   video  deflates to 99.46%-99.87% of its original size, at 116-232 ms per file
+  #   events.csv        to 8.3%   (12x)
+  #
+  # H.264 is already entropy-coded, so there is nothing left for deflate to find. The
+  # default therefore compresses the text members and STORES the video, which is why
+  # `compress_video` is false below. It is not a shortcut: paying ~25 MB/s of CPU on the
+  # box whose inference is the bottleneck, to save half a percent, is the wrong trade.
+  compress_level: 6
+  # Deflate the video member too. On the figures above that is minutes of CPU across a
+  # day's sessions for a fraction of a percent. It corrupts nothing — it just costs.
+  compress_video: false
 
 server:
   bind: 0.0.0.0

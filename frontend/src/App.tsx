@@ -87,25 +87,46 @@ export function App() {
       : null
 
   return (
-    <div className="min-h-screen bg-slate-950 text-slate-100">
-      <div className="flex min-h-screen">
-        <nav className="w-44 shrink-0 border-r border-slate-800 bg-slate-900/50 p-3">
-          <p className="mb-4 text-sm font-bold leading-tight">
-            Sack Detection
-            <span className="block text-[10px] font-normal uppercase tracking-wider text-slate-500">
-              counting &amp; analysis
+    <div className="min-h-screen bg-surfaceMuted text-ink">
+      {/* SAC-60. A masthead, then the two panes.
+       *
+       *  The old shell put the product name, the nav and the connection state in one
+       *  narrow left column, which made the socket badge — the thing that says whether
+       *  any number on screen is current — the smallest item on the page. It is in the
+       *  masthead now, opposite the title, where it is read before the numbers are. */}
+      <header className="sticky top-0 z-10 border-b border-line bg-surface">
+        <div className="flex items-center justify-between gap-4 px-4 py-2.5">
+          <div className="flex items-baseline gap-2.5">
+            <span className="text-base font-semibold tracking-tight">Sack Detection</span>
+            <span className="text-[11px] uppercase tracking-wider text-inkFaint">
+              counting &amp; video analysis
             </span>
-          </p>
-          <ul className="space-y-1">
+          </div>
+          <div className="flex items-center gap-3">
+            {storageBadge && (
+              <span className="rounded border border-warn/50 bg-warn/15 px-2 py-0.5 text-xs font-medium text-warnDeep">
+                {storageBadge}
+              </span>
+            )}
+            <StaleBadge state={state} />
+          </div>
+        </div>
+      </header>
+
+      <div className="flex">
+        <nav className="w-48 shrink-0 border-r border-line bg-surface px-2 py-3">
+          <ul className="space-y-0.5">
             {NAV.map((item) => (
               <li key={item.to}>
                 <NavLink
                   to={item.to}
                   className={({ isActive }) =>
-                    `flex items-center justify-between rounded px-2 py-1.5 text-sm ${
+                    // A left rule as well as a fill: the active item has to be findable
+                    // without relying on a colour difference alone.
+                    `flex items-center justify-between rounded-r border-l-2 px-3 py-2 text-sm ${
                       isActive
-                        ? 'bg-info/15 font-medium text-info'
-                        : 'text-slate-300 hover:bg-slate-800'
+                        ? 'border-accent bg-accentSoft font-medium text-accent'
+                        : 'border-transparent text-inkMuted hover:bg-surfaceMuted hover:text-ink'
                     }`
                   }
                 >
@@ -114,19 +135,11 @@ export function App() {
               </li>
             ))}
           </ul>
-          <div className="mt-4 border-t border-slate-800 pt-3">
-            <StaleBadge state={state} />
-          </div>
         </nav>
 
         <main className="min-w-0 flex-1 space-y-3 p-4">
           <BannerStrip banners={banners} />
           <BringUpBanner active={bringUp} />
-          {storageBadge && (
-            <div className="rounded border border-warn/50 bg-warn/15 px-3 py-1.5 text-sm text-warn">
-              {storageBadge}
-            </div>
-          )}
 
           <Routes>
             {/* Upload IS the landing page now; there is no live wall to land on. */}
@@ -137,7 +150,7 @@ export function App() {
             <Route path="/sessions/:id" element={<SessionDetail />} />
             <Route
               path="*"
-              element={<p className="text-sm text-slate-400">That screen does not exist.</p>}
+              element={<p className="text-sm text-inkMuted">That screen does not exist.</p>}
             />
           </Routes>
         </main>

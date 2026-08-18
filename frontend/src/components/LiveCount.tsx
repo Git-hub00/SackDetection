@@ -45,7 +45,7 @@ function Figure({
 }) {
   return (
     <div className={`rounded-lg border px-4 py-5 text-center ${frame}`}>
-      <p className="text-sm font-semibold uppercase tracking-wider text-slate-400">{label}</p>
+      <p className="text-sm font-semibold uppercase tracking-wider text-inkMuted">{label}</p>
       <p className={`mt-1 font-bold tabular-nums leading-none text-5xl sm:text-6xl ${tone}`}>
         {value}
       </p>
@@ -66,24 +66,30 @@ type FigureKey = 'sack' | 'human' | 'vehicle' | 'animal'
  *  "loaded" for sacks and "seen" for the rest, and the wording is load-bearing: a sack
  *  total counts loading events, a people total counts different individuals who appeared.
  *  Calling both "count" would invite adding them up. */
+// SAC-60. `frame` keeps the video's hue; `tone` is its readable sibling.
+//
+// The tile border and wash are the same colours `overlay.py` draws the boxes in, so the
+// figure and its boxes stay visibly the same category. The NUMBER uses the deep variant,
+// because on white `animalTint` is 2.94:1 — it fails even the large-text bar, at the one
+// place on this screen an operator reads from across a room.
 const FIGURES: { key: FigureKey; label: string; tone: string; frame: string }[] = [
-  { key: 'sack', label: 'Sacks loaded', tone: 'text-ok', frame: 'border-ok/40 bg-ok/10' },
+  { key: 'sack', label: 'Sacks loaded', tone: 'text-okDeep', frame: 'border-ok/40 bg-ok/10' },
   {
     key: 'human',
     label: 'People seen',
-    tone: 'text-person',
+    tone: 'text-personDeep',
     frame: 'border-person/40 bg-person/10',
   },
   {
     key: 'vehicle',
     label: 'Vehicles seen',
-    tone: 'text-vehicleTint',
+    tone: 'text-vehicleDeep',
     frame: 'border-vehicleTint/40 bg-vehicleTint/10',
   },
   {
     key: 'animal',
     label: 'Animals seen',
-    tone: 'text-animalTint',
+    tone: 'text-animalDeep',
     frame: 'border-animalTint/40 bg-animalTint/10',
   },
 ]
@@ -204,11 +210,11 @@ export function LiveCount({
   }
 
   return (
-    <section className="rounded-lg border border-slate-800 bg-slate-950 p-3">
+    <section className="rounded-lg border border-line bg-surfaceMuted p-3">
       <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-        <p className="text-sm font-semibold text-slate-100">
+        <p className="text-sm font-semibold text-ink">
           {session ? 'Counting now' : 'Not counting'}
-          <span className="ml-2 text-xs font-normal text-slate-500">
+          <span className="ml-2 text-xs font-normal text-inkFaint">
             {session
               ? `load #${session.id}`
               : 'press Start loading when the truck is in position'}
@@ -231,7 +237,7 @@ export function LiveCount({
 
       {asking !== null && (
         <div className="mb-3 space-y-2 rounded-lg border border-info/40 bg-info/10 p-3">
-          <p className="text-sm font-semibold text-slate-100">What should this load count?</p>
+          <p className="text-sm font-semibold text-ink">What should this load count?</p>
           <CategoryChecks
             available={available}
             selected={asking}
@@ -245,7 +251,7 @@ export function LiveCount({
           {/* Pinned to the load, so this stays the answer for its whole life even if
               somebody changes the camera halfway through — and so the finished record can
               still say what it was counting. */}
-          <p className="text-xs text-slate-400">
+          <p className="text-xs text-inkMuted">
             This choice applies to this load only. The camera's own settings are used for the
             next one.
           </p>

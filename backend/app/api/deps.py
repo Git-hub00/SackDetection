@@ -17,6 +17,7 @@ from sqlalchemy.orm import Session
 from app.core.db import make_engine, make_session_factory
 from app.core.settings import Settings, load_settings
 from app.models import ModelVersion
+from app.services.object_store import ObjectStore, build_object_store
 
 
 @functools.lru_cache(maxsize=1)
@@ -36,8 +37,24 @@ def get_db() -> Iterator[Session]:
         yield session
 
 
+def get_object_store() -> ObjectStore | None:
+    """The configured session-archive store, or None when object storage is off.
+
+    A dependency rather than a call inside the route, for one reason: it is the seam a
+    test overrides. Constructing the client in the handler would mean the only way to
+    exercise the archive endpoints was to have a MinIO running, and the endpoints'
+    interesting behaviour — a 409 that names what is missing, a 404 that names the POST
+    that fixes it — has nothing to do with MinIO being up.
+
+    Not cached. A store that was unreachable at process start must not stay unreachable
+    in this process's memory once the operator has fixed it.
+    """
+    return build_object_store(get_settings())
+
+
 DbSession = Depends(get_db)
 AppSettings = Depends(get_settings)
+MaybeObjectStore = Depends(get_object_store)
 
 
 def active_model(db: Session) -> ModelVersion | None:

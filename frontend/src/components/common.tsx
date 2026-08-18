@@ -20,12 +20,17 @@ const STATUS_COLOUR: Record<CameraStatus, string> = {
   UNREACHABLE: 'bg-critical',
 }
 
+// SAC-60. The tint is the video's hue; the TEXT is the deep sibling of it.
+//
+// On the dark theme `text-ok` on `bg-ok/20` was legible. Inverted, it is 3.3:1 — small
+// coloured text on a pale wash of the same colour, which is the least readable thing a
+// badge can be. The deep variants clear AA on exactly this background.
 const SESSION_COLOUR: Record<SessionStatus, string> = {
-  ACTIVE: 'bg-ok/20 text-ok border-ok/40',
-  DEPARTING: 'bg-warn/20 text-warn border-warn/40',
-  COMPLETED: 'bg-info/20 text-info border-info/40',
-  PROCESSING: 'bg-warn/20 text-warn border-warn/40',
-  FAILED: 'bg-critical/20 text-critical border-critical/40',
+  ACTIVE: 'bg-ok/15 text-okDeep border-ok/40',
+  DEPARTING: 'bg-warn/15 text-warnDeep border-warn/40',
+  COMPLETED: 'bg-info/15 text-infoDeep border-info/40',
+  PROCESSING: 'bg-warn/15 text-warnDeep border-warn/40',
+  FAILED: 'bg-critical/15 text-critical border-critical/40',
 }
 
 export function StatusDot({ status, label }: { status: CameraStatus; label?: string }) {
@@ -37,7 +42,7 @@ export function StatusDot({ status, label }: { status: CameraStatus; label?: str
       />
       {/* The status is in text too, not colour alone: WCAG AA, and a colour-blind
           operator must be able to read the same fact (UX accessibility note). */}
-      <span className="text-xs text-slate-300">{label ?? status}</span>
+      <span className="text-xs text-inkMuted">{label ?? status}</span>
     </span>
   )
 }
@@ -73,7 +78,10 @@ export function BannerStrip({ banners }: { banners: { text: string; severity: 'r
 export function BringUpBanner({ active }: { active: boolean }) {
   if (!active) return null
   return (
-    <div className="rounded border border-warn/50 bg-warn/15 px-3 py-2 text-sm text-warn" role="alert">
+    <div
+      className="rounded border border-warn/50 bg-warn/15 px-3 py-2 text-sm font-medium text-warnDeep"
+      role="alert"
+    >
       {BRING_UP_TEXT}
     </div>
   )
@@ -112,7 +120,7 @@ export function Count({
 }) {
   return (
     <div>
-      <div className="text-xs uppercase tracking-wide text-slate-400">{label}</div>
+      <div className="text-xs uppercase tracking-wide text-inkMuted">{label}</div>
       {/* Net is rendered largest by UX principle 1 — the number an operator reads
           first is the one they are accountable for. */}
       <div className={size === 'large' ? 'text-5xl font-bold' : 'text-xl font-semibold'}>
@@ -124,9 +132,9 @@ export function Count({
 
 export function Panel({ title, children, actions }: { title: string; children: ReactNode; actions?: ReactNode }) {
   return (
-    <section className="rounded-lg border border-slate-800 bg-slate-900/60">
-      <header className="flex items-center justify-between border-b border-slate-800 px-4 py-2">
-        <h2 className="text-sm font-semibold uppercase tracking-wide text-slate-300">{title}</h2>
+    <section className="rounded-lg border border-line bg-surface">
+      <header className="flex items-center justify-between border-b border-line px-4 py-2">
+        <h2 className="text-sm font-semibold uppercase tracking-wide text-inkMuted">{title}</h2>
         {actions}
       </header>
       <div className="p-4">{children}</div>
@@ -142,13 +150,16 @@ export function Button({
 }: {
   children: ReactNode
   onClick?: () => void
-  tone?: 'default' | 'primary' | 'danger'
+  tone?: 'default' | 'primary' | 'accent' | 'danger'
   disabled?: boolean
 }) {
+  // `okDeep` and not `ok` for the fill: white on `ok` is 3.3:1, which fails AA for
+  // 14px semibold button text. Same hue, readable label.
   const tones = {
-    default: 'bg-slate-800 hover:bg-slate-700 text-slate-100',
-    primary: 'bg-ok hover:bg-ok/80 text-white',
-    danger: 'bg-critical hover:bg-critical/80 text-white',
+    default: 'bg-surfaceSunken hover:bg-lineStrong text-ink border border-line',
+    primary: 'bg-okDeep hover:bg-okDeep/90 text-white',
+    accent: 'bg-accent hover:bg-accent/90 text-white',
+    danger: 'bg-critical hover:bg-critical/90 text-white',
   }
   return (
     <button
@@ -172,7 +183,7 @@ export function ErrorNote({ error }: { error: string | null }) {
 }
 
 export function Empty({ children }: { children: ReactNode }) {
-  return <p className="py-6 text-center text-sm text-slate-500">{children}</p>
+  return <p className="py-6 text-center text-sm text-inkFaint">{children}</p>
 }
 
 export function formatTime(value: string | null): string {
@@ -187,6 +198,20 @@ export function formatDuration(from: string | null, to: string | null): string {
   const end = to ? new Date(to).getTime() : Date.now()
   if (Number.isNaN(start) || Number.isNaN(end) || end < start) return '—'
   const seconds = Math.floor((end - start) / 1000)
+  const hours = Math.floor(seconds / 3600)
+  const minutes = Math.floor((seconds % 3600) / 60)
+  return hours > 0 ? `${hours}h ${minutes}m` : `${minutes}m ${seconds % 60}s`
+}
+
+/** SAC-58. A stored `duration_s`, rendered.
+ *
+ *  Separate from `formatDuration` on purpose: that one takes two timestamps and falls
+ *  back to "now" for an open interval, which is right for a running clock and wrong for a
+ *  finished figure. Passing a stored duration through it would have meant converting a
+ *  number back into a fake pair of dates. */
+export function formatSeconds(total: number | null): string {
+  if (total === null || !Number.isFinite(total) || total < 0) return '—'
+  const seconds = Math.floor(total)
   const hours = Math.floor(seconds / 3600)
   const minutes = Math.floor((seconds % 3600) / 60)
   return hours > 0 ? `${hours}h ${minutes}m` : `${minutes}m ${seconds % 60}s`

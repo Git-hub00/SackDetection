@@ -19,6 +19,7 @@ import { Link, useParams } from 'react-router-dom'
 import {
   api,
   mediaUrl,
+  sessionArchiveUrl,
   type Alert as AlertRow,
   type CountEvent,
   type Gap,
@@ -38,6 +39,7 @@ import {
   SessionBadge,
   formatBytes,
   formatDuration,
+  formatSeconds,
   formatTime,
 } from '../components/common'
 
@@ -60,6 +62,7 @@ export function SessionDetail() {
       <Counts row={row} onCorrected={session.reload} />
       <Coverage notes={row.notes as SessionNote[]} gaps={row.gaps} />
       <Alerts alerts={row.alerts} />
+      <Archive row={row} onArchived={session.reload} />
       <SessionMedia
         events={row.events}
         alerts={row.alerts}
@@ -81,7 +84,19 @@ function Header({ row }: { row: Detail }) {
         <Item label="Vehicle">{row.vehicle_label}</Item>
         <Item label="Type">{row.type === 'UPLOAD' ? 'Uploaded video analysis' : 'Live'}</Item>
         <Item label="Started">{formatTime(row.started_at)}</Item>
-        <Item label="Duration">{formatDuration(row.started_at, row.ended_at)}</Item>
+        <Item label="Ended">{formatTime(row.ended_at)}</Item>
+        {/* SAC-58. The STORED duration when there is one, and a running clock while
+            the load is open. `duration_s` is null until the load ends, and rendering
+            that as "0m" on a load that has been going an hour would be worse than
+            rendering nothing. The two cases say which they are. */}
+        <Item label={row.duration_s === null ? 'Running for' : 'Duration'}>
+          {row.duration_s === null
+            ? formatDuration(row.started_at, null)
+            : formatSeconds(row.duration_s)}
+        </Item>
+        {/* Answers the question a total cannot: is this load still counting, or has it
+            gone quiet? */}
+        <Item label="Last count">{formatTime(row.last_count_at)}</Item>
         <Item label="Finalised">{formatTime(row.finalized_at)}</Item>
         <Item label="Mode">{row.mode}</Item>
         {/* Which model produced the count. A dispute six months later is
@@ -89,6 +104,79 @@ function Header({ row }: { row: Detail }) {
         <Item label="Model version">{row.model_version_name ?? '— (none registered)'}</Item>
         <Item label="Pre-existing sacks">{row.preexisting_sacks ? 'Yes' : 'No'}</Item>
       </dl>
+    </Panel>
+  )
+}
+
+/** SAC-59. Store this session in the object store, and download it as a zip.
+ *
+ *  Two controls, because they are two different things and collapsing them would hide a
+ *  failure: **Store** is the call that can go wrong and says why (no store configured, or
+ *  the store is unreachable), and **Download** is a plain link to bytes that are already
+ *  there. A single button that archived-then-downloaded would report a broken MinIO as a
+ *  failed download, which sends an operator to look at their browser.
+ *
+ *  The download link only appears once an archive exists. Offering it before would give
+ *  the operator a button that 404s, which is the same class of fault as a count that was
+ *  never stored: the screen promising something the record does not contain.
+ */
+function Archive({ row, onArchived }: { row: Detail; onArchived: () => void }) {
+  const stored = row.media.find((asset) => asset.kind === 'SESSION_ARCHIVE')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const [note, setNote] = useState<string | null>(null)
+
+  const store = async () => {
+    setBusy(true)
+    setError(null)
+    setNote(null)
+    try {
+      const result = await api.archiveSession(row.id)
+      setNote(
+        `Stored ${formatBytes(result.size_bytes)} — ` +
+          (result.videos === 0
+            ? 'counts and event log only, no video was recorded for this session'
+            : `${result.videos} video file(s), counts and event log`),
+      )
+      onArchived()
+    } catch (exc) {
+      setError(exc instanceof Error ? exc.message : String(exc))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <Panel
+      title="Archive"
+      actions={
+        <Button onClick={store} disabled={busy} tone="accent">
+          {busy ? 'Storing…' : stored ? 'Re-store' : 'Store in object storage'}
+        </Button>
+      }
+    >
+      <ErrorNote error={error} />
+      <p className="text-sm text-inkMuted">
+        A zip holding this session&apos;s video, its counts, and the full event log the
+        counts were derived from.
+      </p>
+      {stored ? (
+        <div className="mt-3 flex flex-wrap items-center gap-3">
+          <a
+            className="rounded bg-surfaceSunken px-3 py-1.5 text-sm font-medium text-ink hover:bg-lineStrong"
+            href={sessionArchiveUrl(row.id)}
+          >
+            Download zip ({formatBytes(stored.size_bytes)})
+          </a>
+          <span className="text-xs text-inkFaint">{stored.path}</span>
+        </div>
+      ) : (
+        <p className="mt-3 text-xs text-inkFaint">
+          Not stored yet. Storing is a deliberate step, so an operator can see whether the
+          object store is actually working rather than finding out months later.
+        </p>
+      )}
+      {note && <p className="mt-2 text-xs text-inkMuted">{note}</p>}
     </Panel>
   )
 }
@@ -138,7 +226,7 @@ function Counts({ row, onCorrected }: { row: Detail; onCorrected: () => void }) 
         {row.corrected_net !== null && (
           <div className="rounded border border-info/40 bg-info/10 px-3 py-2">
             <Count label="Corrected net" value={row.corrected_net} />
-            <p className="mt-1 text-[11px] text-slate-400">
+            <p className="mt-1 text-[11px] text-inkMuted">
               The AI figure above is unchanged and kept for audit.
             </p>
           </div>
@@ -146,10 +234,10 @@ function Counts({ row, onCorrected }: { row: Detail; onCorrected: () => void }) 
       </div>
 
       {open && (
-        <div className="mt-4 space-y-2 border-t border-slate-800 pt-4">
+        <div className="mt-4 space-y-2 border-t border-line pt-4">
           <ErrorNote error={error} />
           <label className="block text-xs">
-            <span className="mb-1 block text-slate-400">Corrected net (required)</span>
+            <span className="mb-1 block text-inkMuted">Corrected net (required)</span>
             <input
               type="number"
               min={0}
@@ -159,7 +247,7 @@ function Counts({ row, onCorrected }: { row: Detail; onCorrected: () => void }) 
             />
           </label>
           <label className="block text-xs">
-            <span className="mb-1 block text-slate-400">Reason (optional)</span>
+            <span className="mb-1 block text-inkMuted">Reason (optional)</span>
             <input
               value={reason}
               onChange={(event) => setReason(event.target.value)}
@@ -168,7 +256,7 @@ function Counts({ row, onCorrected }: { row: Detail; onCorrected: () => void }) 
             />
           </label>
           <label className="block text-xs">
-            <span className="mb-1 block text-slate-400">Evidence reference (optional)</span>
+            <span className="mb-1 block text-inkMuted">Evidence reference (optional)</span>
             <input
               value={evidence}
               onChange={(event) => setEvidence(event.target.value)}
@@ -218,8 +306,8 @@ function Coverage({ notes, gaps }: { notes: SessionNote[]; gaps: Gap[] }) {
               <span className="shrink-0 rounded bg-warn/20 px-1.5 py-0.5 font-semibold text-warn">
                 {note.kind}
               </span>
-              <span className="text-slate-300">{note.message}</span>
-              {note.at && <span className="text-slate-500">{formatTime(note.at)}</span>}
+              <span className="text-inkMuted">{note.message}</span>
+              {note.at && <span className="text-inkFaint">{formatTime(note.at)}</span>}
             </li>
           ))}
         </ul>
@@ -243,14 +331,14 @@ function Alerts({ alerts }: { alerts: AlertRow[] }) {
             }`}
           >
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="font-medium text-slate-100">{alert.code}</span>
-              <span className="text-xs text-slate-400">
+              <span className="font-medium text-ink">{alert.code}</span>
+              <span className="text-xs text-inkMuted">
                 {alert.reviewed_at ? `reviewed ${formatTime(alert.reviewed_at)}` : 'unreviewed'}
               </span>
             </div>
-            <p className="text-xs text-slate-300">{alert.message}</p>
+            <p className="text-xs text-inkMuted">{alert.message}</p>
             <div className="mt-1 flex gap-3 text-xs">
-              <span className="text-slate-500">{formatTime(alert.started_at)}</span>
+              <span className="text-inkFaint">{formatTime(alert.started_at)}</span>
               {alert.evidence_asset_id !== null && (
                 <a
                   href={mediaUrl(alert.evidence_asset_id)}
@@ -305,7 +393,7 @@ function TimeCell({
   const videoTs = row.kind === 'event' ? row.event.video_ts : null
   if (videoTs === null || videoTs === undefined || !onSeek) {
     return (
-      <span className="w-16 shrink-0 tabular-nums text-xs text-slate-500">{offset}</span>
+      <span className="w-16 shrink-0 tabular-nums text-xs text-inkFaint">{offset}</span>
     )
   }
   return (
@@ -404,7 +492,7 @@ function Timeline({
           {rows.map((row) => (
             <li
               key={row.kind === 'event' ? `e${row.event.id}` : `a${row.alert.id}`}
-              className="flex flex-wrap items-center gap-3 border-b border-slate-800/60 py-1 last:border-0"
+              className="flex flex-wrap items-center gap-3 border-b border-line/70 py-1 last:border-0"
             >
               <TimeCell row={row} offset={offset(row.at)} onSeek={onSeek} />
               {row.kind === 'event' ? (
@@ -416,8 +504,8 @@ function Timeline({
                   >
                     {row.event.type === 'LOAD' ? '+1' : '−1'}
                   </span>
-                  <span className="text-slate-300">{row.event.vehicle_label}</span>
-                  <span className="text-xs text-slate-500">
+                  <span className="text-inkMuted">{row.event.vehicle_label}</span>
+                  <span className="text-xs text-inkFaint">
                     {row.event.source.toLowerCase()} · conf{' '}
                     {row.event.confidence.toFixed(2)}
                   </span>
@@ -441,8 +529,8 @@ function Timeline({
                   >
                     !
                   </span>
-                  <span className="text-slate-300">{row.alert.code}</span>
-                  <span className="text-xs text-slate-500">{row.alert.message}</span>
+                  <span className="text-inkMuted">{row.alert.code}</span>
+                  <span className="text-xs text-inkFaint">{row.alert.message}</span>
                   {row.alert.evidence_asset_id !== null && (
                     <a
                       href={mediaUrl(row.alert.evidence_asset_id)}
@@ -455,7 +543,7 @@ function Timeline({
                   )}
                 </>
               )}
-              <span className="ml-auto text-xs text-slate-600">{formatTime(row.at)}</span>
+              <span className="ml-auto text-xs text-inkFaint">{formatTime(row.at)}</span>
             </li>
           ))}
         </ol>
@@ -476,17 +564,17 @@ function Images({ media }: { media: MediaAsset[] }) {
           { label: 'Final state', asset: final },
         ].map(({ label, asset }) => (
           <figure key={label} className="space-y-1">
-            <figcaption className="text-xs text-slate-400">{label}</figcaption>
+            <figcaption className="text-xs text-inkMuted">{label}</figcaption>
             {asset ? (
               <a href={mediaUrl(asset.id)} target="_blank" rel="noreferrer">
                 <img
                   src={mediaUrl(asset.id)}
                   alt={label}
-                  className="w-full rounded border border-slate-800"
+                  className="w-full rounded border border-line"
                 />
               </a>
             ) : (
-              <p className="rounded border border-slate-800 px-3 py-6 text-center text-xs text-slate-500">
+              <p className="rounded border border-line px-3 py-6 text-center text-xs text-inkFaint">
                 not captured
               </p>
             )}
@@ -527,9 +615,9 @@ function Videos({
                timeline off-screen; `bg-black` keeps letterboxing from reading as a
                broken player; pixelated scaling preserves the box edges on a
                low-resolution CCTV source. */
-            className="max-h-[75vh] w-full rounded border border-slate-800 bg-black [image-rendering:pixelated]"
+            className="max-h-[75vh] w-full rounded border border-line bg-black [image-rendering:pixelated]"
           />
-          <figcaption className="mt-1 text-xs text-slate-500">
+          <figcaption className="mt-1 text-xs text-inkFaint">
             Annotated analysis — the boxes and running count this session was produced from.
             Click a time in the timeline above to jump to that moment.
           </figcaption>
@@ -538,15 +626,15 @@ function Videos({
       <ul className="space-y-2 text-sm">
         {videos.map((asset) => (
           <li key={asset.id} className="flex flex-wrap items-center gap-3">
-            <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] uppercase text-slate-300">
+            <span className="rounded bg-surfaceSunken px-1.5 py-0.5 text-[10px] uppercase text-inkMuted">
               {asset.kind}
             </span>
-            <span className="text-slate-400">{formatBytes(asset.size_bytes)}</span>
-            <span className="text-xs text-slate-500">
+            <span className="text-inkMuted">{formatBytes(asset.size_bytes)}</span>
+            <span className="text-xs text-inkFaint">
               {formatTime(asset.ts_start)} → {formatTime(asset.ts_end)}
             </span>
             {asset.retention_until && (
-              <span className="text-xs text-slate-500">
+              <span className="text-xs text-inkFaint">
                 kept until {formatTime(asset.retention_until)}
               </span>
             )}
@@ -568,7 +656,7 @@ function Corrections({ row }: { row: Detail }) {
   return (
     <Panel title={`Correction history (${row.corrections.length})`}>
       <table className="w-full text-left text-sm">
-        <thead className="text-xs uppercase tracking-wide text-slate-500">
+        <thead className="text-xs uppercase tracking-wide text-inkFaint">
           <tr>
             <th className="py-1 pr-3">When</th>
             <th className="py-1 pr-3">Actor</th>
@@ -578,16 +666,16 @@ function Corrections({ row }: { row: Detail }) {
         </thead>
         <tbody>
           {row.corrections.map((correction) => (
-            <tr key={correction.id} className="border-t border-slate-800">
-              <td className="py-1 pr-3 text-slate-400">{formatTime(correction.created_at)}</td>
-              <td className="py-1 pr-3 text-slate-300">{correction.actor}</td>
-              <td className="py-1 pr-3 tabular-nums text-slate-100">
+            <tr key={correction.id} className="border-t border-line">
+              <td className="py-1 pr-3 text-inkMuted">{formatTime(correction.created_at)}</td>
+              <td className="py-1 pr-3 text-inkMuted">{correction.actor}</td>
+              <td className="py-1 pr-3 tabular-nums text-ink">
                 {correction.original_net} → {correction.corrected_net}
               </td>
-              <td className="py-1 text-slate-300">
-                {correction.reason ?? <span className="text-slate-600">no reason given</span>}
+              <td className="py-1 text-inkMuted">
+                {correction.reason ?? <span className="text-inkFaint">no reason given</span>}
                 {correction.evidence_ref && (
-                  <span className="block text-xs text-slate-500">{correction.evidence_ref}</span>
+                  <span className="block text-xs text-inkFaint">{correction.evidence_ref}</span>
                 )}
               </td>
             </tr>
@@ -621,11 +709,11 @@ function ClipCaveat({ alert }: { alert: AlertRow }) {
 function Item({ label, children }: { label: string; children: React.ReactNode }) {
   return (
     <div>
-      <dt className="text-xs uppercase tracking-wide text-slate-500">{label}</dt>
-      <dd className="text-slate-200">{children}</dd>
+      <dt className="text-xs uppercase tracking-wide text-inkFaint">{label}</dt>
+      <dd className="text-ink">{children}</dd>
     </div>
   )
 }
 
 const INPUT =
-  'w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 text-sm text-slate-100 focus:border-info focus:outline-none'
+  'w-full rounded border border-lineStrong bg-surfaceMuted px-2 py-1 text-sm text-ink focus:border-info focus:outline-none'

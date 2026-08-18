@@ -238,6 +238,13 @@ class MediaOut(Model):
     id: int
     kind: str
     size_bytes: int
+    #: Where the bytes are. A filesystem path relative to the media root, or an
+    #: `s3://bucket/key` URI for a SAC-59 session archive.
+    #:
+    #: Exposed because the two are served by different endpoints, and a client that
+    #: cannot tell them apart will send an archive to `/api/media/{id}` and get a 409
+    #: it has no way to interpret. The scheme is the discriminator.
+    path: str
     camera_id: int | None = None
     ts_start: datetime | None = None
     ts_end: datetime | None = None
@@ -273,6 +280,18 @@ class SessionSummary(Model):
     started_at: datetime | None = None
     ended_at: datetime | None = None
     finalized_at: datetime | None = None
+    #: SAC-58. Whole seconds between start and end, derived by the database.
+    #:
+    #: NULL while the load is open, and the UI must render that as a running clock from
+    #: `started_at` rather than as a dash — an open load has an elapsed time even though
+    #: it does not yet have a duration.
+    duration_s: int | None = None
+    #: SAC-58. When the most recent count landed. Written in the same transaction as the
+    #: count, so it never disagrees with the totals beside it.
+    #:
+    #: This is the field that separates "this load is finished" from "this load has gone
+    #: quiet", which a total on its own cannot.
+    last_count_at: datetime | None = None
     #: Populated by the list endpoint so the History screen can badge a row
     #: without a second request per session (FS-706).
     alert_count: int = 0
@@ -296,6 +315,26 @@ class SessionDetail(SessionSummary):
     model_version_name: str | None = None
     #: True while no model has cleared NFR-204 — the UI keeps its banner up.
     bring_up_model: bool = False
+
+
+class SessionArchiveOut(Model):
+    """SAC-59. What was stored, and how big it turned out.
+
+    `raw_bytes` beside `size_bytes` is deliberate: it lets an operator see that a zip of
+    video is almost exactly the size of the video, which is the honest answer to "why is
+    the compressed archive not smaller". H.264 is already entropy-coded — measured on
+    this site's own footage, deflate returns 99.5%-99.9% of the original — so the zip is
+    a container that bundles the counts with the footage, not a space saving.
+    """
+
+    session_id: int
+    key: str
+    uri: str
+    size_bytes: int
+    raw_bytes: int
+    #: How many video files went in. Zero is legitimate and is stated in the archive's
+    #: own README rather than left as an empty folder.
+    videos: int
 
 
 class SessionStartIn(Model):

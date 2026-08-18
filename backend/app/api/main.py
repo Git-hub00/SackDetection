@@ -58,6 +58,9 @@ def create_app() -> FastAPI:
     )
 
     app.include_router(sessions.start_router)  # /start before /{session_id}
+    # Before `sessions.router` for the same reason: its paths are literal suffixes
+    # (/archive, /archive.zip) and `sessions.router` owns /{session_id}/... patterns.
+    app.include_router(sessions.archive_router)
     app.include_router(sessions.router)
     app.include_router(system.router)
     app.include_router(system.alerts_router)

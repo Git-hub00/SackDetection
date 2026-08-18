@@ -46,7 +46,6 @@ def test_repo_config_loads_with_tdd_defaults() -> None:
     assert s.health.skew_alert_s == pytest.approx(2.0)
     assert (s.quality_floor.min_width, s.quality_floor.min_height) == (1920, 1080)
     assert s.quality_floor.min_fps == 15
-    assert s.clips.retention_days == 90
     assert s.uploads.max_bytes == 2_147_483_648
     assert s.uploads.containers == ["mp4", "mkv", "avi", "mov"]
     assert s.uploads.codecs == ["h264", "hevc"]
@@ -189,24 +188,21 @@ def test_settings_are_frozen() -> None:
         s.pipeline.fps = 99  # type: ignore[misc]
 
 
-def test_ring_window_must_hold_a_whole_clip(tmp_path: Path) -> None:
-    """A short ring silently truncates every evidence clip's pre-roll (FS-603)."""
+def test_the_clip_and_ring_sections_are_refused_not_ignored(tmp_path: Path) -> None:
+    """SAC-57 removed the evidence clip and its ring buffer.
+
+    The loader is closed, so a config still carrying `clips:` and `ring:` fails loudly
+    instead of being read and ignored. That matters on an upgrade: a deployment whose
+    config still sets `clips.store: true` would otherwise start, log nothing, and leave
+    an operator believing evidence clips were being kept.
+    """
     raw = yaml.safe_load(DEFAULT_CONFIG_PATH.read_text(encoding="utf-8"))
-    raw["ring"]["window_s"] = raw["clips"]["pre_s"] + raw["clips"]["post_s"]  # one segment short
-    path = tmp_path / "short-ring.yaml"
+    raw["clips"] = {"pre_s": 10, "post_s": 10, "retention_days": 90, "store": True}
+    raw["ring"] = {"window_s": 60, "segment_len_s": 5}
+    path = tmp_path / "stale-clips.yaml"
     path.write_text(yaml.safe_dump(raw), encoding="utf-8")
-    with pytest.raises(SettingsError, match="ring.window_s"):
+    with pytest.raises(SettingsError, match="clips"):
         load_settings(path)
-
-
-def test_ring_window_exactly_large_enough_is_accepted(tmp_path: Path) -> None:
-    raw = yaml.safe_load(DEFAULT_CONFIG_PATH.read_text(encoding="utf-8"))
-    raw["ring"]["window_s"] = (
-        raw["clips"]["pre_s"] + raw["clips"]["post_s"] + raw["ring"]["segment_len_s"]
-    )
-    path = tmp_path / "exact-ring.yaml"
-    path.write_text(yaml.safe_dump(raw), encoding="utf-8")
-    assert load_settings(path).ring.window_s == 25.0
 
 
 def test_health_quality_thresholds_are_required_keys(tmp_path: Path) -> None:

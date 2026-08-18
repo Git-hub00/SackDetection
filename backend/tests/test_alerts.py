@@ -22,9 +22,10 @@ from uuid import uuid4
 
 import pytest
 import sqlalchemy as sa
+from sqlalchemy import func, select
 
 from app.models import Alert, Camera, LoadingArea, MediaAsset, SessionRow
-from app.services.alerts import CATALOGUE, AlertService, spec_for
+from app.services.alerts import CATALOGUE, AlertService, AlertSpec, spec_for
 from app.services.retention import (
     EXPIRABLE_KINDS,
     PROTECTED_KINDS,
@@ -117,16 +118,16 @@ class TestCatalogue:
         assert CATALOGUE["MISSING_VIDEO"].banner == "Unverified / Missing Video"
         assert CATALOGUE["UNCERTAIN_CROSSING"].banner == "Attention / Possible Counting Issue"
 
-    def test_only_the_uncertainty_codes_carry_clips(self) -> None:
-        """FS-601's Evidence column. A code with no clip must not be reported as
-        'clip missing' — there was never going to be one."""
-        clip_codes = {code for code, spec in CATALOGUE.items() if spec.clip}
-        assert clip_codes == {
-            "UNCERTAIN_CROSSING",
-            "UNCERTAIN_EXIT",
-            "UNCERTAIN_ASSIGNMENT",
-            "UNCERTAIN_HANDOVER",
-        }
+    def test_no_code_claims_to_carry_evidence_any_more(self) -> None:
+        """SAC-57 withdrew the anomaly clip and the anomaly snapshot.
+
+        `AlertSpec` used to carry a `clip` flag naming which codes came with video.
+        The flag is gone with the feature. This test exists so that re-adding the
+        field without re-adding the machinery fails here rather than being noticed
+        by a reviewer wondering where their clip went.
+        """
+        assert not hasattr(AlertSpec("orange", "x"), "clip")
+        assert set(AlertSpec.__dataclass_fields__) == {"severity", "banner", "lasting"}
 
     def test_an_unknown_code_is_refused_not_defaulted(self) -> None:
         # Defaulting to orange would render a red condition as a soft warning.
@@ -311,133 +312,72 @@ class TestEpisodes:
             assert db.get(Alert, row.id) is not None
 
 
-# ── Evidence ───────────────────────────────────────────────────────────────
+# ── Evidence: there is none, and that has to be visible ─────────────────────
 
 
-class FakeClips:
-    def __init__(self, result: tuple[Path, float] | None, *, boom: bool = False) -> None:
-        self.result = result
-        self.boom = boom
-        self.calls: list[tuple[int, float]] = []
+class TestNoEvidenceIsKept:
+    """SAC-57. The clip and the still are gone; the *statement* that they are gone
+    is the thing under test.
 
-    def clip_for(
-        self, camera_id: int, trigger_ts: float, *, pre_s: float, post_s: float
-    ) -> tuple[Path, float] | None:
-        self.calls.append((camera_id, trigger_ts))
-        if self.boom:
-            raise RuntimeError("ffmpeg exploded")
-        return self.result
+    A NULL `evidence_asset_id` cannot distinguish "no evidence was ever going to be
+    kept" from "the clip failed to cut". A reviewer reading a blank column cannot
+    tell a policy decision from a fault, and only one of the two needs acting on —
+    so the decision is written onto the row.
+    """
 
-
-class TestEvidence:
-    def _service(self, factory: Any, clips: Any, tmp_path: Path) -> AlertService:
-        return AlertService(factory, clip_source=clips, media_root=tmp_path)
-
-    def test_a_complete_clip_is_linked_and_labelled_complete(
-        self, factory: Any, seeded: Any, tmp_path: Path
-    ) -> None:
+    def test_an_uncertainty_says_evidence_was_not_recorded(self, factory: Any, seeded: Any) -> None:
         camera_id, session_id = seeded
-        clip = tmp_path / "clip.mp4"
-        clip.write_bytes(b"x" * 4096)
-        service = self._service(factory, FakeClips((clip, 1.0)), tmp_path)
-        alert = service.open_alert("UNCERTAIN_CROSSING", session_id=session_id, camera_id=camera_id)
-
-        asset = service.attach_evidence(alert.id, 1_770_000_000.0)
-
-        assert asset is not None and asset.kind == "CLIP"
-        with factory() as db:
-            row = db.get(Alert, alert.id)
-            assert row.evidence_asset_id == asset.id
-            assert row.extra["clip"] == "complete"
-            stored = db.get(MediaAsset, asset.id)
-            assert stored.size_bytes == 4096
-            assert stored.session_id == session_id
-            assert stored.retention_until is not None  # FS-904: clips do expire
-
-    def test_a_partial_clip_says_it_is_partial(
-        self, factory: Any, seeded: Any, tmp_path: Path
-    ) -> None:
-        """BR-19: a 40%-covered clip that looks complete makes a reviewer conclude
-        the sack never crossed, when the frames showing it were never recorded."""
-        camera_id, session_id = seeded
-        clip = tmp_path / "partial.mp4"
-        clip.write_bytes(b"y" * 128)
-        service = self._service(factory, FakeClips((clip, 0.42)), tmp_path)
-        alert = service.open_alert("UNCERTAIN_EXIT", session_id=session_id, camera_id=camera_id)
-
-        service.attach_evidence(alert.id, 1_770_000_000.0)
-
-        with factory() as db:
-            extra = db.get(Alert, alert.id).extra
-        assert extra["clip"] == "partial"
-        assert extra["clip_coverage"] == pytest.approx(0.42)
-
-    def test_an_unavailable_clip_is_recorded_as_unavailable(
-        self, factory: Any, seeded: Any, tmp_path: Path
-    ) -> None:
-        camera_id, session_id = seeded
-        service = self._service(factory, FakeClips(None), tmp_path)
-        alert = service.open_alert("UNCERTAIN_CROSSING", session_id=session_id, camera_id=camera_id)
-
-        assert service.attach_evidence(alert.id, 1_770_000_000.0) is None
-
-        with factory() as db:
-            row = db.get(Alert, alert.id)
-            assert row.evidence_asset_id is None
-            # Written down, not left to be inferred from a null column.
-            assert row.extra["clip"] == "unavailable"
-
-    def test_a_cutter_crash_keeps_the_alert_and_records_the_failure(
-        self, factory: Any, seeded: Any, tmp_path: Path
-    ) -> None:
-        camera_id, session_id = seeded
-        service = self._service(factory, FakeClips(None, boom=True), tmp_path)
-        alert = service.open_alert("UNCERTAIN_CROSSING", session_id=session_id, camera_id=camera_id)
-
-        assert service.attach_evidence(alert.id, 1_770_000_000.0) is None
-
-        with factory() as db:
-            row = db.get(Alert, alert.id)
-            assert row is not None, "an evidence failure must never lose the alert"
-            assert row.extra["clip"] == "failed"
-            assert "ffmpeg exploded" in row.extra["reason"]
-
-    def test_a_clipless_code_does_not_ask_for_a_clip(
-        self, factory: Any, seeded: Any, tmp_path: Path
-    ) -> None:
-        """CAMERA_OFFLINE has no footage by definition; asking would be pointless
-        and recording 'clip unavailable' on it would be noise."""
-        camera_id, _ = seeded
-        clips = FakeClips(None)
-        service = self._service(factory, clips, tmp_path)
-        alert = service.open_alert("CAMERA_OFFLINE", camera_id=camera_id)
-
-        assert service.attach_evidence(alert.id, 1_770_000_000.0) is None
-        assert clips.calls == []
-
-    def test_an_uncertainty_alert_is_opened_closed_and_evidenced_at_once(
-        self, factory: Any, seeded: Any, tmp_path: Path
-    ) -> None:
-        camera_id, session_id = seeded
-        clip = tmp_path / "u.mp4"
-        clip.write_bytes(b"z" * 64)
-        service = self._service(factory, FakeClips((clip, 1.0)), tmp_path)
+        service = AlertService(factory)
 
         row = service.raise_uncertainty(
             "UNCERTAIN_ASSIGNMENT",
             session_id=session_id,
             camera_id=camera_id,
             message="tie-break used between Vehicle 1 and Vehicle 2",
-            trigger_ts=1_770_000_000.0,
         )
 
         with factory() as db:
             stored = db.get(Alert, row.id)
+            assert stored is not None
             # Closed immediately: a moment that has passed must not pin a banner.
             assert stored.ended_at is not None
-            assert stored.evidence_asset_id is not None
             # Still unreviewed — nothing auto-expires from the queue (FS-604).
             assert stored.reviewed_at is None
+            # No clip, and the row says why rather than leaving a blank column.
+            assert stored.evidence_asset_id is None
+            assert stored.extra is not None
+            assert stored.extra["evidence"] == "not_recorded"
+            assert "withdrawn" in stored.extra["evidence_reason"]
+
+    def test_raising_an_uncertainty_writes_no_media_row_at_all(
+        self, factory: Any, seeded: Any
+    ) -> None:
+        """The point of the change is that nothing is written. Asserting on the
+        alert's own columns would pass just as well if a clip were still being cut
+        and simply not linked, so this counts `media_assets` instead."""
+        camera_id, session_id = seeded
+        with factory() as db:
+            before = db.execute(select(func.count()).select_from(MediaAsset)).scalar_one()
+
+        AlertService(factory).raise_uncertainty(
+            "UNCERTAIN_CROSSING",
+            session_id=session_id,
+            camera_id=camera_id,
+            message="confidence 0.51 at decision time",
+        )
+
+        with factory() as db:
+            after = db.execute(select(func.count()).select_from(MediaAsset)).scalar_one()
+        assert after == before
+
+    def test_the_service_takes_no_clip_configuration(self) -> None:
+        """`media_root`, `clip_pre_s`, `clip_post_s` and `clip_retention_days` were
+        the seam the feature was switched off behind. Leaving them accepted-and-
+        ignored would let a deployment believe it had turned clips back on."""
+        import inspect
+
+        params = set(inspect.signature(AlertService.__init__).parameters)
+        assert params == {"self", "session_factory", "publisher"}
 
 
 # ── Retention ──────────────────────────────────────────────────────────────
