@@ -9,13 +9,16 @@ see" and "what did the operator decide" must both still be answerable.
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime
 
+import structlog
 from fastapi import APIRouter, HTTPException, Query
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.api.deps import DbSession, active_model, show_bring_up_banner
+from app.api.deps import AppSettings, DbSession, active_model, show_bring_up_banner
+from app.core.settings import Settings
 from app.models import Alert, Correction, CountEvent, Gap, MediaAsset, ModelVersion, SessionRow
 from app.schemas.api import (
     AlertOut,
@@ -31,6 +34,8 @@ from app.schemas.api import (
     SessionSummary,
 )
 from app.services.recovery import NOT_VERIFIED
+
+log = structlog.get_logger("sessions-api")
 
 router = APIRouter(prefix="/api/sessions", tags=["sessions"])
 
@@ -280,8 +285,48 @@ def add_correction(session_id: int, body: CorrectionIn, db: Session = DbSession)
     return CorrectionOut.model_validate(correction)
 
 
+def _announce_assignment(settings: Settings, area_id: int | None, session_id: int) -> None:
+    """Tell the camera workers which session to commit to (SAC-50).
+
+    The FS-405 Start/End Loading buttons changed the session row and told nobody. A
+    worker learns its session id from `session:assign` and holds it in memory, so after
+    an operator ended one load and started the next, it kept committing to the session
+    they had just closed — observed on the deployed VM as three counts landing in a
+    session finalised hours earlier while the open one showed zero.
+
+    `session_id` of 0 means "no session"; the workers already read it that way.
+
+    Best effort on purpose. The committer refuses a closed session regardless (see
+    EventCommitter), so a failure here costs promptness, not correctness — and an
+    operator pressing End Loading must not get a 500 because Redis blinked.
+    """
+    from app.core.redisbus import make_redis
+    from app.services.session_manager import ASSIGNMENT_CHANNEL
+
+    if area_id is None:
+        return
+    try:
+        make_redis(settings.redis_url).publish(
+            ASSIGNMENT_CHANNEL,
+            json.dumps(
+                {
+                    "t": "assign",
+                    "area_id": area_id,
+                    "session_id": session_id,
+                    "vehicle_label": "",
+                    "status": "MANUAL",
+                    "primary_camera_id": None,
+                }
+            ),
+        )
+    except Exception as exc:  # noqa: BLE001 - never fail the operator's button on this
+        log.warning("assignment_announce_failed", area_id=area_id, error=str(exc))
+
+
 @router.post("/{session_id}/end", response_model=SessionSummary)
-def end_session(session_id: int, db: Session = DbSession) -> SessionSummary:
+def end_session(
+    session_id: int, db: Session = DbSession, settings: Settings = AppSettings
+) -> SessionSummary:
     """FS-405 End Loading — immediate finalization."""
     row = db.get(SessionRow, session_id)
     if row is None:
@@ -298,6 +343,10 @@ def end_session(session_id: int, db: Session = DbSession) -> SessionSummary:
     ]
     db.commit()
     db.refresh(row)
+    # Announced AFTER the commit: a worker told to stop before the row is durable could
+    # be told to resume by the next assignment and land counts in a session this call
+    # is about to close.
+    _announce_assignment(settings, row.area_id, 0)
     return SessionSummary.model_validate(row)
 
 
@@ -305,7 +354,9 @@ start_router = APIRouter(prefix="/api/sessions", tags=["sessions"])
 
 
 @start_router.post("/start", response_model=SessionSummary, status_code=201)
-def start_session(body: SessionStartIn, db: Session = DbSession) -> SessionSummary:
+def start_session(
+    body: SessionStartIn, db: Session = DbSession, settings: Settings = AppSettings
+) -> SessionSummary:
     """FS-405 Start Loading.
 
     Refuses when the area already has an open session: FS-503 allows exactly one,
@@ -342,4 +393,5 @@ def start_session(body: SessionStartIn, db: Session = DbSession) -> SessionSumma
     db.add(row)
     db.commit()
     db.refresh(row)
+    _announce_assignment(settings, row.area_id, int(row.id))
     return SessionSummary.model_validate(row)

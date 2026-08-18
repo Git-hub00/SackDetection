@@ -15,10 +15,11 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Literal, Protocol
+from typing import Any, Literal, Protocol, cast
 
 import structlog
 from sqlalchemy import select, update
+from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -55,12 +56,23 @@ class CommitResult:
     #: ``shadow`` is a non-primary camera declining to commit by design (FS-501).
     #: It is deliberately distinct from ``duplicate``, which asserts the event is
     #: already durably stored — a claim a shadow sink cannot make.
-    status: Literal["committed", "duplicate", "failed", "shadow"]
+    #:
+    #: ``refused`` is the target session not being open (SAC-50). Distinct from
+    #: ``failed`` because failed events are retried, and a finalised session never
+    #: reopens — retrying would grow the queue with events that can never land.
+    #: Distinct from ``shadow`` because shadow is by design and this is a fault
+    #: somebody has to see.
+    status: Literal["committed", "duplicate", "failed", "shadow", "refused"]
     event_id: int | None = None
     loaded: int | None = None
     removed: int | None = None
     net: int | None = None
 
+
+#: The session statuses a count may be committed to (SAC-50). A session that has
+#: been finalised is a closed record: an operator has read it, a truck has left, and
+#: a number appearing in it afterwards changes a figure somebody already acted on.
+OPEN_SESSION_STATUSES = ("ACTIVE", "DEPARTING")
 
 WS_EVENTS_CHANNEL = "ws:events"
 
@@ -136,29 +148,73 @@ class EventCommitter(CommitSink):
 
         session = self._factory()
         try:
-            event = CountEvent(
-                session_id=draft.session_id,
-                camera_id=draft.camera_id,
-                track_id=draft.track_id,
-                vehicle_label=draft.vehicle_label,
-                type=draft.type,
-                source=draft.source,
-                ts=draft.ts,
-                confidence=draft.confidence,
-                evidence_asset_id=draft.evidence_asset_id,
-                extra=draft.extra,
-            )
-            session.add(event)
             column = SessionRow.loaded_count if draft.type == "LOAD" else SessionRow.removed_count
-            session.execute(
-                update(SessionRow)
-                .where(SessionRow.id == draft.session_id)
-                .values({column: column + 1})
+            # SAC-50. Scoped to an OPEN session, and the row count is checked.
+            #
+            # Observed on the deployed VM: session 3 was finalised at 06:35, then took
+            # three LOAD events at 09:32, 09:36 and 09:37 — hours later — while the
+            # ACTIVE session showed zero. A worker holds its session id in memory from
+            # the assignment channel, and the FS-405 End/Start Loading endpoints changed
+            # the row without telling it, so it kept committing to the closed one. The
+            # operator's sacks went into a finished record and the screen said 0.
+            #
+            # The guard belongs HERE rather than only in the caller: whatever any worker
+            # believes, a finalised session is a closed record, and this is the one
+            # choke point every count passes through — live, upload and catch-up alike.
+            outcome = cast(
+                "CursorResult[Any]",
+                session.execute(
+                    update(SessionRow)
+                    .where(
+                        SessionRow.id == draft.session_id,
+                        SessionRow.status.in_(OPEN_SESSION_STATUSES),
+                    )
+                    .values({column: column + 1})
+                ),
             )
+            if outcome.rowcount != 1:
+                # Rolled back so the event row goes too: an event stored without its
+                # counter increment breaks the counters == event-log invariant
+                # (FS-1101), which is a worse fault than the one being prevented.
+                session.rollback()
+                log.error(
+                    "commit_refused_session_not_open",
+                    session_id=draft.session_id,
+                    camera_id=draft.camera_id,
+                    type=str(draft.type),
+                    reason="the session is finalised or missing",
+                )
+                # Raised as an alert, not just logged: a count that could not be
+                # recorded is exactly the thing an operator must be told about, and a
+                # log line inside a worker container is not telling anybody.
+                self._raise_system_alert(draft, RuntimeError("session is not open"))
+                return CommitResult(status="refused")
+            # Added only once the session is known to exist and be open. Inserting
+            # first meant a missing session tripped the foreign key before this guard
+            # ran and came back `failed` — which puts it on the retry queue, for a
+            # session that will never exist. Same fault, so the same honest answer.
+            session.add(
+                CountEvent(
+                    session_id=draft.session_id,
+                    camera_id=draft.camera_id,
+                    track_id=draft.track_id,
+                    vehicle_label=draft.vehicle_label,
+                    type=draft.type,
+                    source=draft.source,
+                    ts=draft.ts,
+                    confidence=draft.confidence,
+                    evidence_asset_id=draft.evidence_asset_id,
+                    extra=draft.extra,
+                )
+            )
+            session.flush()
             session.commit()
             # Captured before close(): the committed path must not depend on
             # the factory's expire_on_commit configuration.
-            event_id = event.id
+            event_id = next(
+                (obj.id for obj in session.identity_map.values() if isinstance(obj, CountEvent)),
+                None,
+            )
         except IntegrityError as exc:
             session.rollback()
             if not _is_dedup_violation(exc):

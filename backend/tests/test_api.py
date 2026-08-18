@@ -1801,3 +1801,71 @@ class TestTheCameraReportsItsAnalysisRate:
         )
         listed = next(row for row in client.get("/api/cameras").json() if row["id"] == camera_id)
         assert below_floor_warning(listed)
+
+
+class TestEndingALoadTellsTheWorkers:
+    """SAC-50, the other half of it.
+
+    Refusing a closed session is correct but not sufficient: the operator pressed
+    Start Loading and expects the next sack counted, not refused. A camera worker
+    learns its session id from `session:assign` and holds it in memory, and these two
+    endpoints used to change the row and tell nobody — so after ending one load and
+    starting the next, the worker kept committing to the session just closed. On the
+    deployed VM that put three counts into a session finalised hours earlier while the
+    open one showed zero.
+    """
+
+    @staticmethod
+    def _assignments(client: Any, monkeypatch: Any, *, end: bool) -> list[dict]:
+        import json as _json
+
+        from app.core import redisbus
+        from app.services.session_manager import ASSIGNMENT_CHANNEL
+
+        sent: list[tuple[str, str]] = []
+
+        class Spy:
+            @staticmethod
+            def publish(channel: str, payload: str) -> None:
+                sent.append((channel, payload))
+
+        # Patched on the module it is imported FROM: the endpoint imports `make_redis`
+        # inside the function, so patching the router's namespace would miss it.
+        monkeypatch.setattr(redisbus, "make_redis", lambda _url: Spy())
+
+        area = client.post("/api/areas", json={"name": f"sac50-end-{end}"}).json()
+        started = client.post("/api/sessions/start", json={"area_id": area["id"]})
+        assert started.status_code == 201, started.text
+        if end:
+            ended = client.post(f"/api/sessions/{started.json()['id']}/end")
+            assert ended.status_code == 200, ended.text
+        return [_json.loads(payload) for channel, payload in sent if channel == ASSIGNMENT_CHANNEL]
+
+    def test_starting_a_load_announces_the_new_session(self, client: Any, monkeypatch: Any) -> None:
+        published = self._assignments(client, monkeypatch, end=False)
+        assert published, "Start Loading published no assignment"
+        assert published[-1]["session_id"] > 0, published[-1]
+
+    def test_ending_a_load_announces_that_there_is_none(
+        self, client: Any, monkeypatch: Any
+    ) -> None:
+        """0 means "no session"; the workers already read it that way."""
+        published = self._assignments(client, monkeypatch, end=True)
+        assert len(published) >= 2, published
+        assert published[-1]["session_id"] == 0, published[-1]
+
+    def test_a_broken_redis_does_not_break_the_button(self, client: Any, monkeypatch: Any) -> None:
+        """Best effort on purpose: the committer refuses a closed session regardless,
+        so a publish failure costs promptness, not correctness — and an operator must
+        not get a 500 from End Loading because Redis blinked."""
+        from app.core import redisbus
+
+        def explode(_url: str) -> Any:
+            raise RuntimeError("redis is down")
+
+        monkeypatch.setattr(redisbus, "make_redis", explode)
+        area = client.post("/api/areas", json={"name": "sac50-redis-down"}).json()
+        started = client.post("/api/sessions/start", json={"area_id": area["id"]})
+        assert started.status_code == 201, started.text
+        ended = client.post(f"/api/sessions/{started.json()['id']}/end")
+        assert ended.status_code == 200, ended.text

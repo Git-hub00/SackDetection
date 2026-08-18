@@ -226,13 +226,22 @@ def test_db_level_failure_rolls_back_the_flushed_insert(factory: Any, session_id
     assert spy.published == []
 
 
-def test_fk_violation_is_failure_not_duplicate(factory: Any) -> None:
-    # A missing session is a real failure; classifying it as "duplicate"
-    # would silently drop count events.
+def test_a_missing_session_is_never_reported_as_a_duplicate(factory: Any) -> None:
+    """The property that matters: `duplicate` asserts the event is already durably
+    stored, so answering it for a session that does not exist would silently drop a
+    count.
+
+    The answer is `refused` rather than `failed` since SAC-50. Both are honest about
+    nothing being stored, but `failed` events are retried, and a session that does not
+    exist will never come into existence — so retrying grows the queue forever with
+    an event that can never land. The session-open guard now runs before the insert,
+    so this case and the finalised-session case give the same answer.
+    """
     spy = SpyPublisher()
     committer = EventCommitter(factory, spy)
     result = committer.commit(_draft(999_999, track=1))
-    assert result.status == "failed"
+    assert result.status == "refused"
+    assert result.status != "duplicate"
     assert spy.published == []
 
 
