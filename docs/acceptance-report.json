@@ -12,7 +12,7 @@
       "requirement": "NFR-101",
       "title": "Count latency \u2014 dashboard updates within 1\u20132 s",
       "status": "MET",
-      "measured": "commit+publish median 3.8 ms, worst 8.6 ms over 20 events (budget 250 ms)",
+      "measured": "commit+publish median 3.7 ms, worst 8.5 ms over 20 events (budget 250 ms)",
       "reason": "the browser hop is not measured here; only the server half is",
       "needs": ""
     },
@@ -161,6 +161,6 @@
       "needs": "a design review when a second site is actually scoped"
     }
   ],
-  "generated_at": "2026-08-18T14:55:26.876587+00:00",
-  "commit": "73cd43f"
+  "generated_at": "2026-08-18T15:04:51.491822+00:00",
+  "commit": "d17f1f5"
 }

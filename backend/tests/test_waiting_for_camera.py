@@ -88,6 +88,21 @@ class TestTheSourceReportsWaitingWithoutAnyFrames:
         """
         assert self._drive(reachable=True, max_reconnects=6) == [True]
 
+    def test_the_log_line_is_also_edge_triggered(self, caplog: Any) -> None:
+        """Observed on the deployed VM: one line every three seconds, for ever.
+
+        SAC-47's guard was `if backoff == 0`, and `backoff` deliberately stays 0 for the
+        whole wait — so the guard never closed. About 29,000 lines a day for a phone left
+        switched off, which is the same disk-filling failure the edge trigger on
+        `on_waiting` exists to avoid.
+        """
+        import logging
+
+        with caplog.at_level(logging.INFO):
+            self._drive(reachable=True, max_reconnects=6)
+        lines = [r for r in caplog.records if "stream_waiting_for_publisher" in r.getMessage()]
+        assert len(lines) <= 1, f"logged {len(lines)} times for one continuous wait"
+
     def test_a_reporting_failure_does_not_stop_the_stream(self) -> None:
         # The camera is the product; the banner is a description of it. A broken reporter
         # must not take the stream down with it.

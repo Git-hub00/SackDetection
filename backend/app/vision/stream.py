@@ -674,7 +674,14 @@ class RtspSource(_CaptureBase):
                 # Deliberately NOT marked offline. FS-104's OFFLINE means the camera
                 # cannot be reached, and reporting that for a phone whose owner has
                 # not pressed start yet sends somebody to check a network that is fine.
-                if backoff == 0:
+                #
+                # Logged on the TRANSITION, not on every poll. `backoff` stays 0 for the
+                # whole wait (that is the point of SAC-47's split), so the original guard
+                # let this fire every `idle_poll_s` — about 29,000 lines a day for a phone
+                # left switched off, which is the same disk-filling failure the edge
+                # trigger on `on_waiting` exists to avoid. Observed doing exactly that on
+                # the deployed VM.
+                if not was_waiting:
                     log.info("stream_waiting_for_publisher", camera=_mask(self.url))
             else:
                 backoff += 1
