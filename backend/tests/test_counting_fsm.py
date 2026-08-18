@@ -1298,3 +1298,62 @@ class TestResetTimeline:
         fsm.reset_timeline()
         assert fsm._last_step_ts is None  # noqa: SLF001
         assert fsm.tracks == {}
+
+
+class TestASackCountsWithoutSettling:
+    """SAC-55: at the deployed frame rate a sack must not have to sit still to count.
+
+    `t_confirm_in_s` was 1.5 s, chosen against the configured 12 fps where it is 18
+    frames of evidence. On the CPU-only deployment the real analysed rate is ~1.8 fps,
+    so 1.5 s was barely three frames — and a sack thrown onto a pile is usually
+    distinguishable for one or two before it merges into the stack behind it. Detected,
+    tracked, never counted: the operator's report was "it detects but the count does not
+    move".
+
+    The dwell is denominated in FRAMES from `nominal_interval_s`, so what matters is the
+    behaviour at each rate, not the number in the file. Both directions are asserted: it
+    must count on the evidence a slow camera can offer, and it must NOT collapse to
+    "count on first sight" on hardware that can actually see.
+    """
+
+    @staticmethod
+    def _params(interval_s: float) -> FsmParams:
+        from dataclasses import replace
+
+        from app.core.settings import load_settings
+
+        settings = load_settings()
+        shipped = FsmParams.from_config(settings.fsm, settings.pipeline)
+        return replace(shipped, nominal_interval_s=interval_s)
+
+    def test_two_frames_inside_count_at_the_deployed_rate(self) -> None:
+        """~1.8 fps is a 0.55 s interval: one frame entering, one inside."""
+        interval = 0.55
+        h = Harness(self._params(interval))
+        h.step([sack(1, OUT)], dt=interval)
+        h.step([sack(1, IN_A)], dt=interval)
+        h.step([sack(1, IN_A)], dt=interval)
+        assert h.loads(), (
+            "a sack seen inside for two frames at 1.8 fps did not count — the defect "
+            "the operator reported as 'it detects but the count does not move'"
+        )
+
+    def test_a_fast_camera_still_wants_more_than_one_frame(self) -> None:
+        """The relaxation must not become count-on-first-sight where frames are cheap.
+        At 12 fps the same 0.5 s is six frames of real evidence."""
+        interval = 1 / 12
+        h = Harness(self._params(interval))
+        h.step([sack(1, OUT)], dt=interval)
+        h.step([sack(1, IN_A)], dt=interval)
+        assert not h.loads(), "one frame at 12 fps counted — the dwell has collapsed"
+
+    def test_a_single_touch_still_does_not_count_at_either_rate(self) -> None:
+        """The property that keeps this honest: something that appears inside for one
+        frame and leaves is not a load, however slow the camera."""
+        for interval in (0.55, 1 / 12):
+            h = Harness(self._params(interval))
+            h.step([sack(1, OUT)], dt=interval)
+            h.step([sack(1, IN_A)], dt=interval)
+            h.step([sack(1, OUT)], dt=interval)
+            h.step([sack(1, OUT)], dt=interval)
+            assert not h.loads(), f"a one-frame touch counted at interval {interval}"

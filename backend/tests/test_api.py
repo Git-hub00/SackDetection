@@ -1728,7 +1728,11 @@ class TestTheCameraReportsItsAnalysisRate:
         low = [banner for banner in entry["banners"] if "Analysing at" in banner]
         assert low, entry["banners"]
         assert "2.0 fps" in low[0]
-        assert "3 looks" in low[0]
+        # One look, not three: the message multiplies the rate by the FSM's confirm
+        # window, and SAC-55 shortened that window to 0.5 s. The number moving with the
+        # config is the point — a hard-coded "3 looks" would keep reassuring an operator
+        # after the thing it describes had changed.
+        assert "1 look" in low[0]
 
     def test_a_healthy_rate_earns_no_warning(self, client: Any, monkeypatch: Any) -> None:
         camera_id = self._camera(client, monkeypatch, "fast", 12.0)

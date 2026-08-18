@@ -41,8 +41,15 @@ export function LiveCount({ areaId }: { areaId: number | null }) {
   // Refetched on every resync, so a dropped socket cannot leave a stale total on
   // screen: the reconnect re-reads the stored counters rather than resuming a stream
   // of deltas it may have missed part of.
+  // `ACTIVE,DEPARTING`, not just ACTIVE: a truck pulling away is still being loaded
+  // until the session finalises, and asking only for ACTIVE made the screen flip to
+  // "Not counting" and drop the figure mid-departure.
+  //
+  // `per_page`, not `limit` — `limit` is not a parameter this endpoint has, so it was
+  // silently ignored. Harmless here because the list is ordered newest-first, but a
+  // parameter that does nothing is a lie about what the request asks for.
   const open = useFetch(
-    () => api.sessions({ status: 'ACTIVE', limit: 1 }),
+    () => api.sessions({ status: 'ACTIVE,DEPARTING', per_page: 1 }),
     [resyncKey],
   )
   const [live, setLive] = useState<{ loaded: number; removed: number; net: number } | null>(null)

@@ -673,3 +673,74 @@ class TestTheLiveViewDoesNotDuplicateTheDashboard:
         )
         style = pipeline.overlay_style
         assert style is None or (style.show_counters and style.show_banners)
+
+
+class TestTheCountFlashStaysOnTheVideo:
+    """SAC-55: the "+1" pops on the sack even though the total moved to the dashboard.
+
+    SAC-52 turned the flash off along with the running total, treating both as
+    duplicates of what the dashboard shows. The total is a duplicate. The flash is not:
+    it is the only thing that says WHICH sack was counted and WHEN, attached to a place
+    in the picture, and no figure printed beside the video can say that.
+
+    The operator's report was exactly that loss — "it detects but nothing shows the +1".
+    """
+
+    @staticmethod
+    def _render(**style_kwargs):  # noqa: ANN003, ANN205
+        import numpy as np
+
+        from app.vision.overlay import FlashEvent, OverlayInput, OverlayStyle, render
+
+        overlay = OverlayInput(
+            frame=np.zeros((240, 320, 3), dtype=np.uint8),
+            ts=10.0,
+            net=3,
+            loaded=3,
+            flashes=[FlashEvent(kind="LOAD", ts=9.9, bbox=(100.0, 120.0, 180.0, 200.0))],
+        )
+        return render(overlay, OverlayStyle(**style_kwargs))
+
+    def test_the_flash_survives_switching_the_total_off(self) -> None:
+        """The whole point. Both off draws nothing; the flash alone must still draw."""
+        stripped = self._render(show_counters=False, show_banners=False, show_flashes=False)
+        with_flash = self._render(show_counters=False, show_banners=False, show_flashes=True)
+        assert int(with_flash.astype(int).sum()) > int(stripped.astype(int).sum())
+
+    def test_it_is_drawn_at_the_sack_not_in_a_corner(self) -> None:
+        """Above the box it belongs to. A "+1" in a corner is just another counter."""
+        frame = self._render(show_counters=False, show_banners=False)
+        # The flash is written just above the bbox top (y=120), around its centre x.
+        assert frame[95:125, 110:180].any(), "nothing was drawn near the counted sack"
+
+    def test_the_total_can_be_off_while_the_flash_is_on(self) -> None:
+        """The two flags are independent, which is the fix. Asserted on pixels: the
+        top-left counter block must be empty while the flash region is not."""
+        frame = self._render(show_counters=False, show_flashes=True)
+        assert not frame[0:70, 0:200].any(), "the running total came back with the flash"
+        assert frame[95:125, 110:180].any()
+
+    def test_the_live_worker_keeps_the_flash_and_widens_its_window(self) -> None:
+        """At ~1.8 fps a 0.8 s flash can fall entirely between two analysed frames and
+        never be drawn — the flash would be "enabled" and invisible, which is the same
+        outcome the operator reported."""
+        from app.core.settings import load_settings
+        from app.models import Camera
+        from app.vision.camera_worker import build_pipeline
+
+        camera = Camera(
+            id=1,
+            name="live",
+            area_id=1,
+            stream_url="rtsp://phone/live",
+            is_primary=True,
+            status="OK",
+            below_floor=False,
+        )
+        style = build_pipeline(load_settings(), lambda: None, camera, session_id=0).overlay_style
+        assert style is not None
+        assert style.show_flashes is True
+        assert style.show_counters is False, "the total belongs to the dashboard now"
+        # Two analysed frames at the deployed rate is ~1.1 s; the window has to exceed
+        # that or a flash lands in the gap.
+        assert style.flash_ms >= 1500, style.flash_ms

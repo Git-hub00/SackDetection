@@ -113,7 +113,14 @@ def build_pipeline(settings: Settings, factory, camera: Camera, session_id: int)
         #
         # Only the live path. An evidence clip or an annotated upload is looked at away
         # from any dashboard, so it must still carry its own numbers (FR-1307).
-        overlay_style=OverlayStyle(show_counters=False, show_banners=False),
+        # The running total and the banners are the dashboard's job now, but the "+1"
+        # stays on the video: it is the only thing that says WHICH sack was counted and
+        # WHEN, and no figure beside the picture can say that (SAC-55). `flash_ms` is
+        # raised because at ~1.8 fps a 0.8 s flash can fall entirely between two
+        # analysed frames and never be drawn at all.
+        overlay_style=OverlayStyle(
+            show_counters=False, show_banners=False, show_flashes=True, flash_ms=2500
+        ),
         source_tag="LIVE",
         sampler=sampler,
     )

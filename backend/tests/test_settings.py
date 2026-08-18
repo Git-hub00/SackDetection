@@ -30,7 +30,12 @@ def test_repo_config_loads_with_tdd_defaults() -> None:
     assert s.pipeline.fps == 12
     assert s.pipeline.conf_display == pytest.approx(0.40)
     assert s.pipeline.conf_commit == pytest.approx(0.65)
-    assert s.fsm.t_confirm_in_s == pytest.approx(1.5)
+    # 0.5, not the TDD's 1.5 (SAC-55). The dwell is denominated in FRAMES from the
+    # measured rate, and on the CPU-only deployment that rate is ~1.8 fps — where 1.5 s
+    # is three frames and a sack thrown onto a pile is distinguishable for one or two.
+    # Detected, tracked, never counted. The trade is stated in config.yaml beside the
+    # value; raise it back on hardware that can analyse at the configured 12 fps.
+    assert s.fsm.t_confirm_in_s == pytest.approx(0.5)
     assert s.fsm.track_buffer_s == pytest.approx(2.5)
     assert s.fsm.iou_ambig == pytest.approx(0.6)
     assert s.fsm.bed_inset == pytest.approx(0.05)

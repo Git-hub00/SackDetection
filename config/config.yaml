@@ -20,14 +20,33 @@ pipeline:
   idle_poll_s: 3.0
   # SAC-45: below this ANALYSED rate the camera carries a warning. Not the rate the
   # camera sends — the rate this machine manages to run the detector at. On a CPU-only
-  # host a 15 fps phone was analysed at ~2 fps, which is 3 looks per 1.5 s dwell
-  # window; the tracker loses a dropping sack between frames and the count drifts down
-  # with nothing to show for it. 4 fps is 6 looks, the point where tracking held in
-  # measurement. Lower it only alongside evidence that counts stay right.
+  # host a 15 fps phone was analysed at ~2 fps; the tracker loses a dropping sack
+  # between frames and the count drifts down with nothing to show for it.
+  #
+  # Stated in looks-per-sack by `low_rate_banner`, which multiplies this by
+  # fsm.t_confirm_in_s — so at the current 0.5 s window 4 fps is two looks. The figure
+  # in the warning follows both keys rather than being written down here, because a
+  # number in a comment goes stale silently and a number in the message does not.
+  # Lower it only alongside evidence that counts stay right.
   min_analysis_fps: 4.0
 
 fsm:
-  t_confirm_in_s: 1.5
+  # SAC-55. How long a sack must be seen INSIDE before the load is committed.
+  #
+  # 1.5 s was chosen for a camera running at the configured 12 fps, where it is 18
+  # frames of evidence. On the CPU-only deployment the real analysed rate is ~1.8 fps
+  # (see pipeline.min_analysis_fps), so 1.5 s is barely three frames — and a sack
+  # thrown onto a pile is usually distinguishable for one or two before it merges into
+  # the stack behind it. The result was sacks that were detected, tracked, and never
+  # counted, which is the operator's report: "it detects but the count does not move".
+  #
+  # 0.5 s is about one frame at the deployed rate: a sack that is seen inside counts.
+  # This trades precision for recall ON PURPOSE, and the trade is the right way round
+  # here — a missed sack is invisible, while a false one shows up as a count that does
+  # not match the truck. Raise it back towards 1.5 on hardware that can actually
+  # analyse at 12 fps, where the extra frames are real evidence rather than a wait
+  # nothing survives.
+  t_confirm_in_s: 0.5
   t_confirm_out_s: 1.5
   track_buffer_s: 2.5
   iou_ambig: 0.6

@@ -143,6 +143,16 @@ class OverlayStyle:
     #: view — the dashboard renders them directly under the video, from the same
     #: server-built list — only from the pixels, so they appear once instead of twice.
     show_banners: bool = True
+    #: The "+1" / "-1" that pops on the sack at the moment it is counted. Independent
+    #: of `show_counters` on purpose (SAC-55): the running total is a figure the
+    #: dashboard shows better, but the flash is not a duplicate of anything — it is the
+    #: only thing that says WHICH sack was counted and WHEN, and the dashboard cannot
+    #: show that because it is not attached to a place in the picture.
+    #:
+    #: Turning it off with the total was a mistake in SAC-52. It read as the system
+    #: having stopped reacting: boxes moved, the number changed a second later, and
+    #: nothing connected the two.
+    show_flashes: bool = True
 
 
 @dataclass
@@ -266,7 +276,7 @@ def render(overlay: OverlayInput, style: OverlayStyle | None = None) -> np.ndarr
     # collection here: evidence clips are re-rendered from stored observations
     # (TDD §9), and a database read without ORDER BY would otherwise change the
     # bytes when two flashes overlap.
-    if style.show_counters:
+    if style.show_flashes:
         _draw_flashes(canvas, overlay, style, font)
 
     # 6. Degradation banners — always visible, never silent (NFR-701).
