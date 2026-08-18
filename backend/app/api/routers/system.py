@@ -31,7 +31,15 @@ from app.api.deps import (
     show_bring_up_banner,
 )
 from app.core.settings import Settings
-from app.models import Alert, Camera, LoadingArea, MediaAsset, ModelVersion, SessionRow
+from app.models import (
+    Alert,
+    Camera,
+    LoadingArea,
+    MediaAsset,
+    ModelVersion,
+    SessionRow,
+    SystemState,
+)
 from app.schemas.api import (
     AlertOut,
     AreaIn,
@@ -50,6 +58,7 @@ from app.schemas.api import (
     StorageOut,
 )
 from app.services.detection_settings import SELECTION_TTL_S, read_selection, write_selection
+from app.services.recovery import WAITING_KEY
 from app.services.retention import storage_verdict
 from app.vision.categories import ALL_CATEGORIES, narrow, to_payload
 from app.vision.geometry import polygon_area
@@ -209,7 +218,7 @@ def set_area_mode(area_id: int, body: AreaModeIn, db: Session = DbSession) -> Ar
 # ── Cameras ────────────────────────────────────────────────────────────────
 
 
-def _camera_out(row: Camera, settings: Settings) -> CameraOut:
+def _camera_out(row: Camera, settings: Settings, *, waiting: bool = False) -> CameraOut:
     """One camera, with the warnings that belong to it.
 
     Every endpoint that returns a camera goes through here. Four of them used to build
@@ -220,7 +229,7 @@ def _camera_out(row: Camera, settings: Settings) -> CameraOut:
     worse than one that is always absent: it reads as "this camera is fine now".
     """
     camera = CameraOut.model_validate(row)
-    camera.banners = _banners_for(camera, settings)
+    camera.banners = _banners_for(camera, settings, waiting=waiting)
     return camera
 
 
@@ -235,6 +244,7 @@ def list_cameras(db: Session = DbSession, settings: Settings = AppSettings) -> l
     """
     rows = db.execute(select(Camera).order_by(Camera.id)).scalars().all()
     workers = _worker_liveness(settings, [row.id for row in rows])
+    waiting = _waiting_cameras(db, [row.id for row in rows])
     out = []
     for row in rows:
         camera = CameraOut.model_validate(row)
@@ -246,7 +256,7 @@ def list_cameras(db: Session = DbSession, settings: Settings = AppSettings) -> l
         # Built from the CORRECTED status, not the stored one: the no-worker override
         # above is exactly the case where the two disagree, and banners derived from
         # the row would say OK for a camera this response reports as OFFLINE.
-        camera.banners = _banners_for(camera, settings)
+        camera.banners = _banners_for(camera, settings, waiting=row.id in waiting)
         out.append(camera)
     return out
 
@@ -286,7 +296,7 @@ def create_camera(
         )
     db.commit()
     db.refresh(row)
-    return _camera_out(row, settings)
+    return _camera_out(row, settings, waiting=row.id in _waiting_cameras(db, [row.id]))
 
 
 @router.put("/cameras/{camera_id}", response_model=CameraOut)
@@ -347,7 +357,7 @@ def update_camera(
         row.detect_categories = to_payload(narrow(body.detect_categories))
     db.commit()
     db.refresh(row)
-    return _camera_out(row, settings)
+    return _camera_out(row, settings, waiting=row.id in _waiting_cameras(db, [row.id]))
 
 
 @router.delete("/cameras/{camera_id}", status_code=204)
@@ -488,7 +498,7 @@ def set_calibration(
     }
     db.commit()
     db.refresh(row)
-    return _camera_out(row, settings)
+    return _camera_out(row, settings, waiting=row.id in _waiting_cameras(db, [row.id]))
 
 
 @router.post("/cameras/{camera_id}/recording", response_model=CameraOut)
@@ -505,7 +515,7 @@ def set_recording(
     row.recording_retention_days = body.retention_days
     db.commit()
     db.refresh(row)
-    return _camera_out(row, settings)
+    return _camera_out(row, settings, waiting=row.id in _waiting_cameras(db, [row.id]))
 
 
 # ── Alerts ─────────────────────────────────────────────────────────────────
@@ -633,6 +643,8 @@ def delete_media(
 
 @router.get("/health", response_model=HealthOut)
 def health(db: Session = DbSession, settings: Settings = AppSettings) -> HealthOut:
+    camera_rows = list(db.execute(select(Camera).order_by(Camera.id)).scalars())
+    health_waiting = _waiting_cameras(db, [row.id for row in camera_rows])
     cameras = [
         CameraHealthOut(
             id=row.id,
@@ -641,9 +653,9 @@ def health(db: Session = DbSession, settings: Settings = AppSettings) -> HealthO
             below_floor=row.below_floor,
             fps=(row.probe or {}).get("fps"),
             analysis_fps=row.analysis_fps,
-            banners=_banners_for(row, settings),
+            banners=_banners_for(row, settings, waiting=row.id in health_waiting),
         )
-        for row in db.execute(select(Camera).order_by(Camera.id)).scalars()
+        for row in camera_rows
     ]
     try:
         db.execute(text("SELECT 1"))
@@ -749,17 +761,39 @@ class _Bannerable(Protocol):
     def analysis_fps(self) -> float | None: ...
 
 
-def _banners_for(camera: _Bannerable, settings: Settings) -> list[str]:
+def _waiting_cameras(db: Session, camera_ids: list[int]) -> set[int]:
+    """Which cameras are waiting for a publisher (SAC-48).
+
+    One query for the page rather than one per camera, the same way the alert counts are
+    fetched: an operator with several cameras must not pay a round trip each to find out
+    which of them are simply not switched on yet.
+    """
+    if not camera_ids:
+        return set()
+    keys = {WAITING_KEY.format(camera_id=cid): cid for cid in camera_ids}
+    rows = db.execute(select(SystemState).where(SystemState.key.in_(keys))).scalars().all()
+    return {
+        keys[row.key]
+        for row in rows
+        if isinstance(row.value, dict) and row.value.get("waiting") is True
+    }
+
+
+def _banners_for(camera: _Bannerable, settings: Settings, *, waiting: bool = False) -> list[str]:
     from app.vision.health import (
         BANNER_BELOW_FLOOR,
         BANNER_OFFLINE,
         BANNER_POOR_VIEW,
+        BANNER_WAITING,
         low_rate_banner,
     )
 
     out: list[str] = []
     if camera.status in ("OFFLINE", "UNREACHABLE"):
-        out.append(BANNER_OFFLINE)
+        # SAC-48. The waiting sentence REPLACES the offline one rather than joining it.
+        # Both at once would be self-contradictory to read — "cannot be reached" beside
+        # "press start on the phone" — and the operator would have to guess which applies.
+        out.append(BANNER_WAITING if waiting else BANNER_OFFLINE)
     elif camera.status == "POOR_VIEW":
         out.append(BANNER_POOR_VIEW)
     if camera.below_floor:

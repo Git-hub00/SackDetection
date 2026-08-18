@@ -37,7 +37,7 @@ from app.core.settings import Settings, load_settings
 from app.models import Camera, SystemState
 from app.services.alerts import AlertService
 from app.services.events import CommitSink, EventCommitter
-from app.services.recovery import LAST_FRAME_KEY
+from app.services.recovery import LAST_FRAME_KEY, WAITING_KEY
 from app.services.session_manager import ASSIGNMENT_CHANNEL, OBSERVATION_CHANNEL
 from app.services.vehicle_images import VehicleImageCapture
 from app.vision.health import low_rate_banner
@@ -97,6 +97,10 @@ def build_pipeline(settings: Settings, factory, camera: Camera, session_id: int)
             reconnect_start_s=settings.pipeline.reconnect_start_s,
             reconnect_max_s=settings.pipeline.reconnect_max_s,
             idle_poll_s=settings.pipeline.idle_poll_s,
+            # SAC-48. Assigned after the reporter exists (see below), because the source is
+            # built as an argument to the pipeline and the reporter needs the pipeline's
+            # health. Wiring it here as a lambda over a name defined later would capture a
+            # reporter that does not exist yet on the first transition.
         ),
         detector=detector,
         categories=lambda: watcher.current,
@@ -544,6 +548,46 @@ class LiveReporter:
         except Exception as exc:  # noqa: BLE001 - reporting a rate must not stop counting
             log.warning("camera_rate_write_failed", camera_id=self._camera_id, error=str(exc))
 
+    def set_waiting(self, waiting: bool) -> None:
+        """Record that this camera's server answers but nothing is publishing (SAC-48).
+
+        Written to `system_state` rather than to a new `cameras` column: it needs no
+        migration, it is the table the worker already writes its last-frame stamp to, and
+        the value is transient operational state rather than a property of the camera.
+
+        The status is left at OFFLINE, which is true — nothing is being counted. What
+        changes is the SENTENCE the operator reads: `UNREACHABLE` is a claim about the
+        network and would send somebody to check a switch that is fine.
+        """
+        from sqlalchemy.dialects.postgresql import insert
+
+        try:
+            with self._factory() as db:
+                key = WAITING_KEY.format(camera_id=self._camera_id)
+                statement = insert(SystemState).values(key=key, value={"waiting": waiting})
+                db.execute(
+                    statement.on_conflict_do_update(
+                        index_elements=[SystemState.key], set_={"value": {"waiting": waiting}}
+                    )
+                )
+                db.commit()
+            self._safe(
+                lambda: self._redis.publish(
+                    "ws:cameras",
+                    json.dumps(
+                        {
+                            "t": "camera",
+                            "camera_id": self._camera_id,
+                            "status": self._status,
+                            "waiting": waiting,
+                        }
+                    ),
+                )
+            )
+            log.info("camera_waiting_changed", camera_id=self._camera_id, waiting=waiting)
+        except Exception as exc:  # noqa: BLE001 - reporting must not stop the worker
+            log.warning("camera_waiting_write_failed", camera_id=self._camera_id, error=str(exc))
+
     def set_status(self, status: str) -> None:
         """Write `Camera.status`, which nothing else writes.
 
@@ -705,6 +749,13 @@ def run(camera_id: int) -> None:  # pragma: no cover - the loop is a process ent
     if camera.is_primary:
         pipeline.on_uncertainty = on_uncertainty
 
+    # SAC-48. Now that the reporter exists, let the source tell it when it is waiting for
+    # a publisher. This is the only path by which that state can reach the screen: it is
+    # true exactly when no frames are arriving, so nothing driven by `on_frame` can see it.
+    source = pipeline.source
+    if hasattr(source, "on_waiting"):
+        source.on_waiting = reporter.set_waiting
+
     log.info("camera_worker_started", camera_id=camera_id, primary=camera.is_primary)
     reporter.set_status("OK")
     try:
@@ -718,6 +769,10 @@ def run(camera_id: int) -> None:  # pragma: no cover - the loop is a process ent
         # The worker is stopping, so the camera is no longer being watched. Saying so
         # is the whole point: a stale OK is what this module exists to prevent.
         reporter.set_status("OFFLINE")
+        # And it is no longer WAITING either — a stopped worker is not about to receive a
+        # frame, so leaving the flag set would put "press start on the phone" on screen for
+        # a camera nothing is reading.
+        reporter.set_waiting(False)
         log.warning("camera_worker_stopped", camera_id=camera_id)
 
 

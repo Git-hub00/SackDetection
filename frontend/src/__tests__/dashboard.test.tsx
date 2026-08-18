@@ -1129,6 +1129,42 @@ describe('the running count is on the screen, not only in the video (SAC-52)', (
   })
 })
 
+// ── SAC-48: waiting for the camera vs cannot reach it ──────────────────────
+
+describe('a camera that has not been started reads differently from one that is unreachable', () => {
+  const offlineCamera = (banners: string[]) => {
+    routes['/api/cameras'] = [{ ...CAMERA, status: 'OFFLINE', banners }]
+  }
+
+  it('says to press start when the server is answering', async () => {
+    offlineCamera(['Waiting for the camera to start — no video yet'])
+    mount(<CamerasOnly />, '/cameras', '/cameras')
+
+    // The operator's next action is on the phone, not on the network.
+    expect(await screen.findByText(/press start on the phone/)).toBeTruthy()
+    expect(screen.queryByText(/the camera is not sending/)).toBeNull()
+  })
+
+  it('says the camera is not sending when it cannot be reached', async () => {
+    offlineCamera(['Camera Offline — Sack Count May Be Incomplete'])
+    mount(<CamerasOnly />, '/cameras', '/cameras')
+
+    expect(await screen.findByText(/the camera is not sending/)).toBeTruthy()
+    expect(screen.queryByText(/press start on the phone/)).toBeNull()
+  })
+
+  it('tones the waiting banner as an advisory, not an outage', async () => {
+    offlineCamera(['Waiting for the camera to start — no video yet'])
+    mount(<CamerasOnly />, '/cameras', '/cameras')
+
+    // Orange, not red. Colouring this like a real outage is what makes a genuine outage
+    // beside it look ordinary — the same reasoning as the low-rate warning.
+    const banner = await screen.findByText('Waiting for the camera to start — no video yet')
+    expect(banner.className).toContain('warn')
+    expect(banner.className).not.toContain('critical')
+  })
+})
+
 // ── SAC-41/42: choosing what is counted, per camera and per load ───────────
 
 describe('the operator chooses which categories are counted', () => {

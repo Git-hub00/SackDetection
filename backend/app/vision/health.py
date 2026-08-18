@@ -46,6 +46,12 @@ CameraStatus = Literal["OK", "OFFLINE", "POOR_VIEW", "UNREACHABLE"]
 BANNER_OFFLINE = "Camera Offline — Sack Count May Be Incomplete"
 BANNER_POOR_VIEW = "Poor Camera View — Counting Accuracy May Be Affected"
 BANNER_BELOW_FLOOR = "Below recommended quality — accuracy not warranted"
+#: SAC-48. Shown INSTEAD of BANNER_OFFLINE when the stream server answers but nothing is
+#: publishing yet. The two are different facts and send somebody to different places:
+#: "offline" starts a hunt for a network fault, and this one says press start on the phone.
+#: Classified orange by `banner_color` because it is an advisory about a camera that is
+#: about to work, not an outage.
+BANNER_WAITING = "Waiting for the camera to start — no video yet"
 
 
 def low_rate_banner(fps: float, floor: float, dwell_s: float) -> str:

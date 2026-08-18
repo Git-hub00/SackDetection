@@ -507,6 +507,7 @@ class RtspSource(_CaptureBase):
         probe_timeout_s: float = PROBE_TIMEOUT_S,
         reachable: Any = None,
         spawn: Any = None,
+        on_waiting: Any = None,
     ) -> None:
         super().__init__(sampler=sampler, clock=clock, capture_factory=capture_factory)
         scheme = urlsplit(url).scheme.lower()
@@ -526,6 +527,11 @@ class RtspSource(_CaptureBase):
         #: lookup and TCP connect — an injected capture and a live socket in the same
         #: test is a hidden dependency, and a slow resolver would make it flaky.
         self._reachable = reachable or self.endpoint_reachable
+        #: SAC-48. Called with True/False when the source starts or stops waiting for a
+        #: publisher. It lives here rather than beside the frame callbacks because this is
+        #: the one state that exists precisely WHEN THERE ARE NO FRAMES, so nothing driven
+        #: by a frame can ever report it — which is why SAC-47 left it unsurfaced.
+        self.on_waiting = on_waiting
         #: How the drainer's thread is started; a test substitutes a runner it drives.
         self._spawn = spawn
         if sleep is None:
@@ -656,7 +662,14 @@ class RtspSource(_CaptureBase):
 
             # A source that produced nothing: which of the two failures was it?
             waiting = not delivered and self._reachable()
+            was_waiting = self.health.waiting_for_publisher
             self.health.waiting_for_publisher = waiting
+            # SAC-48. Told to the caller on CHANGE only, and from here rather than from a
+            # frame callback — because the whole point of this state is that no frames are
+            # arriving, so anything driven by `on_frame` cannot report it. Edge-triggered
+            # so a camera left waiting for an hour writes one row, not 1200.
+            if waiting != was_waiting:
+                self._announce_waiting(waiting)
             if waiting:
                 # Deliberately NOT marked offline. FS-104's OFFLINE means the camera
                 # cannot be reached, and reporting that for a phone whose owner has
@@ -676,6 +689,20 @@ class RtspSource(_CaptureBase):
                     backoff, start_s=self.reconnect_start_s, max_s=self.reconnect_max_s
                 )
             )
+
+    def _announce_waiting(self, waiting: bool) -> None:
+        """Hand the waiting/not-waiting transition to the worker, never raising.
+
+        A reporting failure must not take the stream down: the camera is the product and
+        the banner is a description of it. Swallowed and logged, in the same spirit as
+        every other best-effort report in this file.
+        """
+        if self.on_waiting is None:
+            return
+        try:
+            self.on_waiting(waiting)
+        except Exception as exc:  # noqa: BLE001 - reporting must not stop reading
+            log.warning("stream_waiting_report_failed", camera=_mask(self.url), error=str(exc))
 
     def _read_until_failure(self) -> Iterator[Frame]:
         drainer = _Drainer(self._capture, clock=self.clock, spawn=self._spawn)

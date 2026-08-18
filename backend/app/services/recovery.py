@@ -45,6 +45,11 @@ from app.services.events import EventDraft, restore_counters_from_events
 log = structlog.get_logger("recovery")
 
 LAST_FRAME_KEY = "last_frame_ts:{camera_id}"
+#: SAC-48. Whether this camera's stream server answers while nothing publishes to it.
+#: Beside LAST_FRAME_KEY because it is the same kind of thing — transient per-camera
+#: operational state the worker writes and the API reads — and one place for these keys
+#: means a reader can find them all.
+WAITING_KEY = "waiting_for_publisher:{camera_id}"
 RESTART_MARKER_KEY = "restart_marker"
 
 #: Downtime shorter than this is not a gap. A worker restart during a deploy takes

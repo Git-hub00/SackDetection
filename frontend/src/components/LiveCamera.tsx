@@ -65,8 +65,14 @@ export function LiveCamera({ camera }: { camera: Camera }) {
 
       {down ? (
         <div className="flex aspect-video w-full items-center justify-center bg-black">
+          {/* SAC-48: the placeholder says which of the two it is, because the operator's
+              next action differs. "Waiting" means press start on the phone; anything else
+              means go and look at the network. The banner below says it too, but this is
+              the space they are already staring at. */}
           <span className="text-sm text-slate-500">
-            no picture — the camera is not sending
+            {camera.banners.some((b) => b.includes('Waiting for the camera'))
+              ? 'waiting for the camera to start — press start on the phone'
+              : 'no picture — the camera is not sending'}
           </span>
         </div>
       ) : (
