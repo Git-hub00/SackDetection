@@ -24,6 +24,7 @@ import { useFetch } from '../hooks/useFetch'
 import { useLive } from '../ws/LiveContext'
 import { CalibrationEditor, type Point } from '../components/CalibrationEditor'
 import { LiveCamera } from '../components/LiveCamera'
+import { LiveCount } from '../components/LiveCount'
 import {
   Button,
   Empty,
@@ -63,10 +64,16 @@ export function CamerasOnly() {
     cameras.reload()
   }
 
+  // The counting camera's area is the one a load belongs to. Falls back to the first
+  // area so the Start button works on a fresh install where no camera is primary yet.
+  const areaId = watching[0]?.area_id ?? areas.data?.[0]?.id ?? null
+
   return (
     <div className="space-y-3">
-      {/* SAC-46. Above the configuration, because watching the video is what this
-          screen is for once a camera exists; adding and calibrating happen once. */}
+      {/* Order is the point of this screen: the numbers, then the picture they came
+          from, then the setup that produced it. Configuration happens once; the first
+          two are what somebody stands and watches. */}
+      {list.length > 0 && <LiveCount areaId={areaId} />}
       {watching.map((camera) => (
         <LiveCamera key={camera.id} camera={camera} />
       ))}

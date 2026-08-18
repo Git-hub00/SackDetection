@@ -995,3 +995,101 @@ describe('the camera screen shows what the camera is doing (SAC-46)', () => {
     expect(names[0]).toBe('Annotated stream from Counting one')
   })
 })
+
+// ── The count on the screen ────────────────────────────────────────────────
+
+describe('the running count is on the screen, not only in the video (SAC-52)', () => {
+  const OPEN = {
+    id: 12,
+    type: 'LIVE',
+    area_id: 1,
+    vehicle_label: 'Vehicle 1',
+    status: 'ACTIVE' as const,
+    mode: 'MANUAL',
+    preexisting_sacks: false,
+    loaded_count: 6,
+    removed_count: 1,
+    net_count: 5,
+    corrected_net: null,
+    started_at: '2026-08-18T05:00:00Z',
+    ended_at: null,
+    finalized_at: null,
+    alert_count: 0,
+    unreviewed_alert_count: 0,
+    has_unverified_gap: false,
+  }
+
+  const withOpenSession = (extra: Record<string, unknown> = {}) => {
+    routes['/api/sessions'] = {
+      items: [{ ...OPEN, ...extra }],
+      page: { total: 1, page: 1, per_page: 25 },
+    }
+  }
+
+  it('seeds the figures from the stored counters', async () => {
+    withOpenSession()
+    mount(<CamerasOnly />, '/cameras', '/cameras')
+
+    // Loaded, taken off, and on the truck — three separate facts. The burned-in
+    // overlay could only show the net, at video resolution.
+    expect(await screen.findByText('Sacks loaded')).toBeTruthy()
+    expect(screen.getByText('6')).toBeTruthy()
+    expect(screen.getByText('1')).toBeTruthy()
+    expect(screen.getByText('5')).toBeTruthy()
+  })
+
+  it('advances on a durable count message rather than incrementing locally', async () => {
+    withOpenSession()
+    const socket = mount(<CamerasOnly />, '/cameras', '/cameras')
+    await screen.findByText('Sacks loaded')
+
+    // The server publishes the post-commit totals (FS-305). Taking them verbatim means
+    // a missed message cannot leave the screen permanently one behind, and nothing
+    // appears on screen that is not already stored.
+    act(() => {
+      socket.emit({
+        t: 'count',
+        session_id: 12,
+        vehicle: 'Vehicle 1',
+        loaded: 9,
+        removed: 1,
+        net: 8,
+        event: 'LOAD',
+        ts: '2026-08-18T05:10:00Z',
+      })
+    })
+
+    expect(await screen.findByText('9')).toBeTruthy()
+    expect(screen.getByText('8')).toBeTruthy()
+  })
+
+  it('offers Start loading when nothing is open, because a bed camera cannot self-start', async () => {
+    routes['/api/sessions'] = { items: [], page: { total: 0, page: 1, per_page: 25 } }
+    mount(<CamerasOnly />, '/cameras', '/cameras')
+
+    expect(await screen.findByText('Not counting')).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Start loading' })).toBeTruthy()
+    expect(screen.queryByRole('button', { name: 'End loading' })).toBeNull()
+  })
+
+  it('offers End loading while a load is open', async () => {
+    withOpenSession()
+    mount(<CamerasOnly />, '/cameras', '/cameras')
+
+    expect(await screen.findByRole('button', { name: 'End loading' })).toBeTruthy()
+    expect(screen.queryByRole('button', { name: 'Start loading' })).toBeNull()
+  })
+
+  it('says so when part of the load went unwatched', async () => {
+    withOpenSession({ has_unverified_gap: true })
+    mount(<CamerasOnly />, '/cameras', '/cameras')
+    // The one thing that must never be silent: a total that is missing sacks nobody saw.
+    expect(await screen.findByText(/went unwatched/)).toBeTruthy()
+  })
+
+  it('says so when sacks were already aboard', async () => {
+    withOpenSession({ preexisting_sacks: true })
+    mount(<CamerasOnly />, '/cameras', '/cameras')
+    expect(await screen.findByText(/already on the truck/)).toBeTruthy()
+  })
+})
