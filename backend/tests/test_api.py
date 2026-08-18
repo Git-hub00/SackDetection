@@ -91,6 +91,32 @@ def client(engine: sa.engine.Engine, tmp_path: Path, monkeypatch: pytest.MonkeyP
         yield test_client
 
 
+@pytest.fixture()
+def area_id(client: Any) -> int:
+    """An area, created through the API so the row is exactly what the app makes."""
+    return int(client.post("/api/areas", json={"name": f"Bay {uuid4().hex[:6]}"}).json()["id"])
+
+
+@pytest.fixture()
+def camera_id(client: Any, area_id: int) -> int:
+    """A camera row, inserted directly.
+
+    Not through POST /api/cameras: that endpoint probes the stream before writing, and
+    these tests are about the category columns rather than about ffmpeg.
+    """
+    with client.factory() as db:
+        camera = Camera(
+            name=f"Cam {uuid4().hex[:6]}",
+            area_id=area_id,
+            stream_url="file://fixture",
+            is_primary=True,
+            status="OK",
+        )
+        db.add(camera)
+        db.commit()
+        return int(camera.id)
+
+
 def make_session(factory: Any, *, loaded: int = 10, removed: int = 1) -> tuple[int, int, int]:
     with factory() as db:
         area = LoadingArea(name=f"Area {uuid4().hex[:8]}")
@@ -1876,7 +1902,7 @@ class TestEndingALoadTellsTheWorkers:
 
 
 class TestTheOperatorChoosesWhatIsCounted:
-    """SAC-41. The checkbox API, asserted through the app rather than the store."""
+    """SAC-41/42. The category API, asserted through the app rather than the store."""
 
     def test_a_fresh_install_counts_everything(self, client: TestClient) -> None:
         body = client.get("/api/detection-categories").json()
@@ -1926,3 +1952,118 @@ class TestTheOperatorChoosesWhatIsCounted:
         from app.services.detection_settings import SELECTION_TTL_S
 
         assert client.get("/api/detection-categories").json()["apply_delay_s"] == SELECTION_TTL_S
+
+
+class TestACameraCarriesItsOwnSelection:
+    """SAC-42. Per camera, not per system — the operator's correction."""
+
+    @staticmethod
+    def _row(client: TestClient, camera_id: int) -> dict:
+        """This camera's row out of the list.
+
+        By id, not `[0]`. The engine is module-scoped so every camera any test in this file
+        created is still in the list, and indexing would make these assertions depend on
+        execution order — passing alone and failing in the suite, which is the worst
+        possible way for a test to be wrong.
+        """
+        rows = client.get("/api/cameras").json()
+        return next(row for row in rows if row["id"] == camera_id)
+
+    def test_a_new_camera_reports_no_selection_rather_than_all_four(
+        self, client: TestClient, camera_id: int
+    ) -> None:
+        # `null`, not the full list. "Never configured" has to be distinguishable from
+        # "somebody chose everything", because the first should follow the default if that
+        # ever changes and the second must not.
+        assert self._row(client, camera_id)["detect_categories"] is None
+
+    def test_a_selection_saves_to_that_camera(self, client: TestClient, camera_id: int) -> None:
+        put = client.put(f"/api/cameras/{camera_id}", json={"detect_categories": ["human", "sack"]})
+        assert put.status_code == 200
+        # Canonical order, not the order posted: two clients sending the same set must get
+        # the same answer back.
+        assert put.json()["detect_categories"] == ["sack", "human"]
+        assert self._row(client, camera_id)["detect_categories"] == ["sack", "human"]
+
+    def test_one_cameras_selection_does_not_touch_another(
+        self, client: TestClient, camera_id: int, area_id: int
+    ) -> None:
+        # The whole point of SAC-42. A shared setting would be invisible on a one-camera
+        # install and silently wrong the moment a second was added.
+        with client.factory() as db:
+            other = Camera(
+                name=f"Cam {uuid4().hex[:6]}",
+                area_id=area_id,
+                stream_url="file://second",
+                is_primary=False,
+                status="OK",
+            )
+            db.add(other)
+            db.commit()
+            other_id = int(other.id)
+        client.put(f"/api/cameras/{camera_id}", json={"detect_categories": ["sack"]})
+        assert self._row(client, other_id)["detect_categories"] is None
+
+    def test_an_empty_selection_is_stored_not_treated_as_unset(
+        self, client: TestClient, camera_id: int
+    ) -> None:
+        client.put(f"/api/cameras/{camera_id}", json={"detect_categories": []})
+        assert self._row(client, camera_id)["detect_categories"] == []
+
+    def test_an_unknown_category_is_dropped(self, client: TestClient, camera_id: int) -> None:
+        body = client.put(
+            f"/api/cameras/{camera_id}", json={"detect_categories": ["sack", "dragon"]}
+        ).json()
+        assert body["detect_categories"] == ["sack"]
+
+    def test_other_fields_are_untouched_by_a_category_patch(
+        self, client: TestClient, camera_id: int
+    ) -> None:
+        # The endpoint is a PATCH in spirit. A category save that cleared the camera's name
+        # would be a data loss nobody would look for.
+        before = self._row(client, camera_id)
+        after = client.put(f"/api/cameras/{camera_id}", json={"detect_categories": ["sack"]}).json()
+        assert after["name"] == before["name"]
+        assert after["stream_url"] == before["stream_url"]
+        assert after["is_primary"] == before["is_primary"]
+
+
+class TestStartingALoadPinsItsCategories:
+    def test_the_choice_is_stored_on_the_load(self, client: TestClient, area_id: int) -> None:
+        body = client.post(
+            "/api/sessions/start",
+            json={"area_id": area_id, "detect_categories": ["sack", "animal"]},
+        )
+        assert body.status_code == 201
+        assert body.json()["detect_categories"] == ["sack", "animal"]
+
+    def test_omitting_it_leaves_the_load_following_the_cameras(
+        self, client: TestClient, area_id: int
+    ) -> None:
+        # `null`, not a copy of today's camera settings. A copied list would freeze the load
+        # against settings the operator may have been about to correct.
+        body = client.post("/api/sessions/start", json={"area_id": area_id})
+        assert body.json()["detect_categories"] is None
+
+    def test_the_choice_is_noted_on_the_record(self, client: TestClient, area_id: int) -> None:
+        # A load that counted no people because People was unticked must say so on its own
+        # history row — otherwise the zero is indistinguishable from a camera that missed
+        # them.
+        created = client.post(
+            "/api/sessions/start", json={"area_id": area_id, "detect_categories": ["sack"]}
+        ).json()
+        detail = client.get(f"/api/sessions/{created['id']}").json()
+        kinds = {note["kind"]: note["message"] for note in detail["notes"]}
+        assert "CATEGORIES_CHOSEN" in kinds
+        assert kinds["CATEGORIES_CHOSEN"] == "counting sack"
+
+    def test_choosing_nothing_is_recorded_as_nothing(
+        self, client: TestClient, area_id: int
+    ) -> None:
+        created = client.post(
+            "/api/sessions/start", json={"area_id": area_id, "detect_categories": []}
+        ).json()
+        assert created["detect_categories"] == []
+        detail = client.get(f"/api/sessions/{created['id']}").json()
+        kinds = {note["kind"]: note["message"] for note in detail["notes"]}
+        assert kinds["CATEGORIES_CHOSEN"] == "counting nothing"

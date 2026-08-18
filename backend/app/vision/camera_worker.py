@@ -78,11 +78,12 @@ def build_pipeline(settings: Settings, factory, camera: Camera, session_id: int)
     # observation must be the model that actually produced it, not the config string
     # `auto`, which is what a session's `model_version_id` used to end up meaning.
     detector = _detector(settings, factory)
-    # SAC-41. The live worker follows the operator's checkboxes; the DB is the authority
-    # on a short TTL rather than an announcement channel, so a worker that was restarted
-    # or whose camera was offline converges on its own instead of holding a stale
-    # selection with nothing on screen to say so.
-    watcher = SelectionWatcher(factory)
+    # SAC-41/42. The live worker follows this camera's checkboxes, and the open load's
+    # choice ahead of them. The DB is the authority on a short TTL rather than an
+    # announcement channel, so a worker that was restarted or whose camera was offline
+    # converges on its own instead of holding a stale selection with nothing on screen to
+    # say so — and starting a load takes effect without touching the worker.
+    watcher = SelectionWatcher(factory, camera_id=camera.id, area_id=camera.area_id)
     return CameraPipeline(
         camera_id=camera.id,
         session_id=session_id,

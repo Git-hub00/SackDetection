@@ -53,10 +53,12 @@ export function CamerasOnly() {
   const { resyncKey } = useLive()
   const areas = useFetch(() => api.areas(), [resyncKey])
   const cameras = useFetch(() => api.cameras(), [resyncKey])
-  // Fetched once, here, and handed to both the counters and the checkboxes. They fetched
-  // it separately at first, and ticking a box then updated the checkbox while the figure
-  // beside it stayed hidden — one fact with two answers on one screen.
-  const categories = useFetch(() => api.detectionCategories(), [resyncKey])
+  // The server's category vocabulary and the workers' apply delay. NOT a selection any
+  // more (SAC-42) — that lives on each camera and on the open load.
+  const vocabulary = useFetch(() => api.detectionCategories(), [resyncKey])
+  const open = useFetch(() => api.sessions({ status: 'ACTIVE,DEPARTING', per_page: 1 }), [
+    resyncKey,
+  ])
   const list = cameras.data ?? []
   // The counting camera first: its numbers are the ones that reach the record, so it
   // is the one somebody watching a load needs on screen.
@@ -67,7 +69,20 @@ export function CamerasOnly() {
   const reloadAll = () => {
     areas.reload()
     cameras.reload()
+    open.reload()
   }
+
+  const available = vocabulary.data?.available ?? []
+  const load = open.data?.items?.[0]
+  // What is actually in force, resolved the same way the backend resolves it: the open
+  // load's pinned choice, then the counting camera's setting, then everything.
+  //
+  // Duplicated precedence is a real risk here, and the mitigation is that this decides
+  // only what the screen SHOWS while `resolve_selection` decides what is counted. If they
+  // ever disagree the screen is wrong and the counts are right, which is the safe way round
+  // — but it is worth knowing which is which.
+  const inForce =
+    load?.detect_categories ?? watching[0]?.detect_categories ?? (available.length ? available : null)
 
   // The counting camera's area is the one a load belongs to. Falls back to the first
   // area so the Start button works on a fresh install where no camera is primary yet.
@@ -82,17 +97,24 @@ export function CamerasOnly() {
         <LiveCamera key={camera.id} camera={camera} />
       ))}
       {list.length > 0 && (
-        <LiveCount areaId={areaId} selected={categories.data?.selected ?? null} />
+        <LiveCount areaId={areaId} selected={inForce} available={available} />
       )}
-      {/* Directly under the counters, not buried in the setup below. The checkboxes and
-          the figures they govern have to be readable together — a tile missing from above
-          is explained by a box unticked here, and putting them on separate screens would
-          make that connection something the operator has to remember. */}
-      <DetectionCategories
-        data={categories.data}
-        error={categories.error}
-        onChanged={categories.reload}
-      />
+      {/* Each camera's own checkboxes, directly under the counters rather than buried in
+          the setup below. The boxes and the figures they govern have to be readable
+          together — a tile missing from above is explained by a box unticked here, and
+          putting them on separate screens would make that connection something the
+          operator has to remember. */}
+      {watching.map((camera) => (
+        <Panel key={`cats-${camera.id}`} title={`Detection — ${camera.name}`}>
+          <DetectionCategories
+            camera={camera}
+            available={available}
+            applyDelayS={vocabulary.data?.apply_delay_s ?? 3}
+            loadPinned={Boolean(load?.detect_categories)}
+            onChanged={reloadAll}
+          />
+        </Panel>
+      ))}
       <Cameras cameras={list} areas={areas.data ?? []} error={cameras.error} onChanged={reloadAll} />
       {/* Only while there are none. A camera cannot be created without an area, so this
           panel has to exist to bootstrap a fresh install — but once one exists it is

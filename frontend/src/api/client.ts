@@ -34,6 +34,10 @@ export interface SessionSummary {
   human_count: number
   vehicle_count: number
   animal_count: number
+  /** SAC-42. What was being counted during THIS load — on the row, so a completed load
+   *  still explains its own zeros after somebody changes a camera's settings. `null` means
+   *  the load did not pin a choice and followed the cameras. */
+  detect_categories: string[] | null
   corrected_net: number | null
   started_at: string | null
   ended_at: string | null
@@ -143,6 +147,10 @@ export interface Camera {
   calibration: Record<string, unknown> | null
   recording_policy: string
   recording_retention_days: number | null
+  /** SAC-42. Which categories this camera detects. `null` means never configured — it is
+   *  counting everything — and is deliberately different from `[]`, which is an operator
+   *  having chosen to count nothing. The screen has to tell those apart. */
+  detect_categories: string[] | null
 }
 
 export interface Area {
@@ -287,7 +295,10 @@ export const api = {
     stream_url: string
     is_primary: boolean
   }) => request<Camera>('/api/cameras', { method: 'POST', body: JSON.stringify(body) }),
-  updateCamera: (id: number, body: Partial<Pick<Camera, 'name' | 'stream_url' | 'is_primary'>>) =>
+  updateCamera: (
+    id: number,
+    body: Partial<Pick<Camera, 'name' | 'stream_url' | 'is_primary' | 'detect_categories'>>,
+  ) =>
     request<Camera>(`/api/cameras/${id}`, { method: 'PUT', body: JSON.stringify(body) }),
   setCalibration: (
     id: number,
@@ -312,10 +323,15 @@ export const api = {
   sessions: (filters: Record<string, unknown> = {}) =>
     request<Paged<SessionSummary>>(`/api/sessions${query(filters)}`),
   session: (id: number) => request<SessionDetail>(`/api/sessions/${id}`),
-  startSession: (area_id: number) =>
+  // `detect_categories` omitted rather than sent as null when the operator did not
+  // choose: omitted means "follow the cameras, including if they change", which is a
+  // different and better default than freezing today's settings onto the load.
+  startSession: (area_id: number, detect_categories?: string[]) =>
     request<SessionSummary>('/api/sessions/start', {
       method: 'POST',
-      body: JSON.stringify({ area_id }),
+      body: JSON.stringify(
+        detect_categories === undefined ? { area_id } : { area_id, detect_categories },
+      ),
     }),
   endSession: (id: number) =>
     request<SessionSummary>(`/api/sessions/${id}/end`, { method: 'POST' }),

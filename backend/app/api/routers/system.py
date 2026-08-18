@@ -51,7 +51,7 @@ from app.schemas.api import (
 )
 from app.services.detection_settings import SELECTION_TTL_S, read_selection, write_selection
 from app.services.retention import storage_verdict
-from app.vision.categories import ALL_CATEGORIES, narrow
+from app.vision.categories import ALL_CATEGORIES, narrow, to_payload
 from app.vision.geometry import polygon_area
 
 router = APIRouter(prefix="/api", tags=["system"])
@@ -335,6 +335,16 @@ def update_camera(
                 .where(Camera.area_id == row.area_id, Camera.id != row.id)
                 .values(is_primary=False)
             )
+    if body.detect_categories is not None:
+        # SAC-42. Stored in the same shape `system_state` and `sessions` use, through the
+        # same `to_payload`, so one reader handles all three. An unknown name is dropped by
+        # `narrow` rather than 422'd, and the response says what was stored — so a client
+        # sending a category this build lacks sees it missing instead of losing the request.
+        #
+        # An OPEN load's own choice still wins over this while it runs (see
+        # `resolve_selection`): changing a camera mid-load must not silently change what the
+        # load in progress is counting.
+        row.detect_categories = to_payload(narrow(body.detect_categories))
     db.commit()
     db.refresh(row)
     return _camera_out(row, settings)

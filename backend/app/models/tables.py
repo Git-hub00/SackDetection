@@ -59,6 +59,10 @@ class Camera(Base):
     # hardware is far below the frames per second it sends (SAC-45). Nullable because
     # "not measured yet" and "measured as slow" must not read alike.
     analysis_fps: Mapped[float | None] = mapped_column(REAL, nullable=True)
+    # SAC-42. Which categories THIS camera detects. NULL means "not chosen" and falls
+    # through to counting everything — distinct from an explicit empty list, which means
+    # "count nothing" and is a decision somebody made.
+    detect_categories: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     probe: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     calibration: Mapped[dict | None] = mapped_column(JSONB, nullable=True)  # FS-103, versioned
     # OFF | ON | ASK  (FS-902)
@@ -136,6 +140,13 @@ class SessionRow(Base):
     animal_count: Mapped[int] = mapped_column(
         Integer, nullable=False, default=0, server_default=text("0")
     )
+    # SAC-42. What was chosen for THIS load, captured when it started.
+    #
+    # Not derived from the camera at read time. A completed load's counts have to be
+    # readable a month later, and "why does this load show no people?" is only answerable
+    # if what was being counted at the time travels on the row — a camera's current
+    # setting is not evidence about a load that finished before somebody changed it.
+    detect_categories: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     # Latest correction for display; the original AI counts above never change (BR-23).
     corrected_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
     model_version_id: Mapped[int | None] = mapped_column(

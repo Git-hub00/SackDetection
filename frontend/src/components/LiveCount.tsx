@@ -22,6 +22,7 @@ import { api, type SessionSummary } from '../api/client'
 import { useFetch } from '../hooks/useFetch'
 import { useLive, useLiveMessages } from '../ws/LiveContext'
 import { Button, ErrorNote } from './common'
+import { CategoryChecks, words } from './DetectionCategories'
 
 /** One figure. `big` is reserved for sacks — the number this system exists to produce
  *  and the one an operator is accountable for (UX principle 1). Making all four the same
@@ -84,11 +85,15 @@ const ALL_KEYS: string[] = ['sack', ...PRESENCE.map((p) => p.key)]
 export function LiveCount({
   areaId,
   selected,
+  available,
 }: {
   areaId: number | null
-  /** Which categories are being counted, owned by the page so this and the checkbox panel
-   *  cannot hold two different answers. `null` means "not known yet". */
+  /** What is in force right now — the open load's pinned choice, or the counting camera's
+   *  setting. Owned by the page so this and the checkbox panel cannot hold two different
+   *  answers. `null` means "not known yet". */
   selected: string[] | null
+  /** The server's category vocabulary, for the Start-loading prompt. */
+  available: string[]
 }) {
   const { resyncKey } = useLive()
   const [busy, setBusy] = useState(false)
@@ -163,6 +168,14 @@ export function LiveCount({
     animal: session?.animal_count ?? 0,
   }
 
+  // SAC-42: Start loading asks what to count before it opens the load.
+  //
+  // A two-step press rather than a modal. The operator is standing at a truck watching a
+  // screen, and the thing they came to do is press one button — so the choice appears in
+  // place, pre-filled with what the camera is already set to, and confirming is the second
+  // press. `null` means the prompt is closed.
+  const [asking, setAsking] = useState<string[] | null>(null)
+
   const act = async (run: () => Promise<unknown>) => {
     setBusy(true)
     setActionError(null)
@@ -196,12 +209,52 @@ export function LiveCount({
           <Button
             tone="primary"
             disabled={busy || areaId === null}
-            onClick={() => act(() => api.startSession(areaId as number))}
+            onClick={() => setAsking(selected ?? available)}
           >
             Start loading
           </Button>
         )}
       </div>
+
+      {asking !== null && (
+        <div className="mb-3 space-y-2 rounded-lg border border-info/40 bg-info/10 p-3">
+          <p className="text-sm font-semibold text-slate-100">What should this load count?</p>
+          <CategoryChecks
+            available={available}
+            selected={asking}
+            onToggle={(name) =>
+              setAsking(
+                asking.includes(name) ? asking.filter((c) => c !== name) : [...asking, name],
+              )
+            }
+            idPrefix="start"
+          />
+          {/* Pinned to the load, so this stays the answer for its whole life even if
+              somebody changes the camera halfway through — and so the finished record can
+              still say what it was counting. */}
+          <p className="text-xs text-slate-400">
+            This choice applies to this load only. The camera's own settings are used for the
+            next one.
+          </p>
+          <div className="flex flex-wrap gap-2">
+            <Button
+              tone="primary"
+              disabled={busy || areaId === null}
+              onClick={() =>
+                act(async () => {
+                  await api.startSession(areaId as number, asking)
+                  setAsking(null)
+                })
+              }
+            >
+              Start counting {asking.length === 0 ? 'nothing' : asking.map((c) => words(c).label).join(', ')}
+            </Button>
+            <Button disabled={busy} onClick={() => setAsking(null)}>
+              Cancel
+            </Button>
+          </div>
+        </div>
+      )}
 
       <ErrorNote error={open.error} />
       <ErrorNote error={actionError} />

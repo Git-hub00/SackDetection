@@ -1,9 +1,24 @@
-"""SAC-41: reading and writing which categories are being counted.
+"""SAC-41/42: reading and writing which categories are being counted.
 
-Stored in `system_state`, a JSONB key-value table that already exists, rather than in a
-new table or in `config.yaml`. Config is the wrong home: it is baked into a read-only
-mount and changing it needs a container recreate, and this is a checkbox an operator
-ticks mid-shift.
+## Three layers, and NULL is not the same as empty
+
+    open session's choice  →  the camera's standing default  →  all four
+
+The operator asked for the selection per camera, and to be asked again when a load
+starts. Both are stored, and the pair is deliberate: the camera's column is a standing
+preference, and the session's is *what was actually being counted for that load*. Reading
+the camera's setting to explain a finished load would be wrong the moment anybody changed
+it — "why does load #6 show no people?" is a question about August, not about today.
+
+At every layer, **NULL means "nobody has said" and an empty list means "count nothing"**.
+Those must not collapse into each other: the first should follow the layer below and
+change when that changes, the second is a decision and must be obeyed. A default of "all
+four" written into the column would destroy the distinction on first save.
+
+Stored in JSONB columns, in the same shape `system_state` uses, so one `parse_selection`
+reads all of them and there is no second format to keep in step. Config is the wrong home
+for any of it: it is baked into a read-only mount and changing it needs a container
+recreate, and these are checkboxes an operator ticks mid-shift.
 
 ## The database is the authority, on a three-second TTL. No announcement channel.
 
@@ -29,10 +44,12 @@ import time
 from collections.abc import Callable
 
 import structlog
+from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session, sessionmaker
 
-from app.models import SystemState
+from app.models import Camera, SessionRow, SystemState
+from app.services.events import OPEN_SESSION_STATUSES
 from app.vision.categories import (
     DEFAULT_SELECTION,
     SELECTION_KEY,
@@ -51,11 +68,49 @@ SELECTION_TTL_S = 3.0
 
 
 def read_selection(db: Session) -> frozenset[Category]:
-    """The stored selection, or the default when nothing has been stored yet."""
+    """The system-wide fallback, used to seed a camera that has never been configured.
+
+    Retained rather than removed when SAC-42 moved the operator-facing selection onto each
+    camera: a fresh install with no camera rows still needs an answer, and a single
+    documented fallback is better than four scattered defaults.
+    """
     row = db.get(SystemState, SELECTION_KEY)
     if row is None or row.value is None:
         return DEFAULT_SELECTION
     return parse_selection(row.value)
+
+
+def resolve_selection(db: Session, camera_id: int, area_id: int | None) -> frozenset[Category]:
+    """What this camera should be detecting right now: session, then camera, then all.
+
+    One function, called by the worker, so the precedence exists once. Two places
+    implementing "session overrides camera" is two chances to order it differently, and the
+    symptom would be a camera quietly counting something the operator excluded when they
+    started the load.
+    """
+    if area_id is not None:
+        chosen = db.execute(
+            select(SessionRow.detect_categories)
+            .where(
+                SessionRow.area_id == area_id,
+                SessionRow.status.in_(OPEN_SESSION_STATUSES),
+            )
+            # Newest first: FS-403 allows a returned vehicle to open a second session
+            # before the first finalises, and the current load is the later one.
+            .order_by(SessionRow.started_at.desc().nullslast(), SessionRow.id.desc())
+            .limit(1)
+        ).scalar_one_or_none()
+        # `is not None`, not truthiness: `{"selected": []}` is an operator asking for
+        # nothing and must not fall through to the camera's list.
+        if chosen is not None:
+            return parse_selection(chosen)
+
+    camera = db.execute(
+        select(Camera.detect_categories).where(Camera.id == camera_id)
+    ).scalar_one_or_none()
+    if camera is not None:
+        return parse_selection(camera)
+    return read_selection(db)
 
 
 def write_selection(db: Session, selection: frozenset[Category]) -> frozenset[Category]:
@@ -72,11 +127,15 @@ def write_selection(db: Session, selection: frozenset[Category]) -> frozenset[Ca
 
 
 class SelectionWatcher:
-    """A worker's view of the selection, refreshed from the database on a TTL.
+    """One camera's view of its selection, refreshed from the database on a TTL.
+
+    Per camera (SAC-42), because the selection is. A single shared watcher would apply one
+    camera's choices to every other one, and the failure would be invisible on a
+    single-camera install and silent on a multi-camera one.
 
     Deliberately does NOT raise or fall back to the default when the database is
     unreachable: it keeps the last value it successfully read. A transient database blip
-    turning every camera's selection back to "count everything" would start counting
+    turning a camera's selection back to "count everything" would start counting
     categories the operator had switched off, which is the failure this whole ticket is
     about — and it would do it at the worst moment, while something else was already
     wrong.
@@ -86,10 +145,14 @@ class SelectionWatcher:
         self,
         factory: sessionmaker[Session],
         *,
+        camera_id: int,
+        area_id: int | None,
         ttl_s: float = SELECTION_TTL_S,
         monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
         self._factory = factory
+        self._camera_id = camera_id
+        self._area_id = area_id
         self._ttl_s = ttl_s
         self._monotonic = monotonic
         self._selection: frozenset[Category] | None = None
@@ -106,7 +169,7 @@ class SelectionWatcher:
             return self._selection
         try:
             with self._factory() as db:
-                fresh = read_selection(db)
+                fresh = resolve_selection(db, self._camera_id, self._area_id)
         except Exception as exc:  # noqa: BLE001 - see the class docstring
             self.read_failures += 1
             log.warning("detection_categories_read_failed", error=str(exc))
@@ -121,6 +184,7 @@ class SelectionWatcher:
         if fresh != self._selection:
             log.info(
                 "detection_categories_applied",
+                camera_id=self._camera_id,
                 was=None if self._selection is None else sorted(self._selection),
                 now=sorted(fresh),
             )

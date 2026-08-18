@@ -1,44 +1,40 @@
 /**
- * SAC-41: the four checkboxes that decide what the AI looks for.
+ * SAC-41/42: the checkboxes that decide what a camera looks for.
  *
  * The operator's requirement was emphatic and negative: an unticked category must be
- * ignored *completely* — not detected, not drawn, not counted. So this component does not
- * filter a display; it changes what the workers infer. Unticking Sack stops the ~750 ms
- * mill model from running at all, which is why unticking things makes the video faster
- * rather than merely quieter.
+ * ignored *completely* — not detected, not drawn, not counted. So this does not filter a
+ * display; it changes what the worker infers. Unticking Sacks stops the ~750 ms mill model
+ * running at all, which is why unticking things makes the video faster rather than merely
+ * quieter.
  *
- * Three things this screen has to be honest about, and each of them is a line of text
- * rather than something the reader is left to work out:
+ * **Per camera, not per system.** Asked for directly, and right anyway: two cameras can
+ * watch different things, and one shared setting would make the second one's choices
+ * silently overwrite the first's.
  *
- * 1. **A change is not instant.** The workers re-read the selection on a TTL (the server
- *    sends the number), so a tick takes a few seconds to reach them. A spinner that
- *    stopped the moment the request returned would imply the camera had already changed
- *    behaviour, and for a second or two it has not.
+ * Three things this has to be honest about, each as a line of text rather than something
+ * the reader is left to work out:
  *
- * 2. **Unticking Sack turns off automatic loads.** Load start/end rides on the mill
- *    model's vehicle class; no mill model, no automatic session. Discovering that when a
- *    load fails to open would be far worse than reading it here.
- *
- * 3. **Sacks and people are not counted the same way.** Said on the counters themselves
- *    (LiveCount), not here, because that is where the numbers are.
+ * 1. **A change is not instant.** The worker re-reads on a TTL (the server sends the
+ *    number), so a tick takes a few seconds to reach it. A spinner that stopped the moment
+ *    the request returned would imply the camera had already changed behaviour.
+ * 2. **An open load outranks this.** Starting a load pins its own selection, so changing a
+ *    camera mid-load does not change what that load is counting. Said here, because
+ *    otherwise ticking a box and seeing nothing happen looks like a bug.
+ * 3. **Unticking Sacks turns off automatic loads.** Start/end rides on the mill model's
+ *    vehicle class; no mill model, no automatic session.
  *
  * The list of categories comes from the server. A hard-coded copy would let the backend
- * grow a fifth category that this screen could never show — countable and invisible.
- *
- * The selection is passed IN rather than fetched here, and that is the fix for a real
- * defect: while this panel held its own copy, ticking People updated the checkbox and left
- * the counters beside it unchanged, because they were reading a second, staler fetch of
- * the same value. Two surfaces deriving one fact independently is how they come to
- * disagree, and the one the operator is looking at is always the wrong one.
+ * grow a fifth category this screen could never show — countable and invisible.
  */
 
 import { useCallback, useState } from 'react'
-import { api, type DetectionCategories as Categories } from '../api/client'
-import { ErrorNote, Panel } from './common'
+import { api, type Camera } from '../api/client'
 
-/** Operator-facing words. The API speaks in internal names; this is the one place they
- *  are translated, and an unknown name falls through to itself rather than vanishing —
- *  a category the server offers and this map has not heard of must still be tickable. */
+/** Operator-facing words, and the swatch that matches the box drawn on the video.
+ *
+ *  An unknown name falls through to itself rather than vanishing: a category the server
+ *  offers and this map has not heard of must still be tickable, or the UI silently becomes
+ *  the limit on what the system can do. */
 const WORDS: Record<string, { label: string; hint: string; swatch: string }> = {
   sack: { label: 'Sacks', hint: 'counted as they are loaded', swatch: 'bg-ok' },
   human: { label: 'People', hint: 'each person counted once', swatch: 'bg-person' },
@@ -46,29 +42,89 @@ const WORDS: Record<string, { label: string; hint: string; swatch: string }> = {
   animal: { label: 'Animals', hint: 'each animal counted once', swatch: 'bg-animalTint' },
 }
 
-function words(name: string) {
+export function words(name: string) {
   return WORDS[name] ?? { label: name, hint: '', swatch: 'bg-slate-500' }
 }
 
+/** The checkbox row itself, reused by the camera panel and by the Start-loading prompt so
+ *  the two cannot drift into offering different categories or different words for them. */
+export function CategoryChecks({
+  available,
+  selected,
+  disabled = false,
+  onToggle,
+  idPrefix,
+}: {
+  available: string[]
+  selected: string[]
+  disabled?: boolean
+  onToggle: (name: string) => void
+  /** Distinguishes the inputs when more than one of these is on screen — a camera's row
+   *  and the Start prompt can both be open at once, and duplicate ids would make a click
+   *  on one toggle the other. */
+  idPrefix: string
+}) {
+  return (
+    <div className="grid gap-2 sm:grid-cols-2">
+      {available.map((name) => {
+        const { label, hint, swatch } = words(name)
+        const on = selected.includes(name)
+        return (
+          <label
+            key={name}
+            htmlFor={`${idPrefix}-${name}`}
+            className={`flex cursor-pointer items-center gap-3 rounded border px-3 py-2 ${
+              on ? 'border-slate-600 bg-slate-800/60' : 'border-slate-800 bg-slate-900/40'
+            }`}
+          >
+            <input
+              id={`${idPrefix}-${name}`}
+              type="checkbox"
+              className="h-5 w-5 accent-info"
+              checked={on}
+              disabled={disabled}
+              onChange={() => onToggle(name)}
+              aria-label={label}
+            />
+            <span className={`h-3 w-3 shrink-0 rounded-sm ${swatch}`} aria-hidden />
+            <span className="min-w-0">
+              <span className="block text-sm font-semibold text-slate-100">{label}</span>
+              <span className="block text-xs text-slate-400">{hint}</span>
+            </span>
+          </label>
+        )
+      })}
+    </div>
+  )
+}
+
 export function DetectionCategories({
-  data,
-  error: loadError,
+  camera,
+  available,
+  applyDelayS,
+  loadPinned,
   onChanged,
 }: {
-  data: Categories | null
-  error: string | null
-  /** Called after a successful save so the owner can refresh everything that depends on
-   *  the selection in one go. */
+  camera: Camera
+  available: string[]
+  applyDelayS: number
+  /** True when an open load pinned its own selection, so this camera's setting is not what
+   *  is currently in force. Shown rather than hidden — a tick that appears to do nothing is
+   *  worse than a tick with an explanation. */
+  loadPinned: boolean
   onChanged: () => void
 }) {
-  const [saving, setSaving] = useState<string | null>(null)
+  const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  // Held locally so the box responds to the click immediately. The value shown is
-  // replaced by whatever the server says it stored, so an unknown or refused category
-  // corrects itself rather than staying ticked on screen only.
+  // Held locally so the box responds to the click at once. Replaced by whatever the server
+  // says it stored, so an unknown or refused category corrects itself rather than staying
+  // ticked on screen only.
   const [pending, setPending] = useState<string[] | null>(null)
 
-  const selected = pending ?? data?.selected ?? []
+  // `null` from the server means "never configured", which the backend resolves to
+  // everything — so that is what the boxes show. Rendering it as nothing ticked would
+  // claim the camera is counting nothing while it counts everything.
+  const selected = pending ?? camera.detect_categories ?? available
 
   const toggle = useCallback(
     async (name: string) => {
@@ -76,77 +132,61 @@ export function DetectionCategories({
         ? selected.filter((c) => c !== name)
         : [...selected, name]
       setPending(next)
-      setSaving(name)
+      setSaving(true)
       setError(null)
       try {
-        const stored = await api.setDetectionCategories(next)
-        setPending(stored.selected)
+        const stored = await api.updateCamera(camera.id, { detect_categories: next })
+        setPending(stored.detect_categories ?? available)
         onChanged()
       } catch (exc) {
         // Reverted, not left optimistic: a checkbox showing a state the server does not
-        // have is the display lying about what the camera is doing.
+        // have is the screen lying about what the camera is doing.
         setPending(null)
         setError(exc instanceof Error ? exc.message : String(exc))
       } finally {
-        setSaving(null)
+        setSaving(false)
       }
     },
-    [selected, onChanged],
+    [available, camera.id, onChanged, selected],
   )
 
   return (
-    <Panel title="What to detect and count">
-      <ErrorNote error={loadError} />
-      <ErrorNote error={error} />
-
-      <div className="grid gap-2 sm:grid-cols-2">
-        {(data?.available ?? []).map((name) => {
-          const { label, hint, swatch } = words(name)
-          const on = selected.includes(name)
-          return (
-            <label
-              key={name}
-              className={`flex cursor-pointer items-center gap-3 rounded border px-3 py-2 ${
-                on ? 'border-slate-600 bg-slate-800/60' : 'border-slate-800 bg-slate-900/40'
-              }`}
-            >
-              <input
-                type="checkbox"
-                className="h-5 w-5 accent-info"
-                checked={on}
-                disabled={saving !== null}
-                onChange={() => toggle(name)}
-                aria-label={label}
-              />
-              <span className={`h-3 w-3 shrink-0 rounded-sm ${swatch}`} aria-hidden />
-              <span className="min-w-0">
-                <span className="block text-sm font-semibold text-slate-100">{label}</span>
-                <span className="block text-xs text-slate-400">{hint}</span>
-              </span>
-            </label>
-          )
-        })}
-      </div>
-
-      {selected.length === 0 && (
-        <p className="mt-3 rounded border border-warn/40 bg-warn/15 px-2 py-1 text-xs font-medium text-warn">
-          Nothing is selected — the cameras are not counting anything.
+    <div className="space-y-2">
+      <p className="text-xs font-semibold uppercase tracking-wide text-slate-400">
+        What this camera detects
+      </p>
+      <CategoryChecks
+        available={available}
+        selected={selected}
+        disabled={saving}
+        onToggle={toggle}
+        idPrefix={`cam${camera.id}`}
+      />
+      {error && (
+        <p className="rounded border border-critical/40 bg-critical/15 px-2 py-1 text-xs font-medium text-critical">
+          {error}
         </p>
       )}
-
-      {data?.manual_sessions_required && selected.length > 0 && (
-        <p className="mt-3 rounded border border-warn/40 bg-warn/15 px-2 py-1 text-xs font-medium text-warn">
+      {selected.length === 0 && (
+        <p className="rounded border border-warn/40 bg-warn/15 px-2 py-1 text-xs font-medium text-warn">
+          Nothing selected — this camera is not counting anything.
+        </p>
+      )}
+      {!selected.includes('sack') && selected.length > 0 && (
+        <p className="rounded border border-warn/40 bg-warn/15 px-2 py-1 text-xs font-medium text-warn">
           With Sacks unticked, loads will not start and end on their own — use Start
           loading and End loading.
         </p>
       )}
-
-      {data && (
-        <p className="mt-3 text-xs text-slate-500">
-          A change reaches the cameras within {data.apply_delay_s} seconds. Unticking a
-          category makes the video faster, because the AI stops looking for it.
+      {loadPinned && (
+        <p className="rounded border border-info/40 bg-info/15 px-2 py-1 text-xs font-medium text-info">
+          A load is running with its own selection — changes here apply to the next one.
         </p>
       )}
-    </Panel>
+      <p className="text-xs text-slate-500">
+        A change reaches this camera within {applyDelayS} seconds. Unticking a category
+        makes the video faster, because the AI stops looking for it.
+      </p>
+    </div>
   )
 }

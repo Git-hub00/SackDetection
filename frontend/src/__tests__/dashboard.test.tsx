@@ -102,6 +102,7 @@ const SESSION = {
   human_count: 0,
   vehicle_count: 0,
   animal_count: 0,
+  detect_categories: null as string[] | null,
   corrected_net: null as number | null,
   started_at: '2026-08-14T09:00:00Z',
   ended_at: '2026-08-14T09:40:00Z',
@@ -170,6 +171,8 @@ const CAMERA = {
   calibration: null,
   recording_policy: 'OFF',
   recording_retention_days: null,
+  // SAC-42: null is "never configured", which the backend resolves to everything.
+  detect_categories: null as string[] | null,
 }
 
 const routes: Record<string, unknown> = {}
@@ -218,6 +221,8 @@ beforeEach(() => {
       level: 'OK',
     },
     '/api/models': [],
+    // SAC-42: vocabulary and timing only. The selection lives on each camera and on the
+    // open load.
     '/api/detection-categories': {
       available: ['sack', 'human', 'vehicle', 'animal'],
       selected: ['sack', 'human', 'vehicle', 'animal'],
@@ -1022,6 +1027,7 @@ describe('the running count is on the screen, not only in the video (SAC-52)', (
     human_count: 2,
     vehicle_count: 1,
     animal_count: 0,
+    detect_categories: null,
     corrected_net: null,
     started_at: '2026-08-18T05:00:00Z',
     ended_at: null,
@@ -1123,7 +1129,7 @@ describe('the running count is on the screen, not only in the video (SAC-52)', (
   })
 })
 
-// ── SAC-41: choosing what is counted ───────────────────────────────────────
+// ── SAC-41/42: choosing what is counted, per camera and per load ───────────
 
 describe('the operator chooses which categories are counted', () => {
   const OPEN_LOAD = {
@@ -1140,6 +1146,7 @@ describe('the operator chooses which categories are counted', () => {
     human_count: 2,
     vehicle_count: 1,
     animal_count: 0,
+    detect_categories: null as string[] | null,
     corrected_net: null,
     started_at: '2026-08-18T05:00:00Z',
     ended_at: null,
@@ -1149,21 +1156,22 @@ describe('the operator chooses which categories are counted', () => {
     has_unverified_gap: false,
   }
 
-  const withSelection = (selected: string[], extra: Record<string, unknown> = {}) => {
+  /** `camera` is this camera's standing selection; `load` is what an open load pinned.
+   *  Passing them separately is the point of the suite: the precedence between them is
+   *  what SAC-42 added. */
+  const withSelection = (
+    camera: string[] | null,
+    load: string[] | null = null,
+    session: Record<string, unknown> = {},
+  ) => {
+    routes['/api/cameras'] = [{ ...CAMERA, detect_categories: camera }]
     routes['/api/sessions'] = {
-      items: [OPEN_LOAD],
+      items: [{ ...OPEN_LOAD, detect_categories: load, ...session }],
       page: { total: 1, page: 1, per_page: 25 },
-    }
-    routes['/api/detection-categories'] = {
-      available: ['sack', 'human', 'vehicle', 'animal'],
-      selected,
-      apply_delay_s: 3,
-      manual_sessions_required: !selected.includes('sack'),
-      ...extra,
     }
   }
 
-  it('shows a figure for every selected category and none for the rest', async () => {
+  it('shows a figure for every category in force and none for the rest', async () => {
     withSelection(['sack', 'human'])
     mount(<CamerasOnly />, '/cameras', '/cameras')
 
@@ -1175,6 +1183,16 @@ describe('the operator chooses which categories are counted', () => {
     expect(screen.queryByText('Animals seen')).toBeNull()
   })
 
+  it("uses the open load's own selection over the camera's", async () => {
+    // The camera says sacks only; the load was started counting people too. The load wins,
+    // because changing a camera mid-load must not change what the load is counting.
+    withSelection(['sack'], ['sack', 'human'])
+    mount(<CamerasOnly />, '/cameras', '/cameras')
+
+    expect(await screen.findByText('People seen')).toBeTruthy()
+    expect(screen.getByText('Sacks loaded')).toBeTruthy()
+  })
+
   it('hides the sack figure when sacks are not being counted', async () => {
     withSelection(['human', 'animal'])
     mount(<CamerasOnly />, '/cameras', '/cameras')
@@ -1182,6 +1200,18 @@ describe('the operator chooses which categories are counted', () => {
     expect(await screen.findByText('People seen')).toBeTruthy()
     expect(screen.getByText('Animals seen')).toBeTruthy()
     expect(screen.queryByText('Sacks loaded')).toBeNull()
+  })
+
+  it('treats a never-configured camera as counting everything', async () => {
+    // `null` is not `[]`. Rendering it as nothing ticked would claim the camera counts
+    // nothing while the backend has it counting everything.
+    withSelection(null)
+    mount(<CamerasOnly />, '/cameras', '/cameras')
+
+    expect(await screen.findByText('Sacks loaded')).toBeTruthy()
+    expect(screen.getByText('People seen')).toBeTruthy()
+    expect(screen.getByText('Vehicles seen')).toBeTruthy()
+    expect(screen.getByText('Animals seen')).toBeTruthy()
   })
 
   it('advances each category independently from the live message', async () => {
@@ -1223,36 +1253,29 @@ describe('the operator chooses which categories are counted', () => {
     expect(screen.queryByText('Sacks loaded')).toBeNull()
   })
 
-  it('keeps the figures visible when the selection cannot be read', async () => {
-    routes['/api/sessions'] = {
-      items: [OPEN_LOAD],
-      page: { total: 1, page: 1, per_page: 25 },
-    }
+  it('keeps the figures visible when the vocabulary cannot be read', async () => {
+    withSelection(null)
     delete routes['/api/detection-categories']
     mount(<CamerasOnly />, '/cameras', '/cameras')
 
     // The two failure directions are not equal. A momentary extra zero is recoverable;
-    // blanking the count an operator is watching mid-load, for a reason nothing on
-    // screen explains, is not.
+    // blanking the count an operator is watching mid-load, for a reason nothing on screen
+    // explains, is not.
     expect(await screen.findByText('Sacks loaded')).toBeTruthy()
   })
 
-  it('ticks a category and stores what the server says it stored', async () => {
+  it("saves a tick to that camera and shows what the server stored", async () => {
     withSelection(['sack'])
     const sent: string[] = []
     // The fake PUT persists, like the real one. A stub that echoed a change without
-    // storing it would let a client pass this test while never actually re-reading the
-    // stored selection — which is exactly the bug that made the counters and the
-    // checkboxes disagree in the first place.
-    routes['PUT /api/detection-categories'] = (body?: string) => {
+    // storing it would let a client pass while never re-reading the stored selection.
+    routes['PUT /api/cameras/1'] = (body?: string) => {
       sent.push(body ?? '')
       const stored = {
-        available: ['sack', 'human', 'vehicle', 'animal'],
-        selected: JSON.parse(body ?? '{}').selected as string[],
-        apply_delay_s: 3,
-        manual_sessions_required: false,
+        ...CAMERA,
+        detect_categories: JSON.parse(body ?? '{}').detect_categories as string[],
       }
-      routes['/api/detection-categories'] = stored
+      routes['/api/cameras'] = [stored]
       return stored
     }
     mount(<CamerasOnly />, '/cameras', '/cameras')
@@ -1261,43 +1284,113 @@ describe('the operator chooses which categories are counted', () => {
     await userEvent.click(box)
 
     await waitFor(() => expect(sent.length).toBe(1))
-    expect(JSON.parse(sent[0]).selected).toContain('human')
-    // The figure appears because the SERVER said human is selected, not because the box
-    // was clicked. A screen that trusted the click would show a category being counted
-    // that the workers had never been told about.
+    expect(JSON.parse(sent[0]).detect_categories).toContain('human')
+    // The figure appears because the SERVER said human is selected, not because the box was
+    // clicked. A screen that trusted the click would show a category being counted that the
+    // worker had never been told about.
     expect(await screen.findByText('People seen')).toBeTruthy()
   })
 
   it('reverts the checkbox when saving fails', async () => {
     withSelection(['sack', 'human'])
-    routes['PUT /api/detection-categories'] = undefined
+    routes['PUT /api/cameras/1'] = undefined
     mount(<CamerasOnly />, '/cameras', '/cameras')
 
     const box = await screen.findByLabelText('People')
     expect((box as HTMLInputElement).checked).toBe(true)
     await userEvent.click(box)
 
-    // Left ticked-off optimistically, the screen would claim people are no longer being
-    // counted while the workers went on counting them.
-    await waitFor(() => expect((screen.getByLabelText('People') as HTMLInputElement).checked).toBe(true))
+    // Left unticked optimistically, the screen would claim people are no longer being
+    // counted while the worker went on counting them.
+    await waitFor(() =>
+      expect((screen.getByLabelText('People') as HTMLInputElement).checked).toBe(true),
+    )
   })
 
   it('warns that loads will not open on their own without sacks', async () => {
     withSelection(['human'])
     mount(<CamerasOnly />, '/cameras', '/cameras')
 
-    // Automatic start/end rides on the mill model's vehicle class, which does not run
-    // when sacks are unticked. Discovering that when a load fails to open would be far
-    // worse than reading it here.
+    // Automatic start/end rides on the mill model's vehicle class, which does not run when
+    // sacks are unticked. Discovering that when a load fails to open would be far worse
+    // than reading it here.
     expect(await screen.findByText(/loads will not start and end on their own/)).toBeTruthy()
   })
 
-  it('states how long a change takes to reach the cameras', async () => {
+  it('says a running load has its own selection', async () => {
+    withSelection(['sack'], ['sack', 'human'])
+    mount(<CamerasOnly />, '/cameras', '/cameras')
+
+    // Without this line, ticking a box mid-load and seeing the counters not change looks
+    // like the checkbox is broken.
+    expect(await screen.findByText(/changes here apply to the next one/)).toBeTruthy()
+  })
+
+  it('states how long a change takes to reach the camera', async () => {
     withSelection(['sack'])
     mount(<CamerasOnly />, '/cameras', '/cameras')
 
-    // The workers re-read on a TTL. A screen implying the tick was instant would be
-    // wrong by a few seconds at exactly the moment somebody was checking it worked.
+    // The worker re-reads on a TTL. A screen implying the tick was instant would be wrong
+    // by a few seconds at exactly the moment somebody was checking it worked.
     expect(await screen.findByText(/within 3 seconds/)).toBeTruthy()
+  })
+})
+
+describe('starting a load asks what to count', () => {
+  const NO_SESSION = () => {
+    routes['/api/sessions'] = { items: [], page: { total: 0, page: 1, per_page: 25 } }
+  }
+
+  it('prompts before opening the load, pre-filled from the camera', async () => {
+    NO_SESSION()
+    routes['/api/cameras'] = [{ ...CAMERA, detect_categories: ['sack', 'human'] }]
+    mount(<CamerasOnly />, '/cameras', '/cameras')
+
+    await userEvent.click(await screen.findByText('Start loading'))
+
+    expect(await screen.findByText('What should this load count?')).toBeTruthy()
+    // Pre-filled, not blank: the operator is standing at a truck and the common case is
+    // "the same as usual". A blank prompt would make every load a data-entry task.
+    const prompt = screen.getByText('What should this load count?').parentElement!
+    expect((within(prompt).getByLabelText('Sacks') as HTMLInputElement).checked).toBe(true)
+    expect((within(prompt).getByLabelText('People') as HTMLInputElement).checked).toBe(true)
+    expect((within(prompt).getByLabelText('Animals') as HTMLInputElement).checked).toBe(false)
+  })
+
+  it('sends the chosen categories with the load', async () => {
+    NO_SESSION()
+    routes['/api/cameras'] = [{ ...CAMERA, detect_categories: ['sack'] }]
+    const sent: string[] = []
+    routes['POST /api/sessions/start'] = (body?: string) => {
+      sent.push(body ?? '')
+      return { ...SESSION, id: 20, status: 'ACTIVE', detect_categories: ['sack', 'animal'] }
+    }
+    mount(<CamerasOnly />, '/cameras', '/cameras')
+
+    await userEvent.click(await screen.findByText('Start loading'))
+    const prompt = screen.getByText('What should this load count?').parentElement!
+    await userEvent.click(within(prompt).getByLabelText('Animals'))
+    await userEvent.click(screen.getByText(/^Start counting/))
+
+    await waitFor(() => expect(sent.length).toBe(1))
+    expect(JSON.parse(sent[0])).toEqual({ area_id: 1, detect_categories: ['sack', 'animal'] })
+  })
+
+  it('can be cancelled without opening a load', async () => {
+    NO_SESSION()
+    const sent: string[] = []
+    routes['POST /api/sessions/start'] = (body?: string) => {
+      sent.push(body ?? '')
+      return SESSION
+    }
+    mount(<CamerasOnly />, '/cameras', '/cameras')
+
+    await userEvent.click(await screen.findByText('Start loading'))
+    await userEvent.click(screen.getByText('Cancel'))
+
+    expect(screen.queryByText('What should this load count?')).toBeNull()
+    // Nothing was started. A prompt whose Cancel still opened the load would be worse than
+    // no prompt at all.
+    expect(sent).toEqual([])
   })
 })

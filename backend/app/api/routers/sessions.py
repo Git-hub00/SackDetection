@@ -34,6 +34,7 @@ from app.schemas.api import (
     SessionSummary,
 )
 from app.services.recovery import NOT_VERIFIED
+from app.vision.categories import narrow, to_payload
 
 log = structlog.get_logger("sessions-api")
 
@@ -379,6 +380,28 @@ def start_session(
             detail=f"area already has an open session ({existing.id}, {existing.status})",
         )
     now = datetime.now(UTC)
+    notes = [
+        {"kind": "MANUAL_START", "message": "started from the dashboard", "at": now.isoformat()}
+    ]
+    # SAC-42. What to count for this load, chosen when the operator presses Start.
+    #
+    # `None` (the field omitted) is left NULL rather than filled in from the cameras, and
+    # that is the whole reason the column is nullable: NULL resolves to whatever the cameras
+    # are set to *and follows them if they change*, while a copied-in list would freeze this
+    # load against settings the operator may have been about to fix. Every existing caller
+    # of this endpoint omits it and means exactly that.
+    selection = None if body.detect_categories is None else narrow(body.detect_categories)
+    if selection is not None:
+        # Noted on the record, not only stored in a column. A load that counted no people
+        # because the operator unticked People at the start must say so on its own history
+        # row — otherwise the zero is indistinguishable from a camera that missed them.
+        notes.append(
+            {
+                "kind": "CATEGORIES_CHOSEN",
+                "message": "counting " + (", ".join(sorted(selection)) or "nothing"),
+                "at": now.isoformat(),
+            }
+        )
     row = SessionRow(
         type="LIVE",
         area_id=body.area_id,
@@ -386,9 +409,8 @@ def start_session(
         status="ACTIVE",
         mode="MANUAL",
         started_at=now,
-        notes=[
-            {"kind": "MANUAL_START", "message": "started from the dashboard", "at": now.isoformat()}
-        ],
+        detect_categories=None if selection is None else to_payload(selection),
+        notes=notes,
     )
     db.add(row)
     db.commit()
