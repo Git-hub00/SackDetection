@@ -1,6 +1,6 @@
 /** UX §2 design tokens.
  *
- *  SAC-60. The palette is white-primary with a warm light-brown/grey secondary, asked
+ *  SAC-60 · FS-1306. White-primary with a warm light-brown/grey secondary, asked
  *  for directly. The dark theme it replaces was chosen for a control room; this runs on
  *  a mill office PC by a window, where a dark screen is a mirror.
  *

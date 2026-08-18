@@ -155,8 +155,8 @@ class SessionRow(Base):
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     finalized_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    # SAC-58. How long the load ran, in whole seconds, DERIVED by the database rather
-    # than written by the application.
+    # SAC-58 / FS-1304. How long the load ran, in whole seconds, DERIVED by the database
+    # rather than written by the application.
     #
     # A generated column cannot drift from the two timestamps it is computed from, and
     # an application-set duration can: the finalize path is reached from four places

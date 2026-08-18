@@ -316,8 +316,8 @@ class TestEpisodes:
 
 
 class TestNoEvidenceIsKept:
-    """SAC-57. The clip and the still are gone; the *statement* that they are gone
-    is the thing under test.
+    """SAC-57 · FS-1305. The clip and the still are gone; the *statement* that they are
+    gone is the thing under test.
 
     A NULL `evidence_asset_id` cannot distinguish "no evidence was ever going to be
     kept" from "the clip failed to cut". A reviewer reading a blank column cannot

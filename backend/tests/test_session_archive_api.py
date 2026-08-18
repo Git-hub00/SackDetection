@@ -1,4 +1,4 @@
-"""SAC-59 — the two archive endpoints.
+"""SAC-59 · FS-1301, FS-1302 — the two archive endpoints.
 
 The service tests next door prove the zip is right and that the bytes reach a real
 MinIO. These prove the *API contract*, and the three cases that matter are all about

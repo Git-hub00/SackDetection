@@ -3,9 +3,9 @@
 
 | Field | Value |
 |---|---|
-| Document version | 1.1 |
-| Date | 14 August 2026 (M12 added 18 August 2026) |
-| Status | Draft — implements BRD v1.1 |
+| Document version | 1.2 |
+| Date | 14 August 2026 (M12 added 18 August; M13 added 19 August 2026) |
+| Status | Draft — implements BRD v1.2 |
 | Source documents | BRD v1.0; Requirements Q&A transcript (Q1–Q60) |
 | Companion document | Technical Design Document (TDD) v1.0 |
 
@@ -31,6 +31,7 @@
 | M10 | Corrections, Audit & History | FR-1302, FR-1401, FR-1402, BR-23, BR-24 |
 | M11 | Recovery & Catch-Up | FR-1201…FR-1204, BR-19…BR-22 |
 | M12 | Object Categories & Selective Counting | FR-1501…FR-1506, BR-26…BR-28, NFR-205 |
+| M13 | Session Archive, Record & Presentation | FR-1601…FR-1603, FR-1604, FR-1605, BR-29, BR-30, NFR-206 |
 
 Data flows: cameras (M1) feed frames to detection/tracking (M2); M2 emits per-frame observations to the counting engine (M3), which commits count events against sessions owned by M4; M5 arbitrates when several cameras cover one area; M6 raises alerts from any module; M7 renders everything live; M8 runs the same M2+M3+M4 pipeline over uploaded files; M9 persists media; M10 records corrections; M11 guarantees durability. M12 sits across M2, M3, M4 and M7 rather than beside them: it decides which classes M2 looks for, holds a second counting rule alongside M3's, is scoped by M4's sessions, and is chosen and displayed in M7.
 
@@ -165,7 +166,24 @@ Loading pauses of any length with the vehicle still present keep the session ACT
 
 **FS-602 · Banner behavior.** Active alerts render as stacked colored banners on the live view and a count badge in navigation; banners clear automatically when the condition ends but the alert record persists.
 
-**FS-603 · Evidence clips (FR-1001, FR-1304).** Every clip-bearing alert saves video from `clip_pre` (default 10 s) before to `clip_post` (default 10 s) after the trigger, with overlay burned in, linked to the session and alert.
+<!-- traceability:ignore-start -->
+~~**FS-603 · Evidence clips (FR-1001, FR-1304).** Every clip-bearing alert saves video from
+`clip_pre` (default 10 s) before to `clip_post` (default 10 s) after the trigger, with overlay
+burned in, linked to the session and alert.~~
+
+> **WITHDRAWN in 1.2, 19 August 2026**, with FR-1304.
+>
+> Struck rather than deleted, and **excluded from the traceability audit** by the block
+> markers around it — the same mechanism BRD 1.0.1's errata uses. Strikethrough is invisible
+> to the audit's id scan, so the moment its implementation went, FS-603 was reported as a
+> GAP: *nothing implements this*. That is technically true and misleading in the way that
+> matters, because a gap reads as **work somebody should do**, and this is work that was
+> undone on request.
+>
+> **FR-1001's alert itself survives** and is served by FS-601/602/604; only the video is gone.
+> FS-1305 records what replaces it, and FR-1304 now resolves through FS-1305 rather than here
+> — the withdrawal is the implementation.
+<!-- traceability:ignore-end -->
 
 **FS-604 · Review queue (FR-1005).** A dedicated screen lists all unreviewed alerts (filter: session, camera, type, date). Opening an alert plays its clip; "Mark reviewed" stamps time and clears it from the queue. Session records and history rows display their unreviewed-alert count until zero. Nothing auto-expires from the queue.
 
@@ -334,6 +352,128 @@ one, or a real count disappears from the screen for the duration of a network ro
 
 ---
 
+# 12b. M13 — Session Archive, Record & Presentation
+
+*Added in FSD 1.2 to decompose BRD 1.2's Sections 10.14a and 10.12, and NFR-206. Numbered
+12b for the reason 12a was: Sections 13–15 are cited from the TDD, the tickets and the gate
+ledger, and renumbering them would break references that currently resolve.*
+
+**FS-1301 · The object store contract (FR-1601).** Four operations — put, get, exists,
+remove — against one bucket, behind a narrow interface so the archive service does not know
+which store it is talking to. Two rules the module exists to enforce:
+
+**A write that did not happen is never reported as one.** Every operation either succeeds or
+raises. There is deliberately **no no-op implementation**: a store that silently accepted a
+write would give the operator a dashboard saying *archived* about bytes that went nowhere,
+which is strictly worse than one saying *not configured*. "Not configured" is its own answer
+(HTTP 409, naming both the config key and the environment variables that are missing), never
+a failure and never a success.
+
+**Counting never waits on it.** Nothing on the counting path calls into the store. Archiving
+happens after a session is finalised, from the API, so an outage delays an archive and
+cannot drop a count. That ordering is why archiving is a separate step and not part of
+finalize.
+
+Written size is read back from the store rather than trusted from the request: a put that
+returned success having written fewer bytes is the failure that produces an unopenable zip,
+and the length of what was sent cannot see it. Credentials come from the environment, never
+from `config.yaml` — that file is committed and bind-mounted, so a key in it is a key in git
+history.
+
+**FS-1302 · What an archive contains (FR-1602, FR-1603, BR-29).** One zip per session,
+holding the session record, the complete count-event log, a plain-language README, and
+whatever video the session has.
+
+The event log travels with the footage on purpose. A zip containing one video file and
+nothing else would be a *worse* download than the video: the video shows what happened, the
+log is what the system concluded, and a dispute is settled by reading the two against each
+other. DR-103 already requires a count to be reconstructable from its log, so including it
+costs kilobytes and makes the archive self-contained. The record carries the **caveats** too
+— which categories were being counted, the notes, the pre-existing-cargo flag — because an
+archive outlives the dashboard, and a number in it without the reasons it might be wrong is
+this project's defining failure moved into a file.
+
+Where a session has no video the README says so **in words**. An empty folder and a
+truncated archive are indistinguishable to whoever opens it, and BR-29 forbids leaving that
+to be inferred. A media row whose file has gone from the volume is likewise listed as
+absent, not omitted, so a reader comparing the manifest against the folder does not conclude
+the archive was truncated.
+
+The stored object and the downloaded file are the same bytes (FR-1602), so the archive is
+built once and served from the store. Building it on the download path would spend the same
+CPU repeatedly for identical output, and — worse — would let a download succeed on an
+installation whose object store had never worked. An unarchived session is therefore a 404
+naming the request that creates one, and an unreachable store is a 502: *no archive yet*
+invites the operator to act, *the store is down* does not, and a single status code for both
+would send them to press a button that cannot work.
+
+**FS-1303 · Compression is measured, not assumed (FR-1602).** Deflate on H.264 is a no-op
+that costs CPU. Measured on this site's own footage, eight files of 4.7–6.2 MB from the media
+volume:
+
+| Member | Deflates to | Cost |
+|---|---|---|
+| video | 99.46% – 99.87% of original | 116–232 ms per file |
+| the event log | 8.3% (12×) | negligible |
+
+So the video member is **stored** and the text members are **deflated**. This is written down
+because "we zip it to save space" is the natural assumption and it is false for the largest
+thing in the zip; the API reports the pre-zip byte total beside the archive size so nobody
+has to take it on trust. A configuration key turns video compression on for a site that
+would rather spend the CPU.
+
+**FS-1304 · The session record's own timings (FR-1604, FR-1605, BR-30).** A session row
+carries `started_at`, `ended_at`, a **derived** `duration_s`, and `last_count_at`.
+
+`duration_s` is computed by the database from the two timestamps, not written by the
+application. Finalize is reached from four places — manual end, the automatic timer, restart
+recovery, upload completion — and a duration any of them can write is a duration one of them
+will eventually write wrongly, invisibly, because a wrong duration looks exactly like a right
+one. It is NULL while the load is open: the duration of something still running is not a fact
+about the row, and the screen shows a running clock from `started_at` instead, labelled as
+such so an open load cannot be mistaken for a zero-length one.
+
+`last_count_at` moves in the **same statement** as the counter it accompanies, and carries the
+event's own timestamp rather than the moment of the write — on a catch-up replay those differ
+by hours. It answers the question a total cannot: *is this load still counting, or has it gone
+quiet?* On recovery it is rebuilt from the event log alongside the counters, because a row
+whose totals came from its log while its clock survived the crash would name a moment its own
+log does not contain.
+
+FR-1605 needed no new mechanism: the counter has always moved in the same transaction as the
+event (FS-305). What it needed was a test that could tell the difference, and the test reads
+the row **while the session is still open** — one taken after the load ended would pass
+whether the count landed at commit time or at finalize time.
+
+**FS-1305 · No alert carries evidence (FR-1304 withdrawn, BR-29).** The ring buffer, the clip
+cutter and the still writer are gone — removed rather than disabled, because a code path
+nothing can reach is one nobody maintains and every reader has to rule out. The configuration
+sections that described them are gone too, so a config still carrying them is **refused at
+startup**: a site whose file still said "keep clips" would otherwise start, log nothing, and
+leave an operator believing footage was being kept.
+
+Every uncertainty row records `evidence: not_recorded` with the reason. FS-901's first/final
+vehicle images (FR-1303) are unaffected — those are photographs of the truck, not anomaly
+evidence.
+
+**FS-1306 · Palette and contrast (NFR-206, FR-902).** The dashboard is white-primary with a
+warm light-brown secondary. Colours are declared as **roles** rather than shades, so the
+palette has one definition and a recolour is one edit.
+
+Status and category colours are pinned to the same hex values the burned-in overlay draws
+with: a box on the video and the figure counting it must be the same colour, or the operator
+has to work out which number belongs to which.
+
+Inverting the palette changed every contrast ratio at once. Several of the pinned hues fail
+AA as text on white — the worst is the animal tint at 2.94:1, and a status badge is small
+coloured text on a pale wash of its own colour, the least readable arrangement available. So
+each hue carries a **darker sibling used only for text**, all clearing 4.5:1, while the tint
+keeps the video's value. The ratios are computed by a test from the declared values rather
+than asserted in a comment, and every status also carries its word, so colour is never the
+only signal.
+
+---
+
 # 13. Error-Handling Matrix
 
 | Condition | System behavior | User-visible result |
@@ -352,6 +492,10 @@ one, or a real count disappears from the screen for the duration of a network ro
 | Start Loading with no category selected | Request refused (422); no session row created | "Select at least one category" beside the button (FS-1206) |
 | Selection read fails while a worker is running | Watcher keeps its last known selection and retries on the next expiry | No change on screen; the failure is logged (FS-1205) |
 | Context model missing or unloadable | Presence categories are not counted; sack counting continues | SYSTEM alert; the presence figures show no count rather than zero (FS-1203) |
+| Archive requested with no object store configured | Refused (409); nothing is written | A message naming the config key and the environment variables that are missing (FS-1301) |
+| Object store unreachable during an archive | Refused (502); no media row is written, and a note is added to the session | The failure and its reason are on the session record, not only in a container log (FS-1301) |
+| Archive download requested before one was stored | Refused (404) | A message naming the request that creates one — the download never builds it silently (FS-1302) |
+| A session's video file has gone from the media volume | The archive is still built, without it | The manifest lists the file as absent rather than omitting it (FS-1302, BR-29) |
 
 ---
 
@@ -362,6 +506,12 @@ Acceptance is measured against BRD Section 3 metrics on the BRD Section 17 scena
 # 15. Traceability
 
 Module map (Section 1) provides FR→module coverage; each FS cites its FRs/BRs inline. BRD requirements with no FSD behavior: none. FSD behaviors with no BRD source: FS-304 (duplicate suppression — implied by BR-01/BR-07), FS-404 ghost-track mechanism (implements BR-09 precisely), FS-502 failover (implied by FR-702/NFR-302), FS-905 storage guard (NFR-401).
+
+**Withdrawal, 19 August 2026.** FR-1304 (automatic evidence clips) is withdrawn, with the
+anomaly-snapshot parts of FR-1301 and FR-1308. FSD behaviours that served them are removed
+rather than disabled (FS-1305). The uncertainty alert itself is retained; what changed is that
+a reviewer reads a sentence instead of watching a clip, and the sentence says that is what
+happened.
 
 **Coverage lost to descoping, 17 August 2026.** Four dashboard screens — Live, Grid, History, Alerts — were deleted at the product owner's request ("i just need the uplode video and connect camera options"). FS-704's grid view, FS-702's live session view and FS-1103's history mark therefore have no user interface, and the traceability matrix now shows them backed by their API routes alone. This is recorded here rather than left to be inferred from a shrinking matrix: the requirements were not withdrawn, their user interface was, and restoring them is a build rather than a fix.
 

@@ -3,8 +3,8 @@
 
 | Field | Value |
 |---|---|
-| Document version | 1.1 |
-| Date | 14 August 2026 (errata 15 August; scope addition 18 August 2026) |
+| Document version | 1.2 |
+| Date | 14 August 2026 (errata 15 August; scope additions 18 and 19 August 2026) |
 | Status | Draft — pending resolution of Open Questions (Section 15) |
 | Project stage | MVP requirements |
 | Deployment scope | Single mill location |
@@ -21,6 +21,23 @@
 
 - FR-105 cited `FR-1102` for poor-view detection. No such requirement is defined anywhere in this document, and the traceability audit flagged it as a dangling cross-reference. Corrected to FR-1003 (Poor-view alert), which lists camera movement among its triggers and is what FR-105's sentence describes.
 <!-- traceability:ignore-end -->
+
+**Scope change (1.1 → 1.2), 19 August 2026.** Four requests, and one of them is the first
+**withdrawal** this document has recorded.
+
+- **FR-1304 (automatic evidence clips) is WITHDRAWN**, along with the anomaly-snapshot half
+  of FR-1301 and FR-1308. Asked for directly: *"i previous requirement i say that i need
+  snap shot of the anamoly in the sack and the short clips in anamoly of the sack so now i
+  dont want that."* The requirement is struck through rather than deleted, because a
+  requirement that vanishes leaves a reader unable to tell a withdrawal from an oversight.
+- **Section 10.14a**: session archives in object storage, downloadable as one zip
+  (FR-1601…FR-1603).
+- **Section 10.12** gains FR-1604 and FR-1605: what a session row must record about its own
+  time, and that a count is on the row from the moment it is committed rather than
+  reconciled when the load ends.
+- **NFR-206**: the dashboard's colour contrast, now that the palette is light. Written as a
+  requirement because inverting a palette silently changes every contrast ratio, and
+  "looks fine" is not a check anybody can repeat.
 
 **Scope addition (1.0.1 → 1.1), 18 August 2026.** The product owner asked for three
 things this document did not contain: recognition of people, road vehicles and animals
@@ -283,13 +300,21 @@ Each requirement lists a MoSCoW priority and its source: a question number (Qn) 
 
 ## 10.12 History, Evidence & Retention
 
-**FR-1301 · Session history record · Must · Q24.** Each completed session stores: session ID, vehicle ID, session type (live/upload), date, start/end times, duration, loading events, removal events, final net count, pre-existing-sack flag, alert counts, camera outages, poor-view periods, missing-video periods, corrections with original AI count, first vehicle image, final loaded-vehicle image, and linked evidence clips.
+**FR-1301 · Session history record · Must · Q24.** Each completed session stores: session ID, vehicle ID, session type (live/upload), date, start/end times, duration, loading events, removal events, final net count, pre-existing-sack flag, alert counts, camera outages, poor-view periods, missing-video periods, corrections with original AI count, first vehicle image, and final loaded-vehicle image. *(1.2: "and linked evidence clips" struck — FR-1304 is withdrawn. The first/final vehicle images of FR-1303 are NOT affected; those are photographs of the truck, not anomaly evidence.)*
 
 **FR-1302 · History search · Must · Q41.** Filter and search by date, time, vehicle ID, final count, session status, session type, and alert presence.
 
 **FR-1303 · First/final vehicle evidence · Must · Q24.** Capture an image (or short clip) of the vehicle near session start and of the loaded vehicle before departure, enabling visual identification without plate recognition.
 
-**FR-1304 · Automatic evidence clips · Must · Q9, Q25.** Automatically save clips for uncertainty events and for significant loading/removal events where useful.
+~~**FR-1304 · Automatic evidence clips · Must · Q9, Q25.** Automatically save clips for
+uncertainty events and for significant loading/removal events where useful.~~
+
+> **WITHDRAWN in 1.2, 19 August 2026**, at the product owner's request. No clip and no
+> anomaly still is produced or retained. **The uncertainty ALERT is not withdrawn** — it is
+> one line of text and it is what stops an uncertain count being read as a certain one. Each
+> such alert now records that no evidence was kept, and why: a blank evidence column cannot
+> distinguish *nothing was ever going to be kept* from *the clip failed to cut*, and only one
+> of those needs acting on. See FS-1305.
 
 **FR-1305 · Optional full-session recording · Must · Q25, Q27.** The operator decides whether to record a full session video and chooses its retention period. Default for unattended automatic sessions: OQ-14 [Proposed default: do not record full video unless the operator has pre-enabled it per camera].
 
@@ -297,7 +322,20 @@ Each requirement lists a MoSCoW priority and its source: a question number (Qn) 
 
 **FR-1307 · AI overlay on saved video · Must · Q27, Q28.** Saved and downloaded videos carry a clean overlay: per-sack bounding boxes, running count, vehicle ID, load/remove markers, session status, and warning indicators, without obscuring the loading action.
 
-**FR-1308 · Retention rules · Must · Q26, Q27.** Images: kept until manually deleted. Uncertainty/warning clips: 90 days. Important load/removal event clips: 90 days. Full session videos: operator-chosen period. Storage sizing and disk-full behaviour: OQ-10, NFR-401.
+**FR-1308 · Retention rules · Must · Q26, Q27.** Images: kept until manually deleted. Full session videos: operator-chosen period. Session archives (FR-1601): kept until manually deleted — an archive is something an operator deliberately made. Storage sizing and disk-full behaviour: OQ-10, NFR-401. *(1.2: the two 90-day clip rules are struck with FR-1304. An installation that already holds clips can still expire them.)*
+
+**FR-1604 · What a session row records about its own time · Must · Req 19/08.** Each
+session shall store its start time, its end time, and its **duration**, alongside the counts
+and the moment of its most recent count. The duration shall be derived from the two
+timestamps rather than written independently of them: a duration that can disagree with its
+own start and end is a number nobody can check, and a wrong one is indistinguishable from a
+right one.
+
+**FR-1605 · A count is on the row when it is committed · Must · Req 19/08.** A session's
+counters shall reflect every committed count event immediately, in the same transaction that
+records the event. No counter may be reconciled only when the session ends. Asked for
+directly: *"if sack count is increment in one session in that session row it should
+increment instantly, not update after ending of the session."*
 
 ## 10.13 Corrections & Audit
 
@@ -306,6 +344,26 @@ Each requirement lists a MoSCoW priority and its source: a question number (Qn) 
 **FR-1402 · Audit trail · Must · Q29, Q30.** The original AI count is never overwritten. The system retains original count, corrected count, correction time, reason where provided, and attribution ("Operator" in MVP). Corrections are visible in history, never silent (BR-23, BR-24).
 
 ---
+
+## 10.14a Session Archive & Object Storage
+
+*Added in 1.2 on the product owner's request of 19 August 2026, cited as **Req 19/08**.*
+
+**FR-1601 · Session video in object storage · Must · Req 19/08.** A session's video shall be
+storable in an S3-compatible object store rather than only on the machine's own media
+volume. The counts live in the database and the footage they were derived from lived on one
+disk; an object store is a separate failure domain, which is the reason for having one.
+
+**FR-1602 · Download a session as one zip · Must · Req 19/08.** An operator shall be able to
+download a session as a single zip file. The archive stored in the object store and the file
+the operator downloads shall be the same object, so what is kept and what is handed over
+cannot differ.
+
+**FR-1603 · An archive explains itself · Must · Req 19/08.** The archive shall carry, beside
+the video: the session record, the full count-event log the counts derive from, and a
+plain-language note of what it contains. Where a session has no video, the archive shall say
+so explicitly. A zip with an empty video folder and a broken zip are otherwise
+indistinguishable to whoever opens it.
 
 ## 10.14 Object Categories & Selective Counting
 
@@ -375,6 +433,8 @@ are reported separately for that reason.
 26. **BR-26** A human, road vehicle or animal is counted **once**, on first confirmation of its track — staying in view, being briefly occluded, or being re-detected under the same track adds nothing further (Req 18/08). The identity is scoped to (session, camera, track): one individual seen by two cameras is two, and one individual whose track is lost and re-acquired under a new id is two. Both are stated limits, not defects to be silently absorbed — see FS-1203.
 27. **BR-27** An unselected category is not detected at all (FR-1502). Changing the selection takes effect on subsequent frames and never rewrites counts already recorded: the numbers a session already reported stand, because they were true of the rules in force when they were made (Req 18/08).
 28. **BR-28** Sack counting rules BR-01…BR-07 are untouched by the presence categories. A presence count is not evidence about a sack count and cannot be used to correct one (Req 18/08).
+29. **BR-29** A record that omits evidence says that it omits it, and why. This covers both an uncertainty alert with no clip (FR-1304 withdrawn) and an archive with no video (FR-1603): an absence that is merely blank is indistinguishable from a failure, and only one of the two needs acting on (Req 19/08).
+30. **BR-30** A count is durable before it is displayed, and displayed as soon as it is durable. The counters on a session row are a cache of the event log and must never lag it — neither by batching until the load ends (FR-1605) nor by appearing on screen before the write succeeds (FS-305) (Req 19/08).
 
 ---
 
@@ -392,6 +452,14 @@ are reported separately for that reason.
 **NFR-202 · Exactness · Should.** Meet metric M2.
 **NFR-203 · Flagged-error coverage · Must.** Meet metric M3 — miscounts must overwhelmingly occur inside flagged periods.
 **NFR-204 · Detection quality gate · Must [Proposed — confirm].** Fine-tuned detector reaches ≥ 0.97 precision and recall for the sack class on a held-out validation set from this mill's cameras before live pilot begins.
+**NFR-206 · Dashboard colour contrast · Must · Req 19/08.** Every colour used as text on
+the dashboard shall meet WCAG 2.1 AA contrast against the background it is rendered on
+(4.5:1 for body text, 3:1 at 18px+). A colour that cannot shall be used as a fill, a border
+or a marker beside a word, never as the text itself, and no status shall be conveyed by
+colour alone. Written as a requirement rather than left to review because inverting a
+palette changes every ratio at once, silently, and the check has to be repeatable by
+somebody other than its author.
+
 **NFR-205 · Presence-count rate floor · Must · Req 18/08.** A presence count (FR-1506) is a function of the analysed frame rate, because an individual has to be seen on enough analysed frames to be confirmed as a track. Measured on the pilot VM against one 50-second clip: at 2.0 fps analysed, 4 people and 2 vehicles; at 1.0 fps, 3 and 1; at 0.5 fps, 1 and 0. Below roughly 0.4 fps the count is zero regardless of what is in the frame. The system shall therefore state the analysed rate alongside a presence count and shall not present the number as complete when the rate is below the floor. **Not met as of 18 August 2026:** the rate is surfaced (FR-1002 low-rate banner) but no floor is enforced, and the accuracy of a presence count is unvalidated for the same reason NFR-204 is — there is no hand-counted clip (DR-102).
 
 ## Reliability & Availability

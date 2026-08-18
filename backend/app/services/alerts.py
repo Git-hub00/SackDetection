@@ -1,4 +1,4 @@
-"""Alerts and evidence clips — FS-601/602/603/604.
+"""Alerts — FS-601/602/604, and FS-1305 for why none of them carries a clip.
 
 An alert is a durable record of *one episode* of a condition. That framing is the
 whole design, and it resolves two failures that pull in opposite directions:

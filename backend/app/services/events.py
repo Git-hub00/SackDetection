@@ -188,7 +188,7 @@ class EventCommitter(CommitSink):
                         SessionRow.id == draft.session_id,
                         SessionRow.status.in_(OPEN_SESSION_STATUSES),
                     )
-                    # SAC-58. `last_count_at` moves in the SAME statement as the
+                    # SAC-58 / FS-1304. `last_count_at` moves in the SAME statement as the
                     # counter. Two statements would be two chances for one of them to
                     # be rolled back on its own, and a "last counted at" that disagrees
                     # with the count beside it is worse than not having one: it would

@@ -336,3 +336,81 @@ is the fourth time on this project that real hardware found what tests could not
 | Verified | Banner reads "Waiting for the camera to start — no video yet"; clearing the row returns "Camera Offline"; 1 log line in 40 s |
 | Independent review | **NOT PERFORMED** — standing deviation |
 | Gate impact | **G5/G6 verdicts unchanged.** |
+
+---
+
+## SAC-57 … SAC-60 · Object storage, session timings, a light UI, and one withdrawal (2026-08-19)
+
+Four product-owner requests. The third is routine; the other three each moved a boundary
+this ledger cares about.
+
+### The project's first withdrawn requirement
+
+**FR-1304 (automatic evidence clips) is struck**, with the anomaly-evidence parts of
+FR-1301 and FR-1308, and FSD **FS-603** with them. Asked for directly.
+
+Withdrawals are recorded differently from additions here, and the reason is mechanical:
+**the traceability audit reported FS-603 as a `GAP` the moment its implementation was
+removed.** That is literally true — nothing implements it — and it is misleading in the
+way that matters, because a gap in that report reads as *work somebody should do*. It was
+work somebody undid, on request.
+
+So both are struck through in place rather than deleted, and FS-603 is additionally
+wrapped in the `traceability:ignore` markers the BRD's own errata block uses. FR-1304 is
+left in the audit and now resolves through FS-1305 — **the withdrawal is its
+implementation**, which is the honest reading.
+
+What was NOT withdrawn, and this is the part a gate should check: **the uncertainty alert
+itself.** It is one line of text and it is the only thing standing between an uncertain
+count and a certain-looking one. Every such row now carries `evidence: not_recorded` plus
+the reason, because a blank evidence column cannot distinguish *nothing was ever going to
+be kept* from *the clip failed to cut*, and only one of those is a fault.
+
+### A second failure domain for the record
+
+Session archives now live in MinIO. Until today the counts were in PostgreSQL and the
+video they were derived from was on one machine's disk. Two decisions worth a gate's
+attention:
+
+- **There is deliberately no silent-failure mode.** No `NullObjectStore`, no best-effort
+  write. Not-configured is a 409 naming the config key and the environment variables;
+  unreachable is a 502. An operator told *archived* about bytes that went nowhere is this
+  project's defining failure in its most literal form.
+- **Five tests run against a real MinIO server**, not a double. The entire claim is that
+  the bytes leave the machine, and a store test that only talks to a dict tests the dict.
+
+**Compression was measured before it was chosen.** On this site's own footage, deflate
+returns H.264 at 99.46%–99.87% of its original size at 116–232 ms per file, while the
+event log compresses 12×. So the video is stored and the text is deflated. "We zip it to
+save space" is the natural assumption and it is false for the largest thing in the zip.
+
+### A gap this surfaced rather than closed
+
+**Live-session recording writes no file.** The per-camera recording policy is a stored
+setting with no consumer, which means a live load's archive has no video in it. That was
+already true and unrecorded; it is now in the known-issues table, and the archive's own
+README states it rather than presenting an empty folder. Fixing it is a build.
+
+### NFR-206, and a claim of mine that was false
+
+Inverting the palette changed every contrast ratio at once. Measured: `ok` 3.30:1 on
+white, `warn` 3.56, `person` 3.68, the animal tint **2.94** — and a status badge was small
+coloured text on a pale wash of its own colour. **NFR-206** now states the rule as a
+requirement, because "looks fine" is not a check anybody else can repeat.
+
+I wrote *"a test asserts they agree"* into the palette file about overlay/dashboard hex
+parity. **No such test existed when I wrote it.** `test_palette_parity.py` exists now — 18
+tests, including a guard that fails if its regex stops finding colours, so the parity
+assertions cannot pass vacuously against an empty dict. Stated in the file: it compares
+two *declarations*, not two rendered pixels, which is the weaker claim and the one that
+catches the realistic failure.
+
+| Field | Value |
+|---|---|
+| Commit | `ff3c122` on `main` and `claude/project-flow-review-sp8opa` |
+| **Deployed** | **NO.** Asked for explicitly — *"tell me now never push that to the vm"*. The VM still runs `591944a`. |
+| Documents | BRD 1.1 → **1.2**; FSD 1.1 → **1.2** (module M13, FS-1301…FS-1306) |
+| Matrix | **215 ids**, 1 gap (FR-102 — needs the mill), 33 implemented-but-untested. Both unchanged since 1.0.1. |
+| Suite | **1,298 backend + 81 frontend with a MinIO reachable**; 1,293 backend + 5 skipped without one. ruff, ruff format, mypy (60 modules), tsc clean. |
+| Independent review | **NOT PERFORMED** — standing deviation from SAC-21 onwards. What backs these instead: five tests against a real object store, contrast ratios computed by a test rather than asserted by me, and an audit that disagreed with me three more times — each disagreement a real reporting fault. |
+| Gate impact | **G1 affected again**: BRD and FSD both changed version, and one requirement was withdrawn. A withdrawal needs a human's acknowledgement more than an addition does — nobody should be able to remove a Must silently. **G5/G6 verdicts unchanged**; R-06's blast radius grows by one service, since MinIO's root credentials are now the only control in front of the session video. |

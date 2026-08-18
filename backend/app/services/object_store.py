@@ -1,4 +1,4 @@
-"""Object storage for session archives — SAC-59.
+"""Object storage for session archives — SAC-59 · FS-1301.
 
 The mill asked for session video to live in MinIO rather than only on the box's own
 disk, and for an operator to be able to download a session as a zip.

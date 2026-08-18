@@ -446,7 +446,7 @@ def start_session(
     return SessionSummary.model_validate(row)
 
 
-# ── Session archive (SAC-59) ───────────────────────────────────────────────
+# ── Session archive (SAC-59 · FS-1301, FS-1302) ────────────────────────────
 #
 # Two endpoints and the split is the point. `POST` builds the zip and puts it in the
 # object store; `GET` streams the stored object back. Building on the GET path instead

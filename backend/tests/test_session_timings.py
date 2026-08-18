@@ -1,4 +1,4 @@
-"""SAC-58 — what the session row records about time, and when it records it.
+"""SAC-58 · FS-1304 — what the session row records about time, and when.
 
 The operator asked for two things, and only one of them was a change:
 

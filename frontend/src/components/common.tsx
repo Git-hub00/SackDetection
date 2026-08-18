@@ -1,5 +1,5 @@
 /**
- * Shared presentation pieces — UX §2 grammar, in one place.
+ * Shared presentation pieces — UX §2 grammar, in one place. FS-1306.
  *
  * The point of centralising these is that a count and its caveats must always be
  * rendered together. `BannerStrip`, `BringUpBanner` and `StaleBadge` are the three

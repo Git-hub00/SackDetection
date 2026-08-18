@@ -1,9 +1,9 @@
-# Release notes — v1.1-pilot
+# Release notes — v1.2-pilot
 
 | Field | Value |
 |---|---|
-| Version | `1.1-pilot` (supersedes `1.0.1-pilot`) |
-| Date | 18 August 2026 |
+| Version | `1.2-pilot` (supersedes `1.1-pilot`) |
+| Date | 19 August 2026 |
 | Branch | `main` (see GATES.md — the repository *default* still needs one admin click) |
 | Running at | `http://20.219.133.103/cameras` — Azure VM `SackDetection`, `Standard_D16as_v5` |
 | Intended use | **Pilot installation in bring-up mode.** Not a replacement for manual tally counting. |
@@ -11,9 +11,96 @@
 
 **Version history.** `1.0-pilot` was the first build; `1.0.1-pilot` (15–16 August) was the
 first contact with real mill footage; `1.1-pilot` (17–18 August) adds the four object
-categories and is the first build to run on a deployed VM rather than a laptop. Every
+categories and is the first build to run on a deployed VM rather than a laptop;
+`1.2-pilot` (19 August) adds object storage, a session archive and the light palette,
+and records the project's first **withdrawn** requirement. Every
 section below is cumulative — the earlier findings are kept, not overwritten, because a
 release note that deletes last week's fault list reads as a product that never had one.
+
+---
+
+## v1.2-pilot — a light UI, MinIO archives, and one requirement withdrawn (SAC-57 … SAC-60)
+
+### SAC-57 · The anomaly snapshot and the anomaly clip are gone
+
+Asked for directly, and it is the first **withdrawal** in this project's requirements
+rather than an addition. FR-1304 is struck; so are the anomaly-evidence parts of FR-1301
+and FR-1308, and FSD FS-603 with them.
+
+Removed rather than switched off — `ring.py`, the clip cutter, the `ClipSource` protocol
+and the `clips:`/`ring:` config sections are all deleted. A config that still carries
+them now **fails on startup**, deliberately: a site whose file still said
+`clips.store: true` would otherwise start, log nothing, and leave an operator believing
+footage was being kept.
+
+**The uncertainty alert stays.** It is one line of text and it is what stops an uncertain
+count reading as a certain one. Every one now records `evidence: not_recorded` with the
+reason, because a blank evidence column cannot distinguish *nothing was ever going to be
+kept* from *the clip failed to cut* — and only one of those needs acting on.
+
+### SAC-58 · The session row now carries its own timings
+
+`duration_s` is a **generated** column: derived by PostgreSQL from `started_at` and
+`ended_at`, not written by the application. Finalize is reached from four places, and a
+duration any of them can write is one that will eventually be written wrongly and
+invisibly, because a wrong duration looks exactly like a right one. It is `NULL` while a
+load is open and the screen shows a running clock instead, labelled *"Running for"*.
+
+`last_count_at` moves in the same statement as the counter. It answers what a total
+cannot: *is this load still counting, or has it gone quiet?*
+
+**The instant increment was already true** — the counter has always moved in the same
+transaction as the event (FS-305). What was missing was a test that could tell the
+difference, and every assertion in the new suite reads the row **while the session is
+still open**; one checks 1 then 2 then 3 *between* commits, because a batched flush would
+satisfy a final total of 3 and still leave the screen wrong for the whole burst.
+
+### SAC-59 · Session archives in MinIO, downloaded as a zip
+
+| | |
+|---|---|
+| `POST /api/sessions/{id}/archive` | build the zip and store it |
+| `GET /api/sessions/{id}/archive.zip` | stream the stored object |
+
+**Measured before deciding.** On this site's own footage — eight files of 4.7–6.2 MB —
+deflate returns the video at **99.46%–99.87%** of its original size at 116–232 ms each,
+while the event log compresses **12×**. H.264 is already entropy-coded. So the video
+member is *stored* and the text members are *deflated*, and the API reports the pre-zip
+byte total beside the archive size so nobody has to take that on trust.
+
+The zip is **not only the video**: `session.json`, `events.csv` and a README travel with
+it. A zip holding one mp4 would be a worse download than the mp4 — the video shows what
+happened, the event log is what the system concluded, and a dispute is settled by reading
+them against each other.
+
+Three refusals worth knowing: the object is written **before** the row that points at it;
+`GET` does **not** build on demand (a download that quietly archived would succeed on a
+stack whose store had never worked); and *no archive yet* (404, naming the POST) is never
+conflated with *the store is down* (502).
+
+Five of its tests run against a **real MinIO server**. A store test that only talks to a
+dict is testing the dict.
+
+### SAC-60 · White primary, warm light-brown secondary
+
+Semantic tokens rather than shade numbers, so the palette has one definition. Status and
+category colours keep the exact hexes the burned-in overlay draws with.
+
+Inverting a palette silently changes every contrast ratio. Computed: `ok` is 3.30:1 on
+white, `warn` 3.56, `person` 3.68, and the animal tint **2.94** — while a status badge was
+small coloured text on a pale wash of its own colour. Each hue gained a darker
+text-only sibling at 4.9–6.7:1. **NFR-206** now states the rule, and a test computes the
+ratios rather than trusting a comment.
+
+The shell gained a masthead, which moves the socket-state badge out of the narrow left
+column where it was the smallest item on the page — and it is the thing that says whether
+any number on screen is current.
+
+### Nothing was deployed
+
+**This release is in the repository only.** Asked for explicitly: *"tell me now never push
+that to the vm"*. The VM continues to run `591944a`, which is `1.1-pilot` plus the SAC-48
+log fix.
 
 ---
 
@@ -294,15 +381,23 @@ Each is a decision with a reason, recorded in the TDD deviation register (§2.2)
 
 From `docs/test-exit-report.md` and `docs/acceptance-report.json`:
 
-- **1,347 automated tests**, all passing (1,274 backend, 73 frontend), plus a CI gate
-  holding the counting engine at 100% branch coverage. *(At 1.0.1-pilot: 997.)*
-- Static analysis clean: ruff, ruff-format, mypy (59 modules), TypeScript; bandit
+- **1,379 automated tests**, all passing: **1,298 backend + 81 frontend** with a MinIO
+  reachable, or 1,374 without one — the five archive tests that need a real object store
+  skip loudly rather than passing on a double. Plus a CI gate holding the counting engine
+  at 100% branch coverage. *(1.1-pilot: 1,347. 1.0.1-pilot: 997.)*
+- Static analysis clean: ruff, ruff-format, mypy (60 modules), TypeScript; bandit
   clean apart from one informational finding on the intentional ffmpeg subprocess.
-- Traceability (`docs/traceability.md`, regenerated 18 August): **202 requirement ids**,
-  up from 186 — the 16 new ones are BRD 1.1's FR-1501…FR-1506, BR-26…BR-28, NFR-205 and
-  FSD 1.1's FS-1201…FS-1206, and every one of them is covered by code and a test. One
-  gap remains (FR-102, additional cameras — needs the mill) and 33 requirements are
-  implemented but named by no test, unchanged from 1.0.1.
+- Traceability (`docs/traceability.md`, regenerated 19 August): **215 requirement ids**.
+  BRD 1.2 adds FR-1601…FR-1603, FR-1604, FR-1605, BR-29, BR-30, NFR-206 and FSD 1.2 adds
+  FS-1301…FS-1306; every one is covered by code and a test. Still **one** gap (FR-102,
+  additional cameras — needs the mill) and 33 implemented-but-untested, both unchanged
+  since 1.0.1.
+- Writing those ids down found three more reporting faults, each fixed: NFR-206 fell
+  through an FS whose only reference was a *test*; FS-1305 was named by a module and no
+  test; and **FS-603 became a GAP the moment its implementation was withdrawn** — which
+  reads as *work somebody should do* about work that was deliberately undone. It is now
+  struck through and excluded from the audit by the same block markers the BRD's errata
+  uses.
 - `npm audit`: **0 vulnerabilities** at any severity. `pip-audit`: clean.
 - Non-functional requirements: **8 met, 11 not verifiable on the build host, 0
   failed.** Each unverifiable one names why and what would settle it.
@@ -322,9 +417,10 @@ From `docs/test-exit-report.md` and `docs/acceptance-report.json`:
 
 This is the first release, so there is nothing to upgrade from. For future releases:
 
-- **Migrations** are Alembic, forward and backward. Current head `b7cae1d1f296`
-  (eight revisions; the head adds `cameras.detect_categories` for SAC-42, and the one
-  before it the four per-category session counters). `alembic downgrade -1` reverses each
+- **Migrations** are Alembic, forward and backward. Current head `c8db2e3f4a71`
+  (nine revisions; the head adds `sessions.duration_s` and `sessions.last_count_at` for
+  SAC-58, backfilling the latter from `count_events` so history does not read as "this
+  load never counted anything"). `alembic downgrade -1` reverses each
   cleanly. **They are not applied automatically**: `session-manager` will die on
   `column sessions.human_count does not exist` if `alembic upgrade head` is skipped.
   That is how the 18 August deploy first failed.
@@ -348,6 +444,9 @@ This is the first release, so there is nothing to upgrade from. For future relea
 | One person seen by two cameras counts twice, and a person re-acquired under a new track id counts twice | Presence counts over-report where views overlap or tracking is broken. Stated in BR-26; not a defect being hidden. | Assign one camera per bay for presence counting until cross-camera re-identification exists. |
 | Every animal detection observed on pilot footage so far has been false | The animal counter is the least trustworthy of the four. The 0.65 floor excludes what was actually observed, but nothing validates it. | Leave the Animal box unticked unless animals are a real concern on site. |
 | Four dashboard screens — Live, Grid, History, Alerts — were deleted at the product owner's request on 17 August | FS-702, FS-704 and FS-1103 have **no user interface**; the data and the API routes remain. The requirements were not withdrawn, their UI was. | Restoring any of them is a build, not a fix. The REST endpoints serve the data meanwhile. |
+| **Live-session recording still writes no file.** The per-camera recording policy is stored and nothing consumes it. | A live load's SAC-59 archive therefore contains its counts and event log and **no video**. The archive's own README says so in as many words rather than leaving an empty folder. | Upload sessions do carry video. Recording live sessions is a build, not a fix. |
+| A session archive must be created before it can be downloaded | `GET …/archive.zip` is a 404 until `POST …/archive` has run. This is deliberate — a download that built the archive on demand would succeed on a stack whose object store had never worked. | Press **Store in object storage** on the session page first. |
+| MinIO's root credentials are the only control in front of the session video | This stack has no authentication of its own (R-06), and the store publishes ports 9000/9001. | Set `MINIO_ACCESS_KEY`/`MINIO_SECRET_KEY` to real values and keep the ports inside the operator subnet. Compose refuses to start without them rather than defaulting. |
 | No GPU is allocatable on the current Azure subscription | 16 vCPU of CPU inference is the ceiling: ~2.1 fps with both models running. | Request GPU quota, or accept the rate — and read the NFR-205 row above about what a low rate costs. |
 | `docker compose build api` rebuilds one image, not four | Three workers kept running old code after a deploy that looked successful. | Name every service on a rebuild: `api session-manager camera-worker upload-worker`, and the `frontend` image separately. |
 

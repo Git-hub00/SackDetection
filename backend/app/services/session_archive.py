@@ -1,4 +1,4 @@
-"""One session, as one zip — SAC-59.
+"""One session, as one zip — SAC-59 · FS-1302, FS-1303.
 
 The operator asked for two things that turn out to be the same thing: session video in
 MinIO, and a download that arrives as a zip. So the archive is built once, stored once,

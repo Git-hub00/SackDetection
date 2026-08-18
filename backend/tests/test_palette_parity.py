@@ -1,4 +1,4 @@
-"""SAC-60 — the overlay's colours and the dashboard's are the same colours.
+"""SAC-60 · FS-1306 — the overlay's colours and the dashboard's are the same.
 
 `overlay.py` burns boxes into the video; `tailwind.config.js` colours the figure that
 counts those boxes. If the two drift, an operator sees a cyan box on the video and a

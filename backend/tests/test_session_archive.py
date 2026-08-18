@@ -1,4 +1,4 @@
-"""SAC-59 — the session archive, against a real MinIO.
+"""SAC-59 · FS-1301, FS-1302, FS-1303 — the session archive, against a real MinIO.
 
 The fake-store tests in this file cover the zip's *contents*; the ones marked
 `minio` run against a **real MinIO server**, because the whole reason this feature
