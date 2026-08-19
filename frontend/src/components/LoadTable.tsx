@@ -6,10 +6,22 @@
  * figure the history did not, or the other way round.
  */
 
+import { Link } from 'react-router-dom'
 import type { Area, SessionSummary } from '../api/client'
-import { dayIndex, dayLabel, dur, hhmm, loadCount, loadMinutes, loadRef, nfmt } from '../format'
+import {
+  countedByCameras,
+  dayIndex,
+  dayLabel,
+  dur,
+  hhmm,
+  loadCount,
+  loadMinutes,
+  loadRef,
+  nfmt,
+} from '../format'
 import { pointName } from '../yard'
-import { Empty, Pill, type Tone } from './ui'
+import { LoadCaveatPills } from './Caveats'
+import { EmptyBecause, Pill, type Tone } from './ui'
 
 /** What a finished load's row says about how it ended. Every load in this table is
  *  finished; the ones that ended some other way say which, rather than all claiming to
@@ -24,15 +36,23 @@ export function LoadTable({
   rows,
   areas,
   onOpen,
+  error = null,
+  known = true,
+  empty = 'No loads match what you searched for.',
 }: {
   rows: SessionSummary[]
   areas: Area[]
   onOpen: (id: number) => void
+  /** Why the table is empty, when it is. A failed read must not render as a mill that has
+   *  loaded nothing — that is a confident, wrong ledger. */
+  error?: string | null
+  known?: boolean
+  empty?: string
 }) {
   if (rows.length === 0)
     return (
       <div className="table-scroll">
-        <Empty>No loads match what you searched for.</Empty>
+        <EmptyBecause error={error} known={known} subject="The loads" empty={empty} />
       </div>
     )
 
@@ -57,7 +77,17 @@ export function LoadTable({
             return (
               <tr key={load.id} onClick={() => onOpen(load.id)}>
                 <td>
-                  <span className="linklike">{loadRef(load.id)}</span>
+                  {/* A real link, not a span in a clickable row: the row's `onClick` is a
+                      convenience for a mouse, and without this a keyboard could tab the whole
+                      screen without ever reaching a load. `stopPropagation` so the row does not
+                      also fire and navigate twice. */}
+                  <Link
+                    className="linklike"
+                    to={`/loads/${load.id}`}
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    {loadRef(load.id)}
+                  </Link>
                 </td>
                 <td>{pointName(areas, load.area_id)}</td>
                 <td>
@@ -71,11 +101,14 @@ export function LoadTable({
                   {load.corrected_net !== null && (
                     <>
                       {' '}
-                      <span className="pill pill--done" title={`Counted ${nfmt(load.net_count)}, corrected`}>
+                      <span className="pill pill--done" title={`Counted ${nfmt(countedByCameras(load))}, corrected`}>
                         corrected
                       </span>
                     </>
                   )}
+                  {/* A row whose count does not cover the whole load must not look identical
+                      to one that does. */}
+                  <LoadCaveatPills load={load} />
                 </td>
                 <td className="r num">{nfmt(load.human_count)}</td>
                 <td className="r">

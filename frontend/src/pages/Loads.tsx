@@ -168,27 +168,52 @@ export function Loads() {
             </select>
           </div>
         </div>
-        <LoadTable rows={rows} areas={allAreas} onOpen={(id) => navigate(`/loads/${id}`)} />
-        <CardBody>
-          <div
-            style={{
-              display: 'flex',
-              gap: 'var(--s5)',
-              flexWrap: 'wrap',
-              fontSize: 'var(--sm)',
-              color: 'var(--text-muted)',
-            }}
-          >
-            <span>
-              <b className="num">{rows.length}</b> loads shown
-            </span>
-            <span>
-              <b className="num">{nfmt(total)}</b> sacks in total
-            </span>
-            <span style={{ marginLeft: 'auto' }}>Click any row to see the full details.</span>
-          </div>
-          {finished.error && <p className="sub">The loads could not be read: {finished.error}</p>}
-        </CardBody>
+        {/* Above the table, not under the summary: a reader who has taken in "0 loads shown"
+            has already drawn the wrong conclusion by the time they reach the reason.
+            
+            Only when there are rows to keep. A failed refresh over a list already read leaves
+            the rows on screen with this line explaining that they may be behind — stale with a
+            warning beats blank. When there is nothing to show, the table's own empty state
+            carries the same sentence, and printing it twice would just be noise. */}
+        {finished.error && rows.length > 0 && (
+          <CardBody>
+            <p className="sub" style={{ margin: 0 }}>
+              The loads could not be read: {finished.error}
+            </p>
+          </CardBody>
+        )}
+        <LoadTable
+          rows={rows}
+          areas={allAreas}
+          onOpen={(id) => navigate(`/loads/${id}`)}
+          error={finished.error}
+          known={finished.data !== null}
+        />
+        {/* Both figures are counts of what was read. With nothing read they are not zero, they
+            are unknown, and "0 loads shown · 0 sacks in total" is a confident wrong ledger. */}
+        {finished.data !== null && (
+          <CardBody>
+            <div
+              style={{
+                display: 'flex',
+                gap: 'var(--s5)',
+                flexWrap: 'wrap',
+                fontSize: 'var(--sm)',
+                color: 'var(--text-muted)',
+              }}
+            >
+              <span>
+                <b className="num">{rows.length}</b> loads shown
+              </span>
+              <span>
+                <b className="num">{nfmt(total)}</b> sacks in total
+              </span>
+              {rows.length > 0 && (
+                <span style={{ marginLeft: 'auto' }}>Click any row to see the full details.</span>
+              )}
+            </div>
+          </CardBody>
+        )}
       </Card>
 
       <LoadActionDialogs actions={actions} pointNameOf={(id) => pointName(allAreas, id)} />

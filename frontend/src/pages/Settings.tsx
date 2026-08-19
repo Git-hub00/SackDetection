@@ -18,7 +18,7 @@ import { useNavigate } from 'react-router-dom'
 import { api, ApiError, type Area } from '../api/client'
 import { AddPointDialog } from '../components/SetupDialogs'
 import { useToast } from '../components/Toast'
-import { Btn, Card, CardBody, CardHead, Empty, Note, Pill, Toggle } from '../components/ui'
+import { Btn, Card, CardBody, CardHead, EmptyBecause, Note, Pill, Toggle } from '../components/ui'
 import { CATEGORIES, watching } from '../categories'
 import { plural } from '../format'
 import { useFetch } from '../hooks/useFetch'
@@ -134,7 +134,12 @@ export function Settings() {
           />
           <CardBody>
             {allAreas.length === 0 ? (
-              <Empty>No loading points yet. Add one to attach a camera.</Empty>
+              <EmptyBecause
+                error={areas.error}
+                known={areas.data !== null}
+                subject="The loading points"
+                empty="No loading points yet. Add one to attach a camera."
+              />
             ) : (
               allAreas.map((area) => {
                 const at = camerasAt(allCameras, area.id)
@@ -195,7 +200,12 @@ export function Settings() {
           <CardHead title="What each camera counts" />
           <CardBody>
             {allCameras.length === 0 ? (
-              <Empty>No cameras yet.</Empty>
+              <EmptyBecause
+                error={cameras.error}
+                known={cameras.data !== null}
+                subject="The cameras"
+                empty="No cameras yet."
+              />
             ) : (
               allCameras.map((camera) => {
                 const chosen = watching(camera.detect_categories)
@@ -309,7 +319,12 @@ export function Settings() {
           <CardHead title="Where the count is cross-checked" />
           <CardBody>
             {allAreas.length === 0 ? (
-              <Empty>No loading points yet.</Empty>
+              <EmptyBecause
+                error={areas.error}
+                known={areas.data !== null}
+                subject="The loading points"
+                empty="No loading points yet."
+              />
             ) : (
               allAreas.map((area) => {
                 const counters = countingCams(allCameras, area.id)

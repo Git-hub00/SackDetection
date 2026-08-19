@@ -28,16 +28,27 @@ export function CountingPill({
   /** What the pill says while counts are arriving. The prototype uses "Counting now" on the
    *  live card and "Counting" in the tighter rows; the quiet wording is the same everywhere. */
   label = 'Counting',
+  /**
+   * Announce the change to a screen reader.
+   *
+   * On for the one prominent pill per screen — the live card, and a camera's open-load card.
+   * A sighted user learns the feed has gone quiet from the dot stopping; without this, the
+   * product's only honesty signal is the one thing assistive technology never hears. Off for
+   * the compact pills in lists and tiles, which repeat the same fact and would say it three
+   * times over.
+   */
+  announce = false,
 }: {
   lastCountAt: string | null
   label?: string
+  announce?: boolean
 }) {
   const { state } = useLive()
   const now = useNow(30_000)
 
   if (state === 'open')
     return (
-      <Pill tone="live" beat>
+      <Pill tone="live" beat announce={announce}>
         {label}
       </Pill>
     )
@@ -45,7 +56,7 @@ export function CountingPill({
   // Neutral, and the dot stops moving: the count is not being contradicted, it has simply
   // stopped being current.
   return (
-    <Pill tone="off" dot>
+    <Pill tone="off" dot announce={announce}>
       {lastCountAt ? `Last count ${dur(minutesSince(lastCountAt, now))} ago` : 'No count yet'}
     </Pill>
   )

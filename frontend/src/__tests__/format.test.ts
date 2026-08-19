@@ -28,7 +28,58 @@ import {
 import { initialsOf } from '../site/SiteProvider'
 import { versusUsual } from '../components/TodayHere'
 import { countingCams, liveCam, mainCam, pointName, runningAt } from '../yard'
+import type { SessionSummary } from '../api/client'
 import { area, at, camera, detail, load } from './harness'
+
+/**
+ * `final_count` is what the server resolves, and every fixture in this suite derives it — which
+ * is right, because that is what a real payload does. It also means the three fallback branches
+ * below were never being reached: three tests naming three rules were all returning at the
+ * first, and deleting the correction branch left the whole suite green.
+ *
+ * These build the case the fallback exists for: a response that predates the field.
+ */
+const withoutFinalCount = <T extends SessionSummary>(row: T): T => {
+  const copy = { ...row }
+  delete (copy as { final_count?: number }).final_count
+  return copy
+}
+
+describe('the count of a load whose payload has no resolved figure', () => {
+  it('is the correction, whatever the cameras said', () => {
+    const row = withoutFinalCount(
+      detail({
+        corrected_net: 414,
+        net_count: 404,
+        consolidated: { count: 409, gap: 5, agree: false, note: '5 apart.' },
+      }),
+    )
+    expect(row.final_count).toBeUndefined()
+    expect(loadCount(row)).toBe(414)
+  })
+
+  it('is the cross-check when two cameras counted and nothing was corrected', () => {
+    const row = withoutFinalCount(
+      detail({
+        corrected_net: null,
+        net_count: 813,
+        consolidated: { count: 409, gap: 5, agree: false, note: '5 apart.' },
+      }),
+    )
+    // 813 is both cameras' events added together. It is not a number about this truck.
+    expect(loadCount(row)).toBe(409)
+  })
+
+  it('is the session net when one camera counted and nothing was corrected', () => {
+    const row = withoutFinalCount(detail({ corrected_net: null, net_count: 412, consolidated: null }))
+    expect(loadCount(row)).toBe(412)
+  })
+
+  it('falls back on a list row too, which carries no camera figures at all', () => {
+    expect(loadCount(withoutFinalCount(load({ corrected_net: 414, net_count: 412 })))).toBe(414)
+    expect(loadCount(withoutFinalCount(load({ net_count: 412 })))).toBe(412)
+  })
+})
 
 describe("a load's count", () => {
   it('is the figure the server resolved, not one re-derived here', () => {

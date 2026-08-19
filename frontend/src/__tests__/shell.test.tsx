@@ -201,6 +201,57 @@ describe('getting about', () => {
   })
 })
 
+/**
+ * A load has to be reachable without a mouse.
+ *
+ * The rail is real anchors and the camera tiles are real buttons, so the pattern was understood;
+ * the tables were missed. A row that only answers to a click is a row a keyboard user cannot
+ * open at all — measured before this: eleven tab stops on /loads, wrapping without ever reaching
+ * one.
+ */
+describe('reaching a load from the keyboard', () => {
+  it('tabs from the filters onto the first load and opens it with Enter', async () => {
+    api = fakeApi(base({ '/api/sessions': sessionsRoute([], [load()]) }))
+    mount(<App />, { route: '/loads' })
+    const reference = await screen.findByRole('link', { name: 'L-1042' })
+    expect(reference).toHaveAttribute('href', '/loads/1042')
+
+    // The control immediately before the table in the DOM, then one tab.
+    const point = screen.getByLabelText('Which loading point')
+    point.focus()
+    await userEvent.tab()
+    expect(document.activeElement).toBe(reference)
+
+    await userEvent.keyboard('{Enter}')
+    // The load's own page, opened without a pointer.
+    expect(await screen.findByText('Sacks loaded on this truck')).toBeInTheDocument()
+  })
+
+  it('gives a past load at a camera the same treatment', async () => {
+    api = fakeApi(
+      base({
+        '/api/cameras': [camera()],
+        '/api/sessions': sessionsRoute([], [load()]),
+      }),
+    )
+    mount(<App />, { route: '/cameras/1' })
+    const link = await screen.findByRole('link', { name: /Today 06:12/ })
+    expect(link).toHaveAttribute('href', '/loads/1042')
+    link.focus()
+    await userEvent.keyboard('{Enter}')
+    expect(await screen.findByText('Sacks loaded on this truck')).toBeInTheDocument()
+  })
+
+  it('still opens a load on a click anywhere in the row', async () => {
+    api = fakeApi(base({ '/api/sessions': sessionsRoute([], [load()]) }))
+    mount(<App />, { route: '/loads' })
+    // The row stays a convenience for a mouse: the link did not replace it.
+    const row = (await screen.findByRole('link', { name: 'L-1042' })).closest('tr') as HTMLElement
+    await userEvent.click(within(row).getByText('38 min'))
+    expect(await screen.findByText('Sacks loaded on this truck')).toBeInTheDocument()
+  })
+})
+
 describe('starting and finishing a load, from the dashboard', () => {
   it('starts one at an idle point and lands on the camera counting it', async () => {
     const started = detail({

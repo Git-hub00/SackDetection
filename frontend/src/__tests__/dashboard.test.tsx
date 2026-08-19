@@ -11,9 +11,10 @@
  * * a day total that includes a running load moves when the load does.
  */
 
-import { act, screen, waitFor, within } from '@testing-library/react'
+import { act, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { BarChart } from '../components/BarChart'
 import { Dashboard } from '../pages/Dashboard'
 import {
   area,
@@ -22,10 +23,12 @@ import {
   dashboard,
   detail,
   fakeApi,
+  Hang,
   load,
   minutesAgo,
   mount,
   page,
+  Refuse,
   type FakeApi,
 } from './harness'
 
@@ -518,6 +521,82 @@ describe('when the feed goes quiet', () => {
     act(() => socket.reconnect())
     expect(await screen.findByText('Counting now')).toBeInTheDocument()
     expect(screen.queryByText('Last count 4 min ago')).toBeNull()
+  })
+})
+
+describe('when the mill cannot be read', () => {
+  it('does not tell an operator their loading points are gone', async () => {
+    api = fakeApi({
+      '/api/areas': new Refuse(500, 'the database is not answering'),
+      '/api/dashboard/today': dashboard({ loads_running: 0 }),
+      '/api/sessions': sessionsRoute([], []),
+    })
+    mount(<Dashboard />)
+    expect(
+      await screen.findByText('The loading points could not be read: the database is not answering'),
+    ).toBeInTheDocument()
+    // "No loading points yet. Add one…" on a failed read invites an operator to recreate a
+    // configuration that is still there, which duplicates it when the API recovers.
+    expect(screen.queryByText(/No loading points yet/)).toBeNull()
+  })
+
+  it('says the recent loads could not be read rather than showing an empty table', async () => {
+    api = fakeApi({
+      '/api/dashboard/today': dashboard({ loads_running: 0 }),
+      '/api/sessions': (_b: unknown, search: string) =>
+        search.includes('ACTIVE') ? page([]) : new Refuse(503, 'the API is restarting'),
+    })
+    mount(<Dashboard />)
+    expect(
+      await screen.findByText('The loads could not be read: the API is restarting'),
+    ).toBeInTheDocument()
+    expect(screen.queryByText('No loads have finished yet.')).toBeNull()
+  })
+
+  it('says it is reading while the requests hang', async () => {
+    api = fakeApi({
+      '/api/areas': new Hang(),
+      '/api/sessions': new Hang(),
+      '/api/dashboard/today': new Hang(),
+    })
+    mount(<Dashboard />)
+    expect(await screen.findByText('Reading the loading points…')).toBeInTheDocument()
+    expect(screen.getByText('Reading the loads…')).toBeInTheDocument()
+    // And no day figures invented while they are unknown.
+    expect(screen.queryByText('Sacks loaded today')).toBeNull()
+  })
+})
+
+describe('the chart is drawn to scale', () => {
+  it('sizes every bar against the tallest, and never to nothing', () => {
+    // The printed figures are pinned elsewhere; this is the geometry. Replacing the height
+    // with a constant leaves the numbers correct and the chart meaningless.
+    const { container } = render(
+      <BarChart bars={[{ value: 100 }, { value: 50 }, { value: 25 }, { value: 0 }]} />,
+    )
+    const heights = [...container.querySelectorAll('.spark i')].map(
+      (bar) => (bar as HTMLElement).style.height,
+    )
+    // 88% is the cap that leaves room for the printed figure above the tallest bar.
+    expect(heights).toEqual(['88%', '44%', '22%', '5%'])
+  })
+
+  it('keeps a flat day readable instead of dividing by zero', () => {
+    const { container } = render(<BarChart bars={[{ value: 0 }, { value: 0 }]} />)
+    const heights = [...container.querySelectorAll('.spark i')].map(
+      (bar) => (bar as HTMLElement).style.height,
+    )
+    expect(heights).toEqual(['5%', '5%'])
+    // …and each still says what it is.
+    expect(container.querySelectorAll('.bar-n')).toHaveLength(2)
+  })
+
+  it('marks the bar that is now, and only that one', () => {
+    const { container } = render(
+      <BarChart bars={[{ value: 10 }, { value: 20, highlight: true }]} />,
+    )
+    expect(container.querySelectorAll('.bar.hi')).toHaveLength(1)
+    expect(container.querySelectorAll('.bar.hi .bar-n')[0]).toHaveTextContent('20')
   })
 })
 

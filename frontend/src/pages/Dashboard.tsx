@@ -18,7 +18,7 @@ import { LiveLoadCard } from '../components/LiveLoadCard'
 import { CountingPill } from '../components/CountingPill'
 import { LoadTable } from '../components/LoadTable'
 import { LoadActionDialogs, finishedWords, useLoadActions } from '../components/LoadActions'
-import { Btn, Card, CardBody, CardHead, Empty, Pill, Stat } from '../components/ui'
+import { Btn, Card, CardBody, CardHead, EmptyBecause, Pill, Stat } from '../components/ui'
 import { useToast } from '../components/Toast'
 import { isoDayShort, figure, hhmm, loadCount, nfmt, plural } from '../format'
 import { useFetch, useInterval } from '../hooks/useFetch'
@@ -218,7 +218,15 @@ export function Dashboard() {
           <CardHead title="Loading points right now" />
           <CardBody>
             {allAreas.length === 0 ? (
-              <Empty>No loading points yet. Add one in Settings to attach a camera.</Empty>
+              // Never "you have no loading points" on a failed or in-flight read: that is a
+              // statement about the mill, and it invites an operator to recreate what is
+              // already there.
+              <EmptyBecause
+                error={areas.error}
+                known={areas.data !== null}
+                subject="The loading points"
+                empty="No loading points yet. Add one in Settings to attach a camera."
+              />
             ) : (
               allAreas.map((area) => {
                 const load = runningAt(running.loads, area.id)
@@ -278,6 +286,9 @@ export function Dashboard() {
           rows={recent.data?.items ?? []}
           areas={allAreas}
           onOpen={(id) => navigate(`/loads/${id}`)}
+          error={recent.error}
+          known={recent.data !== null}
+          empty="No loads have finished yet."
         />
       </Card>
 

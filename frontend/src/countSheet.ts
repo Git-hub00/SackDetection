@@ -32,6 +32,11 @@ export function countSheet(load: SessionDetail, pointName: string): string {
           `why,${csvQuote(correction.reason ?? '')}`,
         ]
       : []),
+    // What the count covers, where that is not the whole load. In the header for the same
+    // reason the correction is: a sheet that printed only the figure would be a sheet nobody
+    // could check against the load it came from.
+    ...(load.has_unverified_gap ? ['footage,some is missing'] : []),
+    ...(load.preexisting_sacks ? ['truck on arrival,already had sacks'] : []),
     `final count,${loadCount(load)}`,
     '',
     'sack_number,time,what',

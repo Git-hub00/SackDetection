@@ -12,7 +12,7 @@ import { api } from '../api/client'
 import { CameraTile } from '../components/CameraTile'
 import { AddCameraDialog, type CameraDraft } from '../components/SetupDialogs'
 import { useToast } from '../components/Toast'
-import { Btn, Card, CardBody, Empty } from '../components/ui'
+import { Btn, Card, CardBody, EmptyBecause } from '../components/ui'
 import { useFetch } from '../hooks/useFetch'
 import { useRunningLoads } from '../hooks/useLoads'
 import { useLive } from '../ws/LiveContext'
@@ -78,13 +78,12 @@ export function Cameras() {
       {allCameras.length === 0 ? (
         <Card>
           <CardBody>
-            <Empty>
-              {cameras.error
-                ? `The cameras could not be read: ${cameras.error}`
-                : cameras.loading
-                  ? 'Reading the cameras…'
-                  : 'No cameras yet. Add one and it will appear here.'}
-            </Empty>
+            <EmptyBecause
+              error={cameras.error}
+              known={cameras.data !== null}
+              subject="The cameras"
+              empty="No cameras yet. Add one and it will appear here."
+            />
           </CardBody>
         </Card>
       ) : (

@@ -200,7 +200,11 @@ describe('Glass', () => {
     expect(glass).toContain('linear-gradient(142deg,#d9e6f6 0%,#eef1f8 44%,#e7dff3 100%)')
     for (const surface of ['.card', '.topbar', '.rail', '.modal', '.pop', '.seg'])
       expect(glass).toContain(`[data-skin="glass"] ${surface}`)
-    expect(glass).toContain('backdrop-filter:blur(18px) saturate(150%)')
+    // Anchored to a rule boundary: `-webkit-backdrop-filter:…` CONTAINS the unprefixed
+    // declaration as a substring, so `toContain` passed with the unprefixed line — the one
+    // every current browser actually uses — deleted.
+    expect(glass).toMatch(/[;{]\s*backdrop-filter:blur\(18px\) saturate\(150%\)/)
+    expect(glass).toMatch(/-webkit-backdrop-filter:blur\(18px\) saturate\(150%\)/)
   })
 
   it('keeps the pane\'s pills in the pane\'s own idiom, quiet one included', () => {
@@ -214,6 +218,7 @@ describe('Glass', () => {
   it('blurs the pane the live figures sit on', () => {
     // The figures on the dashboard's live card sit over moving video. Without this they are
     // white text on a picture, which is unreadable exactly when it matters.
-    expect(css).toContain('backdrop-filter:blur(14px) saturate(130%)')
+    expect(css).toMatch(/[;{]\s*backdrop-filter:blur\(14px\) saturate\(130%\)/)
+    expect(css).toMatch(/-webkit-backdrop-filter:blur\(14px\) saturate\(130%\)/)
   })
 })

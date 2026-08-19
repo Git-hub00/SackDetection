@@ -84,6 +84,7 @@ export type ApiRoute =
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   | ((body: any, search: string) => unknown)
   | Refuse
+  | Hang
   | object
   | string
   | number
@@ -97,6 +98,15 @@ export class Refuse {
     readonly detail: unknown,
   ) {}
 }
+
+/**
+ * A request that never answers.
+ *
+ * A hang is not a failure and it is not an empty result: it is the state a screen is in for the
+ * first second of every visit, and for as long as a slow network lasts. It has its own marker
+ * because "no data yet" and "no data" are the two things a screen must not confuse.
+ */
+export class Hang {}
 
 export interface ApiCall {
   method: string
@@ -144,6 +154,10 @@ export function fakeApi(routes: ApiRoutes = {}): FakeApi {
           ? (handler as (b: unknown, s: string) => unknown)(body, search)
           : handler
       if (value instanceof Refuse) return response({ detail: value.detail }, value.status)
+      if (value instanceof Hang)
+        // Resolves the fetch but never the body, which is what a hanging request looks like to
+        // the caller: no data, no error, still loading.
+        return { ...response(null), json: () => new Promise<never>(() => {}) } as unknown as Response
       if (value === undefined) return response({ detail: `no fixture for ${method} ${path}` }, 404)
       return response(value)
     }),

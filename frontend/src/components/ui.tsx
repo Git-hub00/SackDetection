@@ -73,15 +73,32 @@ export function Pill({
   tone,
   beat = false,
   dot = false,
+  announce = false,
   children,
 }: {
   tone: Tone
   beat?: boolean
   dot?: boolean
+  /**
+   * Read this pill out when its words change.
+   *
+   * For a pill that carries a fact nobody is looking for — whether the count on screen is
+   * still current — a change is the only notification there is, and a sighted user gets it
+   * from the dot stopping. Off by default: a screen with five of these announcing the same
+   * change five times is its own fault.
+   *
+   * `aria-live` without `role="status"`, which would be the same thing to a screen reader and
+   * a second element with that role to everything else. The toast is the page's `status`
+   * region; a pill quietly restating a fact is not a notification competing with it.
+   */
+  announce?: boolean
   children: ReactNode
 }) {
   return (
-    <span className={`pill pill--${tone}`}>
+    <span
+      className={`pill pill--${tone}`}
+      aria-live={announce ? 'polite' : undefined}
+    >
       {(dot || beat) && <span className={`dot${beat ? ' dot--beat' : ''}`} />}
       {children}
     </span>
@@ -192,6 +209,40 @@ export function Note({ children }: { children: ReactNode }) {
 
 export function Empty({ children }: { children: ReactNode }) {
   return <div className="empty">{children}</div>
+}
+
+/**
+ * Why a list has nothing in it — and the three answers are not interchangeable.
+ *
+ * "No loading points yet. Add one to attach a camera." is a statement about the mill. Rendered
+ * when the request failed, it tells an operator their configuration is gone and invites them to
+ * recreate it, which produces duplicates the moment the API recovers. Rendered while the first
+ * request is still in flight, it is a guess that happens to be wrong for a second.
+ *
+ * So the empty sentence is only ever shown when the emptiness is a fact that was actually read.
+ * Otherwise the server's own words are quoted, or the screen says it is still reading.
+ *
+ * `known` is "an answer has arrived at least once" — `useFetch`'s `data !== null`. It is not
+ * `!loading`: a poll in flight over a list already read must not flip the screen back to
+ * "Reading…" every few seconds.
+ */
+export function EmptyBecause({
+  error,
+  known,
+  subject,
+  empty,
+}: {
+  error: string | null
+  known: boolean
+  /** The thing being read, capitalised: "The loading points". Used in both sentences. */
+  subject: string
+  /** What to say when the list really is empty. */
+  empty: ReactNode
+}) {
+  if (error) return <Empty>{`${subject} could not be read: ${error}`}</Empty>
+  if (!known)
+    return <Empty>{`Reading ${subject.charAt(0).toLowerCase()}${subject.slice(1)}…`}</Empty>
+  return <Empty>{empty}</Empty>
 }
 
 export function Crumb({

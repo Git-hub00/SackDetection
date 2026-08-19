@@ -9,8 +9,8 @@
  * going here" is what the person standing at this bay asks next.
  */
 
-import { useCallback, useState } from 'react'
-import { useNavigate, useParams } from 'react-router-dom'
+import { useCallback, useState, type ReactNode } from 'react'
+import { Link, useNavigate, useParams } from 'react-router-dom'
 import { api, type CameraProbe } from '../api/client'
 import { CameraPicture, NoPicture, isConnected } from '../components/CameraPicture'
 import { CountingPill } from '../components/CountingPill'
@@ -108,14 +108,38 @@ export function CameraDetail() {
     [camera, cameras, toast],
   )
 
-  if (!camera)
+  if (!camera) {
+    // Three different situations, and only one of them means the camera is gone. Telling an
+    // operator to re-add a camera that exists is how a yard ends up with two rows for one
+    // phone; and a page with no way back is a dead end whichever it is.
+    const words =
+      cameras.error !== null
+        ? `The cameras could not be read: ${cameras.error}`
+        : cameras.data === null
+          ? 'Reading the camera…'
+          : 'That camera could not be found.'
     return (
       <div className="page">
-        <Empty>
-          {cameras.loading ? 'Reading the camera…' : 'That camera could not be found.'}
-        </Empty>
+        <div className="crumb">
+          <button type="button" onClick={() => navigate('/cameras')}>
+            ← All cameras
+          </button>
+        </div>
+        <Card>
+          <CardBody>
+            <Empty>{words}</Empty>
+            {cameras.error !== null && (
+              <div style={{ display: 'flex', justifyContent: 'center' }}>
+                <Btn size="sm" onClick={() => cameras.reload()}>
+                  Try again
+                </Btn>
+              </div>
+            )}
+          </CardBody>
+        </Card>
       </div>
     )
+  }
 
   const connected = isConnected(camera)
   const chosen = watching(camera.detect_categories)
@@ -216,7 +240,7 @@ export function CameraDetail() {
             <Card>
               <CardHead
                 title={`Loading now · started ${hhmm(load.started_at)}`}
-                right={<CountingPill lastCountAt={load.last_count_at} />}
+                right={<CountingPill lastCountAt={load.last_count_at} announce />}
               />
               <CardBody>
                 <div className="stat">
@@ -239,6 +263,14 @@ export function CameraDetail() {
                       ['Taken off', <span className="num" key="o">{nfmt(load.removed_count)}</span>],
                       ['Started by', startedBy(load.mode)],
                       ['Counting', watchingWordsFor(load.detect_categories, camera.detect_categories)],
+                      // Only when true, and stated as a fact about what was watched rather
+                      // than as a warning about the figure above it.
+                      ...(load.has_unverified_gap
+                        ? ([['Footage', 'some is missing']] as [ReactNode, ReactNode][])
+                        : []),
+                      ...(load.preexisting_sacks
+                        ? ([['On arrival', 'already had sacks on it']] as [ReactNode, ReactNode][])
+                        : []),
                     ]}
                   />
                 </div>
@@ -494,7 +526,10 @@ function RecentHere({
             >
               <div className="row-grow">
                 <b>
-                  {dayLabel(dayIndex(load.started_at))} {hhmm(load.started_at)}
+                  {/* The row stays clickable for a mouse; this is what a keyboard reaches. */}
+                  <Link className="linklike" to={`/loads/${load.id}`} onClick={(e) => e.stopPropagation()}>
+                    {dayLabel(dayIndex(load.started_at))} {hhmm(load.started_at)}
+                  </Link>
                 </b>
                 <div className="sub">
                   {loadRef(load.id)} · {minutes === null ? 'time not recorded' : dur(minutes)}

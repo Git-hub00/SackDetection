@@ -17,9 +17,11 @@ import {
   at,
   detail,
   fakeApi,
+  Hang,
   load,
   mount,
   page,
+  Refuse,
   type FakeApi,
 } from './harness'
 
@@ -170,6 +172,88 @@ describe('the loads table', () => {
     expect(await screen.findByText('Being loaded now — Main gate')).toBeInTheDocument()
     expect(screen.getByText(/sacks so far · started 07:26/)).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Finish' })).toBeInTheDocument()
+  })
+})
+
+/**
+ * A ledger that cannot be read must not present as an empty one.
+ *
+ * "0 loads shown · 0 sacks in total" is a claim about the mill's day. On a failed read it is a
+ * confident, wrong claim — and contract §6.1 exists for exactly this: an unknown figure is never
+ * rendered as 0.
+ */
+describe('when the loads cannot be read', () => {
+  it('says why instead of showing an empty ledger', async () => {
+    api = fakeApi({ '/api/sessions': new Refuse(500, 'the query timed out') })
+    mount(<Loads />)
+    // Once, where the rows would have been — not twice, and not under a summary.
+    expect(
+      await screen.findAllByText('The loads could not be read: the query timed out'),
+    ).toHaveLength(1)
+    expect(screen.queryByText('loads shown')).toBeNull()
+    expect(screen.queryByText('sacks in total')).toBeNull()
+    expect(screen.queryByText('No loads match what you searched for.')).toBeNull()
+  })
+
+  it('keeps the rows it has, with the reason above them, when a refresh fails', async () => {
+    // Rule for a reload of the SAME question: stale with a warning beats blank. The rows are
+    // still the last true answer, and the line above them says they may be behind.
+    const running = detail({
+      id: 1043,
+      status: 'ACTIVE',
+      started_at: at('07:26'),
+      ended_at: null,
+      duration_s: null,
+      net_count: 127,
+    })
+    let open: unknown[] = [running]
+    let failFinished = false
+    api = fakeApi({
+      '/api/sessions': (_b: unknown, search: string) => {
+        if (search.includes('ACTIVE')) return page(open)
+        return failFinished ? new Refuse(503, 'the API is restarting') : page([load()])
+      },
+      '/api/sessions/1043': running,
+      'POST /api/sessions/1043/end': () => {
+        // Finishing re-reads the finished loads, and that read is the one that fails.
+        open = []
+        failFinished = true
+        return { ...running, status: 'COMPLETED' }
+      },
+    })
+    const { view } = mount(<Loads />)
+    await screen.findByText('L-1042')
+    expect(screen.getByText('loads shown')).toBeInTheDocument()
+
+    await userEvent.click(await screen.findByRole('button', { name: 'Finish' }))
+    await userEvent.click(screen.getByRole('button', { name: 'Finish and save' }))
+
+    await waitFor(() =>
+      expect(screen.getByText('The loads could not be read: the API is restarting')).toBeInTheDocument(),
+    )
+    // The row it already had is still on screen…
+    expect(screen.getByText('L-1042')).toBeInTheDocument()
+    // …and the reason is above the table, not below a summary the reader has already believed.
+    const reason = screen.getByText('The loads could not be read: the API is restarting')
+    const table = view.container.querySelector('.table-scroll') as HTMLElement
+    expect(reason.compareDocumentPosition(table) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+  })
+
+  it('says it is still reading while the request hangs', async () => {
+    api = fakeApi({ '/api/sessions': new Hang() })
+    mount(<Loads />)
+    expect(await screen.findByText('Reading the loads…')).toBeInTheDocument()
+    expect(screen.queryByText('loads shown')).toBeNull()
+    expect(screen.queryByText('No loads match what you searched for.')).toBeNull()
+  })
+
+  it('shows the totals, and the empty sentence, once it really has read them', async () => {
+    api = fakeApi({ '/api/sessions': sessionsRoute([], []) })
+    mount(<Loads />)
+    expect(await screen.findByText('No loads match what you searched for.')).toBeInTheDocument()
+    expect(screen.getByText('loads shown')).toBeInTheDocument()
+    // Zero is a measurement here: the read succeeded and there are none.
+    expect(screen.getAllByText('0')).toHaveLength(2)
   })
 })
 
@@ -424,6 +508,116 @@ describe("one load's page", () => {
   })
 })
 
+/**
+ * What the count covers, where it does not cover the whole load.
+ *
+ * These are facts about what was watched, not judgements about how good the counting is — the
+ * same category as the timestamp on a live count, and the opposite category to the accuracy
+ * caveats the product owner banned. A load with a footage gap presenting as an ordinary load is
+ * the same failure as a frozen count presenting as live.
+ */
+describe('a load whose count does not cover everything', () => {
+  /** One camera, three events — the ordinary load these facts are added to. */
+  const single = detail({
+    events: [event(1, at('06:13')), event(2, at('06:20')), event(3, at('06:45'), 'REMOVE')],
+  })
+
+  it('says on the load’s page that footage is missing', async () => {
+    api = fakeApi({ '/api/sessions/1042': detail({ ...single, has_unverified_gap: true }) })
+    mount(<LoadDetail />, { route: '/loads/1042', path: '/loads/:id' })
+    expect(
+      await screen.findByText('Some footage from this load is missing.'),
+    ).toBeInTheDocument()
+    // The figure stays exactly as it was: this says what is missing, not that the count is wrong.
+    expect(document.querySelector('.stat-value')).toHaveTextContent('412')
+    expect(screen.getByText('415 put on, 3 taken off again')).toBeInTheDocument()
+  })
+
+  it('says the truck arrived with sacks already on it', async () => {
+    api = fakeApi({ '/api/sessions/1042': detail({ ...single, preexisting_sacks: true }) })
+    mount(<LoadDetail />, { route: '/loads/1042', path: '/loads/:id' })
+    expect(
+      await screen.findByText(
+        'This truck already had sacks on it when the load started, so they are not in this count.',
+      ),
+    ).toBeInTheDocument()
+  })
+
+  it('says both when both are true, and neither when neither is', async () => {
+    api = fakeApi({
+      '/api/sessions/1042': detail({ ...single, has_unverified_gap: true, preexisting_sacks: true }),
+    })
+    const { view } = mount(<LoadDetail />, { route: '/loads/1042', path: '/loads/:id' })
+    await screen.findByText('Some footage from this load is missing.')
+    expect(screen.getByText(/already had sacks on it/)).toBeInTheDocument()
+    // Neutral: no alarm colour, no banner, no exclamation, no "warning".
+    const words = (view.container.textContent ?? '').toLowerCase()
+    for (const alarm of ['warning', 'error', 'invalid', 'unreliable', 'incomplete', '!'])
+      expect(words).not.toContain(alarm)
+    expect(view.container.querySelector('[role="alert"]')).toBeNull()
+  })
+
+  it('marks the row in the table, so a clean load does not look the same', async () => {
+    api = fakeApi({
+      '/api/sessions': sessionsRoute([], [
+        load({ id: 1042, has_unverified_gap: true }),
+        load({ id: 1041, preexisting_sacks: true }),
+        load({ id: 1040 }),
+      ]),
+    })
+    const { view } = mount(<Loads />)
+    await screen.findByText('L-1042')
+    const rows = view.container.querySelectorAll('tbody tr')
+    expect(within(rows[0] as HTMLElement).getByText('some footage missing')).toBeInTheDocument()
+    expect(within(rows[1] as HTMLElement).getByText('arrived with sacks')).toBeInTheDocument()
+    // The clean one carries neither.
+    expect(within(rows[2] as HTMLElement).queryByText('some footage missing')).toBeNull()
+    expect(within(rows[2] as HTMLElement).queryByText('arrived with sacks')).toBeNull()
+    // Neutral grey, like every other statement of fact on a row.
+    expect(within(rows[0] as HTMLElement).getByText('some footage missing')).toHaveClass('pill--off')
+  })
+
+  it('says nothing about coverage on an ordinary load', async () => {
+    api = fakeApi({ '/api/sessions/1042': single })
+    const { view } = mount(<LoadDetail />, { route: '/loads/1042', path: '/loads/:id' })
+    await screen.findByText('Sacks loaded on this truck')
+    const words = view.container.textContent ?? ''
+    expect(words).not.toContain('footage')
+    expect(words).not.toContain('already had sacks')
+  })
+})
+
+describe('a load that cannot be read', () => {
+  it('quotes the server and keeps a way back', async () => {
+    api = fakeApi({ '/api/sessions/1042': new Refuse(500, 'the query timed out') })
+    mount(<LoadDetail />, { route: '/loads/1042', path: '/loads/:id' })
+    expect(
+      await screen.findByText('That load could not be read: the query timed out'),
+    ).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '← All loads' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Try again' })).toBeInTheDocument()
+  })
+
+  it('re-reads when asked', async () => {
+    let broken = true
+    api = fakeApi({
+      '/api/sessions/1042': () => (broken ? new Refuse(503, 'restarting') : detail()),
+    })
+    mount(<LoadDetail />, { route: '/loads/1042', path: '/loads/:id' })
+    await screen.findByText('That load could not be read: restarting')
+    broken = false
+    await userEvent.click(screen.getByRole('button', { name: 'Try again' }))
+    expect(await screen.findByText('Sacks loaded on this truck')).toBeInTheDocument()
+  })
+
+  it('says it is reading while the request hangs', async () => {
+    api = fakeApi({ '/api/sessions/1042': new Hang() })
+    mount(<LoadDetail />, { route: '/loads/1042', path: '/loads/:id' })
+    expect(await screen.findByText('Reading the load…')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull()
+  })
+})
+
 describe('how the count built up', () => {
   it('buckets the real count events, and prints each bar’s figure', async () => {
     const events = Array.from({ length: 24 }, (_, i) =>
@@ -508,6 +702,23 @@ describe('the count sheet', () => {
     expect(sheet).toContain('1,06:13,put on')
     expect(sheet).toContain('2,06:14,put on')
     expect(sheet).toContain('-,06:45,taken off')
+  })
+
+  it('carries what the count does not cover', () => {
+    const sheet = countSheet(
+      detail({ has_unverified_gap: true, preexisting_sacks: true, events: [event(1, at('06:13'))] }),
+      'Main gate',
+    )
+    // In the header, for the same reason the correction is: a sheet somebody checks against a
+    // register has to say what it does not cover.
+    expect(sheet).toContain('footage,some is missing')
+    expect(sheet).toContain('truck on arrival,already had sacks')
+  })
+
+  it('says nothing about coverage for a load with nothing to say', () => {
+    const sheet = countSheet(detail({ events: [event(1, at('06:13'))] }), 'Main gate')
+    expect(sheet).not.toContain('footage')
+    expect(sheet).not.toContain('on arrival')
   })
 
   it('says the per-sack rows were not kept rather than printing invented times', () => {

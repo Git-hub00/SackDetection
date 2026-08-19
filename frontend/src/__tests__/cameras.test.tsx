@@ -8,10 +8,11 @@
  * standing there, so each is asserted as WORDS on the screen.
  */
 
-import { act, screen, waitFor, within } from '@testing-library/react'
+import { act, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { CameraTile } from '../components/CameraTile'
+import { PerCameraPane } from '../components/PerCamera'
 import { CameraDetail } from '../pages/CameraDetail'
 import { Cameras } from '../pages/Cameras'
 import {
@@ -21,6 +22,7 @@ import {
   camera,
   detail,
   fakeApi,
+  Hang,
   load,
   minutesAgo,
   mount,
@@ -386,7 +388,126 @@ describe('one camera, with a load being counted', () => {
   })
 })
 
+describe('when the cameras cannot be read', () => {
+  it('does not tell an operator the camera is gone when the request failed', async () => {
+    api = fakeApi({
+      '/api/cameras': new Refuse(500, 'the database is not answering'),
+      '/api/sessions': sessionsRoute([]),
+    })
+    mount(<CameraDetail />, { route: '/cameras/1', path: '/cameras/:id' })
+    expect(
+      await screen.findByText('The cameras could not be read: the database is not answering'),
+    ).toBeInTheDocument()
+    // Being told to re-add a camera that exists is how a yard ends up with two rows for one phone.
+    expect(screen.queryByText('That camera could not be found.')).toBeNull()
+    // A way back, and a way to try again, rather than a dead end.
+    expect(screen.getByRole('button', { name: '← All cameras' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Try again' })).toBeInTheDocument()
+  })
+
+  it('re-reads when asked, and shows the camera once it answers', async () => {
+    let broken = true
+    api = fakeApi({
+      '/api/cameras': () => (broken ? new Refuse(503, 'restarting') : [camera()]),
+      '/api/sessions': sessionsRoute([]),
+    })
+    mount(<CameraDetail />, { route: '/cameras/1', path: '/cameras/:id' })
+    await screen.findByText('The cameras could not be read: restarting')
+    broken = false
+    await userEvent.click(screen.getByRole('button', { name: 'Try again' }))
+    expect(await screen.findByText('This camera')).toBeInTheDocument()
+  })
+
+  it('says it is reading while the request hangs', async () => {
+    api = fakeApi({ '/api/cameras': new Hang(), '/api/sessions': sessionsRoute([]) })
+    mount(<CameraDetail />, { route: '/cameras/1', path: '/cameras/:id' })
+    expect(await screen.findByText('Reading the camera…')).toBeInTheDocument()
+    expect(screen.queryByText('That camera could not be found.')).toBeNull()
+  })
+
+  it('still says a camera is missing when the list came back without it', async () => {
+    api = fakeApi({ '/api/cameras': [camera({ id: 7 })], '/api/sessions': sessionsRoute([]) })
+    mount(<CameraDetail />, { route: '/cameras/1', path: '/cameras/:id' })
+    // The read succeeded and camera 1 is not in it: that IS a missing camera.
+    expect(await screen.findByText('That camera could not be found.')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '← All cameras' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull()
+  })
+})
+
+describe('two cameras on one truck, in the compact panel', () => {
+  const rows = [
+    { camera_id: 1, camera_name: 'Main gate — loading side', net_count: 40, is_highest: true },
+    { camera_id: 2, camera_name: 'Main gate — wide', net_count: 37, is_highest: false },
+  ]
+  const con = { count: 40, gap: 3, agree: false, note: '3 apart. Using the higher.' }
+
+  it('renders nothing at all when only one camera counted', () => {
+    // A cross-check panel listing one camera implies a comparison that never happened.
+    const { container } = render(
+      <PerCameraPane per_camera={[rows[0]]} consolidated={null} />,
+    )
+    expect(container).toBeEmptyDOMElement()
+  })
+
+  it('renders nothing when the server sent no consolidation, whatever the rows say', () => {
+    const { container } = render(<PerCameraPane per_camera={rows} consolidated={null} />)
+    expect(container).toBeEmptyDOMElement()
+  })
+
+  it('renders nothing when only one camera counted even if a consolidation arrived', () => {
+    // Defensive: the contract says `consolidated` is null below two cameras. If that ever
+    // slips, a "cross-check" naming a single camera is worse than nothing — it claims a
+    // second opinion that does not exist.
+    const { container } = render(
+      <PerCameraPane per_camera={[rows[0]]} consolidated={{ ...con, gap: 0, agree: true }} />,
+    )
+    expect(container).toBeEmptyDOMElement()
+  })
+
+  it('names both cameras, the higher one marked, and the gap', () => {
+    const { container } = render(<PerCameraPane per_camera={rows} consolidated={con} />)
+    expect(screen.getByText('Counted by 2 cameras on the same truck')).toBeInTheDocument()
+    const marked = container.querySelectorAll('.twocam-row.win')
+    expect(marked).toHaveLength(1)
+    expect(marked[0]).toHaveTextContent('Main gate — loading side')
+    expect(marked[0]).toHaveTextContent('40')
+    expect(screen.getByText('3 apart. Using the higher.')).toBeInTheDocument()
+  })
+})
+
 describe('a camera screen when the feed goes quiet', () => {
+  it('announces the change, so the one honesty signal is not silent to a screen reader', async () => {
+    const quiet = detail({ ...RUNNING, last_count_at: minutesAgo(6) })
+    api = fakeApi({ '/api/sessions': sessionsRoute([quiet]), '/api/sessions/1043': quiet })
+    const { socket } = mount(<CameraDetail />, { route: '/cameras/1', path: '/cameras/:id' })
+    const head = (await screen.findByText('Loading now · started 07:26')).closest(
+      '.card-head',
+    ) as HTMLElement
+    const pill = head.querySelector('.pill') as HTMLElement
+    // A live region, so the change is read out rather than only shown by the dot stopping.
+    expect(pill).toHaveAttribute('aria-live', 'polite')
+    expect(pill).toHaveTextContent('Counting')
+
+    act(() => socket.setState('closed'))
+
+    // Same element, new words: that is what makes a polite region speak.
+    expect(head.querySelector('.pill')).toHaveAttribute('aria-live', 'polite')
+    expect(head.querySelector('.pill')).toHaveTextContent('Last count 6 min ago')
+  })
+
+  it('leaves the compact pills silent, so one change is not read out three times', () => {
+    const { container } = mount(
+      <CameraTile
+        camera={camera()}
+        pointName="Main gate"
+        load={load({ id: 1043, status: 'ACTIVE', last_count_at: minutesAgo(2) })}
+        onOpen={() => {}}
+      />,
+    ).view
+    expect(container.querySelector('.pill')).not.toHaveAttribute('aria-live')
+  })
+
   it('stops saying the load is counting, and keeps the figure it has', async () => {
     const quiet = detail({ ...RUNNING, last_count_at: minutesAgo(6) })
     api = fakeApi({ '/api/sessions': sessionsRoute([quiet]), '/api/sessions/1043': quiet })
@@ -455,6 +576,34 @@ describe('removing a camera', () => {
     expect(await screen.findByText('a load is open on this camera')).toBeInTheDocument()
     // The box stays open: the camera is still there and the operator has to know that.
     expect(screen.getByRole('button', { name: 'Remove' })).toBeInTheDocument()
+  })
+})
+
+describe('what an open load says about its own coverage', () => {
+  it('states a footage gap and a truck that arrived loaded, as facts among the others', async () => {
+    const gappy = detail({ ...RUNNING, has_unverified_gap: true, preexisting_sacks: true })
+    api = fakeApi({ '/api/sessions': sessionsRoute([gappy]), '/api/sessions/1043': gappy })
+    const { view } = mount(<CameraDetail />, { route: '/cameras/1', path: '/cameras/:id' })
+    const card = (await screen.findByText('Loading now · started 07:26')).closest(
+      '.card',
+    ) as HTMLElement
+    // In the list of facts about the load, not as a banner over it.
+    expect(within(card).getByText('Footage').nextElementSibling).toHaveTextContent('some is missing')
+    expect(within(card).getByText('On arrival').nextElementSibling).toHaveTextContent(
+      'already had sacks on it',
+    )
+    // The figure is untouched.
+    expect(card.querySelector('.stat-value')).toHaveTextContent('127')
+    expect(view.container.querySelector('[role="alert"]')).toBeNull()
+  })
+
+  it('says neither when there is nothing to say', async () => {
+    api = fakeApi({ '/api/sessions': sessionsRoute([RUNNING]), '/api/sessions/1043': RUNNING })
+    const { view } = mount(<CameraDetail />, { route: '/cameras/1', path: '/cameras/:id' })
+    await screen.findByText('Loading now · started 07:26')
+    expect(screen.queryByText('Footage')).toBeNull()
+    expect(screen.queryByText('On arrival')).toBeNull()
+    expect(view.container.textContent).not.toContain('already had sacks')
   })
 })
 

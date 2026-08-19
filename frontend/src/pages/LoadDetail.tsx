@@ -14,6 +14,7 @@ import { useState, type ReactNode } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
 import { api, mediaUrl, type SessionDetail } from '../api/client'
 import { BarChart } from '../components/BarChart'
+import { LoadCaveats } from '../components/Caveats'
 import { CorrectCountDialog } from '../components/LoadDialogs'
 import { PerCameraCard } from '../components/PerCamera'
 import { useToast } from '../components/Toast'
@@ -91,10 +92,28 @@ export function LoadDetail() {
 
   if (!detail)
     return (
+      // The same three situations as a camera that will not load, and the same rule: a page
+      // with no way back is a dead end whichever of them it is.
       <div className="page">
-        <Empty>
-          {load.error ? `That load could not be read: ${load.error}` : 'Reading the load…'}
-        </Empty>
+        <div className="crumb">
+          <button type="button" onClick={() => navigate('/loads')}>
+            ← All loads
+          </button>
+        </div>
+        <Card>
+          <CardBody>
+            <Empty>
+              {load.error ? `That load could not be read: ${load.error}` : 'Reading the load…'}
+            </Empty>
+            {load.error !== null && (
+              <div style={{ display: 'flex', justifyContent: 'center' }}>
+                <Btn size="sm" onClick={() => load.reload()}>
+                  Try again
+                </Btn>
+              </div>
+            )}
+          </CardBody>
+        </Card>
       </div>
     )
 
@@ -187,6 +206,8 @@ export function LoadDetail() {
                   {nfmt(detail.loaded_count)} put on, {nfmt(detail.removed_count)} taken off again
                 </span>
               )}
+              {/* What this count covers, where that is not the whole load. */}
+              <LoadCaveats load={detail} />
             </div>
             <div className="grid g3" style={{ marginTop: 'var(--s5)' }}>
               <div className="stat">

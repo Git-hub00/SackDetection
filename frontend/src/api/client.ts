@@ -412,8 +412,6 @@ export const api = {
   /** Settings offers "Remove" on a loading point. NOT in contract §3 — reported to the
    *  orchestrator; the shape is the sibling of `deleteCamera`, which does exist. */
   deleteArea: (id: number) => request<void>(`/api/areas/${id}`, { method: 'DELETE' }),
-  setAreaMode: (id: number, mode: 'AUTO' | 'MANUAL') =>
-    request<Area>(`/api/areas/${id}/mode`, { method: 'PUT', body: JSON.stringify({ mode }) }),
 
   cameras: () => request<Camera[]>('/api/cameras'),
   /** SAC-43: there was no way to remove a camera, so every wrong URL was permanent. */
@@ -462,25 +460,11 @@ export const api = {
     >,
   ) =>
     request<Camera>(`/api/cameras/${id}`, { method: 'PUT', body: JSON.stringify(body) }),
-  setCalibration: (
-    id: number,
-    body: {
-      loading_zone: [number, number][]
-      bed_band: { y1: number; y2: number }
-      /** FS-103/OQ-18: the bed drawn directly, for cameras that never see a whole
-       *  truck. Omitted keeps FS-306's vehicle-derived zone. */
-      fixed_bed_zone?: [number, number][] | null
-    },
-  ) =>
-    request<Camera>(`/api/cameras/${id}/calibration`, {
-      method: 'PUT',
-      body: JSON.stringify({ ...body, ref_frame: true }),
-    }),
-  setRecording: (id: number, policy: string, retention_days: number | null) =>
-    request<Camera>(`/api/cameras/${id}/recording`, {
-      method: 'POST',
-      body: JSON.stringify({ policy, retention_days }),
-    }),
+  // Removed with the screens that called them, rather than left as a suggestion that those
+  // screens exist: `setCalibration` (drawing a loading zone — calibration is not something this
+  // UI shows at all), `setRecording` (per-camera retention, superseded by the one site-wide
+  // "how long to keep recordings"), and `setAreaMode` (per-point AUTO/MANUAL, superseded by
+  // the site-wide "how loads start"). The endpoints still exist server-side.
 
   sessions: (filters: Record<string, unknown> = {}) =>
     request<Paged<SessionSummary>>(`/api/sessions${query(filters)}`),
@@ -610,10 +594,11 @@ export const sessionArchiveUrl = (id: number) => `/api/sessions/${id}/archive.zi
  * card, a camera tile, the camera screen) and a stream path that is right on two of them
  * is a black box on the third.
  *
- * Contract §5 gives this as `/api/live/stream/{id}.mjpeg`. The live router is currently
- * mounted WITHOUT a prefix, so the running server answers at `/stream/{id}.mjpeg` —
- * reported to the orchestrator, since only one of the two can be right and it is not the
- * frontend's call. The contract's path is what is used here.
+ * Contract §5's path, and the one the server answers on: the live router is mounted under
+ * `/api/live` (and, for older clients, at the bare path as well), and nginx proxies
+ * `/api/live/` through to it. An earlier version of this note said the prefix was missing and
+ * that this path was wrong — it was true for about an hour, and left behind it would have told
+ * the next reader the picture was broken when it works.
  */
 export const liveStreamUrl = (cameraId: number) => `/api/live/stream/${cameraId}.mjpeg`
 

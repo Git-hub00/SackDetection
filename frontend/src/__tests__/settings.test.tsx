@@ -11,7 +11,7 @@ import { screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Settings } from '../pages/Settings'
-import { area, camera, fakeApi, mount, Refuse, site, type FakeApi } from './harness'
+import { area, camera, fakeApi, Hang, mount, Refuse, site, type FakeApi } from './harness'
 
 let api: FakeApi
 
@@ -51,6 +51,54 @@ describe('what the screen is made of', () => {
     const words = (view.container.textContent ?? '').toLowerCase()
     for (const banned of ['model', 'accuracy', 'calibrat', 'bring-up'])
       expect(words).not.toContain(banned)
+  })
+})
+
+/**
+ * A broken API must not read as an empty mill.
+ *
+ * "No loading points yet. Add one to attach a camera." is a statement about the yard. Shown
+ * when the read failed, it tells an operator their configuration is gone and invites them to
+ * recreate it — which produces duplicate points and cameras the moment the API recovers.
+ */
+describe('when the settings cannot be read', () => {
+  it('quotes the server instead of saying there are no loading points', async () => {
+    api = fakeApi({ '/api/areas': new Refuse(500, 'the database is not answering') })
+    mount(<Settings />)
+    // Said in both cards that list them, because both would otherwise claim the same thing.
+    expect(
+      await screen.findAllByText(
+        'The loading points could not be read: the database is not answering',
+      ),
+    ).toHaveLength(2)
+    expect(screen.queryByText(/No loading points yet/)).toBeNull()
+  })
+
+  it('quotes the server instead of saying there are no cameras', async () => {
+    api = fakeApi({ '/api/cameras': new Refuse(503, 'the API is restarting') })
+    mount(<Settings />)
+    expect(
+      await screen.findByText('The cameras could not be read: the API is restarting'),
+    ).toBeInTheDocument()
+    expect(screen.queryByText('No cameras yet.')).toBeNull()
+  })
+
+  it('says it is still reading rather than guessing, while the request hangs', async () => {
+    api = fakeApi({ '/api/areas': new Hang(), '/api/cameras': new Hang() })
+    mount(<Settings />)
+    // A hang is not an empty mill either: for as long as it lasts the screen knows nothing.
+    expect(await screen.findAllByText('Reading the loading points…')).toHaveLength(2)
+    expect(screen.getByText('Reading the cameras…')).toBeInTheDocument()
+    expect(screen.queryByText(/No loading points yet/)).toBeNull()
+    expect(screen.queryByText('No cameras yet.')).toBeNull()
+  })
+
+  it('still says the mill is empty when it really is', async () => {
+    api = fakeApi({ '/api/areas': [], '/api/cameras': [] })
+    mount(<Settings />)
+    // The sentence is not gone — it is only shown when the emptiness was actually read.
+    expect(await screen.findByText('No loading points yet. Add one to attach a camera.')).toBeInTheDocument()
+    expect(screen.getByText('No cameras yet.')).toBeInTheDocument()
   })
 })
 

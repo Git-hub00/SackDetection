@@ -50,7 +50,7 @@ export function LiveLoadCard({
           <div className="live-top">
             {/* Whether this figure is current. On the pane over the picture, in the pill the
                 prototype already puts here — not as a badge added beside it. */}
-            <CountingPill lastCountAt={load.last_count_at} label="Counting now" />
+            <CountingPill lastCountAt={load.last_count_at} label="Counting now" announce />
             <span className="live-label">
               {pointName} · started {hhmm(load.started_at)}
             </span>
