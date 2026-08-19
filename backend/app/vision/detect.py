@@ -441,27 +441,51 @@ def postprocess_yolo(
             "the export: the engine and the class map disagree"
         )
     width, height = image_size
+
+    # ── Screening, vectorised ──────────────────────────────────────────────
+    #
+    # This used to be a Python loop over EVERY anchor: 5,376 rows for the site model,
+    # 25,200 for the shipped default. Measured, it cost 27 ms a frame on the site model
+    # — about a third of that model's whole per-frame budget — and proportionally more on
+    # the default, for work that discards all but a handful of rows.
+    #
+    # That is an accuracy matter, not a tidiness one. The counting engine needs several
+    # consecutive looks at a sack above its confidence floor, and how many looks it gets
+    # is set by the analysed frame rate (SAC-45's low-rate banner is about exactly that). Time
+    # spent screening anchors in Python is looks the engine does not get.
+    #
+    # **The arithmetic that produces a box is deliberately NOT vectorised.** It stays the
+    # original per-row Python below, run only over the rows that survive screening —
+    # usually none to a few dozen. A box recomputed in float32 would differ in its last
+    # bits, and a box that differs in its last bits can fall on the other side of the
+    # FS-306 zone test at exactly the moment a sack crosses the bed edge, which is the
+    # decision the whole net count turns on. So the fast path decides *which* rows, and the original
+    # code decides *what they mean*.
+    scores_all = array[:, 4:]
+    viable = np.all(np.isfinite(scores_all), axis=1)
+    if objectness is not None:
+        # YOLOv5's confidence is objectness x class probability. Using the class score
+        # alone would keep every anchor the head is confident is *a sack rather than
+        # something else*, including the ones it is confident hold nothing at all.
+        finite_obj = np.isfinite(objectness)
+        viable &= finite_obj
+        # Zeroed where objectness is not finite, so no inf/NaN reaches the product; those
+        # rows are already excluded by `viable`.
+        scores_all = scores_all * np.where(finite_obj, objectness, 0)[:, None]
+    best = np.argmax(scores_all, axis=1)
+    viable &= scores_all[np.arange(scores_all.shape[0]), best] >= min_confidence
+    # A class index this build has no name for is dropped, exactly as `class_map.get`
+    # returning None did.
+    named = np.array([i in class_map for i in range(scores_all.shape[1])], dtype=bool)
+    viable &= named[best]
+    candidates = np.flatnonzero(viable)
+
     out: list[Detection] = []
-    for position, row in enumerate(array):
-        scores = row[4:]
-        if not np.all(np.isfinite(scores)):
-            continue  # NaN from a broken engine passes `<` comparisons; reject it
-        if objectness is not None:
-            # YOLOv5's confidence is objectness x class probability. Using the class
-            # score alone would keep every anchor the head is confident is *a sack
-            # rather than something else*, including the ones it is confident hold
-            # nothing at all.
-            obj = float(objectness[position])
-            if not np.isfinite(obj):
-                continue
-            scores = scores * obj
-        index = int(np.argmax(scores))
-        confidence = float(scores[index])
-        if confidence < min_confidence:
-            continue
-        class_name = class_map.get(index)
-        if class_name is None:
-            continue
+    for position in candidates:
+        index = int(best[position])
+        confidence = float(scores_all[position, index])
+        class_name = class_map[index]
+        row = array[position]
         cx, cy, box_w, box_h = (float(v) for v in row[:4])
         x1 = (cx - box_w / 2.0 - pad[0]) / scale
         y1 = (cy - box_h / 2.0 - pad[1]) / scale

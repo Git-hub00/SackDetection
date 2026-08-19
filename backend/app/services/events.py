@@ -85,10 +85,32 @@ class CommitResult:
     net: int | None = None
 
 
-#: The session statuses a count may be committed to (SAC-50). A session that has
-#: been finalised is a closed record: an operator has read it, a truck has left, and
-#: a number appearing in it afterwards changes a figure somebody already acted on.
+#: The statuses of an **open live load** (FS-402). Used to find the load whose category
+#: selection is currently in force — see `detection_settings.resolve_selection`.
 OPEN_SESSION_STATUSES = ("ACTIVE", "DEPARTING")
+
+#: The session statuses a count may be committed to (SAC-50, corrected in SAC-62).
+#:
+#: A finalised session is a closed record: an operator has read it, a truck has left, and
+#: a number appearing in it afterwards changes a figure somebody already acted on. That is
+#: what SAC-50 closed, and it is still closed.
+#:
+#: **`PROCESSING` is here because an UPLOAD session lives in it** (`uploads.py::_open_session`,
+#: FS-803). SAC-50 reused `OPEN_SESSION_STATUSES` for this guard, and that set describes
+#: open *live* loads — so every count from every uploaded video was refused, for a month,
+#: while the upload still reported COMPLETED with a total of zero. Module M8 counted nothing
+#: and said nothing, which is the exact failure this project exists to refuse, introduced by
+#: a fix for a neighbouring one.
+#:
+#: The two sets are deliberately separate rather than one widened set. "Is this session
+#: accepting counts?" and "is there an open live load pinning a category selection?" are
+#: different questions, and answering the second with this set would let an upload in
+#: progress override what the live cameras are counting. Conflating them is what caused the
+#: fault; naming them apart is the fix.
+#:
+#: `MONITORING` is deliberately absent: a sack seen before a load exists has no load to be
+#: counted into, and inventing one would be worse than not counting it.
+COUNTABLE_SESSION_STATUSES = ("ACTIVE", "DEPARTING", "PROCESSING")
 
 WS_EVENTS_CHANNEL = "ws:events"
 
@@ -186,7 +208,7 @@ class EventCommitter(CommitSink):
                     update(SessionRow)
                     .where(
                         SessionRow.id == draft.session_id,
-                        SessionRow.status.in_(OPEN_SESSION_STATUSES),
+                        SessionRow.status.in_(COUNTABLE_SESSION_STATUSES),
                     )
                     # SAC-58 / FS-1304. `last_count_at` moves in the SAME statement as the
                     # counter. Two statements would be two chances for one of them to

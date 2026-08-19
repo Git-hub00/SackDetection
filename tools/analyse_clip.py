@@ -60,6 +60,13 @@ def main() -> int:
         help="loading zone outline, normalised 0-1; defaults to the whole frame",
     )
     parser.add_argument("--band", default="0.35,0.95", help="bed band as y1,y2")
+    parser.add_argument(
+        "--model",
+        default=None,
+        help="detector to run for this clip, e.g. models/sack-detector-north-out-v1.onnx. "
+        "Omitted uses the installation default (SAC-61). Set on the camera, so this "
+        "exercises the same path an operator's dropdown does rather than a second one.",
+    )
     parser.add_argument("--media-root", type=Path, default=None)
     parser.add_argument("--json", type=Path, default=None, help="also write the result here")
     args = parser.parse_args()
@@ -109,6 +116,12 @@ def main() -> int:
         )
         camera.raise_for_status()
         camera_id = camera.json()["id"]
+
+    if args.model is not None:
+        chosen = client.put(f"/api/cameras/{camera_id}", json={"detect_model": args.model})
+        if chosen.status_code >= 400:
+            raise SystemExit(f"detector refused: {chosen.status_code} {chosen.text}")
+        print(f"detector: {chosen.json()['detect_model'] or 'installation default'}")
 
     y1, y2 = (float(v) for v in args.band.split(","))
     zone = args.zone or [(0.02, 0.02), (0.98, 0.02), (0.98, 0.98), (0.02, 0.98)]
