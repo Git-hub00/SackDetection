@@ -1,16 +1,570 @@
-@tailwind base;
-@tailwind components;
-@tailwind utilities;
+/* ============================================================
+   Sack Count — the whole stylesheet.
 
-@layer base {
-  html {
-    color-scheme: dark;
-  }
+   COPIED VERBATIM from the approved prototype
+   (proto3/sack-count-prototype.html, the <style> block). The token
+   values are contrast-checked and the color-mix() derivations of
+   --accent-subtle and --ring are deliberate, so nothing here is
+   re-derived, re-ordered or converted to utility classes. A change
+   to a colour belongs in the prototype first.
 
-  /* UX §2: numbers are tabular so a count changing 99 → 100 does not shift the
-     layout. An operator watching a running total should not see the panel jump. */
-  body {
-    font-variant-numeric: tabular-nums;
-    font-feature-settings: 'tnum';
-  }
+   Everything below the "React shell additions" rule at the very end
+   is prototype CSS, unedited.
+   ============================================================ */
+
+/* ============================================================
+   Tokens from the reference design system: graphite accent,
+   white canvas, cool-gray neutrals, Poppins 400/500/600,
+   4px grid, 8px radius.
+
+   Text is 15% smaller than the last version — done once, on the
+   root font size, so every rem-based size moves together and
+   nothing gets out of proportion.
+   ============================================================ */
+html{font-size:85%}
+:root{
+  /* Light ground. A palette only ever sets --accent and --accent-hover; everything
+     tinted follows from them through color-mix, so adding a colour scheme is two
+     lines and cannot leave one surface on the old hue. */
+  --accent:#5b6b8c; --accent-hover:#4a5876; --accent-contrast:#fff;
+  --bg:#fff; --surface:#fff; --raised:#f7f8fb;
+  --n100:#f0f2f6; --n200:#e6e9f0; --n300:#d3d9e4; --n500:#8b94a7; --n700:#4d556a; --n900:#1f2533;
+  --text:var(--n900); --text-muted:var(--n700); --text-subtle:var(--n500);
+  --border:var(--n200); --border-strong:var(--n300);
+  --success:#1f7a52; --success-bg:#e7f4ed;
+  --info:#1d5fa8;    --info-bg:#e8f0fa;
+  --warn:#a2660d;    --warn-bg:#fbf1e0;
+  --neutral-fg:#4d556a; --neutral-bg:#f0f2f6;
+  --c1:#2f6db5; --c2:#1f9e7a; --c3:#c97a35; --c4:#b85a8c;
+  --bar:#b9c2d4;
+  --font:"Poppins",-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
+  --w-reg:400; --w-med:500; --w-semi:600;
+  --xs:.75rem; --sm:.8125rem; --base:.875rem; --md:1rem; --lg:1.125rem; --xl:1.375rem; --xxl:1.75rem;
+  --s1:4px; --s2:8px; --s3:12px; --s4:16px; --s5:22px; --s6:30px; --s7:44px;
+  --r-sm:4px; --r:8px; --r-lg:12px;
+  --sh-sm:0 1px 2px rgba(31,37,51,.06);
+  --sh:0 2px 8px rgba(31,37,51,.08);
+  --sh-lg:0 8px 24px rgba(31,37,51,.12);
+  /* Derived, so a palette change carries into every tinted surface at once. */
+  --accent-subtle:color-mix(in srgb, var(--accent) 13%, var(--surface));
+  --ring:0 0 0 3px color-mix(in srgb, var(--accent) 42%, transparent);
+  /* Named rather than reusing --n900: that token inverts in dark, and a toast painted
+     with it came out white on white. */
+  --toast-bg:#1f2533; --toast-fg:#fff;
 }
+
+/* ---------- dark ground. Only the ground moves; the accent is the palette's job. ---------- */
+[data-theme="dark"]{
+  --bg:#10141b; --surface:#191e27; --raised:#0c1016;
+  --n100:#222936; --n200:#2d3542; --n300:#3c4553; --n500:#7f8a9c; --n700:#aeb8c7; --n900:#eef1f6;
+  --success:#4ade80; --success-bg:#12291e;
+  --info:#7cb1f0;    --info-bg:#132234;
+  --warn:#e2ab4d;    --warn-bg:#2a2113;
+  --neutral-fg:#aeb8c7; --neutral-bg:#222936;
+  --c1:#6ba4e8; --c2:#43c9a1; --c3:#e0a05c; --c4:#dd8ab5;
+  --bar:#3c4553;
+  /* The bar colour is a ground colour, so a theme's own --n300 should drive it. */
+  --sh-sm:0 1px 2px rgba(0,0,0,.45);
+  --sh:0 2px 10px rgba(0,0,0,.5);
+  --sh-lg:0 10px 30px rgba(0,0,0,.6);
+  --accent-subtle:color-mix(in srgb, var(--accent) 26%, var(--surface));
+  --toast-bg:#e8ecf3; --toast-fg:#12161d;
+}
+
+/* ==========================================================
+   Themes. A theme is the WHOLE page — background, card surface,
+   borders, text and accent — not one colour swapped on the
+   buttons. Each one comes in a light and a dark ground, so the
+   sun and the moon stay meaningful whichever theme is chosen:
+   the theme decides the character, the sun/moon decides the room.
+   ========================================================== */
+/* --- Graphite --- */
+[data-skin="graphite"]{
+  --bg:#ffffff; --surface:#ffffff; --raised:#f7f8fb;
+  --n100:#f0f2f6; --n200:#e6e9f0; --n300:#d3d9e4;
+  --n500:#8b94a7; --n700:#4d556a; --n900:#1f2533;
+  --accent:#5b6b8c; --accent-hover:#4a5876;
+}
+[data-theme="dark"][data-skin="graphite"]{
+  --bg:#10141b; --surface:#191e27; --raised:#0c1016;
+  --n100:#222936; --n200:#2d3542; --n300:#3c4553;
+  --n500:#7f8a9c; --n700:#aeb8c7; --n900:#eef1f6;
+  --accent:#8f9fc2; --accent-hover:#a6b4d1;
+}
+/* --- Ocean --- */
+[data-skin="ocean"]{
+  --bg:#f1f7fc; --surface:#ffffff; --raised:#e6f0f8;
+  --n100:#e3edf6; --n200:#d1e2ef; --n300:#b5d0e4;
+  --n500:#6d90ab; --n700:#385c77; --n900:#0d2739;
+  --accent:#0d6e9c; --accent-hover:#0a5678;
+}
+[data-theme="dark"][data-skin="ocean"]{
+  --bg:#061824; --surface:#0e2637; --raised:#04121d;
+  --n100:#143349; --n200:#1c425e; --n300:#255472;
+  --n500:#6f9dbc; --n700:#a8cbe2; --n900:#e6f3fb;
+  --accent:#48b0e0; --accent-hover:#6bc2ea;
+}
+/* --- Glass --- */
+[data-skin="glass"]{
+  --bg:#e7edf7; --surface:rgba(255,255,255,.66); --raised:rgba(255,255,255,.30);
+  --n100:rgba(255,255,255,.55); --n200:rgba(110,132,168,.30); --n300:rgba(110,132,168,.46);
+  --n500:#6d7c93; --n700:#3f5069; --n900:#141d33;
+  --accent:#4a6fa5; --accent-hover:#3a5c8c;
+}
+[data-theme="dark"][data-skin="glass"]{
+  --bg:#111a2b; --surface:rgba(255,255,255,.09); --raised:rgba(255,255,255,.04);
+  --n100:rgba(255,255,255,.10); --n200:rgba(255,255,255,.17); --n300:rgba(255,255,255,.26);
+  --n500:#93a1bb; --n700:#c5cfdf; --n900:#f3f6fb;
+  --accent:#7fa8e0; --accent-hover:#9bbcea;
+}
+/* --- Charcoal --- */
+[data-skin="charcoal"]{
+  --bg:#f7f6f3; --surface:#ffffff; --raised:#efedea;
+  --n100:#eeebe7; --n200:#e2ded8; --n300:#d0cac2;
+  --n500:#8b857d; --n700:#524d47; --n900:#22201d;
+  --accent:#7a6a54; --accent-hover:#615343;
+}
+[data-theme="dark"][data-skin="charcoal"]{
+  --bg:#131211; --surface:#1e1c19; --raised:#0d0c0b;
+  --n100:#272521; --n200:#33302b; --n300:#454038;
+  --n500:#918a80; --n700:#c4bcb2; --n900:#f5f2ed;
+  --accent:#d99a4e; --accent-hover:#e5ad68;
+}
+/* --- Paddy green --- */
+[data-skin="paddy"]{
+  --bg:#f5f8f1; --surface:#ffffff; --raised:#ecf1e4;
+  --n100:#e9efe0; --n200:#dce5cf; --n300:#c4d2b4;
+  --n500:#7b896c; --n700:#48553e; --n900:#1b2416;
+  --accent:#2f7a3f; --accent-hover:#256231;
+}
+[data-theme="dark"][data-skin="paddy"]{
+  --bg:#0d140f; --surface:#16211a; --raised:#080d0a;
+  --n100:#1e2c22; --n200:#28392c; --n300:#354a3b;
+  --n500:#7d9384; --n700:#b5cabb; --n900:#eef6f1;
+  --accent:#5cb96f; --accent-hover:#74c985;
+}
+/* --- Indigo --- */
+[data-skin="indigo"]{
+  --bg:#f5f4fc; --surface:#ffffff; --raised:#eceaf8;
+  --n100:#eae7f7; --n200:#dcd7f0; --n300:#c4bde4;
+  --n500:#837ea9; --n700:#4c4873; --n900:#1c1936;
+  --accent:#4c50a8; --accent-hover:#3d418c;
+}
+[data-theme="dark"][data-skin="indigo"]{
+  --bg:#11101e; --surface:#1b1a2e; --raised:#0b0a15;
+  --n100:#24223c; --n200:#2f2c4d; --n300:#3e3a64;
+  --n500:#8983ad; --n700:#c2bedc; --n900:#f2f0fa;
+  --accent:#8b8fe0; --accent-hover:#a2a6ea;
+}
+/* --- Clay --- */
+[data-skin="clay"]{
+  --bg:#fbf5ef; --surface:#ffffff; --raised:#f4ebe1;
+  --n100:#f2e9df; --n200:#e9d7c6; --n300:#dabfa4;
+  --n500:#9e8873; --n700:#64503e; --n900:#2c2017;
+  --accent:#b05c2e; --accent-hover:#8f4a24;
+}
+[data-theme="dark"][data-skin="clay"]{
+  --bg:#16100c; --surface:#221a14; --raised:#0e0a07;
+  --n100:#2c2119; --n200:#392c21; --n300:#4d3b2c;
+  --n500:#a08876; --n700:#d5c1b1; --n900:#f9f3ed;
+  --accent:#d5814d; --accent-hover:#e19768;
+}
+/* --- Plum --- */
+[data-skin="plum"]{
+  --bg:#faf4f8; --surface:#ffffff; --raised:#f4e9f1;
+  --n100:#f2e8ef; --n200:#ead7e5; --n300:#dbbcd1;
+  --n500:#9e7f98; --n700:#61435c; --n900:#2a1827;
+  --accent:#8a3f72; --accent-hover:#70325c;
+}
+[data-theme="dark"][data-skin="plum"]{
+  --bg:#160f15; --surface:#221820; --raised:#0e090d;
+  --n100:#2c2029; --n200:#3a2b36; --n300:#4d3a48;
+  --n500:#a4879e; --n700:#d8c4d3; --n900:#faf2f8;
+  --accent:#c477a8; --accent-hover:#d38ab8;
+}
+
+/* Glass is the one theme whose surfaces are translucent, so it needs the frosting to
+   go with them — a see-through card over an opaque page is just a faded card. */
+[data-skin="glass"] body{background:linear-gradient(142deg,#d9e6f6 0%,#eef1f8 44%,#e7dff3 100%)}
+[data-theme="dark"][data-skin="glass"] body{background:linear-gradient(142deg,#0e1728 0%,#141a27 46%,#1c1531 100%)}
+[data-skin="glass"] .main{background:transparent}
+[data-skin="glass"] .card,
+[data-skin="glass"] .topbar,
+[data-skin="glass"] .rail,
+[data-skin="glass"] .modal,
+[data-skin="glass"] .pop,
+[data-skin="glass"] .seg{
+  -webkit-backdrop-filter:blur(18px) saturate(150%);
+  backdrop-filter:blur(18px) saturate(150%)
+}
+[data-skin="glass"]{--sh-sm:0 1px 2px rgba(20,29,51,.08); --sh:0 4px 18px rgba(20,29,51,.10)}
+[data-theme="dark"][data-skin="glass"]{--sh-sm:0 1px 2px rgba(0,0,0,.35); --sh:0 4px 20px rgba(0,0,0,.45)}
+*{box-sizing:border-box}
+html,body{height:100%}
+body{
+  margin:0;background:var(--bg);color:var(--text);font-family:var(--font);
+  font-weight:var(--w-reg);font-size:var(--base);line-height:1.5;-webkit-font-smoothing:antialiased;
+}
+h1,h2,h3,h4{font-weight:var(--w-semi);margin:0;line-height:1.3}
+strong,b{font-weight:var(--w-semi)}
+button,input,select{font-family:var(--font)}
+:focus-visible{outline:none;box-shadow:var(--ring);border-radius:var(--r-sm)}
+.num{font-variant-numeric:tabular-nums}
+
+/* ---------- shell ---------- */
+.shell{display:grid;grid-template-rows:46px 1fr;height:100%}
+.topbar{
+  display:flex;align-items:center;gap:var(--s4);padding:0 var(--s4);
+  border-bottom:1px solid var(--border);background:var(--surface)
+}
+.logo{display:inline-flex;align-items:center;gap:var(--s2);font-weight:var(--w-semi);color:var(--accent);font-size:var(--md)}
+.logo-mark{
+  display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;
+  border-radius:var(--r-sm);background:var(--accent);color:var(--accent-contrast);font-size:12px
+}
+.topbar-right{margin-left:auto;display:flex;align-items:center;gap:var(--s3)}
+/* Three buttons sharing their borders, so they read as one control with one thing
+   chosen — sun for light, moon for dark, swatches for the colour. */
+.seg{display:inline-flex;border:1px solid var(--border-strong);border-radius:999px;overflow:hidden}
+.seg-btn{
+  display:inline-flex;align-items:center;justify-content:center;gap:4px;
+  width:32px;height:25px;border:0;border-left:1px solid var(--border-strong);
+  background:var(--surface);color:var(--text-subtle);cursor:pointer;font-size:12px;line-height:1;padding:0
+}
+.seg-btn:first-child{border-left:0}
+.seg-btn:hover{background:var(--n100);color:var(--text)}
+.seg-btn[aria-pressed="true"]{background:var(--accent);color:var(--accent-contrast)}
+.seg-swatches{display:inline-flex;gap:2px}
+.seg-swatches i{width:5px;height:9px;border-radius:1px;display:block}
+/* The name, the time under it, and the circle — one button, because the whole thing
+   opens the same box. */
+.who{
+  display:inline-flex;align-items:center;gap:var(--s2);border:1px solid transparent;
+  background:none;padding:2px var(--s2) 2px var(--s2);border-radius:999px;cursor:pointer;color:inherit
+}
+.who:hover{background:var(--n100);border-color:var(--border)}
+.who-txt{display:flex;flex-direction:column;align-items:flex-end;line-height:1.15}
+.who-name{font-weight:var(--w-med);color:var(--text);font-size:var(--sm);white-space:nowrap}
+.clock{font-size:10px;color:var(--text-subtle)}
+.avatar{
+  width:25px;height:25px;border-radius:999px;background:var(--accent-subtle);color:var(--accent);
+  display:inline-flex;align-items:center;justify-content:center;font-size:var(--xs);
+  font-weight:var(--w-semi);flex:0 0 auto
+}
+/* the colour list, hung off the third button */
+.pop{
+  position:absolute;top:40px;right:var(--s4);z-index:60;background:var(--surface);
+  border:1px solid var(--border);border-radius:var(--r);box-shadow:var(--sh-lg);
+  padding:var(--s2);min-width:206px
+}
+.pop-h{font-size:var(--xs);color:var(--text-subtle);padding:var(--s1) var(--s2) var(--s2)}
+.pop-i{
+  display:flex;align-items:center;gap:var(--s2);width:100%;border:0;background:none;
+  padding:6px var(--s2);border-radius:var(--r-sm);cursor:pointer;font-size:var(--sm);
+  color:var(--text-muted);text-align:left
+}
+.pop-i:hover{background:var(--n100);color:var(--text)}
+.pop-i[aria-pressed="true"]{background:var(--accent-subtle);color:var(--accent);font-weight:var(--w-med)}
+.pop-i .prev{
+  width:30px;height:17px;border-radius:3px;flex:0 0 auto;display:flex;align-items:center;gap:2px;
+  padding:2px;box-shadow:inset 0 0 0 1px rgba(120,130,150,.35)
+}
+.pop-i .prev i{flex:1;align-self:stretch;border-radius:2px;display:block}
+.pop-i .tick{margin-left:auto;font-size:11px}
+.body{display:grid;grid-template-columns:206px 1fr;min-height:0}
+.rail{border-right:1px solid var(--border);background:var(--surface);overflow-y:auto;padding:var(--s3) 0}
+.nav-group{margin-bottom:var(--s4);padding:0 var(--s3)}
+.nav-heading{font-size:9px;text-transform:uppercase;letter-spacing:.07em;color:var(--text-subtle);padding:var(--s1) var(--s2)}
+.nav-item{
+  display:flex;align-items:center;gap:var(--s2);width:100%;padding:6px var(--s2);border:0;background:none;
+  border-radius:var(--r);color:var(--text-muted);font-size:var(--sm);cursor:pointer;text-align:left
+}
+.nav-item:hover{background:var(--n100);color:var(--text)}
+.nav-item[aria-current="page"]{background:var(--accent-subtle);color:var(--accent);font-weight:var(--w-med)}
+.nav-item .ico{width:15px;text-align:center;font-size:13px}
+.nav-count{margin-left:auto;font-size:var(--xs);color:var(--text-subtle)}
+.main{overflow:auto;min-width:0;background:var(--raised)}
+
+/* ---------- page furniture ---------- */
+.page{padding:var(--s5);display:flex;flex-direction:column;gap:var(--s4);max-width:1280px;width:100%}
+.page-head{display:flex;align-items:flex-start;gap:var(--s4);flex-wrap:wrap}
+.page-title{font-size:var(--xl)}
+.page-sub{font-size:var(--sm);color:var(--text-muted);margin-top:2px}
+.page-actions{margin-left:auto;display:flex;gap:var(--s2);flex-wrap:wrap;align-items:center}
+.card{background:var(--surface);border:1px solid var(--border);border-radius:var(--r-lg);box-shadow:var(--sh-sm)}
+.card-head{padding:var(--s3) var(--s4);border-bottom:1px solid var(--border);display:flex;align-items:center;gap:var(--s3)}
+.card-title{font-size:var(--md)}
+.card-head .right{margin-left:auto;display:flex;gap:var(--s2);align-items:center}
+.card-body{padding:var(--s4)}
+.card-body.roomy{padding:var(--s5)}
+.grid{display:grid;gap:var(--s4);align-items:start}
+.g2{grid-template-columns:repeat(2,minmax(0,1fr))}
+.g3{grid-template-columns:repeat(3,minmax(0,1fr))}
+.g4{grid-template-columns:repeat(4,minmax(0,1fr))}
+.split{display:grid;grid-template-columns:minmax(0,1.6fr) minmax(0,1fr);gap:var(--s4);align-items:start}
+/* Masonry-ish packing so a short card never leaves a column of white space
+   below it — the fault visible on the old Settings screen. */
+.packed{column-count:2;column-gap:var(--s4)}
+.packed > *{break-inside:avoid;margin-bottom:var(--s4)}
+@media (max-width:1040px){.split,.g4,.g3,.g2{grid-template-columns:minmax(0,1fr)}.packed{column-count:1}}
+
+/* ---------- controls ---------- */
+.btn{
+  display:inline-flex;align-items:center;justify-content:center;gap:var(--s2);
+  padding:7px var(--s4);border-radius:var(--r);border:1px solid var(--border-strong);
+  background:var(--surface);color:var(--text);font-weight:var(--w-med);font-size:var(--sm);
+  cursor:pointer;white-space:nowrap;line-height:1.2
+}
+.btn:hover:not(:disabled){background:var(--n100)}
+.btn:disabled{opacity:.5;cursor:not-allowed}
+.btn--primary{background:var(--accent);border-color:var(--accent);color:var(--accent-contrast)}
+.btn--primary:hover:not(:disabled){background:var(--accent-hover);border-color:var(--accent-hover)}
+.btn--lg{padding:10px var(--s5);font-size:var(--base)}
+.btn--sm{padding:3px var(--s3);font-size:var(--xs)}
+.btn--ghost{border-color:transparent;background:transparent;color:var(--text-muted)}
+.btn--ghost:hover:not(:disabled){background:var(--n100);color:var(--text)}
+.btn--block{width:100%}
+.btn--stop{background:#fff;border-color:var(--border-strong);color:var(--text)}
+.chip{
+  display:inline-flex;align-items:center;gap:var(--s1);padding:3px var(--s3);border-radius:999px;
+  border:1px solid var(--border);background:var(--surface);color:var(--text-muted);
+  font-size:var(--xs);font-weight:var(--w-med);cursor:pointer;white-space:nowrap
+}
+.chip:hover{background:var(--n100)}
+.chip[aria-pressed="true"]{background:var(--accent-subtle);border-color:var(--accent);color:var(--accent)}
+.pill{
+  display:inline-flex;align-items:center;gap:5px;padding:2px var(--s3);border-radius:999px;
+  font-size:var(--xs);font-weight:var(--w-med);line-height:1.6;white-space:nowrap
+}
+.pill--live{color:var(--success);background:var(--success-bg)}
+.pill--done{color:var(--info);background:var(--info-bg)}
+.pill--off{color:var(--neutral-fg);background:var(--neutral-bg)}
+.pill--idle{color:var(--warn);background:var(--warn-bg)}
+.dot{width:6px;height:6px;border-radius:999px;background:currentColor;flex:0 0 auto}
+.dot--beat{animation:beat 1.6s ease-in-out infinite}
+@keyframes beat{0%,100%{opacity:1}50%{opacity:.35}}
+.field{display:flex;flex-direction:column;gap:var(--s1)}
+.field-label{font-size:var(--xs);font-weight:var(--w-med);color:var(--text-muted)}
+.input,.select{
+  padding:7px var(--s3);border-radius:var(--r);border:1px solid var(--border-strong);
+  background:var(--surface);color:var(--text);font-size:var(--sm);width:100%
+}
+.search{position:relative;flex:0 1 300px;min-width:230px}
+.search .input{padding-left:28px}
+.search .mag{position:absolute;left:9px;top:50%;transform:translateY(-50%);color:var(--text-subtle);font-size:12px}
+.switch{display:flex;align-items:center;gap:var(--s3);cursor:pointer;user-select:none}
+.switch input{position:absolute;opacity:0;width:1px;height:1px}
+.track{width:34px;height:19px;border-radius:999px;background:var(--n300);position:relative;transition:background .15s;flex:0 0 auto}
+.knob{position:absolute;top:2px;left:2px;width:15px;height:15px;border-radius:999px;background:#fff;box-shadow:var(--sh-sm);transition:left .15s}
+.switch input:checked + .track{background:var(--accent)}
+.switch input:checked + .track .knob{left:17px}
+.switch input:focus-visible + .track{box-shadow:var(--ring)}
+
+/* ---------- numbers ---------- */
+.stat{display:flex;flex-direction:column;gap:2px}
+.stat-label{font-size:var(--xs);font-weight:var(--w-med);color:var(--text-muted)}
+.stat-value{font-size:var(--xxl);font-weight:var(--w-semi);line-height:1.1}
+.stat-note{font-size:var(--xs);color:var(--text-subtle)}
+.hero{
+  background:linear-gradient(135deg,#5b6b8c 0%,#465471 100%);color:#fff;border-radius:var(--r-lg);
+  padding:var(--s5);display:flex;flex-direction:column;gap:var(--s3)
+}
+.hero-top{display:flex;align-items:center;gap:var(--s3);flex-wrap:wrap}
+.hero-label{font-size:var(--sm);opacity:.9}
+.hero-count{font-size:54px;font-weight:var(--w-semi);line-height:1;letter-spacing:-.02em}
+.hero-unit{font-size:var(--md);opacity:.85;font-weight:var(--w-reg);margin-left:var(--s3)}
+.hero-meta{display:flex;gap:var(--s5);flex-wrap:wrap;font-size:var(--sm)}
+.hero-meta b{display:block;font-size:var(--md)}
+.hero-meta span{opacity:.8;font-size:var(--xs)}
+.hero .pill--live{background:rgba(255,255,255,.2);color:#fff}
+.hero-actions{display:flex;gap:var(--s2);flex-wrap:wrap;margin-top:var(--s1)}
+.hero .btn{background:rgba(255,255,255,.14);border-color:rgba(255,255,255,.32);color:#fff}
+.hero .btn:hover:not(:disabled){background:rgba(255,255,255,.24)}
+.hero .btn--primary{background:#fff;border-color:#fff;color:var(--accent-hover)}
+.hero .btn--primary:hover:not(:disabled){background:#eef1f6;border-color:#eef1f6}
+
+/* ---------- the live card on the dashboard ----------
+   The picture is the background and the figures sit on a blurred pane over it, because
+   white numbers straight onto moving video are unreadable exactly when they matter. */
+.live{
+  position:relative;border-radius:var(--r-lg);overflow:hidden;background:#0c1016;
+  border:1px solid var(--border)
+}
+.live > canvas{position:absolute;inset:0;width:100%;height:100%;display:block;object-fit:cover}
+.live::after{
+  content:'';position:absolute;inset:0;pointer-events:none;
+  background:linear-gradient(105deg,rgba(8,11,16,.55) 0%,rgba(8,11,16,.18) 58%,rgba(8,11,16,.42) 100%)
+}
+.live-body{position:relative;z-index:2;padding:var(--s4);display:flex;gap:var(--s4);flex-wrap:wrap;align-items:flex-start}
+.pane{
+  background:rgba(10,14,20,.52);
+  -webkit-backdrop-filter:blur(14px) saturate(130%);
+  backdrop-filter:blur(14px) saturate(130%);
+  border:1px solid rgba(255,255,255,.16);border-radius:var(--r);
+  padding:var(--s4) var(--s5);color:#fff
+}
+.live-top{display:flex;align-items:center;gap:var(--s3);flex-wrap:wrap;margin-bottom:var(--s3)}
+.live-label{font-size:var(--sm);color:rgba(255,255,255,.88)}
+.live-count{font-size:50px;font-weight:var(--w-semi);line-height:1;letter-spacing:-.02em}
+.live-unit{font-size:var(--md);opacity:.85;font-weight:var(--w-reg);margin-left:var(--s3)}
+.live-meta{display:flex;gap:var(--s5);flex-wrap:wrap;font-size:var(--sm);margin-top:var(--s3)}
+.live-meta b{display:block;font-size:var(--md)}
+.live-meta span{opacity:.82;font-size:var(--xs)}
+.live .pill--live{background:rgba(255,255,255,.22);color:#fff}
+.live-actions{display:flex;gap:var(--s2);flex-wrap:wrap;margin-top:var(--s4)}
+.live .btn{background:rgba(255,255,255,.15);border-color:rgba(255,255,255,.34);color:#fff}
+.live .btn:hover:not(:disabled){background:rgba(255,255,255,.26)}
+.live .btn--primary{background:#fff;border-color:#fff;color:#16202e}
+.live .btn--primary:hover:not(:disabled){background:#e9edf4;border-color:#e9edf4}
+/* two cameras on the same truck, side by side with the gap named */
+.twocam{margin-top:var(--s3);padding-top:var(--s3);border-top:1px solid rgba(255,255,255,.2);font-size:var(--xs)}
+.twocam-row{display:flex;align-items:baseline;gap:var(--s2);margin-top:3px}
+.twocam-row .n{margin-left:auto;font-weight:var(--w-semi);font-size:var(--sm)}
+.twocam-row.win .n{color:#7ff0c0}
+.gapnote{margin-top:5px;opacity:.85}
+
+/* ---------- camera ---------- */
+.camwrap{position:relative;background:#0e1218;border-radius:var(--r);overflow:hidden;aspect-ratio:16/9}
+.camwrap canvas{display:block;width:100%;height:100%}
+.cam-tag{
+  position:absolute;left:var(--s3);top:var(--s3);display:inline-flex;align-items:center;gap:5px;
+  padding:3px 9px;border-radius:999px;background:rgba(14,18,24,.74);color:#fff;font-size:var(--xs);font-weight:var(--w-med)
+}
+.cam-tag .dot{background:#4ade80}
+.cam-count{
+  position:absolute;right:var(--s3);top:var(--s3);padding:4px 11px;border-radius:999px;
+  background:rgba(14,18,24,.74);color:#fff;font-size:var(--sm);font-weight:var(--w-semi)
+}
+.cam-tile{
+  border:1px solid var(--border);border-radius:var(--r-lg);background:var(--surface);
+  box-shadow:var(--sh-sm);overflow:hidden;cursor:pointer;text-align:left;padding:0;
+  display:flex;flex-direction:column;font-family:var(--font);color:inherit
+}
+.cam-tile:hover{box-shadow:var(--sh);border-color:var(--border-strong)}
+.cam-tile .shot{aspect-ratio:16/9;background:#0e1218;position:relative}
+.cam-tile .shot canvas{display:block;width:100%;height:100%}
+.cam-tile .shot .none{
+  position:absolute;inset:0;display:flex;align-items:center;justify-content:center;
+  color:#6b7480;font-size:var(--sm)
+}
+.cam-tile .foot{padding:var(--s3) var(--s4);display:flex;flex-direction:column;gap:3px}
+.cam-tile .nm{font-weight:var(--w-med);display:flex;align-items:center;gap:var(--s2)}
+.cam-tile .nm span{margin-left:auto}
+.cam-tile .meta{font-size:var(--xs);color:var(--text-subtle)}
+.open-hint{font-size:var(--xs);color:var(--accent);font-weight:var(--w-med)}
+
+/* ---------- tables ---------- */
+.table-scroll{overflow-x:auto}
+table.tbl{width:100%;border-collapse:collapse;font-size:var(--sm)}
+table.tbl th,table.tbl td{text-align:left;padding:9px var(--s4);border-bottom:1px solid var(--border);white-space:nowrap}
+table.tbl th{
+  font-weight:var(--w-med);color:var(--text-muted);background:var(--n100);
+  font-size:var(--xs);text-transform:uppercase;letter-spacing:.04em;position:sticky;top:0;z-index:1
+}
+table.tbl tbody tr{cursor:pointer}
+table.tbl tbody tr:hover{background:var(--n100)}
+table.tbl tbody tr:last-child td{border-bottom:0}
+td.r,th.r{text-align:right}
+.strong-num{font-weight:var(--w-semi)}
+.sub{font-size:var(--xs);color:var(--text-subtle)}
+.linklike{color:var(--accent);font-weight:var(--w-med)}
+
+/* ---------- misc ---------- */
+.legend{display:flex;gap:var(--s4);flex-wrap:wrap;font-size:var(--xs);color:var(--text-muted)}
+.swatch{width:8px;height:8px;border-radius:2px;display:inline-block;margin-right:5px}
+.kv{display:grid;grid-template-columns:auto 1fr;gap:6px var(--s5);font-size:var(--sm)}
+.kv dt{color:var(--text-muted)}
+.kv dd{margin:0;font-weight:var(--w-med)}
+.tl{list-style:none;margin:0;padding:0}
+.tl li{display:flex;gap:var(--s3);padding:6px 0;font-size:var(--sm);border-bottom:1px solid var(--border)}
+.tl li:last-child{border-bottom:0}
+.tl time{color:var(--text-subtle);font-size:var(--xs);min-width:58px;padding-top:2px}
+.tl .ico{width:20px;height:20px;border-radius:var(--r-sm);display:inline-flex;align-items:center;justify-content:center;background:var(--n100);font-size:11px;flex:0 0 auto}
+.empty{padding:var(--s7) var(--s5);text-align:center;color:var(--text-subtle);font-size:var(--sm)}
+/* Each bar carries its own figure. Reading a chart should not require a mouse — and on
+   a phone or a wall display there is no hover at all. */
+.spark{display:flex;align-items:flex-end;gap:4px;height:104px}
+.spark .bar{flex:1;display:flex;flex-direction:column;justify-content:flex-end;align-items:center;gap:3px;height:100%}
+.spark .bar-n{font-size:10px;color:var(--text-muted);font-variant-numeric:tabular-nums;line-height:1}
+.spark .bar.hi .bar-n{color:var(--accent);font-weight:var(--w-semi)}
+.spark i{width:100%;background:var(--n300);border-radius:3px 3px 0 0;min-height:6px}
+.spark .bar.hi i{background:var(--accent)}
+/* Few bars, wide card: bound the chart, not the bar, or the row ends in a ragged gap. */
+.spark--few{max-width:460px}
+.crumb{display:flex;align-items:center;gap:var(--s2);font-size:var(--sm);color:var(--text-muted)}
+.crumb button{border:0;background:none;color:var(--accent);cursor:pointer;font-size:var(--sm);font-weight:var(--w-med);padding:0}
+.toast{
+  position:fixed;right:var(--s5);bottom:var(--s5);z-index:800;display:flex;align-items:center;gap:var(--s3);
+  padding:9px var(--s4);border-radius:var(--r);background:var(--toast-bg);color:var(--toast-fg);font-size:var(--sm);
+  box-shadow:var(--sh-lg);opacity:0;transform:translateY(8px);transition:opacity .18s,transform .18s;pointer-events:none;max-width:340px
+}
+.toast.on{opacity:1;transform:translateY(0)}
+.modal-back{
+  position:fixed;inset:0;background:rgba(31,37,51,.45);z-index:600;display:none;
+  align-items:center;justify-content:center;padding:var(--s5)
+}
+.modal-back.on{display:flex}
+.modal{background:var(--surface);border-radius:var(--r-lg);box-shadow:var(--sh-lg);width:100%;max-width:420px}
+.modal-head{padding:var(--s4);border-bottom:1px solid var(--border)}
+.modal-body{padding:var(--s4);display:flex;flex-direction:column;gap:var(--s3)}
+.modal-foot{padding:var(--s3) var(--s4);border-top:1px solid var(--border);display:flex;gap:var(--s2);justify-content:flex-end}
+.hide{display:none !important}
+.checks{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--s2)}
+.check{
+  display:flex;align-items:center;gap:var(--s2);padding:7px var(--s3);border:1px solid var(--border);
+  border-radius:var(--r);font-size:var(--sm);cursor:pointer;background:var(--surface)
+}
+.check:hover{background:var(--n100)}
+.check input{accent-color:var(--accent);width:14px;height:14px}
+.check[data-on="true"]{border-color:var(--accent);background:var(--accent-subtle)}
+.check[aria-disabled="true"]{opacity:.6;cursor:not-allowed}
+.note{
+  display:flex;gap:var(--s2);padding:8px var(--s3);border-radius:var(--r);
+  background:var(--n100);color:var(--text-muted);font-size:var(--xs)
+}
+
+/* ============================================================
+   React shell additions — the only rules NOT in the prototype.
+
+   The prototype is a document with the shell in <body>; here the
+   same shell is mounted into #root, and the live card's picture is
+   an <img> carrying an MJPEG stream instead of a <canvas> drawing a
+   mock one. Both need the same box the prototype gave the canvas,
+   so the selectors are extended rather than the rules restated.
+   ============================================================ */
+#root{height:100%}
+/* The rail's items and the clip download are <a> in React where the prototype used a
+   <button>; the browser's default underline is not part of the design. */
+a.nav-item,a.btn{text-decoration:none}
+.live > img{position:absolute;inset:0;width:100%;height:100%;display:block;object-fit:cover}
+.camwrap img{display:block;width:100%;height:100%;object-fit:contain}
+.cam-tile .shot img{display:block;width:100%;height:100%;object-fit:cover}
+/* The prototype's inline-styled "no picture" span, as a rule. Same values. */
+/* Pills on the live card's pane are translucent white over the picture. The prototype states
+   that for .pill--live only, because it has no quiet state; the pill that says when the last
+   count arrived gets the same treatment, dimmer. A light-grey chip on moving video reads as an
+   interruption, and this is a timestamp, not an alarm. */
+.live .pill--off{background:rgba(255,255,255,.16);color:#fff}
+.camwrap .none,.live .none{
+  position:absolute;inset:0;display:flex;align-items:center;justify-content:center;
+  color:#6b7480;font-size:var(--sm);text-align:center;padding:var(--s4)
+}
+/* A <select> inside .page-actions sizes to its content in the prototype's markup;
+   React renders the same element, so the same width rule is stated once here. */
+.select--auto{width:auto}
+/* The prototype's inline style="" on generated rows, named. Same values. */
+.row{display:flex;align-items:center;gap:var(--s3);padding:9px 0}
+/* Lists of camera figures and past loads sit a shade tighter, as the prototype has them. */
+.row--tight{padding:7px 0}
+.row + .row{border-top:1px solid var(--border)}
+.row-grow{flex:1}
+.stack{display:grid;gap:var(--s4);align-content:start}
+/* The prototype's inline margin-top on stacked form fields, named. Same values. */
+.mt2{margin-top:var(--s2)}
+.mt3{margin-top:var(--s3)}
+.mt4{margin-top:var(--s4)}
+.chips{display:flex;gap:var(--s2)}
+/* The prototype's second .card-body inside one card, ruled off from the first. */
+.card-body.topline{border-top:1px solid var(--border)}
+/* Consecutive rows in a card, ruled between rather than around. */
+.ruled + .ruled{border-top:1px solid var(--border)}

@@ -1,0 +1,312 @@
+/**
+ * The shell, and getting from one screen to another.
+ *
+ * The three things in the top right and the four in the rail are on every screen, so they are
+ * tested once here rather than per screen. The navigation cases go through the real router:
+ * a link that renders but goes nowhere is the failure this catches.
+ */
+
+import { screen, waitFor, within } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { App } from '../App'
+import {
+  at,
+  camera,
+  dashboard,
+  detail,
+  fakeApi,
+  load,
+  mount,
+  page,
+  Refuse,
+  site,
+  type FakeApi,
+} from './harness'
+
+const sessionsRoute =
+  (open: unknown[], finished: unknown[] = []) =>
+  (_body: unknown, search: string) =>
+    page(search.includes('ACTIVE') ? open : finished)
+
+let api: FakeApi
+
+afterEach(() => {
+  vi.unstubAllGlobals()
+  vi.restoreAllMocks()
+  document.documentElement.removeAttribute('data-theme')
+  document.documentElement.removeAttribute('data-skin')
+  window.localStorage.clear()
+})
+
+const base = (over: Record<string, unknown> = {}) => ({
+  '/api/dashboard/today': dashboard({ loads_running: 0 }),
+  '/api/sessions': sessionsRoute([], [load()]),
+  '/api/sessions/1042': detail(),
+  ...over,
+})
+
+describe('the rail', () => {
+  it('offers the four screens, in two groups', async () => {
+    api = fakeApi(base())
+    mount(<App />)
+    const rail = document.querySelector('.rail') as HTMLElement
+    expect(within(rail).getByText('Counting')).toBeInTheDocument()
+    expect(within(rail).getByText('Setup')).toBeInTheDocument()
+    const items = [...rail.querySelectorAll('.nav-item')].map((n) => n.textContent?.trim())
+    expect(items?.length).toBe(4)
+    expect(items.some((t) => t?.startsWith('▤ Dashboard'))).toBe(true)
+    expect(items.some((t) => t?.startsWith('⚙ Settings'))).toBe(true)
+    await waitFor(() => expect(rail.querySelectorAll('.nav-count')).toHaveLength(2))
+  })
+
+  it('counts the cameras and the loads beside their names', async () => {
+    api = fakeApi(
+      base({
+        '/api/cameras': [camera(), camera({ id: 2, name: 'Main gate — wide' })],
+        '/api/sessions': (_b: unknown, search: string) =>
+          search.includes('ACTIVE') ? page([]) : { items: [load()], page: { total: 27, page: 1, per_page: 1 } },
+      }),
+    )
+    mount(<App />)
+    const rail = document.querySelector('.rail') as HTMLElement
+    await waitFor(() => expect(within(rail).getByText('27')).toBeInTheDocument())
+    expect(within(rail).getByText('2')).toBeInTheDocument()
+  })
+
+  it('shows no count rather than a zero while the list has not been read', async () => {
+    api = fakeApi(base({ '/api/cameras': new Refuse(503, 'the database is not answering') }))
+    mount(<App />)
+    const cameras = document.querySelector('.rail .nav-item:nth-child(3)') as HTMLElement
+    // An installation with no cameras and one whose camera list failed are different things.
+    expect(cameras.querySelector('.nav-count')).toBeNull()
+  })
+
+  it('marks the screen being looked at, including from a screen below it', async () => {
+    api = fakeApi(base({ '/api/cameras': [camera()] }))
+    mount(<App />, { route: '/cameras/1' })
+    const rail = document.querySelector('.rail') as HTMLElement
+    const cameras = within(rail).getByText('Cameras').closest('.nav-item') as HTMLElement
+    expect(cameras).toHaveAttribute('aria-current', 'page')
+    const dash = within(rail).getByText('Dashboard').closest('.nav-item') as HTMLElement
+    expect(dash).not.toHaveAttribute('aria-current')
+  })
+})
+
+describe('the top right', () => {
+  it('is the theme control, then the name with the clock under it, then the initials', async () => {
+    api = fakeApi(base())
+    mount(<App />)
+    const right = document.querySelector('.topbar-right') as HTMLElement
+    expect(right.children[0]).toHaveClass('seg')
+    expect(await screen.findByText('Sri Lakshmi Rice Mill')).toBeInTheDocument()
+    const who = right.querySelector('.who') as HTMLElement
+    // The clock is UNDER the name, inside the same button, and the circle is beside them.
+    const text = who.querySelector('.who-txt') as HTMLElement
+    expect(text.children[0]).toHaveTextContent('Sri Lakshmi Rice Mill')
+    expect(text.children[1]).toHaveClass('clock')
+    expect(text.children[1].textContent).toMatch(/\d{1,2}:\d{2}/)
+    expect(who.querySelector('.avatar')).toHaveTextContent('SL')
+  })
+
+  it('says the mill is not named rather than inventing one', async () => {
+    api = fakeApi(base({ '/api/site': new Refuse(404, 'no settings row') }))
+    mount(<App />)
+    expect(await screen.findByText('Not named')).toBeInTheDocument()
+    expect(document.querySelector('.avatar')).toHaveTextContent('—')
+  })
+
+  it('renames the mill from the circle, and the top bar then shows what was stored', async () => {
+    let stored = site()
+    api = fakeApi(
+      base({
+        '/api/site': () => stored,
+        'PUT /api/site': (body: Record<string, unknown>) => {
+          stored = { ...stored, ...body }
+          return stored
+        },
+      }),
+    )
+    mount(<App />)
+    await userEvent.click(await screen.findByTitle('Click to change the name'))
+    const field = document.getElementById('nmIn') as HTMLInputElement
+    await userEvent.clear(field)
+    await userEvent.type(field, 'Anjaneya Modern Rice Mill')
+    await userEvent.click(screen.getByRole('button', { name: 'Save' }))
+
+    await waitFor(() => expect(screen.getByText('Anjaneya Modern Rice Mill')).toBeInTheDocument())
+    // The circle takes its letters from the same name, so the two cannot disagree.
+    expect(document.querySelector('.avatar')).toHaveTextContent('AM')
+    expect(stored.site_name).toBe('Anjaneya Modern Rice Mill')
+  })
+
+  it('will not save an empty name', async () => {
+    api = fakeApi(base())
+    mount(<App />)
+    await userEvent.click(await screen.findByTitle('Click to change the name'))
+    await userEvent.clear(document.getElementById('nmIn') as HTMLInputElement)
+    await userEvent.click(screen.getByRole('button', { name: 'Save' }))
+    // Still open, still nothing written: the circle would have no letters to take.
+    expect(document.getElementById('nmIn')).toBeInTheDocument()
+    expect(api.calls.some((call) => call.method === 'PUT')).toBe(false)
+  })
+})
+
+describe('getting about', () => {
+  it('lands on the dashboard', async () => {
+    api = fakeApi(base())
+    mount(<App />)
+    expect(await screen.findByRole('heading', { name: 'Dashboard' })).toBeInTheDocument()
+  })
+
+  it('goes from the rail to each screen', async () => {
+    api = fakeApi(base({ '/api/cameras': [camera()] }))
+    mount(<App />)
+    const rail = document.querySelector('.rail') as HTMLElement
+
+    await userEvent.click(within(rail).getByText('Cameras'))
+    expect(await screen.findByRole('heading', { name: 'Cameras' })).toBeInTheDocument()
+
+    await userEvent.click(within(rail).getByText('Loads'))
+    expect(await screen.findByRole('heading', { name: 'Loads' })).toBeInTheDocument()
+
+    await userEvent.click(within(rail).getByText('Settings'))
+    expect(await screen.findByRole('heading', { name: 'Settings' })).toBeInTheDocument()
+  })
+
+  it('opens a load from a row on the dashboard', async () => {
+    api = fakeApi(base())
+    mount(<App />)
+    await userEvent.click(await screen.findByText('L-1042'))
+    // The load's own page, reached by clicking the row.
+    expect(await screen.findByText('Sacks loaded on this truck')).toBeInTheDocument()
+    expect(screen.getByText('Main gate · 06:12')).toBeInTheDocument()
+  })
+
+  it('opens a camera from a tile, and comes back', async () => {
+    api = fakeApi(base({ '/api/cameras': [camera()] }))
+    mount(<App />, { route: '/cameras' })
+    await userEvent.click(await screen.findByText('Main gate — loading side'))
+    expect(await screen.findByText('This camera')).toBeInTheDocument()
+    await userEvent.click(screen.getByRole('button', { name: '← All cameras' }))
+    expect(
+      await screen.findByText('Click a camera to open it, choose what to count, and start a load'),
+    ).toBeInTheDocument()
+  })
+
+  it('says a screen does not exist rather than showing an empty one', async () => {
+    api = fakeApi(base())
+    mount(<App />, { route: '/nowhere' })
+    expect(await screen.findByText('That screen does not exist.')).toBeInTheDocument()
+  })
+})
+
+describe('starting and finishing a load, from the dashboard', () => {
+  it('starts one at an idle point and lands on the camera counting it', async () => {
+    const started = detail({
+      id: 1043,
+      status: 'ACTIVE',
+      started_at: at('09:04'),
+      ended_at: null,
+      duration_s: null,
+      loaded_count: 0,
+      removed_count: 0,
+      net_count: 0,
+      mode: 'MANUAL',
+    })
+    let open: unknown[] = []
+    api = fakeApi(
+      base({
+        '/api/cameras': [camera()],
+        '/api/sessions': (_b: unknown, search: string) =>
+          page(search.includes('ACTIVE') ? open : [load()]),
+        '/api/sessions/1043': started,
+        'POST /api/areas/1/loads': () => {
+          open = [started]
+          return started
+        },
+      }),
+    )
+    mount(<App />)
+    await userEvent.click(await screen.findByRole('button', { name: 'Start a load' }))
+    expect(screen.getByText(/Loading point:/)).toBeInTheDocument()
+    await userEvent.click(screen.getByRole('button', { name: 'Start counting' }))
+
+    // The camera screen, showing the load that is now open.
+    expect(await screen.findByText('Loading now · started 09:04')).toBeInTheDocument()
+    expect(screen.getByRole('status')).toHaveTextContent('Counting started at Main gate')
+    // A load that has counted nothing yet says 0, because 0 is what was counted — this is
+    // the one place a zero is a measurement rather than a gap.
+    expect(screen.getByText('Sacks on the truck').nextElementSibling).toHaveTextContent('0')
+  })
+
+  it('says why a load could not be started, in the words the server used', async () => {
+    api = fakeApi(
+      base({
+        '/api/cameras': [camera()],
+        'POST /api/areas/1/loads': new Refuse(409, 'a load is already open at this loading point'),
+      }),
+    )
+    mount(<App />)
+    await userEvent.click(await screen.findByRole('button', { name: 'Start a load' }))
+    await userEvent.click(screen.getByRole('button', { name: 'Start counting' }))
+    // The box stays open with the reason in it: closing it and dropping a toast would leave
+    // the operator looking at an unchanged screen with no idea whether the load started.
+    expect(await screen.findByText('a load is already open at this loading point')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Start counting' })).toBeInTheDocument()
+  })
+
+  it('finishes a load and shows the saved count on its own page', async () => {
+    const running = detail({
+      id: 1043,
+      status: 'ACTIVE',
+      started_at: at('07:26'),
+      ended_at: null,
+      duration_s: null,
+      loaded_count: 128,
+      removed_count: 1,
+      net_count: 127,
+    })
+    let open: unknown[] = [running]
+    let finished = running
+    api = fakeApi(
+      base({
+        '/api/cameras': [camera()],
+        '/api/dashboard/today': dashboard(),
+        '/api/sessions': (_b: unknown, search: string) =>
+          page(search.includes('ACTIVE') ? open : [load()]),
+        '/api/sessions/1043': () => finished,
+        'POST /api/sessions/1043/end': () => {
+          open = []
+          finished = detail({
+            ...running,
+            status: 'COMPLETED',
+            ended_at: at('08:04'),
+            duration_s: 38 * 60,
+          })
+          return finished
+        },
+      }),
+    )
+    mount(<App />)
+    await userEvent.click(await screen.findByRole('button', { name: 'Finish this load' }))
+    expect(screen.getByText(/Finish this load and save the count\?/)).toBeInTheDocument()
+    await userEvent.click(screen.getByRole('button', { name: 'Finish and save' }))
+
+    expect(await screen.findByText('Sacks loaded on this truck')).toBeInTheDocument()
+    expect(screen.getByRole('status')).toHaveTextContent('Main gate · 07:26 finished — 127 sacks saved')
+    expect(screen.getByText('38 min', { selector: '.stat-value' })).toBeInTheDocument()
+  })
+})
+
+describe('what the shell never shows', () => {
+  it('has no banner strip, no storage badge and no model name', async () => {
+    api = fakeApi(base())
+    const { view } = mount(<App />)
+    await screen.findByRole('heading', { name: 'Dashboard' })
+    const words = (view.container.textContent ?? '').toLowerCase()
+    for (const banned of ['model', 'accuracy', 'bring-up', 'calibrat', 'storage', 'alert'])
+      expect(words).not.toContain(banned)
+    expect(view.container.querySelector('[role="alert"]')).toBeNull()
+  })
+})

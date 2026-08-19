@@ -1,156 +1,115 @@
 /**
- * Application shell — UX §3.
+ * The shell: the top bar, the rail, and the screen inside it.
  *
- * The shell owns the three things that must be true on *every* screen, so no screen
- * can forget them:
+ * Four screens and nothing else, in the order the work happens — Dashboard, Cameras, Loads,
+ * then Setup on its own. The rail carries a count beside Cameras and Loads because "how many
+ * loads are there" is asked far more often than it is worth a click.
  *
- * 1. The stacked alert banner strip (FS-602), newest first, cleared when the
- *    condition ends.
- * 2. The bring-up badge whenever no model has cleared NFR-204.
- * 3. The storage badge past 80%.
- *
- * Putting these in the shell rather than in each page is the difference between "the
- * operator was told" and "the operator was told on the screens we remembered".
+ * The three things in the top right are, in order: the theme control, the mill's name with
+ * the clock under it, and the initials circle that opens the name editor. They are the same
+ * on every screen, so no screen can forget them.
  */
 
-import { NavLink, Route, Routes } from 'react-router-dom'
-import { useCallback } from 'react'
+import { useEffect, useRef } from 'react'
+import { NavLink, Route, Routes, useLocation } from 'react-router-dom'
 import { api } from './api/client'
+import { SiteName } from './components/SiteName'
+import { ThemeControl } from './components/ThemeControl'
 import { useFetch, useInterval } from './hooks/useFetch'
-import { useLive, useLiveMessages } from './ws/LiveContext'
-import { BannerStrip, BringUpBanner, StaleBadge } from './components/common'
-import { SessionDetail } from './pages/SessionDetail'
-import { Uploads } from './pages/Uploads'
-import { CamerasOnly } from './pages/Settings'
+import { Cameras } from './pages/Cameras'
+import { CameraDetail } from './pages/CameraDetail'
+import { Dashboard } from './pages/Dashboard'
+import { LoadDetail } from './pages/LoadDetail'
+import { Loads } from './pages/Loads'
+import { Settings } from './pages/Settings'
+import { useLive } from './ws/LiveContext'
 
-/**
- * SAC-41: two screens, by request of the product owner — "i only want the upload
- * video and the camera connection feature".
- *
- * Live, Grid, History and Alerts are removed from the dashboard. The BACKEND that
- * serves them is untouched: sessions, count events, alerts and media are what an
- * analysed upload is made of, and its result page reads all four. Deleting them
- * would take the upload feature with them.
- *
- * `/sessions/:id` therefore stays routed but unlisted — it is where an upload's
- * result lives, reached by clicking a finished analysis. That is the "big monitor
- * and values" screen.
- */
-const NAV = [
-  { to: '/uploads', label: 'Analyse video' },
-  { to: '/cameras', label: 'Cameras' },
-]
+/** How often the rail's counts are re-read. They are a convenience, not a figure anybody
+ *  acts on, so they cost one request a minute rather than a poll per screen. */
+const RAIL_POLL_MS = 60_000
+
+function NavItem({
+  to,
+  icon,
+  label,
+  count,
+  end = false,
+}: {
+  to: string
+  icon: string
+  label: string
+  count?: number | null
+  end?: boolean
+}) {
+  return (
+    <NavLink to={to} end={end} className="nav-item">
+      <span className="ico">{icon}</span> {label}
+      {/* No count is rendered rather than a 0 while it is unknown: an installation with no
+          cameras and one whose camera list failed to load are different situations. */}
+      {count !== null && count !== undefined && <span className="nav-count num">{count}</span>}
+    </NavLink>
+  )
+}
 
 export function App() {
-  const { state, resyncKey, bringUp } = useLive()
+  const { resyncKey } = useLive()
+  const location = useLocation()
+  const main = useRef<HTMLElement>(null)
 
-  // Two different questions, so two different requests. `active` is "the condition
-  // is still happening" and drives the banners; `unreviewed` is "nobody has looked
-  // at it" and drives the nav badge. Sharing one request meant marking an alert
-  // reviewed deleted the "Camera Offline" banner while the camera was still down.
-  const active = useFetch(() => api.alerts({ active: true, limit: 50 }), [resyncKey])
-  // No unreviewed-alert count is fetched any more: the Alerts screen it badged is
-  // gone (SAC-41), and polling an endpoint on an interval to render nothing is the
-  // kind of leftover that reads as an oversight rather than a decision. `active` is
-  // still fetched — it drives the banner strip, which stays.
-  const storage = useFetch(() => api.storage(), [resyncKey])
-
-  useLiveMessages(
-    useCallback(
-      (message) => {
-        if (message.t === 'alert') {
-          active.reload()
-        }
-      },
-      [active.reload],
-    ),
-  )
+  const cameras = useFetch(() => api.cameras(), [resyncKey])
+  const loads = useFetch(() => api.sessions({ type: 'LIVE', per_page: 1 }), [resyncKey])
   useInterval(() => {
-    active.reload()
-    storage.reload()
-  }, 30_000)
+    cameras.reload()
+    loads.reload()
+  }, RAIL_POLL_MS)
 
-  const banners = (active.data ?? [])
-    // Belt and braces: the server already filters to ended_at IS NULL, and a banner
-    // for a condition that has ended belongs in history, not at the top of a screen
-    // (FS-602 "banners clear on condition end").
-    .filter((alert) => alert.ended_at === null)
-    .slice(0, 5)
-    .map((alert) => ({
-      text: `${alert.code}: ${alert.message}`,
-      severity: (alert.severity === 'red' ? 'red' : 'orange') as 'red' | 'orange',
-    }))
-
-  const storageBadge =
-    storage.data && storage.data.used_pct >= 80
-      ? `Storage ${storage.data.used_pct.toFixed(0)}% used`
-      : null
+  // A new screen starts at the top. Following a link from the bottom of the Loads table and
+  // landing halfway down a load's page reads as a rendering fault.
+  useEffect(() => {
+    // `scrollTop`, not `scrollTo`: the property is what every browser implements on an
+    // element, and it is what a test environment implements too.
+    if (main.current) main.current.scrollTop = 0
+  }, [location.pathname])
 
   return (
-    <div className="min-h-screen bg-surfaceMuted text-ink">
-      {/* SAC-60. A masthead, then the two panes.
-       *
-       *  The old shell put the product name, the nav and the connection state in one
-       *  narrow left column, which made the socket badge — the thing that says whether
-       *  any number on screen is current — the smallest item on the page. It is in the
-       *  masthead now, opposite the title, where it is read before the numbers are. */}
-      <header className="sticky top-0 z-10 border-b border-line bg-surface">
-        <div className="flex items-center justify-between gap-4 px-4 py-2.5">
-          <div className="flex items-baseline gap-2.5">
-            <span className="text-base font-semibold tracking-tight">Sack Detection</span>
-            <span className="text-[11px] uppercase tracking-wider text-inkFaint">
-              counting &amp; video analysis
-            </span>
-          </div>
-          <div className="flex items-center gap-3">
-            {storageBadge && (
-              <span className="rounded border border-warn/50 bg-warn/15 px-2 py-0.5 text-xs font-medium text-warnDeep">
-                {storageBadge}
-              </span>
-            )}
-            <StaleBadge state={state} />
-          </div>
+    <div className="shell">
+      <header className="topbar">
+        <span className="logo">
+          <span className="logo-mark">◧</span> Sack Count
+        </span>
+        <div className="topbar-right">
+          <ThemeControl />
+          <SiteName />
         </div>
       </header>
-
-      <div className="flex">
-        <nav className="w-48 shrink-0 border-r border-line bg-surface px-2 py-3">
-          <ul className="space-y-0.5">
-            {NAV.map((item) => (
-              <li key={item.to}>
-                <NavLink
-                  to={item.to}
-                  className={({ isActive }) =>
-                    // A left rule as well as a fill: the active item has to be findable
-                    // without relying on a colour difference alone.
-                    `flex items-center justify-between rounded-r border-l-2 px-3 py-2 text-sm ${
-                      isActive
-                        ? 'border-accent bg-accentSoft font-medium text-accent'
-                        : 'border-transparent text-inkMuted hover:bg-surfaceMuted hover:text-ink'
-                    }`
-                  }
-                >
-                  {item.label}
-                </NavLink>
-              </li>
-            ))}
-          </ul>
+      <div className="body">
+        <nav className="rail">
+          <div className="nav-group">
+            <div className="nav-heading">Counting</div>
+            <NavItem to="/" end icon="▤" label="Dashboard" />
+            <NavItem to="/cameras" icon="◉" label="Cameras" count={cameras.data?.length ?? null} />
+            <NavItem to="/loads" icon="▦" label="Loads" count={loads.data?.page.total ?? null} />
+          </div>
+          <div className="nav-group">
+            <div className="nav-heading">Setup</div>
+            <NavItem to="/settings" icon="⚙" label="Settings" />
+          </div>
         </nav>
-
-        <main className="min-w-0 flex-1 space-y-3 p-4">
-          <BannerStrip banners={banners} />
-          <BringUpBanner active={bringUp} />
-
+        <main className="main" ref={main}>
           <Routes>
-            {/* Upload IS the landing page now; there is no live wall to land on. */}
-            <Route path="/" element={<Uploads />} />
-            <Route path="/uploads" element={<Uploads />} />
-            <Route path="/cameras" element={<CamerasOnly />} />
-            {/* Unlisted, and required: an upload's result page. */}
-            <Route path="/sessions/:id" element={<SessionDetail />} />
+            <Route path="/" element={<Dashboard />} />
+            <Route path="/cameras" element={<Cameras />} />
+            <Route path="/cameras/:id" element={<CameraDetail />} />
+            <Route path="/loads" element={<Loads />} />
+            <Route path="/loads/:id" element={<LoadDetail />} />
+            <Route path="/settings" element={<Settings />} />
             <Route
               path="*"
-              element={<p className="text-sm text-inkMuted">That screen does not exist.</p>}
+              element={
+                <div className="page">
+                  <div className="empty">That screen does not exist.</div>
+                </div>
+              }
             />
           </Routes>
         </main>

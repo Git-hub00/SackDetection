@@ -1,0 +1,479 @@
+/**
+ * The Loads screen and one load's own page.
+ *
+ * The load page is where a figure gets defended, so these tests are about what it must never
+ * do: hide what was counted behind a correction, print a rate it did not measure, claim a
+ * duration it does not have, or draw a chart out of nothing.
+ */
+
+import { screen, waitFor, within } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { LoadDetail, paceBars } from '../pages/LoadDetail'
+import { Loads } from '../pages/Loads'
+import { countSheet } from '../countSheet'
+import {
+  area,
+  at,
+  detail,
+  fakeApi,
+  load,
+  mount,
+  page,
+  type FakeApi,
+} from './harness'
+
+const sessionsRoute =
+  (open: unknown[], finished: unknown[] = []) =>
+  (_body: unknown, search: string) =>
+    page(search.includes('ACTIVE') ? open : finished)
+
+const event = (id: number, ts: string, type: 'LOAD' | 'REMOVE' = 'LOAD') => ({
+  id,
+  camera_id: 1,
+  track_id: id,
+  vehicle_label: 'Truck',
+  type,
+  source: 'PRIMARY',
+  ts,
+  confidence: 0.9,
+  evidence_asset_id: null,
+  video_ts: null,
+})
+
+let api: FakeApi
+
+afterEach(() => {
+  vi.unstubAllGlobals()
+  vi.restoreAllMocks()
+  window.localStorage.clear()
+})
+
+describe('the loads table', () => {
+  it('lists the loads with the figure a mill would quote', async () => {
+    api = fakeApi({
+      '/api/areas': [area(), area({ id: 2, name: 'Godown 2 dock' })],
+      '/api/sessions': sessionsRoute([], [
+        load({ id: 1042 }),
+        load({ id: 1041, area_id: 2, net_count: 568, loaded_count: 568, removed_count: 0, human_count: 8 }),
+      ]),
+    })
+    const { view } = mount(<Loads />)
+    await screen.findByText('L-1042')
+    const rows = view.container.querySelectorAll('tbody tr')
+    expect(rows).toHaveLength(2)
+    expect(within(rows[1] as HTMLElement).getByText('Godown 2 dock')).toBeInTheDocument()
+    expect(within(rows[1] as HTMLElement).getByText('568')).toBeInTheDocument()
+    // The footer totals what is on screen, so the table and its total cannot disagree.
+    expect(screen.getByText('980')).toBeInTheDocument() // 412 + 568
+    expect(screen.getByText('sacks in total')).toBeInTheDocument()
+  })
+
+  it('shows a corrected load at its corrected figure, marked as corrected', async () => {
+    api = fakeApi({
+      '/api/sessions': sessionsRoute([], [load({ corrected_net: 414 })]),
+    })
+    const { view } = mount(<Loads />)
+    await screen.findByText('L-1042')
+    const row = view.container.querySelector('tbody tr') as HTMLElement
+    expect(within(row).getByText('414')).toBeInTheDocument()
+    expect(within(row).getByText('corrected')).toBeInTheDocument()
+    // The counted figure is not thrown away — it is on the badge for anybody checking.
+    expect(within(row).getByTitle('Counted 412, corrected')).toBeInTheDocument()
+  })
+
+  it("shows the server's resolved figure, never one re-derived here", async () => {
+    // Both cameras' events land in `net_count`, so a two-camera load's session net can be
+    // nearly double the truck's real count. The server resolves the load to the higher
+    // camera's tally. If the table re-derived anything of its own, this row would read 813
+    // while the load's own page read 409 — two numbers for one load, which is the fault the
+    // server-side figure exists to prevent.
+    api = fakeApi({
+      '/api/sessions': sessionsRoute([], [{ ...load({ net_count: 813 }), final_count: 409 }]),
+      '/api/sessions/1042': { ...detail({ net_count: 813 }), final_count: 409 },
+    })
+    const { view } = mount(<Loads />)
+    await screen.findByText('L-1042')
+    const row = view.container.querySelector('tbody tr') as HTMLElement
+    expect(within(row).getByText('409')).toBeInTheDocument()
+    expect(within(row).queryByText('813')).toBeNull()
+    // …and the footer totals the same figure, so the table and its total cannot disagree.
+    const footer = view.container.querySelector('.card > .card-body') as HTMLElement
+    expect(within(footer).getByText('409')).toBeInTheDocument()
+  })
+
+  it('says a load has no recorded duration rather than showing 0 min', async () => {
+    api = fakeApi({ '/api/sessions': sessionsRoute([], [load({ duration_s: null })]) })
+    const { view } = mount(<Loads />)
+    await screen.findByText('L-1042')
+    const row = view.container.querySelector('tbody tr') as HTMLElement
+    expect(within(row).getByText('not recorded')).toBeInTheDocument()
+    expect(within(row).queryByText('0 min')).toBeNull()
+  })
+
+  it('filters by what was typed, and says how many are shown', async () => {
+    api = fakeApi({
+      '/api/areas': [area(), area({ id: 2, name: 'Godown 2 dock' })],
+      '/api/sessions': sessionsRoute([], [
+        load({ id: 1042, area_id: 1 }),
+        load({ id: 1041, area_id: 2 }),
+      ]),
+    })
+    mount(<Loads />)
+    await screen.findByText('L-1042')
+    expect(screen.getByText('2')).toBeInTheDocument()
+
+    await userEvent.type(screen.getByLabelText('Search loads'), 'godown')
+    await waitFor(() => expect(screen.queryByText('L-1042')).toBeNull())
+    expect(screen.getByText('L-1041')).toBeInTheDocument()
+    expect(screen.getByText('1')).toBeInTheDocument()
+  })
+
+  it('says nothing matched rather than showing an empty table', async () => {
+    api = fakeApi({ '/api/sessions': sessionsRoute([], [load()]) })
+    mount(<Loads />)
+    await screen.findByText('L-1042')
+    await userEvent.type(screen.getByLabelText('Search loads'), 'nothing like this')
+    expect(await screen.findByText('No loads match what you searched for.')).toBeInTheDocument()
+  })
+
+  it('filters to one day when a day chip is pressed', async () => {
+    api = fakeApi({
+      '/api/sessions': sessionsRoute([], [
+        load({ id: 1042, started_at: at('06:12', 0), ended_at: at('06:50', 0) }),
+        load({ id: 1030, started_at: at('20:10', 1), ended_at: at('20:52', 1) }),
+      ]),
+    })
+    mount(<Loads />)
+    await screen.findByText('L-1030')
+    await userEvent.click(screen.getByRole('button', { name: 'Today' }))
+    await waitFor(() => expect(screen.queryByText('L-1030')).toBeNull())
+    expect(screen.getByText('L-1042')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Today' })).toHaveAttribute('aria-pressed', 'true')
+  })
+
+  it('puts the load being counted now above the table, with what it has so far', async () => {
+    const running = detail({
+      id: 1043,
+      status: 'ACTIVE',
+      started_at: at('07:26'),
+      ended_at: null,
+      duration_s: null,
+      net_count: 127,
+      loaded_count: 128,
+    })
+    api = fakeApi({
+      '/api/sessions': sessionsRoute([running], [load()]),
+      '/api/sessions/1043': running,
+    })
+    mount(<Loads />)
+    expect(await screen.findByText('Being loaded now — Main gate')).toBeInTheDocument()
+    expect(screen.getByText(/sacks so far · started 07:26/)).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Finish' })).toBeInTheDocument()
+  })
+})
+
+describe("one load's page", () => {
+  const single = detail({
+    events: [event(1, at('06:13')), event(2, at('06:20')), event(3, at('06:45'), 'REMOVE')],
+  })
+
+  it('gives the count, then how it was reached', async () => {
+    api = fakeApi({ '/api/sessions/1042': single })
+    const { view } = mount(<LoadDetail />, { route: '/loads/1042', path: '/loads/:id' })
+    await screen.findByText('Sacks loaded on this truck')
+    expect(view.container.querySelector('.stat-value')).toHaveTextContent('412')
+    expect(screen.getByText('415 put on, 3 taken off again')).toBeInTheDocument()
+    expect(screen.getByText('Main gate · 06:12')).toBeInTheDocument()
+    expect(screen.getAllByText('38 min')).toHaveLength(2) // the figure, and the Details row
+    expect(screen.getByText('10.8')).toBeInTheDocument() // 412 sacks over 38 min
+  })
+
+  it('keeps the counted figure beside a correction, with who changed it and why', async () => {
+    api = fakeApi({
+      '/api/sessions/1042': detail({
+        ...single,
+        corrected_net: 414,
+        corrections: [
+          {
+            id: 3,
+            original_net: 412,
+            corrected_net: 414,
+            reason: 'A sack was missed at the start — counted by hand with the driver',
+            evidence_ref: null,
+            actor: 'Sri Lakshmi Rice Mill',
+            created_at: at('07:31'),
+          },
+        ],
+      }),
+    })
+    const { view } = mount(<LoadDetail />, { route: '/loads/1042', path: '/loads/:id' })
+    await screen.findByText('Sacks loaded on this truck')
+    // The headline is the corrected figure…
+    expect(view.container.querySelector('.stat-value')).toHaveTextContent('414')
+    // …and what was counted is right beside it, not replaced by it. A silent edit would make
+    // the count unfalsifiable: nobody could tell a corrected 414 from a counted 414.
+    const note = view.container.querySelector('.stat-note') as HTMLElement
+    expect(note).toHaveTextContent('Counted 412')
+    expect(note).toHaveTextContent('corrected to 414')
+    expect(note).toHaveTextContent('by Sri Lakshmi Rice Mill at 07:31')
+    expect(note).toHaveTextContent('A sack was missed at the start — counted by hand with the driver')
+    expect(screen.getByRole('button', { name: 'Change the correction' })).toBeInTheDocument()
+  })
+
+  it('marks the highest camera as the load’s figure and names the gap', async () => {
+    api = fakeApi({
+      '/api/sessions/1042': detail({
+        ...single,
+        net_count: 404,
+        per_camera: [
+          { camera_id: 1, camera_name: 'Main gate — loading side', net_count: 409, is_highest: true },
+          { camera_id: 2, camera_name: 'Main gate — wide', net_count: 404, is_highest: false },
+        ],
+        consolidated: {
+          count: 409,
+          gap: 5,
+          agree: false,
+          note: '5 apart. Using the higher: a camera misses a sack, it does not invent one.',
+        },
+      }),
+    })
+    const { view } = mount(<LoadDetail />, { route: '/loads/1042', path: '/loads/:id' })
+    await screen.findByText('Counted by 2 cameras')
+    // The load's figure is the higher of the two, and the screen says which one that is.
+    expect(view.container.querySelector('.stat-value')).toHaveTextContent('409')
+    const highest = screen.getByText('Main gate — loading side').closest('.row') as HTMLElement
+    expect(within(highest).getByText("the higher count — this is the load's figure")).toBeInTheDocument()
+    expect(within(highest).getByText('409')).toBeInTheDocument()
+    const lower = screen.getByText('Main gate — wide').closest('.row') as HTMLElement
+    expect(within(lower).getByText('lower by 5')).toBeInTheDocument()
+    expect(screen.getByText('5 apart')).toBeInTheDocument()
+  })
+
+  it('leads with the figure the server resolved, whatever the session net says', async () => {
+    api = fakeApi({
+      '/api/sessions/1042': {
+        ...detail({
+          ...single,
+          net_count: 813,
+          per_camera: [
+            { camera_id: 1, camera_name: 'Main gate — loading side', net_count: 409, is_highest: true },
+            { camera_id: 2, camera_name: 'Main gate — wide', net_count: 404, is_highest: false },
+          ],
+          consolidated: { count: 409, gap: 5, agree: false, note: '5 apart.' },
+        }),
+        final_count: 409,
+      },
+    })
+    const { view } = mount(<LoadDetail />, { route: '/loads/1042', path: '/loads/:id' })
+    await screen.findByText('Sacks loaded on this truck')
+    expect(view.container.querySelector('.stat-value')).toHaveTextContent('409')
+    // The session's own net is still stated, under Counted, so the two are checkable.
+    const counted = screen.getByText('Counted').nextElementSibling
+    expect(counted).toHaveTextContent('813')
+  })
+
+  it('says nothing about cameras when only one counted', async () => {
+    api = fakeApi({ '/api/sessions/1042': single })
+    mount(<LoadDetail />, { route: '/loads/1042', path: '/loads/:id' })
+    await screen.findByText('Sacks loaded on this truck')
+    // A cross-check panel listing one camera implies a comparison that never happened.
+    expect(screen.queryByText(/Counted by/)).toBeNull()
+    expect(screen.queryByText(/they agree/)).toBeNull()
+  })
+
+  it('says the rate is not known when the duration was never recorded', async () => {
+    api = fakeApi({ '/api/sessions/1042': detail({ ...single, duration_s: null, ended_at: null }) })
+    mount(<LoadDetail />, { route: '/loads/1042', path: '/loads/:id' })
+    await screen.findByText('Sacks a minute')
+    const rate = screen.getByText('Sacks a minute').closest('.stat') as HTMLElement
+    expect(within(rate).getByText('not known')).toBeInTheDocument()
+    // Dividing by a duration nobody recorded would print a rate nobody measured.
+    expect(within(rate).queryByText('0.0')).toBeNull()
+  })
+
+  it('offers no clip when no video was kept, and says why', async () => {
+    api = fakeApi({ '/api/sessions/1042': single })
+    mount(<LoadDetail />, { route: '/loads/1042', path: '/loads/:id' })
+    const button = await screen.findByRole('button', { name: /Download clip/ })
+    expect(button).toBeDisabled()
+    expect(button).toHaveAttribute('title', 'No video was kept for this load')
+  })
+
+  it('links to the clip that was kept', async () => {
+    api = fakeApi({
+      '/api/sessions/1042': detail({
+        ...single,
+        media: [
+          {
+            id: 55,
+            kind: 'ANNOTATED',
+            size_bytes: 1024,
+            path: 'media/1042/annotated.mp4',
+            camera_id: 1,
+            ts_start: at('06:12'),
+            ts_end: at('06:50'),
+            retention_until: null,
+          },
+        ],
+      }),
+    })
+    mount(<LoadDetail />, { route: '/loads/1042', path: '/loads/:id' })
+    const link = await screen.findByRole('link', { name: /Download clip/ })
+    expect(link).toHaveAttribute('href', '/api/media/55')
+  })
+
+  it('has no "what happened" timeline', async () => {
+    api = fakeApi({ '/api/sessions/1042': single })
+    const { view } = mount(<LoadDetail />, { route: '/loads/1042', path: '/loads/:id' })
+    await screen.findByText('Sacks loaded on this truck')
+    expect((view.container.textContent ?? '').toLowerCase()).not.toContain('what happened')
+    expect(view.container.querySelector('.tl')).toBeNull()
+  })
+
+  it('records a correction and shows the load as the server then reports it', async () => {
+    let stored = detail({ ...single })
+    api = fakeApi({
+      '/api/sessions/1042': () => stored,
+      'POST /api/sessions/1042/corrections': (body: { corrected_net: number; reason: string }) => {
+        const to = (body as { corrected_net: number }).corrected_net
+        // The server re-resolves the load's figure when a correction lands — that is the
+        // whole point of the correction outranking the cameras.
+        stored = {
+          ...stored,
+          corrected_net: to,
+          final_count: to,
+          corrections: [
+            {
+              id: 1,
+              original_net: 412,
+              corrected_net: to,
+              reason: (body as { reason: string }).reason,
+              evidence_ref: null,
+              actor: 'Sri Lakshmi Rice Mill',
+              created_at: at('07:31'),
+            },
+          ],
+        }
+        return stored.corrections[0]
+      },
+    })
+    const { view } = mount(<LoadDetail />, { route: '/loads/1042', path: '/loads/:id' })
+    await userEvent.click(await screen.findByRole('button', { name: 'Correct this count' }))
+    const field = screen.getByLabelText('The right number of sacks')
+    await userEvent.clear(field)
+    await userEvent.type(field, '414')
+    await userEvent.selectOptions(screen.getByLabelText('Why it is being changed'), 'Checked against the gate register')
+    await userEvent.click(screen.getByRole('button', { name: 'Save the correction' }))
+
+    await waitFor(() =>
+      expect(view.container.querySelector('.stat-value')).toHaveTextContent('414'),
+    )
+    expect(screen.getByRole('status')).toHaveTextContent('corrected: 412 → 414')
+    expect(view.container.querySelector('.stat-note')).toHaveTextContent('Counted 412')
+  })
+
+  it('records nothing when the "correction" is the number that was counted', async () => {
+    api = fakeApi({ '/api/sessions/1042': single })
+    mount(<LoadDetail />, { route: '/loads/1042', path: '/loads/:id' })
+    await userEvent.click(await screen.findByRole('button', { name: 'Correct this count' }))
+    await userEvent.click(screen.getByRole('button', { name: 'Save the correction' }))
+    // A "correction" that changes nothing would put a corrected badge on a load that was
+    // right all along.
+    expect(screen.getByRole('status')).toHaveTextContent('Left as counted — nothing changed')
+    expect(api.calls.some((call) => call.path.endsWith('/corrections'))).toBe(false)
+  })
+})
+
+describe('how the count built up', () => {
+  it('buckets the real count events, and prints each bar’s figure', async () => {
+    const events = Array.from({ length: 24 }, (_, i) =>
+      event(i + 1, at(`06:${String(13 + i).padStart(2, '0')}`)),
+    )
+    api = fakeApi({
+      '/api/sessions/1042': detail({
+        events,
+        loaded_count: 24,
+        removed_count: 0,
+        net_count: 24,
+        started_at: at('06:12'),
+        ended_at: at('06:37'),
+        duration_s: 25 * 60,
+      }),
+    })
+    mount(<LoadDetail />, { route: '/loads/1042', path: '/loads/:id' })
+    await screen.findByText('How the count built up')
+    // Inside the card the figures are in, ruled off from them — not a card of its own.
+    const chart = screen.getByText('How the count built up').closest('.card-body') as HTMLElement
+    expect(chart.querySelector('.stat-label')).toBeInTheDocument()
+    const printed = [...chart.querySelectorAll('.bar-n')].map((n) => n.textContent)
+    expect(printed).toHaveLength(12)
+    // The bars are the load's own events, so they sum to what was put on.
+    expect(printed.reduce((total, n) => total + Number(n), 0)).toBe(24)
+    // The legend is the two times, nothing else.
+    const legend = chart.querySelector('.legend') as HTMLElement
+    expect(legend).toHaveTextContent('06:12')
+    expect(legend).toHaveTextContent('06:37')
+    expect(legend.textContent).not.toContain('each bar')
+  })
+
+  it('draws no chart at all when there are no events to draw', async () => {
+    api = fakeApi({ '/api/sessions/1042': detail({ events: [] }) })
+    mount(<LoadDetail />, { route: '/loads/1042', path: '/loads/:id' })
+    await screen.findByText('Sacks loaded on this truck')
+    // A shape drawn from nothing looks like an answer.
+    expect(screen.queryByText('How the count built up')).toBeNull()
+  })
+
+  it('puts every event in a bucket, first and last included', () => {
+    const slices = paceBars(
+      detail({
+        started_at: at('06:00'),
+        ended_at: at('06:12'),
+        events: [event(1, at('06:00')), event(2, at('06:06')), event(3, at('06:12'))],
+      }),
+    )
+    expect(slices).toHaveLength(12)
+    expect(slices.reduce((a, b) => a + b, 0)).toBe(3)
+    expect(slices[0]).toBe(1)
+    expect(slices[11]).toBe(1)
+  })
+})
+
+describe('the count sheet', () => {
+  it('carries the correction and one line per real event', () => {
+    const sheet = countSheet(
+      detail({
+        corrected_net: 414,
+        corrections: [
+          {
+            id: 1,
+            original_net: 412,
+            corrected_net: 414,
+            reason: 'A sack was missed at the start',
+            evidence_ref: null,
+            actor: 'Sri Lakshmi Rice Mill',
+            created_at: at('07:31'),
+          },
+        ],
+        events: [event(1, at('06:13')), event(2, at('06:14')), event(3, at('06:45'), 'REMOVE')],
+      }),
+      'Main gate',
+    )
+    expect(sheet).toContain('load,L-1042')
+    expect(sheet).toContain('loading point,"Main gate"')
+    expect(sheet).toContain('counted,412')
+    expect(sheet).toContain('corrected to,414')
+    expect(sheet).toContain('corrected by,"Sri Lakshmi Rice Mill at 07:31"')
+    expect(sheet).toContain('final count,414')
+    expect(sheet).toContain('1,06:13,put on')
+    expect(sheet).toContain('2,06:14,put on')
+    expect(sheet).toContain('-,06:45,taken off')
+  })
+
+  it('says the per-sack rows were not kept rather than printing invented times', () => {
+    const sheet = countSheet(detail({ events: [] }), 'Main gate')
+    expect(sheet).toContain('no per-sack rows were kept for this load')
+    expect(sheet).not.toContain('put on')
+  })
+})

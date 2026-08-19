@@ -1,0 +1,560 @@
+/**
+ * The camera screens.
+ *
+ * What is being pinned here is the difference between states that look the same and mean
+ * different things: a camera that is not sending versus one waiting for a truck, a camera
+ * that counts versus a second view of the same bay, a tick that saved versus a tick that
+ * looked like it saved. Each of those pairs needs a different action from whoever is
+ * standing there, so each is asserted as WORDS on the screen.
+ */
+
+import { act, screen, waitFor, within } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { CameraTile } from '../components/CameraTile'
+import { CameraDetail } from '../pages/CameraDetail'
+import { Cameras } from '../pages/Cameras'
+import {
+  area,
+  areaToday,
+  at,
+  camera,
+  detail,
+  fakeApi,
+  load,
+  minutesAgo,
+  mount,
+  page,
+  Refuse,
+  type FakeApi,
+} from './harness'
+
+const RUNNING = detail({
+  id: 1043,
+  status: 'ACTIVE',
+  started_at: at('07:26'),
+  ended_at: null,
+  duration_s: null,
+  loaded_count: 128,
+  removed_count: 1,
+  net_count: 127,
+  detect_categories: ['sack', 'human'],
+})
+
+const sessionsRoute =
+  (open: unknown[], finished: unknown[] = []) =>
+  (_body: unknown, search: string) =>
+    page(search.includes('ACTIVE') ? open : finished)
+
+let api: FakeApi
+
+afterEach(() => {
+  vi.unstubAllGlobals()
+  vi.restoreAllMocks()
+  window.localStorage.clear()
+})
+
+describe('a camera tile says which of four things is happening', () => {
+  it('shows no picture, and says so, for a camera that is not sending', () => {
+    const { view } = mount(
+      <CameraTile
+        camera={camera({ status: 'OFFLINE' })}
+        pointName="Main gate"
+        load={undefined}
+        onOpen={() => {}}
+      />,
+    )
+    expect(screen.getByText('No picture')).toBeInTheDocument()
+    expect(screen.getByText('Offline')).toBeInTheDocument()
+    // No <img> at all: a dead stream in an <img> is a black box that looks like a quiet bay.
+    expect(view.container.querySelector('img')).toBeNull()
+  })
+
+  it('waits for a truck when it is connected and counting but no load is open', () => {
+    const { view } = mount(
+      <CameraTile camera={camera()} pointName="Main gate" load={undefined} onOpen={() => {}} />,
+    )
+    expect(screen.getByText('Waiting for a truck')).toBeInTheDocument()
+    expect(screen.getByText(/this camera counts the sacks here/)).toBeInTheDocument()
+    expect(view.container.querySelector('img')).toHaveAttribute('src', '/api/live/stream/1.mjpeg')
+  })
+
+  it('shows the running count on the picture while a load is open', () => {
+    const { view } = mount(
+      <CameraTile
+        camera={camera()}
+        pointName="Main gate"
+        load={load({ id: 1043, status: 'ACTIVE', net_count: 127, corrected_net: null })}
+        onOpen={() => {}}
+      />,
+    )
+    expect(screen.getByText('Counting')).toBeInTheDocument()
+    expect(view.container.querySelector('.cam-count')).toHaveTextContent('127')
+  })
+
+  it('says a second view does not count, and names what it does look for', () => {
+    mount(
+      <CameraTile
+        camera={camera({ counts_sacks: false, detect_categories: ['human', 'vehicle'] })}
+        pointName="Main gate"
+        load={load({ status: 'ACTIVE' })}
+        onOpen={() => {}}
+      />,
+    )
+    expect(screen.getByText('Watching')).toBeInTheDocument()
+    expect(
+      screen.getByText(/a second view of the same place — it does not count/),
+    ).toBeInTheDocument()
+    expect(screen.getByText('Looks for: People, Trucks')).toBeInTheDocument()
+    // A camera that does not count must not display a count.
+    expect(screen.queryByText('412')).toBeNull()
+  })
+
+  it('treats a camera nobody has configured as counting everything', () => {
+    mount(
+      <CameraTile
+        camera={camera({ detect_categories: null })}
+        pointName="Main gate"
+        load={undefined}
+        onOpen={() => {}}
+      />,
+    )
+    // null is "nobody has said", which is different from [] — an operator having chosen to
+    // count nothing. The two must not read the same.
+    expect(screen.getByText('Counts: Sacks, People, Trucks, Animals')).toBeInTheDocument()
+  })
+
+  it('says plainly when nothing is ticked', () => {
+    mount(
+      <CameraTile
+        camera={camera({ detect_categories: [] })}
+        pointName="Main gate"
+        load={undefined}
+        onOpen={() => {}}
+      />,
+    )
+    expect(screen.getByText('Counts: nothing ticked')).toBeInTheDocument()
+  })
+})
+
+describe('the cameras screen', () => {
+  it('lists every camera with its loading point', async () => {
+    api = fakeApi({
+      '/api/areas': [area(), area({ id: 2, name: 'Rear yard', note: 'Bulk despatch' })],
+      '/api/cameras': [camera(), camera({ id: 4, name: 'Rear yard', area_id: 2, status: 'OFFLINE' })],
+      '/api/sessions': sessionsRoute([]),
+    })
+    const { view } = mount(<Cameras />)
+    await screen.findByText('Main gate — loading side')
+    expect(view.container.querySelectorAll('.cam-tile')).toHaveLength(2)
+    expect(screen.getByText(/Rear yard ·/)).toBeInTheDocument()
+  })
+
+  it('says there are no cameras rather than showing an empty grid', async () => {
+    api = fakeApi({ '/api/cameras': [], '/api/sessions': sessionsRoute([]) })
+    mount(<Cameras />)
+    expect(
+      await screen.findByText('No cameras yet. Add one and it will appear here.'),
+    ).toBeInTheDocument()
+  })
+
+  it('adds a camera at a loading point that does not exist yet, keeping what was typed', async () => {
+    // Stateful on purpose: the form has to come back to a point that now EXISTS in the list,
+    // which is the part that breaks if the screen keeps its own copy of the areas.
+    let areas = [area()]
+    api = fakeApi({
+      '/api/areas': () => areas,
+      '/api/cameras': [camera()],
+      '/api/sessions': sessionsRoute([]),
+      'POST /api/areas': (body) => {
+        const created = area({ id: 9, name: (body as { name: string }).name, note: '' })
+        areas = [...areas, created]
+        return created
+      },
+      'POST /api/cameras': (body) => camera({ ...(body as object), id: 12 }),
+    })
+    mount(<Cameras />)
+    await userEvent.click(await screen.findByRole('button', { name: '+ Add a camera' }))
+    await userEvent.type(screen.getByLabelText('Give it a name'), 'Godown 3 dock')
+    await userEvent.selectOptions(screen.getByLabelText('Which loading point'), '__add')
+
+    // The detour: the loading-point box opens on top.
+    await userEvent.type(await screen.findByLabelText('Name it the way the yard calls it'), 'Godown 3')
+    await userEvent.click(screen.getByRole('button', { name: 'Add loading point' }))
+
+    // …and comes back with the camera form still filled in and the new point chosen.
+    const nameField = await screen.findByLabelText('Give it a name')
+    expect(nameField).toHaveValue('Godown 3 dock')
+    expect(screen.getByLabelText('Which loading point')).toHaveValue('9')
+  })
+
+  /** Both cases assert the row that was WRITTEN, because that stored flag is what makes a
+   *  camera part of the cross-check — and the screen it lands on renders from the response. */
+  it('makes the first camera at a loading point count the sacks there', async () => {
+    api = fakeApi({
+      '/api/areas': [area(), area({ id: 2, name: 'Rear yard' })],
+      '/api/cameras': [camera()],
+      '/api/sessions': sessionsRoute([]),
+      'POST /api/cameras': (body) => camera({ ...(body as object), id: 12 }),
+    })
+    mount(<Cameras />)
+    await userEvent.click(await screen.findByRole('button', { name: '+ Add a camera' }))
+    await userEvent.selectOptions(screen.getByLabelText('Which loading point'), '2')
+    await userEvent.click(screen.getByRole('button', { name: 'Add camera' }))
+    // Rear yard has no camera yet, so this one counts.
+    await waitFor(() => expect(api.bodyOf('POST /api/cameras')).toMatchObject({ counts_sacks: true }))
+  })
+
+  it('adds a later camera at the same point as a second view, not as a second counter', async () => {
+    api = fakeApi({
+      '/api/areas': [area(), area({ id: 2, name: 'Rear yard' })],
+      '/api/cameras': [camera()],
+      '/api/sessions': sessionsRoute([]),
+      'POST /api/cameras': (body) => camera({ ...(body as object), id: 12 }),
+    })
+    mount(<Cameras />)
+    await userEvent.click(await screen.findByRole('button', { name: '+ Add a camera' }))
+    await userEvent.selectOptions(screen.getByLabelText('Which loading point'), '1')
+    await userEvent.click(screen.getByRole('button', { name: 'Add camera' }))
+    // Main gate already has one. Two cameras counting is a deliberate cross-check, not an
+    // accident of installation order, so this one goes in as a second view.
+    await waitFor(() => expect(api.bodyOf('POST /api/cameras')).toMatchObject({ counts_sacks: false }))
+  })
+})
+
+describe('one camera, with nothing being loaded', () => {
+  it('offers the ticks and a start button, and explains the alternative', async () => {
+    api = fakeApi({ '/api/sessions': sessionsRoute([]) })
+    mount(<CameraDetail />, { route: '/cameras/1', path: '/cameras/:id' })
+    expect(await screen.findByRole('button', { name: /Start a load and count/ })).toBeEnabled()
+    expect(screen.getByText(/a load starts on its own when a truck pulls in/)).toBeInTheDocument()
+    expect(screen.getByRole('checkbox', { name: 'Sacks' })).toBeChecked()
+    expect(screen.getByRole('checkbox', { name: 'Animals' })).not.toBeChecked()
+  })
+
+  it('will not start a load on a camera that is not sending, and says which it is', async () => {
+    api = fakeApi({
+      '/api/cameras': [camera({ status: 'UNREACHABLE' })],
+      '/api/sessions': sessionsRoute([]),
+    })
+    mount(<CameraDetail />, { route: '/cameras/1', path: '/cameras/:id' })
+    expect(await screen.findByText('No picture from this camera')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /Start a load and count/ })).toBeDisabled()
+    expect(
+      screen.getByText('This camera is not connected, so a load cannot be started on it.'),
+    ).toBeInTheDocument()
+  })
+
+  it('will not start a load that counts nothing', async () => {
+    api = fakeApi({
+      '/api/cameras': [camera({ detect_categories: [] })],
+      '/api/sessions': sessionsRoute([]),
+    })
+    mount(<CameraDetail />, { route: '/cameras/1', path: '/cameras/:id' })
+    expect(await screen.findByRole('button', { name: /Start a load and count/ })).toBeDisabled()
+    expect(
+      screen.getByText('Nothing ticked — a load has to count at least one thing.'),
+    ).toBeInTheDocument()
+  })
+
+  it('saves a tick to this camera and then shows what the server stored', async () => {
+    let stored: string[] | null = ['sack', 'human', 'vehicle']
+    api = fakeApi({
+      '/api/cameras': () => [camera({ detect_categories: stored })],
+      '/api/sessions': sessionsRoute([]),
+      'PUT /api/cameras/1': (body) => {
+        stored = (body as { detect_categories: string[] }).detect_categories
+        return camera({ detect_categories: stored })
+      },
+    })
+    mount(<CameraDetail />, { route: '/cameras/1', path: '/cameras/:id' })
+    await userEvent.click(await screen.findByRole('checkbox', { name: 'Animals' }))
+
+    // The box is ticked because the stored row now says so, not because it was clicked.
+    await waitFor(() => expect(screen.getByRole('checkbox', { name: 'Animals' })).toBeChecked())
+    expect(stored).toEqual(['sack', 'human', 'vehicle', 'animal'])
+    expect(screen.getByRole('status')).toHaveTextContent(
+      'Animals will be counted on Main gate — loading side',
+    )
+  })
+
+  it('puts the tick back and says so when the camera refuses the change', async () => {
+    api = fakeApi({
+      '/api/cameras': [camera({ detect_categories: ['sack'] })],
+      '/api/sessions': sessionsRoute([]),
+      'PUT /api/cameras/1': new Refuse(409, 'a load is open on this camera'),
+    })
+    mount(<CameraDetail />, { route: '/cameras/1', path: '/cameras/:id' })
+    await userEvent.click(await screen.findByRole('checkbox', { name: 'People' }))
+    // Unticked again, because the stored value never changed — and the reason is on screen
+    // in the words the server used.
+    await waitFor(() =>
+      expect(screen.getByText('a load is open on this camera')).toBeInTheDocument(),
+    )
+    expect(screen.getByRole('checkbox', { name: 'People' })).not.toBeChecked()
+  })
+
+  it('shows today at this loading point, and says so when there is no average yet', async () => {
+    api = fakeApi({
+      '/api/sessions': sessionsRoute([]),
+      '/api/areas/1/today': areaToday({
+        sacks_today: 0,
+        loads_finished: 0,
+        avg_per_load: null,
+        minutes_total: 0,
+      }),
+    })
+    mount(<CameraDetail />, { route: '/cameras/1', path: '/cameras/:id' })
+    expect(await screen.findByText('Today at Main gate')).toBeInTheDocument()
+    const average = screen.getByText('Average a truck').closest('.stat') as HTMLElement
+    // An average of nothing is not 0 — it is no average, and it says so.
+    expect(within(average).getByText('nothing finished yet')).toBeInTheDocument()
+    expect(within(average).queryByText('0')).toBeNull()
+    expect(within(average).getByText('—')).toBeInTheDocument()
+  })
+})
+
+describe('one camera, with a load being counted', () => {
+  it('shows the load, its figures and the cameras that counted it', async () => {
+    const two = detail({
+      ...RUNNING,
+      per_camera: [
+        { camera_id: 1, camera_name: 'Main gate — loading side', net_count: 127, is_highest: true },
+        { camera_id: 2, camera_name: 'Main gate — wide', net_count: 124, is_highest: false },
+      ],
+      consolidated: {
+        count: 127,
+        gap: 3,
+        agree: false,
+        note: '3 apart. Using the higher: a camera misses a sack, it does not invent one.',
+      },
+    })
+    api = fakeApi({
+      '/api/cameras': [camera(), camera({ id: 2, name: 'Main gate — wide' })],
+      '/api/sessions': sessionsRoute([two]),
+      '/api/sessions/1043': two,
+    })
+    mount(<CameraDetail />, { route: '/cameras/1', path: '/cameras/:id' })
+    const card = (await screen.findByText('Loading now · started 07:26')).closest(
+      '.card',
+    ) as HTMLElement
+    expect(within(card).getByText('Sacks on the truck')).toBeInTheDocument()
+    expect(card.querySelector('.stat-value')).toHaveTextContent('127')
+    expect(within(card).getByText('Counted by 2 cameras on this truck')).toBeInTheDocument()
+    // The lower figure is shown too, with the gap named: a widening gap is how a mill learns
+    // a camera needs moving.
+    expect(within(card).getByText('Main gate — wide')).toBeInTheDocument()
+    expect(within(card).getByText('124')).toBeInTheDocument()
+    expect(
+      within(card).getByText(
+        '3 apart. Using the higher: a camera misses a sack, it does not invent one.',
+      ),
+    ).toBeInTheDocument()
+    // What was being counted on THIS load, from the load's own row.
+    expect(within(card).getByText('Sacks, People')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /Finish this load/ })).toBeInTheDocument()
+  })
+
+  it('refuses to stop the only camera counting here, and says why', async () => {
+    api = fakeApi({ '/api/sessions': sessionsRoute([]) })
+    mount(<CameraDetail />, { route: '/cameras/1', path: '/cameras/:id' })
+    await userEvent.click(await screen.findByRole('button', { name: 'Stop counting on this camera' }))
+    expect(screen.getByRole('status')).toHaveTextContent(
+      'This is the only camera counting here — another one has to count first',
+    )
+    // Nothing was written.
+    expect(api.calls.some((call) => call.method === 'PUT')).toBe(false)
+    expect(screen.getByRole('button', { name: 'Stop counting on this camera' })).toBeInTheDocument()
+  })
+
+  it('lets a second camera be made to count as well, so the two cross-check', async () => {
+    let cams = [camera(), camera({ id: 2, name: 'Main gate — wide', counts_sacks: false, is_primary: false })]
+    api = fakeApi({
+      '/api/cameras': () => cams,
+      '/api/sessions': sessionsRoute([]),
+      'PUT /api/cameras/2': (body) => {
+        cams = [cams[0], { ...cams[1], ...(body as object) }]
+        return cams[1]
+      },
+    })
+    mount(<CameraDetail />, { route: '/cameras/2', path: '/cameras/:id' })
+    await userEvent.click(await screen.findByRole('button', { name: 'Count sacks on this camera' }))
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: 'Stop counting on this camera' })).toBeInTheDocument(),
+    )
+    expect(screen.getByText('Yes')).toBeInTheDocument()
+  })
+})
+
+describe('a camera screen when the feed goes quiet', () => {
+  it('stops saying the load is counting, and keeps the figure it has', async () => {
+    const quiet = detail({ ...RUNNING, last_count_at: minutesAgo(6) })
+    api = fakeApi({ '/api/sessions': sessionsRoute([quiet]), '/api/sessions/1043': quiet })
+    const { socket } = mount(<CameraDetail />, { route: '/cameras/1', path: '/cameras/:id' })
+    const head = (await screen.findByText('Loading now · started 07:26')).closest(
+      '.card-head',
+    ) as HTMLElement
+    expect(within(head).getByText('Counting')).toBeInTheDocument()
+
+    act(() => socket.setState('closed'))
+
+    expect(within(head).queryByText('Counting')).toBeNull()
+    expect(within(head).getByText('Last count 6 min ago')).toBeInTheDocument()
+    // The figure stays, and so does the picture: what changed is the claim that it is current.
+    expect(screen.getByText('Sacks on the truck').nextElementSibling).toHaveTextContent('127')
+  })
+
+  it('says the tile is not counting now either', async () => {
+    const { socket } = mount(
+      <CameraTile
+        camera={camera()}
+        pointName="Main gate"
+        load={load({ id: 1043, status: 'ACTIVE', net_count: 127, last_count_at: minutesAgo(2) })}
+        onOpen={() => {}}
+      />,
+    )
+    expect(screen.getByText('Counting')).toBeInTheDocument()
+    act(() => socket.setState('closed'))
+    expect(screen.getByText('Last count 2 min ago')).toBeInTheDocument()
+    // The count on the picture is still the last one that happened.
+    expect(document.querySelector('.cam-count')).toHaveTextContent('127')
+  })
+})
+
+describe('removing a camera', () => {
+  it('asks first, and says what happens to the loads it counted', async () => {
+    api = fakeApi({ '/api/sessions': sessionsRoute([]) })
+    mount(<CameraDetail />, { route: '/cameras/1', path: '/cameras/:id' })
+    await userEvent.click(await screen.findByRole('button', { name: 'Remove camera' }))
+    expect(screen.getByText('Remove camera', { selector: '.card-title' })).toBeInTheDocument()
+    expect(
+      screen.getByText('Loads it has already counted are kept. Only the camera goes.'),
+    ).toBeInTheDocument()
+    // Nothing is gone until the second click.
+    expect(api.calls.some((call) => call.method === 'DELETE')).toBe(false)
+  })
+
+  it('lets a mistaken click back out', async () => {
+    api = fakeApi({ '/api/sessions': sessionsRoute([]) })
+    mount(<CameraDetail />, { route: '/cameras/1', path: '/cameras/:id' })
+    await userEvent.click(await screen.findByRole('button', { name: 'Remove camera' }))
+    await userEvent.click(screen.getByRole('button', { name: 'Keep it' }))
+    await waitFor(() => expect(screen.queryByText(/Only the camera goes/)).toBeNull())
+    expect(api.calls.some((call) => call.method === 'DELETE')).toBe(false)
+    expect(screen.getByText('This camera')).toBeInTheDocument()
+  })
+
+  it('says why a camera could not be removed rather than pretending it was', async () => {
+    api = fakeApi({
+      '/api/sessions': sessionsRoute([]),
+      'DELETE /api/cameras/1': new Refuse(409, 'a load is open on this camera'),
+    })
+    mount(<CameraDetail />, { route: '/cameras/1', path: '/cameras/:id' })
+    await userEvent.click(await screen.findByRole('button', { name: 'Remove camera' }))
+    await userEvent.click(screen.getByRole('button', { name: 'Remove' }))
+    expect(await screen.findByText('a load is open on this camera')).toBeInTheDocument()
+    // The box stays open: the camera is still there and the operator has to know that.
+    expect(screen.getByRole('button', { name: 'Remove' })).toBeInTheDocument()
+  })
+})
+
+describe('checking a camera that will not answer', () => {
+  it('reports which addresses were tried, in the words the server used', async () => {
+    api = fakeApi({
+      '/api/cameras': [camera({ status: 'UNREACHABLE', kind: 'IPWEBCAM', stream_url: '192.168.1.44:8080' })],
+      '/api/sessions': sessionsRoute([]),
+      'POST /api/cameras/1/test': {
+        ok: false,
+        detail:
+          'Tried http://192.168.1.44:8080/video, http://192.168.1.44:8080/videofeed, rtsp://192.168.1.44:8080/h264_ulaw.sdp — none answered. Is "Start server" pressed in the app?',
+      },
+    })
+    mount(<CameraDetail />, { route: '/cameras/1', path: '/cameras/:id' })
+    await userEvent.click(await screen.findByRole('button', { name: 'Check this camera now' }))
+    // The detail is passed through, not summarised: "cannot reach the camera" with no detail
+    // is what wasted hours on this installation.
+    expect(await screen.findByText(/Tried http:\/\/192.168.1.44:8080\/video,/)).toBeInTheDocument()
+    expect(screen.getByText(/none answered/)).toBeInTheDocument()
+    expect(screen.getByText('Phone running the IP Webcam app')).toBeInTheDocument()
+  })
+
+  it('says the camera answered, with the size it is sending', async () => {
+    api = fakeApi({
+      '/api/sessions': sessionsRoute([]),
+      'POST /api/cameras/1/test': {
+        ok: true,
+        detail: 'http://192.168.1.44:8080/video answered',
+        width: 1280,
+        height: 720,
+      },
+    })
+    mount(<CameraDetail />, { route: '/cameras/1', path: '/cameras/:id' })
+    await userEvent.click(await screen.findByRole('button', { name: 'Check this camera now' }))
+    expect(await screen.findByText(/The camera answered\./)).toBeInTheDocument()
+    expect(screen.getByText(/1280×720/)).toBeInTheDocument()
+  })
+})
+
+describe('a phone is a camera like any other', () => {
+  /**
+   * An IP Webcam phone comes back with `analysis_fps: null` and `below_floor: true`, and both
+   * are correct: `CAP_PROP_FPS` on an MJPEG stream is a fabricated 25, so the backend reports
+   * nothing rather than a made-up number, and the quality rule then follows from the 720p
+   * stream. Neither belongs on screen. No rate is rendered anywhere in this product, so there
+   * is no figure to coerce to 0 — and a phone must not be labelled second-rate for a field the
+   * operator cannot act on.
+   */
+  const phone = camera({
+    id: 1,
+    name: 'Weighbridge phone',
+    kind: 'IPWEBCAM',
+    stream_url: 'http://192.168.1.44:8080/video',
+    analysis_fps: null,
+    below_floor: true,
+  })
+
+  it('shows no rate at all, rather than a zero or a made-up one', async () => {
+    api = fakeApi({ '/api/cameras': [phone], '/api/sessions': sessionsRoute([]) })
+    const { view } = mount(<CameraDetail />, { route: '/cameras/1', path: '/cameras/:id' })
+    await screen.findByText('This camera')
+    const words = (view.container.textContent ?? '').toLowerCase()
+    for (const rate of ['fps', 'frames', 'rate', '25.0', '0.0'])
+      expect(words).not.toContain(rate)
+  })
+
+  it('says nothing about quality, and reads the same as any other camera', async () => {
+    api = fakeApi({ '/api/cameras': [phone], '/api/sessions': sessionsRoute([]) })
+    const { view } = mount(<CameraDetail />, { route: '/cameras/1', path: '/cameras/:id' })
+    await screen.findByText('This camera')
+    const words = (view.container.textContent ?? '').toLowerCase()
+    for (const badge of ['below', 'quality', 'poor', 'degraded', 'unreliable', 'not recommended'])
+      expect(words).not.toContain(badge)
+    // It is offered exactly as a CCTV camera is: a picture, the ticks, and a start button.
+    expect(screen.getByRole('button', { name: /Start a load and count/ })).toBeEnabled()
+    expect(view.container.querySelector('.camwrap img')).toHaveAttribute(
+      'src',
+      '/api/live/stream/1.mjpeg',
+    )
+    // What it is, said plainly, because it explains the odd-looking address above it.
+    expect(screen.getByText('Phone running the IP Webcam app')).toBeInTheDocument()
+  })
+
+  it('shows a phone tile exactly as it shows any other', () => {
+    const { view } = mount(
+      <CameraTile camera={phone} pointName="Main gate" load={undefined} onOpen={() => {}} />,
+    )
+    expect(screen.getByText('Waiting for a truck')).toBeInTheDocument()
+    expect((view.container.textContent ?? '').toLowerCase()).not.toContain('below')
+  })
+})
+
+describe('what a camera screen never says', () => {
+  it('names no model, no accuracy and no calibration', async () => {
+    api = fakeApi({ '/api/sessions': sessionsRoute([RUNNING]), '/api/sessions/1043': RUNNING })
+    const { view } = mount(<CameraDetail />, { route: '/cameras/1', path: '/cameras/:id' })
+    await screen.findByText('Loading now · started 07:26')
+    const words = view.container.textContent ?? ''
+    for (const banned of ['model', 'accuracy', 'precision', 'recall', 'calibrat', 'bring-up', 'frames/second'])
+      expect(words.toLowerCase()).not.toContain(banned)
+  })
+})

@@ -1,0 +1,118 @@
+/**
+ * Words and arithmetic, in one place.
+ *
+ * Every screen goes through these. That is the point: the prototype was built on the
+ * rule that two figures answering the same question must be the same arithmetic over the
+ * same rows, because two numbers that disagree are both doubted. The same applies to
+ * wording — a "load" is one truck being filled and a "loading point" is a place at the
+ * mill where that happens, and a screen that invented its own words would leave two
+ * names for one thing.
+ */
+
+import type { SessionDetail, SessionSummary } from './api/client'
+
+/** Indian digit grouping, as the prototype. */
+export const nfmt = (n: number): string => n.toLocaleString('en-IN')
+
+/** A figure that may not exist. Never `0` for "unknown" — the two are opposite claims
+ *  and 0 is the more confident of them. */
+export const figure = (value: number | null | undefined, absent: string): string =>
+  value === null || value === undefined ? absent : nfmt(value)
+
+export const hhmm = (iso: string | null): string => {
+  if (!iso) return '—'
+  const d = new Date(iso)
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+}
+
+/** Whole days between that timestamp's local day and today. 0 = today. */
+export function dayIndex(iso: string | null, now: Date = new Date()): number {
+  if (!iso) return 0
+  const then = new Date(iso)
+  const a = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime()
+  const b = new Date(then.getFullYear(), then.getMonth(), then.getDate()).getTime()
+  return Math.round((a - b) / 86_400_000)
+}
+
+export const dayLabel = (d: number): string =>
+  d === 0 ? 'Today' : d === 1 ? 'Yesterday' : `${d} days ago`
+
+/** '19 Aug' — a day the operator can match against a paper register. */
+export const dayShort = (d: number, now: Date = new Date()): string => {
+  const t = new Date(now)
+  t.setDate(t.getDate() - d)
+  return t.toLocaleDateString('en-IN', { day: '2-digit', month: 'short' })
+}
+
+/** '2026-08-19' (the `week` array's shape) rendered the same way. */
+export const isoDayShort = (isoDay: string): string => {
+  const [y, m, d] = isoDay.split('-').map(Number)
+  if (!y || !m || !d) return isoDay
+  return new Date(y, m - 1, d).toLocaleDateString('en-IN', { day: '2-digit', month: 'short' })
+}
+
+export const dur = (m: number): string =>
+  m >= 60 ? `${Math.floor(m / 60)} hr ${m % 60} min` : `${m} min`
+
+/** Minutes a load has been running. At least 1, so a load that just started does not
+ *  read as having taken no time at all. */
+export const minutesSince = (iso: string | null, now: number = Date.now()): number =>
+  iso ? Math.max(1, Math.round((now - new Date(iso).getTime()) / 60_000)) : 1
+
+export const addMins = (start: string | null, m: number): string => {
+  if (!start) return '—'
+  const d = new Date(start)
+  d.setMinutes(d.getMinutes() + m)
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+}
+
+/** Whole minutes a finished load took, or null while it is open. `duration_s` is the
+ *  database's own figure; recomputing it here from the timestamps would give a second
+ *  answer to a question that already has one. */
+export const loadMinutes = (load: SessionSummary): number | null =>
+  load.duration_s === null ? null : Math.max(1, Math.round(load.duration_s / 60))
+
+export const plural = (n: number, one: string, many = `${one}s`): string =>
+  `${n} ${n === 1 ? one : many}`
+
+/**
+ * The number of sacks on a load. **Everything** goes through this: the table, the day
+ * totals, the charts, the count sheet.
+ *
+ * It is the server's `final_count` — one function there resolves a correction, then the
+ * cross-check across the cameras that watched this truck, then the session's own net. The
+ * frontend does not re-derive that ranking: two implementations of one rule eventually
+ * disagree, and the screen is the one that gets believed.
+ *
+ * The fallback below is for a response that predates the field, and follows the same order
+ * rather than inventing a second one.
+ *
+ * A correction that reached the load's own page but not the day total would leave two
+ * numbers on two screens with no way to tell which to trust, and the whole point of a
+ * correction is to end that doubt rather than move it.
+ */
+export function loadCount(load: SessionSummary | SessionDetail): number {
+  if (load.final_count !== undefined && load.final_count !== null) return load.final_count
+  if (load.corrected_net !== null) return load.corrected_net
+  const consolidated = (load as SessionDetail).consolidated
+  return consolidated ? consolidated.count : load.net_count
+}
+
+/** How the load came to exist, in the prototype's words. */
+export const startedBy = (mode: string): string =>
+  mode === 'MANUAL' ? 'Started by hand' : 'Automatic'
+
+/**
+ * How a load is written when it is named rather than described: `L-1042`.
+ *
+ * It is the row's own id with a prefix — nothing is made up and two screens cannot
+ * disagree about which load is which. The operator needs something short to say out loud
+ * and to find in a downloaded file name, and a bare integer beside other integers is not
+ * it.
+ */
+export const loadRef = (id: number): string => `L-${id}`
+
+/** A load is referred to by where and when. One place decides what "which load" looks
+ *  like, so two screens cannot invent two names for the same truck. */
+export const loadName = (pointName: string, startedAt: string | null): string =>
+  `${pointName} · ${hhmm(startedAt)}`
