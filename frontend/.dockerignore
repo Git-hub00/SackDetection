@@ -1,0 +1,12 @@
+# Everything the image builds for itself, kept out of the build context.
+#
+# Without this the context is ~161 MB: `npm ci` in the Dockerfile installs its own
+# dependencies, so shipping the local `node_modules` to the daemon uploads a tree the
+# build then throws away — and a host-built `dist` or cache landing in the context is
+# worse than slow, because `COPY . .` would put stale output where the build's own is
+# expected.
+node_modules
+dist
+.ruff_cache
+tsconfig.tsbuildinfo
+*.log

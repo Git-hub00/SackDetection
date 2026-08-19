@@ -4,10 +4,11 @@
  *
  * Two rules the whole UI depends on:
  *
- * 1. **A number never appears without its caveats.** Every response type carries
- *    the fields that qualify a count (`bringUpModel`, `notes`, alert counts), and
- *    the screens are built so those are rendered next to the figure rather than on
- *    a separate tab nobody opens.
+ * 1. **A number never appears without what qualifies it.** A response that carries a
+ *    count also carries what would make somebody read it differently — a correction, the
+ *    per-camera figures behind it, whether the load is still open — and the screens
+ *    render those beside the figure rather than on a tab nobody opens. Where a figure is
+ *    not known the type says `null`, never 0, because those are opposite claims.
  * 2. **A stale screen must look stale.** The socket reports its own connection
  *    state and, on reconnect, tells the caller to resync from REST (FS-707).
  *    Silently continuing to show the last count received is how an operator ends
@@ -55,6 +56,16 @@ export interface SessionSummary {
   unreviewed_alert_count: number
   /** Some window of this session went unwatched — the count may be incomplete. */
   has_unverified_gap: boolean
+  /**
+   * SAC-67. **The load's count** — the one figure to display.
+   *
+   * Resolved server-side by one function: a correction if one was made, otherwise the
+   * highest per-camera tally, otherwise `net_count`. It is on the list payload as well as
+   * the detail one, which is what lets the Loads table and a load's own page show the same
+   * number. Re-deriving it here would give a two-camera load its own total on one screen
+   * and the higher camera's figure on the other.
+   */
+  final_count: number
 }
 
 export interface SessionNote {
@@ -128,7 +139,62 @@ export interface MediaAsset {
   retention_until: string | null
 }
 
+/**
+ * One camera's own tally on one load.
+ *
+ * **Every count here is THIS CAMERA's, never a session total.** That is the whole reason the
+ * three figures are on the wire: on a cross-checked load the session columns hold the sum of
+ * both cameras' events — `loaded_count` 77 for a truck that took 40 — so a screen printing
+ * those beside the load's headline says "77 put on, 0 taken off" under a count of 40, and
+ * asserts that 37 sacks came back off a truck nothing came off. The figures that make the
+ * sentence true are the winning camera's own.
+ */
+export interface PerCameraCount {
+  camera_id: number
+  camera_name: string
+  net_count: number
+  /** This camera's own +1s: sacks it saw settle on the bed. */
+  loaded_count: number
+  /** This camera's own -1s: sacks it saw come back off. 0 on every camera when nothing came
+   *  off, which is the point — it is not a stand-in for "unknown". */
+  removed_count: number
+  /**
+   * True for EVERY camera holding the highest tally, so a tie reads as a tie rather than one
+   * camera being crowned over another that agreed with it.
+   *
+   * Decided server-side by the one consolidation function, so a screen cannot pick a different
+   * winner than the count sheet.
+   */
+  is_highest: boolean
+  /** When this camera's most recent count landed. `null` if it has not counted since the tally
+   *  was rebuilt — a 30-apart pair reads differently depending on whether the low camera
+   *  stopped an hour ago or is still going. */
+  last_count_at: string | null
+}
+
+/**
+ * What the cameras on one truck agree and disagree about.
+ *
+ * `null` when fewer than two cameras counted, in which case the screen says nothing
+ * about cameras at all — a cross-check panel showing one camera implies a comparison
+ * that did not happen.
+ */
+export interface Consolidated {
+  /** The load's count: the highest per-camera figure. */
+  count: number
+  /** Highest minus lowest. A widening gap is how a mill learns a camera needs moving. */
+  gap: number
+  agree: boolean
+  /** The server's sentence about the gap, shown verbatim so the words cannot drift
+   *  between this screen and the count sheet. */
+  note: string
+}
+
 export interface SessionDetail extends SessionSummary {
+  /** Every camera that counted on this load, highest first. `[]` for every load taken
+   *  before per-camera counting existed. */
+  per_camera: PerCameraCount[]
+  consolidated: Consolidated | null
   notes: SessionNote[]
   events: CountEvent[]
   corrections: Correction[]
@@ -139,11 +205,26 @@ export interface SessionDetail extends SessionSummary {
   bring_up_model: boolean
 }
 
+/** RTSP CCTV, or the IP Webcam app on an Android phone. The difference is a URL
+ *  shape rather than a different screen, so it is shown as a word and nothing branches
+ *  on it in the UI. */
+export type CameraKind = 'RTSP' | 'IPWEBCAM'
+
 export interface Camera {
   id: number
   name: string
   area_id: number
   stream_url: string
+  kind: CameraKind
+  /**
+   * This camera contributes a sack count at its loading point.
+   *
+   * More than one camera per point may have it, and that is the cross-check the mill
+   * wants — a second camera on the same truck is how a missed sack gets caught. It is
+   * deliberately NOT `is_primary`, which means something else (whose picture is the
+   * point's main view) and would have had to mean both.
+   */
+  counts_sacks: boolean
   is_primary: boolean
   status: CameraStatus
   below_floor: boolean
@@ -175,6 +256,12 @@ export interface Area {
   id: number
   name: string
   /**
+   * The yard's own words for where this is — "Front weighbridge side". Optional, and
+   * `null` when nobody wrote one: a loading point with no note renders without one
+   * rather than with an invented description.
+   */
+  note: string | null
+  /**
    * False when every camera in this area is in fixed-bed mode, so no camera ever
    * sees a whole vehicle and BR-11 auto-start cannot fire. Such an area counts
    * correctly once a session exists; somebody has to start it.
@@ -205,56 +292,6 @@ export interface Health {
   bring_up_model: boolean
 }
 
-export interface ModelVersion {
-  id: number
-  name: string
-  engine_path: string
-  is_active: boolean
-  created_at: string
-  precision: number | null
-  recall: number | null
-  dataset: string | null
-  /** Cleared NFR-204 (P and R ≥ 0.97). Computed server-side by one rule. */
-  validated: boolean
-}
-
-/**
- * SAC-61. One installed sack detector, offered as a choice for a camera.
- *
- * Distinct from `ModelVersion`, which is a registry row — that says what has been
- * *activated*, this says what is *installable*, and the two differed in the way that
- * mattered: the registry named an unmeasured detector as active while a measured one sat
- * unlisted on disk.
- *
- * `precision` and `recall` are `null` when nobody measured them. That must be rendered as
- * "never measured" and never as `0`, because those two are opposite claims and the number
- * 0 is the more confident of them.
- */
-export interface Detector {
-  /** The value to send back as `detect_model`. */
-  path: string
-  name: string
-  /** What a camera with no override is running right now. */
-  is_default: boolean
-  layout: string
-  input_size: number
-  classes: string[]
-  precision: number | null
-  recall: number | null
-  map50: number | null
-  /** Where the labels behind those figures came from: `none`, `assisted`, `synthetic`,
-   *  `human`. A precision measured against the model's own guesses is worth less than one
-   *  measured against a person's count, and the difference is invisible in the number. */
-  label_provenance: string | null
-  /** The evaluation's own sentence about what was NOT measured, verbatim. */
-  caveat: string | null
-  meets_floor: boolean
-  measured: boolean
-  /** Why this file cannot be chosen. Listed rather than filtered out, so an operator
-   *  whose sidecar has a typo can see the typo. */
-  problem: string | null
-}
-
 export interface Storage {
   used_pct: number
   total_bytes: number
@@ -278,6 +315,58 @@ export interface Upload {
   eta_seconds: number | null
   /** When the row last actually moved. Null on older rows. */
   updated_at: string | null
+}
+
+/** SAC-66. The mill's own settings, one row. */
+export interface SiteSettings {
+  site_name: string
+  auto_start_loads: boolean
+  clip_retention_days: number
+}
+
+/**
+ * The front page's figures, computed server-side.
+ *
+ * `busiest_area` is `null` when nothing has been loaded today, and the screen says so in
+ * words. A busiest point of "—, 0 loads" would be a fact the mill did not state.
+ */
+export interface DashboardToday {
+  date: string
+  sacks_today: number
+  loads_finished: number
+  loads_running: number
+  people_today: number
+  busiest_area: { id: number; name: string; loads: number } | null
+  /** Seven entries, oldest first, today last. */
+  week: { day: string; sacks: number }[]
+}
+
+/** The same arithmetic as `DashboardToday`, narrowed to one loading point. */
+export interface AreaToday {
+  sacks_today: number
+  loads_finished: number
+  /** `null` when nothing has finished here today. Rendered as words, never as 0 — an
+   *  average of zero sacks a truck is a claim, and it is not the one being made. */
+  avg_per_load: number | null
+  minutes_total: number
+  /** Six entries, oldest first, today last. */
+  week: { day: string; sacks: number }[]
+}
+
+/**
+ * SAC-68. What happened when the camera was probed just now.
+ *
+ * `detail` is the server's sentence, shown verbatim. For an IP Webcam phone it names
+ * which candidate URL answered, or every candidate that was tried — "cannot reach the
+ * camera" with no detail is the thing `ops/usb-to-cloud.md` records as having wasted
+ * hours, so the words are the server's and are not summarised here.
+ */
+export interface CameraProbe {
+  ok: boolean
+  detail: string
+  width?: number
+  height?: number
+  fps?: number
 }
 
 export interface Paged<T> {
@@ -333,49 +422,71 @@ function query(params: Record<string, unknown>): string {
 
 export const api = {
   areas: () => request<Area[]>('/api/areas'),
-  createArea: (name: string) =>
-    request<Area>('/api/areas', { method: 'POST', body: JSON.stringify({ name }) }),
+  /** The note is the yard's own words for the place and is sent with the name, because
+   *  the form asks for both at once. NOT in contract §3 — reported to the orchestrator. */
+  createArea: (name: string, note?: string) =>
+    request<Area>('/api/areas', {
+      method: 'POST',
+      body: JSON.stringify(note === undefined ? { name } : { name, note }),
+    }),
   renameArea: (id: number, name: string) =>
     request<Area>(`/api/areas/${id}`, { method: 'PUT', body: JSON.stringify({ name }) }),
-  setAreaMode: (id: number, mode: 'AUTO' | 'MANUAL') =>
-    request<Area>(`/api/areas/${id}/mode`, { method: 'PUT', body: JSON.stringify({ mode }) }),
+  /** Settings offers "Remove" on a loading point. NOT in contract §3 — reported to the
+   *  orchestrator; the shape is the sibling of `deleteCamera`, which does exist. */
+  deleteArea: (id: number) => request<void>(`/api/areas/${id}`, { method: 'DELETE' }),
 
   cameras: () => request<Camera[]>('/api/cameras'),
   /** SAC-43: there was no way to remove a camera, so every wrong URL was permanent. */
   deleteCamera: (id: number) =>
     request<void>(`/api/cameras/${id}`, { method: 'DELETE' }),
+  /**
+   * Add a camera.
+   *
+   * Build the body as a literal of exactly the fields being set. The API refuses a request
+   * field its schema does not know rather than dropping it silently, so handing it a whole
+   * `Camera` read back from `cameras()` is a 422 — `CameraOut` carries fields (`status`,
+   * `banners`, `analysis_fps`) that no request model has.
+   */
   createCamera: (body: {
     name: string
     area_id: number
     stream_url: string
     is_primary: boolean
+    /** NOT in contract §3, which only adds these to the response. Reported. */
+    kind?: CameraKind
+    counts_sacks?: boolean
+    detect_categories?: string[]
   }) => request<Camera>('/api/cameras', { method: 'POST', body: JSON.stringify(body) }),
+  /**
+   * Change one or more of a camera's settings.
+   *
+   * Send only the fields being changed. The type permits a wider object than the API accepts
+   * — a `Partial<Camera>` held in a variable passes structurally — and the server now refuses
+   * unknown fields, so spreading a fetched camera in here is a 422 rather than a no-op.
+   */
   updateCamera: (
     id: number,
     body: Partial<
-      Pick<Camera, 'name' | 'stream_url' | 'is_primary' | 'detect_categories' | 'detect_model'>
+      Pick<
+        Camera,
+        | 'name'
+        | 'stream_url'
+        | 'is_primary'
+        | 'detect_categories'
+        | 'detect_model'
+        /** `counts_sacks` is written from the camera screen's toggle and from Settings.
+         *  NOT in contract §3 — reported to the orchestrator. */
+        | 'counts_sacks'
+        | 'kind'
+      >
     >,
   ) =>
     request<Camera>(`/api/cameras/${id}`, { method: 'PUT', body: JSON.stringify(body) }),
-  setCalibration: (
-    id: number,
-    body: {
-      loading_zone: [number, number][]
-      bed_band: { y1: number; y2: number }
-      /** FS-103/OQ-18: the bed drawn directly, for cameras that never see a whole
-       *  truck. Omitted keeps FS-306's vehicle-derived zone. */
-      fixed_bed_zone?: [number, number][] | null
-    },
-  ) =>
-    request<Camera>(`/api/cameras/${id}/calibration`, {
-      method: 'PUT',
-      body: JSON.stringify({ ...body, ref_frame: true }),
-    }),
-  setRecording: (id: number, policy: string, retention_days: number | null) =>
-    request<Camera>(`/api/cameras/${id}/recording`, {
-      method: 'POST',
-      body: JSON.stringify({ policy, retention_days }),
-    }),
+  // Removed with the screens that called them, rather than left as a suggestion that those
+  // screens exist: `setCalibration` (drawing a loading zone — calibration is not something this
+  // UI shows at all), `setRecording` (per-camera retention, superseded by the one site-wide
+  // "how long to keep recordings"), and `setAreaMode` (per-point AUTO/MANUAL, superseded by
+  // the site-wide "how loads start"). The endpoints still exist server-side.
 
   sessions: (filters: Record<string, unknown> = {}) =>
     request<Paged<SessionSummary>>(`/api/sessions${query(filters)}`),
@@ -431,16 +542,7 @@ export const api = {
 
   health: () => request<Health>('/api/health'),
 
-  detectionCategories: () => request<DetectionCategories>('/api/detection-categories'),
-  setDetectionCategories: (selected: string[]) =>
-    request<DetectionCategories>('/api/detection-categories', {
-      method: 'PUT',
-      body: JSON.stringify({ selected }),
-    }),
   storage: () => request<Storage>('/api/storage'),
-  models: () => request<ModelVersion[]>('/api/models'),
-  /** SAC-61. The detectors installed on the box, with what is measured about each. */
-  detectors: () => request<Detector[]>('/api/detectors'),
 
   /** SAC-59. Build this session's zip and put it in the object store.
    *
@@ -449,6 +551,47 @@ export const api = {
    *  built the archive on demand would hide both. */
   archiveSession: (id: number) =>
     request<SessionArchive>(`/api/sessions/${id}/archive`, { method: 'POST' }),
+
+  // ── SAC-66 additions (contract §3) ───────────────────────────────────────
+
+  site: () => request<SiteSettings>('/api/site'),
+  updateSite: (body: Partial<SiteSettings>) =>
+    request<SiteSettings>('/api/site', { method: 'PUT', body: JSON.stringify(body) }),
+
+  /**
+   * Start a load by hand at this loading point.
+   *
+   * `detect_categories` is omitted rather than sent as null when the operator did not
+   * change the ticks: omitted means "follow the cameras, including if they change",
+   * which is a different and better default than freezing today's settings onto the
+   * load. 409 when a load is already open here.
+   */
+  startLoadAt: (areaId: number, detect_categories?: string[]) =>
+    request<SessionDetail>(`/api/areas/${areaId}/loads`, {
+      method: 'POST',
+      body: JSON.stringify(detect_categories === undefined ? {} : { detect_categories }),
+    }),
+
+  /**
+   * Finish a load and save its count.
+   *
+   * This calls the EXISTING `/end`, not contract §3's `/finish`. §3 says not to add a
+   * second route if `/end` already does exactly this, and it does — so there is one URL
+   * for one action rather than two that have to be kept in step. The method is named for
+   * what the button says.
+   *
+   * **Its response is not a figure to display.** Callers re-read the load afterwards; see the
+   * note in `LoadActions.finish`.
+   */
+  finishLoad: (id: number) =>
+    request<SessionSummary>(`/api/sessions/${id}/end`, { method: 'POST' }),
+
+  dashboardToday: () => request<DashboardToday>('/api/dashboard/today'),
+  areaToday: (id: number) => request<AreaToday>(`/api/areas/${id}/today`),
+
+  /** Probe the camera now and say what answered. */
+  testCamera: (id: number) =>
+    request<CameraProbe>(`/api/cameras/${id}/test`, { method: 'POST' }),
 }
 
 /** SAC-59. What `archiveSession` reports back. */
@@ -466,25 +609,22 @@ export const mediaUrl = (id: number) => `/api/media/${id}`
  *  handles a large file better than anything this app would build, and there is nothing
  *  to render. Returns 404 until the archive has been created. */
 export const sessionArchiveUrl = (id: number) => `/api/sessions/${id}/archive.zip`
-export const streamUrl = (cameraId: number) => `/stream/${cameraId}.mjpeg`
+/**
+ * The camera's picture, as an MJPEG stream an `<img src>` can carry.
+ *
+ * One function, because the URL is written into three screens (the dashboard's live
+ * card, a camera tile, the camera screen) and a stream path that is right on two of them
+ * is a black box on the third.
+ *
+ * Contract §5's path, and the one the server answers on: the live router is mounted under
+ * `/api/live` (and, for older clients, at the bare path as well), and nginx proxies
+ * `/api/live/` through to it. An earlier version of this note said the prefix was missing and
+ * that this path was wrong — it was true for about an hour, and left behind it would have told
+ * the next reader the picture was broken when it works.
+ */
+export const liveStreamUrl = (cameraId: number) => `/api/live/stream/${cameraId}.mjpeg`
 
 // ── Live socket ────────────────────────────────────────────────────────────
-
-/** SAC-41. What is being detected and counted.
- *
- *  `available` comes from the server rather than being a constant here, so the checkbox
- *  list cannot fall behind the backend's vocabulary — a category the API can count and
- *  the UI cannot show is a feature that appears not to exist. */
-export interface DetectionCategories {
-  available: string[]
-  selected: string[]
-  /** Seconds before a change reaches the workers. They re-read on a TTL, so a tick is
-   *  not instant; the screen says so rather than implying otherwise. */
-  apply_delay_s: number
-  /** True when Sack is unticked. Automatic load start/end rides on the mill model's
-   *  vehicle class, and that model does not run then. */
-  manual_sessions_required: boolean
-}
 
 export type LiveMessage =
   | { t: 'hello'; resync: string[]; bring_up_model: boolean; model_version_name: string | null }
@@ -497,9 +637,31 @@ export type LiveMessage =
       t: 'count'
       session_id: number
       vehicle: string
+      /**
+       * **The load's count — the only figure on this message to put in front of a person.**
+       *
+       * Resolved server-side by the same function every screen and the count sheet go
+       * through: a correction if one was made, otherwise the highest per-camera tally,
+       * otherwise the session net. Advance the displayed figure from THIS.
+       */
+      count: number
+      /**
+       * The session's own net: `loaded - removed` over **every** event committed against
+       * this load, from every camera that counted it.
+       *
+       * **Not a displayable figure.** With two `counts_sacks` cameras on one loading point
+       * both commit, so this is the SUM of what they each saw — a truck carrying 40 sacks
+       * watched by cameras that saw 40 and 37 arrives here as 77. Printing it would put 77
+       * on the live card while the load's own page said 40, which is the exact fault the
+       * resolved figure above exists to prevent. It is carried because it is the truthful
+       * count of this session's events and it is the existing wire name; it is not what a
+       * screen shows.
+       */
+      net: number
+      /** Same caveat as `net`: totals over every event, so a per-camera sum once two
+       *  cameras count into one load. */
       loaded: number
       removed: number
-      net: number
       // Every total, on every message. The screen advances its figures from this, so a
       // payload carrying only the sack pair would leave People frozen until a reload —
       // right in the database and stale on the screen.

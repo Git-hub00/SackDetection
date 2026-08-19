@@ -1,0 +1,77 @@
+/**
+ * The count sheet: one load, as a CSV somebody can check against a paper register.
+ *
+ * Two rules it exists to keep:
+ *
+ * * **Every row is a real event.** The per-sack lines come from the load's own count events
+ *   with the times they actually happened. Nothing is spread evenly across the load's
+ *   duration to make the file look complete — a sheet with invented times is a sheet that
+ *   would disagree with the video it is supposed to corroborate.
+ * * **The header carries the correction.** A sheet printing only the final number would be
+ *   a sheet nobody could check against the screen it came from: a corrected 597 and a
+ *   counted 597 would be identical on paper.
+ */
+
+import type { SessionDetail } from './api/client'
+import { countedByCameras, dayShort, dayIndex, hhmm, loadCount, loadRef, putOnTakenOff } from './format'
+
+const csvQuote = (value: string): string => `"${value.replace(/"/g, '""')}"`
+
+export function countSheet(load: SessionDetail, pointName: string): string {
+  const correction = load.corrections.at(-1)
+  const lines = [
+    `load,${loadRef(load.id)}`,
+    `loading point,${csvQuote(pointName)}`,
+    `started,${hhmm(load.started_at)}`,
+    `date,${dayShort(dayIndex(load.started_at))}`,
+    // What the cameras counted: the winning camera's net on a cross-checked load, not the sum
+    // of both. A sheet somebody checks against a gate register cannot print 77 for a truck the
+    // screen said took 40.
+    `counted,${countedByCameras(load)}`,
+    `put on,${putOnTakenOff(load).loaded}`,
+    `taken off,${putOnTakenOff(load).removed}`,
+    ...(correction
+      ? [
+          `corrected to,${correction.corrected_net}`,
+          `corrected by,${csvQuote(`${correction.actor} at ${hhmm(correction.created_at)}`)}`,
+          `why,${csvQuote(correction.reason ?? '')}`,
+        ]
+      : []),
+    // What the count covers, where that is not the whole load. In the header for the same
+    // reason the correction is: a sheet that printed only the figure would be a sheet nobody
+    // could check against the load it came from.
+    ...(load.has_unverified_gap ? ['footage,some is missing'] : []),
+    ...(load.preexisting_sacks ? ['truck on arrival,already had sacks'] : []),
+    `final count,${loadCount(load)}`,
+    '',
+    'sack_number,time,what',
+  ]
+
+  let number = 0
+  const rows = load.events.filter((event) => event.type === 'LOAD' || event.type === 'REMOVE')
+  for (const event of rows) {
+    if (event.type === 'LOAD') {
+      number += 1
+      lines.push(`${number},${hhmm(event.ts)},put on`)
+    } else {
+      lines.push(`-,${hhmm(event.ts)},taken off`)
+    }
+  }
+  // Said rather than left blank: an empty section reads as a broken export, and "the
+  // per-sack rows were not kept" is a fact about this load worth carrying in the file.
+  if (rows.length === 0) lines.push('-,-,no per-sack rows were kept for this load')
+
+  return `${lines.join('\n')}\n`
+}
+
+/** Hand a file to the browser. One place, so every download names its file the same way. */
+export function saveBlob(blob: Blob, filename: string): void {
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = filename
+  document.body.append(link)
+  link.click()
+  link.remove()
+  setTimeout(() => URL.revokeObjectURL(url), 5_000)
+}
