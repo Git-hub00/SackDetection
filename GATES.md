@@ -650,5 +650,7 @@ on this camera's own frames.
 | Documents | No version change. Both are defects in existing behaviour, not new scope, so no requirement id was added. `models/README.md` carries the measurement. |
 | Matrix | **224 ids, byte-identical.** The new test files first created FALSE coverage claims on FR-801, FR-810 and NFR-205 by naming them in docstrings — the FS-only convention exists to prevent exactly that — and those citations were removed. |
 | Suite | **1,390 backend + 88 frontend.** 46 new backend tests. ruff, ruff format, mypy (61 modules), tsc clean. |
+| Confluence | [SAC-62 / SAC-63 solution note](https://sharpmindlabs.atlassian.net/wiki/spaces/SackDetect1/pages/166559771) · mentor log Update 12 |
+| Tickets | [SAC-62](https://sharpmindlabs.atlassian.net/browse/SAC-62) · [SAC-63](https://sharpmindlabs.atlassian.net/browse/SAC-63) |
 | Independent review | **NOT PERFORMED** — standing deviation. What backs it: the Blocker was reproduced against real footage before the fix, both fixes were verified by restoring the fault, and the model comparison was scored against a tally verified frame by frame. |
 | Gate impact | **G1 unaffected** — no requirement changed. **G5/G6 unchanged.** G6's package is materially better informed: the release notes can now state a measured count error on real footage instead of "unvalidated". |
