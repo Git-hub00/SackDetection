@@ -181,6 +181,9 @@ describe('when a load is being counted', () => {
         loaded: 131,
         removed: 1,
         net: 130,
+        // One camera counts here, so the session net and the resolved figure agree. The
+        // two-camera case, where they do not, is its own test below.
+        count: 130,
         human_count: 5,
         vehicle_count: 1,
         animal_count: 0,
@@ -274,6 +277,7 @@ describe("today's figures", () => {
         loaded: 131,
         removed: 1,
         net: 130,
+        count: 130,
         human_count: 5,
         vehicle_count: 1,
         animal_count: 0,
@@ -287,6 +291,124 @@ describe("today's figures", () => {
     expect(
       api.calls.filter((call) => call.path === '/api/dashboard/today').length,
     ).toBeGreaterThan(before)
+  })
+})
+
+/**
+ * Two cameras on one truck, and the live figure they produce.
+ *
+ * Both cameras commit their events against the same load, so the session net becomes the SUM
+ * of what each saw. The load's figure is the resolution — the highest single camera — and the
+ * two numbers are far apart: a truck carrying 40 sacks watched by cameras that saw 40 and 37
+ * has a session net of 77.
+ *
+ * The fixtures below therefore keep the sum and the resolved figure DIFFERENT throughout. A
+ * fixture where they agree passes whichever field the client reads and proves nothing.
+ */
+describe('a load two cameras counted', () => {
+  /** 40 and 37 seen, so: net 77, resolved 40. */
+  const TWO_CAMERAS = detail({
+    ...RUNNING,
+    loaded_count: 77,
+    removed_count: 0,
+    net_count: 77,
+    per_camera: [
+      { camera_id: 1, camera_name: 'Main gate — loading side', net_count: 40, is_highest: true },
+      { camera_id: 2, camera_name: 'Main gate — wide', net_count: 37, is_highest: false },
+    ],
+    consolidated: {
+      count: 40,
+      gap: 3,
+      agree: false,
+      note: '3 apart. Using the higher: a camera misses a sack, it does not invent one.',
+    },
+  })
+
+  /** A 41st sack, seen by the leading camera: 41 and 38, so net 79, resolved 41. */
+  const nextSack = (over: Record<string, unknown> = {}) =>
+    ({
+      t: 'count' as const,
+      session_id: 1043,
+      vehicle: 'Truck',
+      loaded: 79,
+      removed: 0,
+      net: 79,
+      count: 41,
+      human_count: 5,
+      vehicle_count: 1,
+      animal_count: 0,
+      event: 'LOAD' as const,
+      ts: at('07:45'),
+      ...over,
+    })
+
+  beforeEach(() => {
+    api = fakeApi({
+      '/api/cameras': [camera(), camera({ id: 2, name: 'Main gate — wide', is_primary: false })],
+      '/api/dashboard/today': dashboard(),
+      '/api/sessions': sessionsRoute([TWO_CAMERAS], [load()]),
+      '/api/sessions/1043': TWO_CAMERAS,
+    })
+  })
+
+  it('advances to the resolved figure, never to the sum of the cameras', async () => {
+    const { socket, view } = mount(<Dashboard />)
+    const card = await waitFor(() => {
+      const found = view.container.querySelector('.live')
+      expect(found).not.toBeNull()
+      return found as HTMLElement
+    })
+    // Before any message: the server's resolved figure, not the 77 in `net_count`.
+    expect(card.querySelector('.live-count')).toHaveTextContent('40')
+
+    act(() => socket.emit(nextSack()))
+
+    // After it: 41, the resolution. 79 is the sum of both cameras' events and no camera saw
+    // it, so it must not be the figure on the card at any point.
+    await waitFor(() => expect(card.querySelector('.live-count')).toHaveTextContent('41'))
+    expect(card.querySelector('.live-count')).not.toHaveTextContent('79')
+    expect(within(card).getByText('sacks on the truck')).toBeInTheDocument()
+  })
+
+  it('carries the resolved figure to the loading-points list too', async () => {
+    const { socket } = mount(<Dashboard />)
+    const row = (await screen.findByText(/started 07:26 · 40 sacks so far/)).closest(
+      '.row',
+    ) as HTMLElement
+
+    act(() => socket.emit(nextSack()))
+
+    await waitFor(() => expect(within(row).getByText(/41 sacks so far/)).toBeInTheDocument())
+    expect(within(row).queryByText(/79 sacks so far/)).toBeNull()
+  })
+
+  it('leaves the figure alone rather than showing the sum when a message omits it', async () => {
+    const { socket, view } = mount(<Dashboard />)
+    await waitFor(() =>
+      expect(view.container.querySelector('.live-count')).toHaveTextContent('40'),
+    )
+
+    // A server older than the resolved field. Reading `net` here is what put 77 on this card
+    // in the first place, so nothing moves until the refetch brings the server's own figure.
+    const older = nextSack()
+    delete (older as { count?: number }).count
+    act(() => socket.emit(older))
+
+    expect(view.container.querySelector('.live-count')).toHaveTextContent('40')
+    expect(view.container.querySelector('.live-count')).not.toHaveTextContent('79')
+  })
+
+  it('still shows both cameras and the gap between them', async () => {
+    const { view } = mount(<Dashboard />)
+    await waitFor(() => expect(view.container.querySelector('.live')).not.toBeNull())
+    const card = view.container.querySelector('.live') as HTMLElement
+    expect(within(card).getByText('Counted by 2 cameras on the same truck')).toBeInTheDocument()
+    expect(within(card).getByText('37')).toBeInTheDocument()
+    expect(
+      within(card).getByText(
+        '3 apart. Using the higher: a camera misses a sack, it does not invent one.',
+      ),
+    ).toBeInTheDocument()
   })
 })
 

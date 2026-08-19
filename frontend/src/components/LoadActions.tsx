@@ -90,8 +90,15 @@ export function useLoadActions({
     setError(null)
     try {
       await api.finishLoad(finishTarget.id)
-      // Read the load back rather than trusting the response's own echo: the count on the
-      // finished load is the consolidated one, and that is decided when it is read.
+      // Read the load back rather than trusting what the write echoed. Two reasons, and the
+      // second is why the response is discarded rather than used as a fallback:
+      //
+      // 1. A finished load's count is the resolved one — a correction, else the highest
+      //    per-camera tally — and that is decided on a READ, from rows this write does not
+      //    return.
+      // 2. The `/end` response's own `final_count` has been observed as 0 on a load that
+      //    counted. Rendering that would put a zero on the screen of a truck that was just
+      //    filled, which is the worst number this product could show.
       const saved = await api.session(finishTarget.id)
       setFinishTarget(null)
       onFinished?.(saved)

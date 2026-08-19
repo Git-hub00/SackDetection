@@ -373,6 +373,45 @@ describe("one load's page", () => {
     expect(view.container.querySelector('.stat-note')).toHaveTextContent('Counted 412')
   })
 
+  it('corrects against the load’s figure, never against the sum of its cameras', async () => {
+    // 40 and 37 seen, so the session net is 77 and the load is 40. Offering 77 here would
+    // invite a correction to a number no camera saw — and the operator is about to type over
+    // whatever this box shows.
+    api = fakeApi({
+      '/api/sessions/1042': detail({
+        ...single,
+        net_count: 77,
+        loaded_count: 77,
+        removed_count: 0,
+        per_camera: [
+          { camera_id: 1, camera_name: 'Main gate — loading side', net_count: 40, is_highest: true },
+          { camera_id: 2, camera_name: 'Main gate — wide', net_count: 37, is_highest: false },
+        ],
+        consolidated: { count: 40, gap: 3, agree: false, note: '3 apart.' },
+      }),
+      'POST /api/sessions/1042/corrections': (body: { corrected_net: number }) => ({
+        id: 1,
+        original_net: 40,
+        corrected_net: body.corrected_net,
+        reason: 'Checked against the gate register',
+        evidence_ref: null,
+        actor: 'Sri Lakshmi Rice Mill',
+        created_at: at('07:31'),
+      }),
+    })
+    mount(<LoadDetail />, { route: '/loads/1042', path: '/loads/:id' })
+    await userEvent.click(await screen.findByRole('button', { name: 'Correct this count' }))
+
+    const field = screen.getByLabelText('The right number of sacks') as HTMLInputElement
+    expect(field).toHaveValue(40)
+    expect(field).not.toHaveValue(77)
+    const box = field.closest('.modal') as HTMLElement
+    expect(within(box).getByText('40')).toBeInTheDocument()
+    expect(within(box).queryByText('77')).toBeNull()
+    // …and it says which of the two cameras' figures that is.
+    expect(within(box).getByText('the higher of 40 and 37')).toBeInTheDocument()
+  })
+
   it('records nothing when the "correction" is the number that was counted', async () => {
     api = fakeApi({ '/api/sessions/1042': single })
     mount(<LoadDetail />, { route: '/loads/1042', path: '/loads/:id' })

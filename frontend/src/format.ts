@@ -98,6 +98,23 @@ export function loadCount(load: SessionSummary | SessionDetail): number {
   return consolidated ? consolidated.count : load.net_count
 }
 
+/**
+ * What the cameras counted on this load, before any correction.
+ *
+ * The cross-check where there was one, the session's own net otherwise — and never the raw
+ * session net on a load two cameras counted, because both cameras commit their events into it
+ * and it is then the sum of what each saw. A truck carrying 40 watched by cameras that saw 40
+ * and 37 has a session net of 77, and 77 is not a number about that truck.
+ *
+ * Distinct from `loadCount`, which includes a correction. This is the figure a correction is
+ * made AGAINST, so it must be what the cameras produced rather than what somebody has already
+ * changed it to.
+ */
+export function countedByCameras(load: SessionSummary | SessionDetail): number {
+  const consolidated = (load as SessionDetail).consolidated
+  return consolidated ? consolidated.count : load.net_count
+}
+
 /** How the load came to exist, in the prototype's words. */
 export const startedBy = (mode: string): string =>
   mode === 'MANUAL' ? 'Started by hand' : 'Automatic'

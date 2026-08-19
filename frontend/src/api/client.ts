@@ -419,6 +419,14 @@ export const api = {
   /** SAC-43: there was no way to remove a camera, so every wrong URL was permanent. */
   deleteCamera: (id: number) =>
     request<void>(`/api/cameras/${id}`, { method: 'DELETE' }),
+  /**
+   * Add a camera.
+   *
+   * Build the body as a literal of exactly the fields being set. The API refuses a request
+   * field its schema does not know rather than dropping it silently, so handing it a whole
+   * `Camera` read back from `cameras()` is a 422 — `CameraOut` carries fields (`status`,
+   * `banners`, `analysis_fps`) that no request model has.
+   */
   createCamera: (body: {
     name: string
     area_id: number
@@ -429,6 +437,13 @@ export const api = {
     counts_sacks?: boolean
     detect_categories?: string[]
   }) => request<Camera>('/api/cameras', { method: 'POST', body: JSON.stringify(body) }),
+  /**
+   * Change one or more of a camera's settings.
+   *
+   * Send only the fields being changed. The type permits a wider object than the API accepts
+   * — a `Partial<Camera>` held in a variable passes structurally — and the server now refuses
+   * unknown fields, so spreading a fetched camera in here is a 422 rather than a no-op.
+   */
   updateCamera: (
     id: number,
     body: Partial<
@@ -558,6 +573,9 @@ export const api = {
    * second route if `/end` already does exactly this, and it does — so there is one URL
    * for one action rather than two that have to be kept in step. The method is named for
    * what the button says.
+   *
+   * **Its response is not a figure to display.** Callers re-read the load afterwards; see the
+   * note in `LoadActions.finish`.
    */
   finishLoad: (id: number) =>
     request<SessionSummary>(`/api/sessions/${id}/end`, { method: 'POST' }),
@@ -612,9 +630,31 @@ export type LiveMessage =
       t: 'count'
       session_id: number
       vehicle: string
+      /**
+       * **The load's count — the only figure on this message to put in front of a person.**
+       *
+       * Resolved server-side by the same function every screen and the count sheet go
+       * through: a correction if one was made, otherwise the highest per-camera tally,
+       * otherwise the session net. Advance the displayed figure from THIS.
+       */
+      count: number
+      /**
+       * The session's own net: `loaded - removed` over **every** event committed against
+       * this load, from every camera that counted it.
+       *
+       * **Not a displayable figure.** With two `counts_sacks` cameras on one loading point
+       * both commit, so this is the SUM of what they each saw — a truck carrying 40 sacks
+       * watched by cameras that saw 40 and 37 arrives here as 77. Printing it would put 77
+       * on the live card while the load's own page said 40, which is the exact fault the
+       * resolved figure above exists to prevent. It is carried because it is the truthful
+       * count of this session's events and it is the existing wire name; it is not what a
+       * screen shows.
+       */
+      net: number
+      /** Same caveat as `net`: totals over every event, so a per-camera sum once two
+       *  cameras count into one load. */
       loaded: number
       removed: number
-      net: number
       // Every total, on every message. The screen advances its figures from this, so a
       // payload carrying only the sack pair would leave People frozen until a reload —
       // right in the database and stale on the screen.

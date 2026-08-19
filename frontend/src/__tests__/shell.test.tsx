@@ -284,7 +284,11 @@ describe('starting and finishing a load, from the dashboard', () => {
             ended_at: at('08:04'),
             duration_s: 38 * 60,
           })
-          return finished
+          // What the write echoes is deliberately wrong here, because it has been wrong in
+          // real life: `/end` has returned `final_count: 0` for a load that counted. The
+          // screen must show the load as a READ reports it, so a zero echoed by the write
+          // cannot reach a truck that was just filled.
+          return { ...finished, final_count: 0, net_count: 0, loaded_count: 0 }
         },
       }),
     )
@@ -294,6 +298,8 @@ describe('starting and finishing a load, from the dashboard', () => {
     await userEvent.click(screen.getByRole('button', { name: 'Finish and save' }))
 
     expect(await screen.findByText('Sacks loaded on this truck')).toBeInTheDocument()
+    // 127 from the read, not the 0 the write echoed.
+    expect(document.querySelector('.stat-value')).toHaveTextContent('127')
     expect(screen.getByRole('status')).toHaveTextContent('Main gate · 07:26 finished — 127 sacks saved')
     expect(screen.getByText('38 min', { selector: '.stat-value' })).toBeInTheDocument()
   })

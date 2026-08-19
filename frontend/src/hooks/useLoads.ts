@@ -32,6 +32,15 @@ export const REFETCH_THROTTLE_MS = 3_000
 export const RUNNING_POLL_MS = 15_000
 
 interface LiveTotals {
+  /**
+   * The load's resolved figure, off the message's `count`.
+   *
+   * NOT `net`. Once two cameras count into one load both commit their events, so the
+   * session net is the sum of what each saw — 77 for a truck carrying 40 watched by cameras
+   * that saw 40 and 37 — while `count` is the resolution the load's own page shows. Reading
+   * the wrong one puts a number on the live card that no camera saw and no page agrees with.
+   */
+  count: number | undefined
   loaded: number
   removed: number
   net: number
@@ -51,28 +60,45 @@ export interface RunningLoads {
 
 export function useRunningLoads(): RunningLoads {
   const { resyncKey } = useLive()
-  const [tick, setTick] = useState(0)
   const [totals, setTotals] = useState<Record<number, LiveTotals>>({})
   const throttle = useRef(0)
 
-  const bump = useCallback(() => {
-    const now = Date.now()
-    if (now - throttle.current < REFETCH_THROTTLE_MS) return
-    throttle.current = now
-    setTick((n) => n + 1)
-  }, [])
-
   const open = useFetch(
     () => api.sessions({ type: 'LIVE', status: 'ACTIVE,DEPARTING', per_page: 50 }),
-    [resyncKey, tick],
+    [resyncKey],
   )
   const ids = (open.data?.items ?? []).map((load) => load.id).join(',')
   // The breakdown is only on the detail, so one call each. There is one open load per
   // loading point and a mill has a handful of points, so this is a handful of requests.
   const details = useFetch(
     () => Promise.all((open.data?.items ?? []).map((load) => api.session(load.id))),
-    [ids, resyncKey, tick],
+    [ids, resyncKey],
   )
+
+  /**
+   * Re-read, without the screen going blank first.
+   *
+   * `reload()` rather than a dependency that changes: `useFetch` deliberately drops its data
+   * when a DEPENDENCY changes, because that means a different question is being asked and the
+   * answer on screen belongs to the previous one. A refresh of the same question is not that,
+   * and driving it through a dependency made the live card unmount and remount on every
+   * count — the picture, the figures and the camera breakdown all blinking out several times
+   * a minute while a truck was being loaded.
+   *
+   * The set of open loads changing is still a dependency change (`ids`), and there the cards
+   * SHOULD go: they are about different loads.
+   */
+  const refresh = useCallback(() => {
+    open.reload()
+    details.reload()
+  }, [open.reload, details.reload])
+
+  const bump = useCallback(() => {
+    const now = Date.now()
+    if (now - throttle.current < REFETCH_THROTTLE_MS) return
+    throttle.current = now
+    refresh()
+  }, [refresh])
 
   useLiveMessages(
     useCallback(
@@ -81,6 +107,7 @@ export function useRunningLoads(): RunningLoads {
           setTotals((was) => ({
             ...was,
             [message.session_id]: {
+              count: message.count,
               loaded: message.loaded,
               removed: message.removed,
               net: message.net,
@@ -92,16 +119,16 @@ export function useRunningLoads(): RunningLoads {
         }
         // A load opening or closing changes which cards exist, so it is not throttled
         // away — the list itself is wrong until it is refetched.
-        if (message.t === 'session') setTick((n) => n + 1)
+        if (message.t === 'session') refresh()
       },
-      [bump],
+      [bump, refresh],
     ),
   )
 
   useEffect(() => {
-    const timer = window.setInterval(() => setTick((n) => n + 1), RUNNING_POLL_MS)
+    const timer = window.setInterval(refresh, RUNNING_POLL_MS)
     return () => window.clearInterval(timer)
-  }, [])
+  }, [refresh])
 
   const loads = (details.data ?? []).map((load) => {
     const live = totals[load.id]
@@ -115,11 +142,14 @@ export function useRunningLoads(): RunningLoads {
       removed_count: live.removed,
       net_count: live.net,
       human_count: live.human,
-      // The load's figure advances with the message ONLY where the server's own resolution
-      // had already come down to the session net — no correction, no per-camera tallies. A
-      // count message carries no camera, so moving a consolidated figure with it would be a
-      // second, quieter version of the consolidation rule.
-      final_count: load.final_count === load.net_count ? live.net : load.final_count,
+      // The load's figure, resolved by the server on the same read that produced the
+      // message. No ranking is re-derived here — that is what put a two-camera sum on the
+      // live card once already.
+      //
+      // A message with no `count` cannot move it: a client can find itself talking to a
+      // server older than this field, and advancing from `net` then would show the sum. The
+      // figure simply waits for the refetch, which is at most `REFETCH_THROTTLE_MS` away.
+      final_count: live.count ?? load.final_count,
     }
   })
 
@@ -127,6 +157,6 @@ export function useRunningLoads(): RunningLoads {
     loads,
     error: open.error ?? details.error,
     loading: open.loading || details.loading,
-    reload: () => setTick((n) => n + 1),
+    reload: refresh,
   }
 }

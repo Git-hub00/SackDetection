@@ -10,7 +10,7 @@
 import { useState, type ReactNode } from 'react'
 import type { SessionDetail, SessionSummary } from '../api/client'
 import { watching, type CategoryKey } from '../categories'
-import { dur, hhmm, loadCount, loadRef, minutesSince, nfmt } from '../format'
+import { countedByCameras, dur, hhmm, loadCount, loadRef, minutesSince, nfmt } from '../format'
 import { Btn, KV, Modal, Note } from './ui'
 import { NOTHING_TICKED, WhatToCount } from './WhatToCount'
 
@@ -148,10 +148,14 @@ export function CorrectCountDialog({
   onSave: (corrected: number, reason: string) => void
   onNoChange: () => void
 }) {
-  const counted = load.net_count
+  // What the cameras counted, which on a cross-checked load is the higher camera's tally and
+  // NOT the session net — the operator is about to type a number over this one, and offering
+  // them the sum of two cameras' events would invite a correction to a figure no camera saw.
+  const counted = countedByCameras(load)
   const [value, setValue] = useState(String(load.corrected_net ?? counted))
   const [reason, setReason] = useState(CORRECTION_REASONS[0])
   const [note, setNote] = useState('')
+  const consolidated = (load as SessionDetail).consolidated ?? null
 
   const submit = () => {
     const to = Number(value)
@@ -185,8 +189,16 @@ export function CorrectCountDialog({
           ['Load', `${loadRef(load.id)} · ${pointName} · ${hhmm(load.started_at)}`],
           [
             'What was counted',
-            <span className="num strong-num" key="counted">
-              {nfmt(counted)}
+            <span key="counted">
+              <span className="num strong-num">{nfmt(counted)}</span>
+              {/* Where two cameras counted, say so here too: the figure being corrected is
+                  the higher of them, and an operator checking it against a slip should see
+                  which number they are looking at. */}
+              {consolidated && (
+                <div className="sub">
+                  the higher of {consolidated.agree ? 'two cameras that agree' : `${nfmt(consolidated.count)} and ${nfmt(consolidated.count - consolidated.gap)}`}
+                </div>
+              )}
             </span>,
           ],
           ...(load.corrected_net !== null
