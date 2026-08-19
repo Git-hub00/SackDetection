@@ -524,3 +524,131 @@ earlier ones was corrected. The finding is unchanged and slightly stronger.
 | Confluence | [Amendment 1.3](https://sharpmindlabs.atlassian.net/wiki/spaces/SackDetect1/pages/166592513) · [SAC-61 solution note](https://sharpmindlabs.atlassian.net/wiki/spaces/SackDetect1/pages/166559745) · [Gate Ledger](https://sharpmindlabs.atlassian.net/wiki/spaces/SackDetect1/pages/163053569) brought current to 19 August · mentor log Update 11 |
 | Ticket | [SAC-61](https://sharpmindlabs.atlassian.net/browse/SAC-61) — created **before** the push, so the SAC-61 references already in the code resolve. |
 | Gate impact | **G1 affected**: BRD and FSD both changed version. Additions only — nothing withdrawn or reworded this time. **G5/G6 unchanged**: no new service, no new credential, no new network surface. The 422 on `detect_model` is a new input path and it is allow-listed against files already on disk rather than validated by pattern. |
+
+## SAC-62 / SAC-63 · A supplied clip found a Blocker, and then measured the model (2026-08-19)
+
+**Asked:** *"i uplode a video give this video to the model and run this and tell me how much
+sack it counted correctly and give the model accuracy … and fix the errors in the model by
+using this"*
+
+Two things came out of it, and the first is not about the model at all.
+
+### SAC-62 — every uploaded video counted zero. Blocker.
+
+`EventCommitter.commit` guards against writing into a closed session (SAC-50). It checked
+`OPEN_SESSION_STATUSES = ("ACTIVE", "DEPARTING")`. **An UPLOAD session lives in
+`PROCESSING`.** So every count from every uploaded video was refused. The upload ran to the
+end, reported **COMPLETED**, and showed **0**.
+
+Read from the database mid-run, before the fix:
+
+```
+ id |  type  |   status   | loaded_count | net_count
+  1 | UPLOAD | PROCESSING |            0 |         0
+```
+
+`ended_at` NULL, `finalized_at` NULL — the session was open. `count_events` for it: zero
+rows. The only trace was one ERROR line per refused count, whose text — *"the session is
+finalised or missing"* — was itself wrong about a session the same worker was writing to.
+
+**Module M8, the whole uploaded-video feature, counted nothing and said nothing.** Including
+FS-804, the promise that an upload can settle a disputed live count — the feature most
+likely to be reached for when somebody doubts a number. Live counting was never affected.
+
+**Introduced by a fix for a neighbouring fault**, which is a pattern this ledger has
+recorded before: *all six of round 2's blocking faults were in code written during round 1
+to fix round 1's faults.*
+
+**Why 1,349 tests missed it.** `test_uploads.py` drives `UploadRunner` with a
+`FakePipeline` — correct for what those tests are about, and it means `EventCommitter`
+never met a `PROCESSING` session in any test. The one test that did use the real pipeline
+asserts on `PipelineResult.events`, the pipeline's own report of what the FSM fired; the
+pipeline reports an event whether or not the sink stored it. **The orchestration around the
+count was covered; the count was not.**
+
+The fix is two named sets rather than one widened one, because they answer different
+questions — "is this session accepting counts?" and "is there an open live load pinning a
+category selection?". Answering the second with the first set would let an upload in
+progress silently change what the live cameras count. Conflating them is what caused this.
+
+13 new tests; **6 fail with the bug restored**, two of them driving the real pipeline and
+asserting on the `sessions` row. The other 7 pass in both states and are what prove the
+guard was corrected rather than removed.
+
+### SAC-63 — the anchor screen was a Python loop
+
+The same run exposed `postprocess_yolo` screening every anchor in Python: 5,376 rows for
+the site model, 25,200 for the default. Measured on real output, **33 ms and 179 ms a
+frame** — the latter more than the inference before it. Frame rate decides how many
+consecutive looks the counting engine gets at a sack, so this is an accuracy change
+arriving through rate.
+
+    north-out-v1   33.3 ms -> 0.3 ms   (117x)
+    cuval-v1      179.0 ms -> 1.1 ms   (168x)
+
+**The box arithmetic is deliberately NOT vectorised** — it stays the original per-row
+Python over the handful of surviving rows, because a box recomputed in float32 differs in
+its last bits and can then fall on the other side of the zone test at the moment a sack
+crosses the bed edge. The fast path decides *which* rows; the original code decides *what
+they mean*.
+
+33 equivalence tests, comparing on exact `Detection` equality with **no tolerance** — a
+tolerance would hide the one thing the file is for. The pre-SAC-63 loop is kept verbatim in
+the test file as the specification. Verified by mutation: dropping the finite check,
+dropping the objectness multiply, and reversing candidate order are each caught. **The order
+mutation was not caught at first** — random tensors never tie — so a fixture with
+deliberately equal confidences was added, since NMS breaks ties by anchor order and real
+model output does tie.
+
+### And then the model, measured against a hand tally
+
+**Eight carried sacks verified by eye** over 108–232 s of the clip, each checked in two
+frames 1.5 s apart to tell a sack from a worker's white head-cloth, cross-checked against
+the stack growing 3 layers to 5. Four configurations through the real pipeline:
+
+| Configuration | counted | correct | spurious | missed | precision | recall |
+|---|---|---|---|---|---|---|
+| **as shipped: full frame + `cuval-v1`** | **6** | **5** | 1 | 3 | **0.83** | **0.63** |
+| bars cropped + `cuval-v1` | **40+** | — | — | — | ~0.2 | — |
+| bars cropped + `north-out-v1` | 1 | 1 | 0 | 7 | 1.00 | 0.13 |
+| full frame + `north-out-v1` | 3 | 3 | 0 | 5 | 1.00 | 0.38 |
+
+**The configuration that ships today is the best of the four, and two of the three changes
+tried made it worse.** Both were changes reasoning had said should help.
+
+Cropping the letterbox bars gives 1.8× more pixels across the sacks — and 1.8× more across
+the white tarpaulin roof and the already-loaded stack, which this model cannot tell from a
+carried sack. The extra resolution bought false positives, and they became counts.
+
+`north-out-v1` on a camera it was not trained on produced **not one spurious count** and
+missed five to seven of eight. Exactly what BR-31 predicts and what the SAC-61 picker says
+on itself.
+
+**This complicates SAC-61's finding and the complication is recorded rather than smoothed
+over.** On the *other* camera `cuval-v1` put 82% of its boxes on the static sack wall and
+`north-out-v1` put none there. On *this* camera `cuval-v1` counts closest to right. Both
+measurements are sound: box placement is a proxy, **a count against a tally is the thing**,
+and where they disagree the count wins. SAC-61 got the mechanism right; it could not know
+which model a given camera should pick.
+
+### What this does and does not settle
+
+**DR-102 is narrowed, not closed.** For the first time this project has a measured count
+error against a verified tally — 6 where 8 is right, on real mill footage. But the clip
+arrived **without a tally**, so the eight are *my* count from sampled frames, and they are a
+verified **minimum**: around 184–197 s the stack gained sacks with no corridor carry
+visible, so the true figure may be 9 or 10 and every recall above is then lower. A number
+somebody can sign still needs a person at the mill writing down what they counted.
+
+**NFR-204 remains NOT MET** and no configuration change approaches it. The fix is training
+on this camera's own frames.
+
+| Field | Value |
+|---|---|
+| Commit | `a64b867` on `main` and `claude/project-flow-review-sp8opa` |
+| **Deployed** | **NO.** Standing instruction. **The VM still has SAC-62** — any upload re-analysed there counts zero until it is deployed. |
+| Documents | No version change. Both are defects in existing behaviour, not new scope, so no requirement id was added. `models/README.md` carries the measurement. |
+| Matrix | **224 ids, byte-identical.** The new test files first created FALSE coverage claims on FR-801, FR-810 and NFR-205 by naming them in docstrings — the FS-only convention exists to prevent exactly that — and those citations were removed. |
+| Suite | **1,390 backend + 88 frontend.** 46 new backend tests. ruff, ruff format, mypy (61 modules), tsc clean. |
+| Independent review | **NOT PERFORMED** — standing deviation. What backs it: the Blocker was reproduced against real footage before the fix, both fixes were verified by restoring the fault, and the model comparison was scored against a tally verified frame by frame. |
+| Gate impact | **G1 unaffected** — no requirement changed. **G5/G6 unchanged.** G6's package is materially better informed: the release notes can now state a measured count error on real footage instead of "unvalidated". |

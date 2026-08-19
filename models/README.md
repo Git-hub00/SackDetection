@@ -163,6 +163,56 @@ camera whose own model exists is being counted by the wrong one until somebody s
 Also state the reverse plainly — **setting `north-out-v1` on a camera it was not trained on
 will make counting worse, not better.** It was fitted to 1 553 frames of one view.
 
+### Counted against a hand tally, 19 August (SAC-62/SAC-63)
+
+The product owner supplied a 23-minute clip of one truck being loaded — a **different
+camera** from the one `north-out-v1` was trained on: a phone held at the tailgate looking
+into the bed, 9:16 portrait letterboxed into a 478×268 frame with the picture occupying
+only the middle 150 px.
+
+**Eight carried sacks were verified by eye** over a 124-second window (1:48–3:52), each
+checked in two frames 1.5 s apart to tell a carried sack from a worker's white head-cloth,
+and cross-checked against the stack growing from 3 layers to 5. Four configurations were
+then run through the real pipeline over that same window:
+
+| Configuration | counted | correct | spurious | missed | precision | recall |
+|---|---|---|---|---|---|---|
+| **as-shipped: full frame + `cuval-v1`** | **6** | **5** | 1 | 3 | **0.83** | **0.63** |
+| bars cropped off + `cuval-v1` | **40+** | — | — | — | ~0.2 | — |
+| bars cropped off + `north-out-v1` | 1 | 1 | 0 | 7 | 1.00 | 0.13 |
+| full frame + `north-out-v1` | 3 | 3 | 0 | 5 | 1.00 | 0.38 |
+
+**The configuration that ships today is the best of the four, and two of the three changes
+tried made it worse.** Both were things reasoning had said should help:
+
+**Cropping the letterbox bars made the default model five times worse.** The reasoning was
+sound — the bars waste 69% of the model input, and cropping gives 1.8× more pixels across
+the sacks. It also gives 1.8× more pixels across the **white tarpaulin roof and the stack
+of already-loaded sacks**, and this model cannot tell a stored sack from a carried one. So
+the extra resolution bought false positives, which became counts. The run was stopped at 8
+minutes of CPU and 40 counts — slow *because* of the over-count, with the tracker carrying
+40+ objects.
+
+**`north-out-v1` on a camera it was not trained on has perfect precision and almost no
+recall.** Not one spurious count in either configuration, and it missed five to seven of
+the eight sacks. That is exactly what BR-31 predicts and what the picker says on itself:
+*"a model fine-tuned on one camera is sharper there and close to blind on another."*
+Confirmed here by measurement rather than by assertion.
+
+**This also complicates the SAC-61 finding, and the complication is worth stating.** On the
+*other* camera, `cuval-v1` put 82% of its boxes on the static sack wall while `north-out-v1`
+put none there — which is why SAC-61 made the model a per-camera choice. On *this* camera
+`cuval-v1` counts closest to right. Both measurements are sound and they are not in
+conflict: box placement is a proxy, a **count against a tally is the thing**, and where the
+two disagree the count wins. What SAC-61 got right was the mechanism; what it could not
+know was which model any given camera should pick.
+
+**The conclusion, stated plainly: no configuration change gets this to the 0.97 floor.**
+The default undercounts by 25% on footage of a camera nobody has labelled. The fix is
+training on this camera's own frames — `training/site_dataset.py` turns a site's footage
+into assisted labels with one yes/no per carrying event, which is how `north-out-v1` was
+made. Until that runs, the number this camera produces is 6 where 8 is right.
+
 ### What each file has actually been measured at
 
 | File | Role | Labels | Precision | Recall | Clears NFR-204 (0.97)? |

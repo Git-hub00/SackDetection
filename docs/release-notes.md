@@ -1,8 +1,8 @@
-# Release notes — v1.3-pilot
+# Release notes — v1.4-pilot
 
 | Field | Value |
 |---|---|
-| Version | `1.3-pilot` (supersedes `1.2-pilot`) |
+| Version | `1.4-pilot` (supersedes `1.3-pilot`) |
 | Date | 19 August 2026 |
 | Branch | `main` (see GATES.md — the repository *default* still needs one admin click) |
 | Running at | `http://20.219.133.103/cameras` — Azure VM `SackDetection`, `Standard_D16as_v5` |
@@ -15,9 +15,123 @@ categories and is the first build to run on a deployed VM rather than a laptop;
 `1.2-pilot` (19 August) adds object storage, a session archive and the light palette,
 and records the project's first **withdrawn** requirement; `1.3-pilot` (19 August) makes
 the detector a per-camera choice, after establishing that the detector running had never
-been measured and the one that had was not running. Every
+been measured and the one that had was not running; `1.4-pilot` (19 August) fixes a Blocker
+that had every uploaded video counting zero, and carries **the first measured count error
+against a hand tally on real mill footage**. Every
 section below is cumulative — the earlier findings are kept, not overwritten, because a
 release note that deletes last week's fault list reads as a product that never had one.
+
+---
+
+## v1.4-pilot — a supplied clip found a Blocker, then measured the model (SAC-62, SAC-63)
+
+### The Blocker: every uploaded video counted zero
+
+Analysing a 23-minute clip the product owner supplied found this before anything about the
+model could be measured.
+
+`EventCommitter.commit` guards against writing counts into a **closed** load — added in
+`1.1-pilot` after counts were found landing in a load that had already been finalised. It
+did that by checking for the statuses of an open **live** load, `ACTIVE` and `DEPARTING`. An
+**uploaded** video's session sits in `PROCESSING`.
+
+**So every count from every uploaded video was refused.** The upload ran to the end, the
+progress bar filled, the status went **COMPLETED**, and the result showed **0 sacks**. Read
+straight from the database during a run, before the fix:
+
+```
+ id |  type  |   status   | loaded_count | net_count
+  1 | UPLOAD | PROCESSING |            0 |         0
+```
+
+The session was open — `ended_at` and `finalized_at` both NULL. Its event log: **zero rows.**
+The only trace anywhere was one error line per refused count, and its text was itself wrong:
+*"the session is finalised or missing"*, about a session the same worker was writing to.
+
+The whole uploaded-video feature counted nothing and said nothing — including the promise
+that an upload can settle a disputed live count, which is the feature somebody reaches for
+precisely when they doubt a number. **Live counting was never affected.**
+
+**Why 1,432 tests missed it.** The upload tests drive the runner with a stand-in pipeline —
+right for what those tests are about, and it meant the committer never met a `PROCESSING`
+session in any test. The one test that did use the real pipeline checks the pipeline's *own
+report* of what it found, and the pipeline reports a count whether or not it was stored. The
+machinery around the count was covered; the count was not.
+
+13 new tests, 6 of which fail when the bug is put back. Two of them drive the real pipeline
+and assert on the number **in the table**. The other 7 pass either way and are what prove
+the guard was corrected rather than removed.
+
+### The detector, measured against a hand tally — a first for this project
+
+**Eight carried sacks verified by eye** over a 124-second window of the clip. Each was
+checked in two frames 1.5 s apart, because a worker's white head-cloth looks like a sack in
+a single frame, and the total was cross-checked against the stack growing from 3 layers to 5.
+
+| Configuration | counted | correct | spurious | missed | precision | recall |
+|---|---|---|---|---|---|---|
+| **as it ships: full frame + the default model** | **6** | **5** | 1 | 3 | **0.83** | **0.63** |
+| letterbox bars cropped + the default model | **40+** | — | — | — | ~0.2 | — |
+| bars cropped + this site's own model | 1 | 1 | 0 | 7 | 1.00 | 0.13 |
+| full frame + this site's own model | 3 | 3 | 0 | 5 | 1.00 | 0.38 |
+
+**The configuration that ships today is the best of the four, and two of the three changes
+tried made it worse.** Both were changes that reasoning said should help.
+
+**Cropping the black bars made it five times worse.** The clip is a 9:16 phone video
+letterboxed into a landscape frame, so 69% of what the model was being shown is black, and
+cropping gives 1.8× more pixels across the sacks. It also gives 1.8× more pixels across the
+**white tarpaulin roof and the already-loaded stack** — and this model cannot tell a stored
+sack from a carried one. The extra resolution bought false positives, and false positives
+become counts. The run was stopped at 40 counts against a true 8.
+
+**This site's own model produced no spurious counts at all and missed most of the sacks.**
+It was fitted to a different camera. That is exactly what the picker warns about on itself,
+now confirmed by measurement.
+
+**It also complicates last release's finding, which is worth saying plainly.** On the other
+camera the default model put 82% of its boxes on the static sack wall while the site model
+put none there — the finding that made the detector a per-camera choice. On *this* camera the
+default counts closest to right. Both measurements are sound and they do not conflict: where
+a box lands is a **proxy**, a count against a tally is **the thing**, and where the two
+disagree the count wins. What that release got right was the mechanism; what it could not
+know was which model a given camera should pick.
+
+### Faster, by 168×, with identical output
+
+The same run exposed that the detector's post-processing screened **every anchor in a Python
+loop** — 5,376 rows for the site model, 25,200 for the default. Measured: **33 ms and 179 ms
+a frame**, the latter more than the inference before it.
+
+| | before | after |
+|---|---|---|
+| site model | 33.3 ms | **0.3 ms** |
+| default model | 179.0 ms | **1.1 ms** |
+
+That is an accuracy change and not only a speed one: the counting engine needs several
+consecutive looks at a sack, and how many it gets is set by the analysed frame rate.
+
+**The box arithmetic was deliberately left alone.** It is still the original per-row Python,
+run only over the handful of rows that survive screening, because a box recomputed in
+32-bit differs in its last bits — and a box that differs in its last bits can fall on the
+other side of the bed-edge test at the exact moment a sack crosses it.
+
+33 tests hold the new path to the old one on **exact** equality — no tolerance, because a
+tolerance would hide the only thing those tests are for. Verified by breaking it three ways;
+one of the three was **not** caught at first, because random test data never produces the
+exact ties that real model output does, so a tie fixture was added.
+
+### What this settles, and what it does not
+
+**A measured count error on real mill footage, for the first time: 6 where 8 is right.**
+
+**It does not close the accuracy sign-off.** The clip arrived **without a tally**, so the
+eight are counted from sampled frames rather than written down by somebody watching — and
+they are a verified *minimum*: at one point the stack gained sacks with no carry visible in
+the corridor, so the true figure may be 9 or 10, and every recall above would then be lower.
+
+**The 0.97 accuracy floor is still not met and no setting gets near it.** The fix is training
+on this camera's own frames.
 
 ---
 
@@ -494,8 +608,8 @@ Each is a decision with a reason, recorded in the TDD deviation register (§2.2)
 
 From `docs/test-exit-report.md` and `docs/acceptance-report.json`:
 
-- **1,437 automated tests**, all passing: **1,349 backend + 88 frontend** with a MinIO
-  reachable, or 1,432 without one — the five archive tests that need a real object store
+- **1,483 automated tests**, all passing: **1,395 backend + 88 frontend** with a MinIO
+  reachable, or 1,478 without one — the five archive tests that need a real object store
   skip loudly rather than passing on a double. Plus a CI gate holding the counting engine
   at 100% branch coverage. *(1.2-pilot: 1,379. 1.1-pilot: 1,347. 1.0.1-pilot: 997.)*
 - Static analysis clean: ruff, ruff-format, mypy (61 modules), TypeScript; bandit
@@ -565,6 +679,9 @@ This is the first release, so there is nothing to upgrade from. For future relea
 | **Live-session recording still writes no file.** The per-camera recording policy is stored and nothing consumes it. | A live load's SAC-59 archive therefore contains its counts and event log and **no video**. The archive's own README says so in as many words rather than leaving an empty folder. | Upload sessions do carry video. Recording live sessions is a build, not a fix. |
 | A session archive must be created before it can be downloaded | `GET …/archive.zip` is a 404 until `POST …/archive` has run. This is deliberate — a download that built the archive on demand would succeed on a stack whose object store had never worked. | Press **Store in object storage** on the session page first. |
 | MinIO's root credentials are the only control in front of the session video | This stack has no authentication of its own (R-06), and the store publishes ports 9000/9001. | Set `MINIO_ACCESS_KEY`/`MINIO_SECRET_KEY` to real values and keep the ports inside the operator subnet. Compose refuses to start without them rather than defaulting. |
+| **The default detector undercounts by about 25% on footage of a camera nobody has labelled.** Measured against a hand tally: 6 counted where 8 were loaded, 5 of the 6 correct. | Totals from an unlabelled camera read low. One in eight sacks is missed and about one in six counts is spurious. | Treat the figure as approximate until the model is trained on that camera's own frames. `training/site_dataset.py` builds the labels with one yes/no per carrying event. |
+| **Cropping letterbox bars off an uploaded phone video makes the default model much worse, not better** | Measured 40+ counts against a true 8. More resolution on the sacks is also more resolution on the white roof sheet and the already-loaded stack, which this model cannot tell from a carried sack. | Upload the video as it is. Do not pre-crop it. |
+| **The accuracy figure above is not a signed-off one** | The clip came without a tally, so the eight sacks were counted from sampled frames rather than written down by somebody watching — and one point in the window gained sacks with no carry visible, so the true figure may be 9 or 10. | Still needs a person at the mill counting one load and writing the number down. |
 | **The detector every camera runs by default has no measured precision or recall.** Its own evaluation file says so: *"No precision, no recall, no ground truth."* | Counts are produced by an unmeasured model. On this site's footage it puts 82% of its detections on the static wall of stored sacks, 76% of them recurring in the same place. Nothing about the numbers it produces is validated. | Select `sack-detector-north-out-v1` on the camera it was trained on (Cameras → Detection model). It is measured — 0.685/0.676 — which is short of NFR-204's floor but is the only sack model here with any figures at all. **Do not set it on a camera it was not trained on.** |
 | A camera keeps running the general default until somebody chooses otherwise | SAC-61 shipped the choice, not a change of default: nothing was switched on the operator's behalf. A site whose camera has its own model is being counted by the wrong one until the selection is made. | One dropdown per camera on the Cameras screen. |
 | Changing a camera's detector needs that camera's worker to restart | The model is loaded once at worker start, so the new one is not counting until then. Stated on the control. | Restart the camera worker, or wait for its next supervisor cycle. |
