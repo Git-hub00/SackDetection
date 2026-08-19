@@ -1,0 +1,10 @@
+{
+  "layout": "yolo11",
+  "input_size": 512,
+  "role": "counting",
+  "classes": {
+    "0": "sack",
+    "1": "vehicle"
+  },
+  "_note": "YOLO11n fine-tuned on THIS SITE's north-out camera (training/, site-north-out/mixed.yaml). Measured precision 0.6851 / recall 0.6760 / mAP50 0.6659 on a held-out split of assisted labels from that camera \u2014 short of NFR-204's 0.97 floor, so still BRING_UP, but it is the only sack model in this repository with a measured precision and recall at all. These values were previously the module defaults; written down so the file carries its own facts rather than depending on a default that happens to match."
+}

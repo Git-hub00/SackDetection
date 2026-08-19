@@ -1,0 +1,19 @@
+{
+  "layout": "yolo11",
+  "input_size": 640,
+  "role": "context",
+  "classes": {
+    "0": "person",
+    "16": "bird",
+    "17": "cat",
+    "18": "dog",
+    "19": "horse",
+    "20": "sheep",
+    "21": "cow",
+    "2": "car",
+    "3": "motorcycle",
+    "5": "bus",
+    "7": "truck"
+  },
+  "_note": "YOLOv8m, COCO-80, exported at 640. role=context: this is the model run BESIDE the sack detector so the video also shows people, vehicles and animals (SAC-40). It is NOT a counting detector and must never be offered as one \u2014 its class 0 is 'person', so a camera pointed at it would count workers as sacks. Class names here are only the subset this build draws; the full mapping is COCO_CONTEXT_MAP in detect.py."
+}

@@ -76,7 +76,10 @@ def build_pipeline(settings: Settings, factory, camera: Camera, session_id: int)
     # Resolved once and reused for the tracker's stamp: the version recorded on every
     # observation must be the model that actually produced it, not the config string
     # `auto`, which is what a session's `model_version_id` used to end up meaning.
-    detector = _detector(settings, factory)
+    # SAC-61: this camera's own detector when it has one. A model fine-tuned on one
+    # camera is sharper there and close to blind elsewhere, so the choice belongs on the
+    # camera rather than on the installation.
+    detector = _detector(settings, factory, model=camera.detect_model)
     # SAC-41/42. The live worker follows this camera's checkboxes, and the open load's
     # choice ahead of them. The DB is the authority on a short TTL rather than an
     # announcement channel, so a worker that was restarted or whose camera was offline
@@ -207,7 +210,7 @@ def _adopt_preexisting(pipeline, factory, observation, session_id: int) -> None:
         log.warning("preexisting_flag_failed", session_id=session_id, error=str(exc))
 
 
-def _detector(settings: Settings, factory=None):  # noqa: ANN001, ANN202
+def _detector(settings: Settings, factory=None, *, model: str | None = None):  # noqa: ANN001, ANN202
     """The active detector, with `model.active: auto` actually resolved.
 
     Passing the config string straight through meant the shipped default tried to
@@ -218,10 +221,12 @@ def _detector(settings: Settings, factory=None):  # noqa: ANN001, ANN202
     weights, and the context model that adds people, animals and road vehicles is
     attached in the same one place — so an upload and its own live camera cannot
     decode the same file differently or see a different set of classes in it.
+
+    `model` is this camera's own detector (SAC-61) or None for the global default.
     """
     from app.vision.model_meta import build_counting_detector
 
-    return build_counting_detector(settings, factory)
+    return build_counting_detector(settings, factory, model=model)
 
 
 class SessionGatedSink(CommitSink):

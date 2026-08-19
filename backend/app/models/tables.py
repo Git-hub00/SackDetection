@@ -63,6 +63,19 @@ class Camera(Base):
     # through to counting everything — distinct from an explicit empty list, which means
     # "count nothing" and is a decision somebody made.
     detect_categories: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    # SAC-61 · FS-1402. Which SACK DETECTOR this camera runs. NULL = global `model.active`.
+    #
+    # A detector fine-tuned on one camera is sharper there and close to blind elsewhere,
+    # so "which model" is a per-camera fact and not an installation-wide one. Measured by
+    # `tools/compare_detectors.py` on this site's own 148 s clip, 50 frames sampled: the
+    # general default put **82% of its detections on the static background stack** and 76%
+    # of them reappeared in the same place three seconds later, while the model fine-tuned
+    # on that camera put **0%** there — and ran in ~54 ms against ~296 ms.
+    #
+    # NULL rather than a copied-in default, for the same reason `detect_categories` is
+    # nullable: NULL follows the global setting when somebody changes it, a copied value
+    # freezes this camera against a decision that has moved on.
+    detect_model: Mapped[str | None] = mapped_column(Text, nullable=True)
     probe: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     calibration: Mapped[dict | None] = mapped_column(JSONB, nullable=True)  # FS-103, versioned
     # OFF | ON | ASK  (FS-902)

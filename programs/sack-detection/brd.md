@@ -3,7 +3,7 @@
 
 | Field | Value |
 |---|---|
-| Document version | 1.2 |
+| Document version | 1.3 |
 | Date | 14 August 2026 (errata 15 August; scope additions 18 and 19 August 2026) |
 | Status | Draft — pending resolution of Open Questions (Section 15) |
 | Project stage | MVP requirements |
@@ -21,6 +21,23 @@
 
 - FR-105 cited `FR-1102` for poor-view detection. No such requirement is defined anywhere in this document, and the traceability audit flagged it as a dangling cross-reference. Corrected to FR-1003 (Poor-view alert), which lists camera movement among its triggers and is what FR-105's sentence describes.
 <!-- traceability:ignore-end -->
+
+**Scope change (1.2 → 1.3), 19 August 2026.** One request — *"is that model enhanced? if
+no enhance the model and accurate detection"* — and the answer to the question it asked was
+**no**, in a way nothing in the product was showing.
+
+- The detector the system runs (`sack-detector-cuval-v1`) has **no measured precision and
+  no measured recall**; its own evaluation file says *"No precision, no recall, no ground
+  truth"*. The detector fine-tuned on this site's own camera **has** them — precision
+  0.6851, recall 0.6760 — and was not the one running. Both facts were true for four days
+  and neither appeared on any screen.
+- **New Section 10.14b: FR-1701…FR-1703, BR-31, BR-32.** A camera can nominate its own
+  detector; a detector cannot be chosen without its measured accuracy beside it; a model
+  that cannot count sacks is refused at the point it is set.
+- **No requirement is withdrawn or reworded by this change.** NFR-204's 0.97 floor is
+  untouched and is still **NOT MET** — the site-tuned model is measured at 0.685/0.676,
+  which is progress and is not the floor. DR-102 (one hand-counted clip) remains the only
+  thing that can settle it.
 
 **Scope change (1.1 → 1.2), 19 August 2026.** Four requests, and one of them is the first
 **withdrawal** this document has recorded.
@@ -364,6 +381,40 @@ the video: the session record, the full count-event log the counts derive from, 
 plain-language note of what it contains. Where a session has no video, the archive shall say
 so explicitly. A zip with an empty video folder and a broken zip are otherwise
 indistinguishable to whoever opens it.
+
+## 10.14b Detector Selection per Camera
+
+*Added in 1.3 on the product owner's request of 19 August 2026 — "is that model enhanced?
+if no enhance the model and accurate detection" — cited as **Req 19/08b**.*
+
+**FR-1701 · A camera names its own detector · Must · Req 19/08b.** Each camera shall be
+able to run a nominated detection model instead of the installation-wide default, and a
+camera that nominates none shall follow that default. A detector fine-tuned on one camera
+is materially better there and materially worse elsewhere, so "which model" is a fact about
+a camera and not about an installation.
+
+**FR-1702 · A detector cannot be chosen blind · Must · Req 19/08b.** Wherever a detector is
+offered for selection, the system shall present what has been measured about it —
+precision, recall and the provenance of the labels those came from — and shall state
+explicitly when nothing has been measured. An unmeasured model shall not be reported as
+having scored zero. Choosing between detectors by filename is choosing at random, and the
+detector shipped as the default has no measured precision or recall at all.
+
+**FR-1703 · A model that cannot count sacks cannot be selected · Must · Req 19/08b.** The
+system shall refuse a nominated detector that is not an installed sack detector, at the
+point it is set rather than when a worker next starts. A file that cannot be used shall
+still be listed, with the reason it cannot. The context model (BR-19a) is a valid model
+file whose first class is `person`; accepted for counting it would report workers as sacks,
+at plausible confidence and with no other symptom.
+
+**BR-31 · The general model remains the default · Req 19/08b.** The installation-wide
+default shall remain the detector that transfers to an unlabelled camera. A site-specific
+model shall never become the default by accident of file ordering or of being newest.
+
+**BR-32 · An upload is analysed with the camera's own detector · Req 19/08b.** Where an
+uploaded file names a camera, it shall be analysed with that camera's nominated detector.
+An upload exists to settle a disputed live count (FR-801, FR-804); analysed with a
+different detector it is guaranteed to disagree about the same footage.
 
 ## 10.14 Object Categories & Selective Counting
 

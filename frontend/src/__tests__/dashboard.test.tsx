@@ -176,6 +176,47 @@ const CAMERA = {
   recording_retention_days: null,
   // SAC-42: null is "never configured", which the backend resolves to everything.
   detect_categories: null as string[] | null,
+  // SAC-61: null is "the global default", not "no detector".
+  detect_model: null as string | null,
+}
+
+/** SAC-61. The two detectors this repository actually ships, with their real figures.
+ *
+ *  Real numbers rather than round ones, because the property under test is that an
+ *  UNMEASURED model is rendered differently from a measured one — and a fixture that gave
+ *  both of them numbers could not tell those two renderings apart. */
+const DEFAULT_DETECTOR = {
+  path: 'models/sack-detector-cuval-v1.onnx',
+  name: 'sack-detector-cuval-v1',
+  is_default: true,
+  layout: 'yolov5',
+  input_size: 640,
+  classes: ['sack'],
+  precision: null as number | null,
+  recall: null as number | null,
+  map50: null as number | null,
+  label_provenance: 'none' as string | null,
+  caveat: 'No precision, no recall, no ground truth.',
+  meets_floor: false,
+  measured: false,
+  problem: null as string | null,
+}
+
+const SITE_DETECTOR = {
+  path: 'models/sack-detector-north-out-v1.onnx',
+  name: 'sack-detector-north-out-v1',
+  is_default: false,
+  layout: 'yolo11',
+  input_size: 512,
+  classes: ['sack', 'vehicle'],
+  precision: 0.6851 as number | null,
+  recall: 0.676 as number | null,
+  map50: 0.6659 as number | null,
+  label_provenance: 'assisted' as string | null,
+  caveat: null as string | null,
+  meets_floor: false,
+  measured: true,
+  problem: null as string | null,
 }
 
 const routes: Record<string, unknown> = {}
@@ -224,6 +265,7 @@ beforeEach(() => {
       level: 'OK',
     },
     '/api/models': [],
+    '/api/detectors': [DEFAULT_DETECTOR, SITE_DETECTOR],
     // SAC-42: vocabulary and timing only. The selection lives on each camera and on the
     // open load.
     '/api/detection-categories': {
@@ -1563,5 +1605,114 @@ describe('storing a session as a zip', () => {
     mount(<SessionDetail />, '/sessions/7', '/sessions/:id')
     fireEvent.click(await screen.findByRole('button', { name: /Store in object storage/ }))
     expect(await screen.findByText(/no video was recorded for this session/)).toBeTruthy()
+  })
+})
+
+describe('choosing which detector a camera counts with (SAC-61 · FS-1403)', () => {
+  /**
+   * The point of these tests is the *accuracy figures*, not the dropdown.
+   *
+   * A picker that offered two filenames would be a picker that makes the choice at
+   * random — and the two filenames here are a detector with no measured accuracy at all
+   * and one measured at 68.5% / 67.6%. Every case below asserts that the difference
+   * between those two reaches the screen, because the one thing this control must not do
+   * is present an unmeasured model as an equal option.
+   */
+
+  it('shows the measured accuracy on each option, and says so when there is none', async () => {
+    mount(<Settings />)
+    const select = (await screen.findByLabelText('Detection model')) as HTMLSelectElement
+    const options = Array.from(select.options).map((o) => o.textContent ?? '')
+
+    // The default, which has never been measured. The words matter: "never measured" is
+    // not the same claim as 0%, and a UI that showed 0% would be the more confident of
+    // the two while being the wrong one.
+    expect(options[0]).toContain('sack-detector-cuval-v1')
+    expect(options[0]).toContain('never measured')
+    expect(options[0]).not.toContain('0.0%')
+
+    // The site-tuned one, with its real figures and where its labels came from.
+    expect(options[1]).toContain('precision 68.5%')
+    expect(options[1]).toContain('recall 67.6%')
+    expect(options[1]).toContain('assisted labels')
+  })
+
+  it('warns that the selected model has no measured accuracy at all', async () => {
+    // A camera on the default is a camera counting with an unmeasured detector. That is
+    // the state the whole system was in for four days with nothing on any screen saying
+    // so, so it is asserted here rather than left as a comment.
+    mount(<Settings />)
+    expect(
+      await screen.findByText(/sack-detector-cuval-v1 has no measured accuracy/),
+    ).toBeTruthy()
+  })
+
+  it('warns that a measured model is still below the floor, with its numbers', async () => {
+    // 68.5% is progress and it is not enough. The banner has to say both, because "we
+    // measured it" reads as "it passed" unless the number is next to the floor.
+    routes['/api/cameras'] = [{ ...CAMERA, detect_model: SITE_DETECTOR.path }]
+    mount(<Settings />)
+    const note = await screen.findByText(/below the 97% required/)
+    expect(note.textContent).toContain('precision 68.5%')
+    expect(note.textContent).toContain('sack-detector-north-out-v1')
+  })
+
+  it('sends the chosen path, and the empty string to go back to the default', async () => {
+    const sent: string[] = []
+    routes['PUT /api/cameras/1'] = (body?: string) => {
+      sent.push(body ?? '')
+      return { ...CAMERA, detect_model: JSON.parse(body ?? '{}').detect_model || null }
+    }
+    mount(<Settings />)
+    const select = (await screen.findByLabelText('Detection model')) as HTMLSelectElement
+
+    fireEvent.change(select, { target: { value: SITE_DETECTOR.path } })
+    await waitFor(() => expect(sent.length).toBe(1))
+    expect(JSON.parse(sent[0]).detect_model).toBe(SITE_DETECTOR.path)
+
+    // Back to the default. `""`, not null — null on a PUT means "not part of this
+    // request", so sending it would leave the override in place while the screen showed
+    // it cleared.
+    fireEvent.change(select, { target: { value: '' } })
+    await waitFor(() => expect(sent.length).toBe(2))
+    expect(JSON.parse(sent[1]).detect_model).toBe('')
+  })
+
+  it('puts the selection back when the server refuses it', async () => {
+    // A select showing a model the server did not accept is the screen lying about which
+    // detector this camera counts with — and the number it produces would then be
+    // attributed to the wrong model in any later dispute.
+    routes['PUT /api/cameras/1'] = () => {
+      throw new Error("'models/typo.onnx' is not an installed counting detector")
+    }
+    mount(<Settings />)
+    const select = (await screen.findByLabelText('Detection model')) as HTMLSelectElement
+    fireEvent.change(select, { target: { value: SITE_DETECTOR.path } })
+
+    expect(await screen.findByText(/is not an installed counting detector/)).toBeTruthy()
+    await waitFor(() => expect(select.value).toBe(''))
+  })
+
+  it('offers an unusable detector but will not let it be selected', async () => {
+    // Listed with its reason rather than filtered out. An operator who has just written a
+    // sidecar with a typo needs to see the typo; a model that silently does not appear
+    // teaches them nothing and looks like the install failed.
+    routes['/api/detectors'] = [
+      DEFAULT_DETECTOR,
+      { ...SITE_DETECTOR, problem: "names layout 'yolov9', which this build cannot decode" },
+    ]
+    mount(<Settings />)
+    const select = (await screen.findByLabelText('Detection model')) as HTMLSelectElement
+    const broken = Array.from(select.options).find((o) => o.value === SITE_DETECTOR.path)
+    expect(broken?.disabled).toBe(true)
+    expect(broken?.textContent).toContain('unusable')
+  })
+
+  it('says the change needs a worker restart rather than implying it is live', async () => {
+    // The category checkboxes ARE re-read on a TTL and say so. The detector is loaded once
+    // at worker start, so repeating that wording here would be false in the direction that
+    // matters: an operator would believe the new model was already counting.
+    mount(<Settings />)
+    expect(await screen.findByText(/Takes effect when this camera's worker next starts/)).toBeTruthy()
   })
 })

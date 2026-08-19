@@ -121,6 +121,62 @@ alphabetical accident is exactly the kind of invisible decision this project avo
 Switch by editing `model.active`, or by activating a row in `model_versions`, which
 outranks the config either way.
 
+### Or per camera (SAC-61) — which is usually what you want
+
+`model.active` chooses one detector for the whole installation. `cameras.detect_model`
+chooses one for a **single camera**, and `GET /api/detectors` lists what is installable
+along with what each has been measured at. Set it on the camera's card in Settings; NULL
+means "follow the global default", which is different from writing the default's path in —
+a NULL follows `model.active` when somebody changes it, a copied path does not.
+
+This exists because the two detectors here are not better and worse; they are general and
+specific. Measured by `tools/compare_detectors.py` on this site's own 148-second clip, 50
+frames sampled one every three seconds at confidence ≥ 0.35:
+
+| | boxes | on the sack wall | repeating in place | median box | ms/frame |
+|---|---|---|---|---|---|
+| **cuval-v1** — the shipped default | 112 | **92 (82.1%)** | **83 (75.5%)** | 0.78% of frame | ~296 |
+| **north-out-v1** — tuned on this camera | 20 | **0 (0.0%)** | **0 (0.0%)** | 3.13% of frame | ~54 |
+
+The camera looks at a bed with a wall of stored sacks behind it. A box on that wall is not
+wrong about there being a sack — it is wrong about the question, which is what is being
+*carried*. "Repeating in place" is a box at the same coordinates three seconds later; a
+carried sack moves, so those are furniture. cuval fired on all 50 sampled frames;
+north-out on 18 of them, and at t = 60 s it found a carried sack cuval missed entirely.
+
+**None of that is precision or recall and it is not offered as either.** It cannot say
+which model counts correctly. It does say the running model spends four fifths of its
+output on a wall, and it is reproducible:
+
+```
+python3 tools/compare_detectors.py <clip>.mp4 \
+    models/sack-detector-cuval-v1.onnx models/sack-detector-north-out-v1.onnx
+```
+
+Add `--render out.mp4` to watch them disagree. Worth doing once: cuval's two persistent
+boxes on the sack wall are obvious in a single glance and took three separate measurements
+to establish from numbers alone.
+
+**So: the general model stays the default, and the camera that has its own model should be
+set to it.** A fresh clone has no labelled footage and needs the model that transfers; a
+camera whose own model exists is being counted by the wrong one until somebody says so.
+Also state the reverse plainly — **setting `north-out-v1` on a camera it was not trained on
+will make counting worse, not better.** It was fitted to 1 553 frames of one view.
+
+### What each file has actually been measured at
+
+| File | Role | Labels | Precision | Recall | Clears NFR-204 (0.97)? |
+|---|---|---|---|---|---|
+| `sack-detector-cuval-v1.onnx` | counting (**default**) | **none** | — | — | no — never measured |
+| `sack-detector-north-out-v1.onnx` | counting | assisted | 0.6851 | 0.6760 | no — measured, below floor |
+| `coco-context-yolov8m.onnx` | context (configured) | n/a | n/a | n/a | n/a — counts nothing |
+| `coco-context-yolov8n.onnx` | context (reference only) | n/a | n/a | n/a | n/a — counts nothing |
+
+**The default has no measured accuracy at all**, and a dash in that table is not a zero:
+`0.0` would be a measurement that failed, and nobody made one. That is why the API returns
+`null` and the picker says *"never measured"* — the two are opposite claims and the number
+is the more confident of them.
+
 ## The `.meta.json` sidecar is not optional decoration
 
 These two models have **different output layouts**. A YOLOv5 export carries an
@@ -132,6 +188,14 @@ class score and the detector returns confident, plausible, wrong boxes.
 So the layout travels with the file, and `app/vision/model_meta.py` reads it. A model
 with no sidecar is assumed to be what the synthetic pipeline has always produced
 (YOLO11, 512 px, `sack`/`vehicle`), because that is what every such model actually is.
+
+`role` (SAC-61) is the second load-bearing field, and it exists for a sharper version of
+the same problem. Both context models here are COCO exports whose **class 0 is `person`**.
+Nothing in a filename or a tensor shape separates them from a sack detector, so a camera
+pointed at one would count every worker on the bed as a sack — at plausible confidence,
+with "sack" drawn on each box, and a believable number on the dashboard. `role: context`
+keeps them out of `GET /api/detectors` and makes the API refuse them by path, and the
+default is `counting` because that is what every model predating the field is.
 
 ## Why a binary is in git at all
 

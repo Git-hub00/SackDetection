@@ -19,11 +19,12 @@
  */
 
 import { useState } from 'react'
-import { api, type Area, type Camera } from '../api/client'
+import { api, type Area, type Camera, type Detector } from '../api/client'
 import { useFetch } from '../hooks/useFetch'
 import { useLive } from '../ws/LiveContext'
 import { CalibrationEditor, type Point } from '../components/CalibrationEditor'
 import { DetectionCategories } from '../components/DetectionCategories'
+import { DetectorPicker } from '../components/DetectorPicker'
 import { LiveCamera } from '../components/LiveCamera'
 import { LiveCount } from '../components/LiveCount'
 import {
@@ -56,6 +57,9 @@ export function CamerasOnly() {
   // The server's category vocabulary and the workers' apply delay. NOT a selection any
   // more (SAC-42) — that lives on each camera and on the open load.
   const vocabulary = useFetch(() => api.detectionCategories(), [resyncKey])
+  // SAC-61. The detectors installed on the box, so the picker offers a choice with its
+  // measured accuracy attached rather than a text box that accepts a typo.
+  const detectors = useFetch(() => api.detectors(), [resyncKey])
   const open = useFetch(() => api.sessions({ status: 'ACTIVE,DEPARTING', per_page: 1 }), [
     resyncKey,
   ])
@@ -115,7 +119,13 @@ export function CamerasOnly() {
           />
         </Panel>
       ))}
-      <Cameras cameras={list} areas={areas.data ?? []} error={cameras.error} onChanged={reloadAll} />
+      <Cameras
+        cameras={list}
+        areas={areas.data ?? []}
+        detectors={detectors.data ?? []}
+        error={cameras.error}
+        onChanged={reloadAll}
+      />
       {/* Only while there are none. A camera cannot be created without an area, so this
           panel has to exist to bootstrap a fresh install — but once one exists it is
           furniture on a screen whose job is to show a camera and a count. */}
@@ -133,6 +143,7 @@ export function Settings() {
   const health = useFetch(() => api.health(), [resyncKey])
   const storage = useFetch(() => api.storage(), [resyncKey])
   const models = useFetch(() => api.models(), [resyncKey])
+  const detectors = useFetch(() => api.detectors(), [resyncKey])
 
   const reloadAll = () => {
     areas.reload()
@@ -140,6 +151,7 @@ export function Settings() {
     health.reload()
     storage.reload()
     models.reload()
+    detectors.reload()
   }
 
   return (
@@ -147,6 +159,7 @@ export function Settings() {
       <Cameras
         cameras={cameras.data ?? []}
         areas={areas.data ?? []}
+        detectors={detectors.data ?? []}
         error={cameras.error}
         onChanged={reloadAll}
       />
@@ -243,11 +256,15 @@ function RecordingControls({
 function Cameras({
   cameras,
   areas,
+  detectors,
   error,
   onChanged,
 }: {
   cameras: Camera[]
   areas: { id: number; name: string }[]
+  /** SAC-61. Installed detectors, passed in rather than fetched here so both screens
+   *  that render this panel show the same list from the same request. */
+  detectors: Detector[]
   error: string | null
   onChanged: () => void
 }) {
@@ -455,6 +472,15 @@ function Cameras({
                     ? 'calibrated'
                     : 'not calibrated — counting the whole frame, not the loading zone'}
                 </span>
+              </div>
+
+              {/* SAC-61 · FS-1403. Which model this camera counts with, and what that
+                  model has been measured at. On the card rather than folded into
+                  Technical details: the default detector has no measured accuracy at
+                  all, and that is the first thing an operator should be able to see
+                  about their own counts. */}
+              <div className="mt-3 border-t border-line pt-3">
+                <DetectorPicker camera={camera} detectors={detectors} onChanged={onChanged} />
               </div>
 
               {/* A moved camera looks configured and counts nothing, so the

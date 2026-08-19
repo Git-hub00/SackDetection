@@ -53,9 +53,19 @@ pytestmark = pytest.mark.postgres
 
 AT = datetime(2026, 8, 19, 7, 0, tzinfo=UTC)
 MINIO_ENDPOINT = os.environ.get("MINIO_TEST_ENDPOINT", "").strip()
+MINIO_KEY = os.environ.get("MINIO_ACCESS_KEY", "").strip()
+MINIO_SECRET = os.environ.get("MINIO_SECRET_KEY", "").strip()
+# All three, not just the endpoint. Guarding on the endpoint alone let a half-configured
+# run reach the fixture and die on `KeyError: 'MINIO_ACCESS_KEY'` — four tracebacks whose
+# text is a missing dictionary key, about a person who set one variable out of three. The
+# skip reason names what is missing instead, which is the same rule this module applies to
+# the store it tests: never report a failure in terms the reader has to decode.
 needs_minio = pytest.mark.skipif(
-    not MINIO_ENDPOINT,
-    reason="set MINIO_TEST_ENDPOINT to run the archive tests against a real MinIO",
+    not (MINIO_ENDPOINT and MINIO_KEY and MINIO_SECRET),
+    reason=(
+        "set MINIO_TEST_ENDPOINT, MINIO_ACCESS_KEY and MINIO_SECRET_KEY to run the "
+        "archive tests against a real MinIO"
+    ),
 )
 
 
@@ -381,8 +391,8 @@ class TestAgainstRealMinio:
 
         return MinioObjectStore(
             endpoint=MINIO_ENDPOINT,
-            access_key=os.environ["MINIO_ACCESS_KEY"],
-            secret_key=os.environ["MINIO_SECRET_KEY"],
+            access_key=MINIO_KEY,
+            secret_key=MINIO_SECRET,
             bucket=f"sackcount-test-{uuid4().hex[:12]}",
             secure=False,
         )

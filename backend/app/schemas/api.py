@@ -93,6 +93,13 @@ class CameraPatch(Model):
     #: not need to be: an operator clears it by ticking everything, which is what "not
     #: chosen" resolves to anyway.
     detect_categories: list[str] | None = None
+    #: SAC-61. Which sack detector this camera runs. `""` clears it back to the global
+    #: default; `None` means "not part of this request", like every other field here.
+    #:
+    #: The empty string is a real value rather than a quirk: a model fine-tuned on this
+    #: camera can be wrong for it later — a re-mount, a new lens — and an operator needs a
+    #: way back to the default without knowing what the default is called.
+    detect_model: str | None = None
 
 
 class BedBand(Model):
@@ -163,6 +170,13 @@ class CameraOut(Model):
     #: everything — deliberately distinct from `[]`, which is an operator having chosen to
     #: count nothing. The UI has to be able to tell those apart to render the right thing.
     detect_categories: SelectionList = None
+    #: SAC-61. This camera's own sack detector, or `None` for the global default.
+    #:
+    #: Reported so an operator can see WHICH model produced a count on WHICH camera. A
+    #: dashboard that showed one model name for an installation running two of them would
+    #: attribute a number to the wrong detector, which is the kind of wrong that survives
+    #: into a dispute six months later.
+    detect_model: str | None = None
 
 
 # ── Sessions ───────────────────────────────────────────────────────────────
@@ -451,6 +465,41 @@ class ModelVersionOut(Model):
     #: Whether this model cleared NFR-204. Computed from the metrics by the same
     #: rule the bring-up banner uses, so the table and the banner cannot disagree.
     validated: bool = False
+
+
+class DetectorOut(Model):
+    """One installed sack detector, offered as a choice with its evidence attached.
+
+    SAC-61 · FS-1401. `precision`/`recall` are `None` when nobody measured them, and that
+    is the whole reason this response exists rather than a list of filenames: the detector
+    this repository ships as the default has never been measured, the one fine-tuned on
+    this site's own camera has, and choosing between them on name alone is choosing at
+    random. A `None` here must be rendered as "never measured" and never as a zero.
+    """
+
+    #: The value to send back as `CameraPatch.detect_model`. Repo-relative, the same
+    #: spelling `config.yaml`'s `model.active` uses.
+    path: str
+    name: str
+    #: Whether this is what `model.active` names — i.e. what a camera with no override
+    #: is running right now.
+    is_default: bool
+    layout: str
+    input_size: int
+    classes: list[str]
+    precision: float | None = None
+    recall: float | None = None
+    map50: float | None = None
+    label_provenance: str | None = None
+    #: The evaluation's own sentence about what was *not* measured, verbatim.
+    caveat: str | None = None
+    #: True only when precision and recall are both present and both clear NFR-204's
+    #: 0.97 floor. Unmeasured is False, not unknown.
+    meets_floor: bool = False
+    measured: bool = False
+    #: Why this file cannot be chosen, when it cannot. Present in the list rather than
+    #: filtered out of it, so an operator whose sidecar has a typo can see the typo.
+    problem: str | None = None
 
 
 class StorageOut(Model):

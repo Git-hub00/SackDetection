@@ -1,8 +1,8 @@
-# Release notes — v1.2-pilot
+# Release notes — v1.3-pilot
 
 | Field | Value |
 |---|---|
-| Version | `1.2-pilot` (supersedes `1.1-pilot`) |
+| Version | `1.3-pilot` (supersedes `1.2-pilot`) |
 | Date | 19 August 2026 |
 | Branch | `main` (see GATES.md — the repository *default* still needs one admin click) |
 | Running at | `http://20.219.133.103/cameras` — Azure VM `SackDetection`, `Standard_D16as_v5` |
@@ -13,9 +13,122 @@
 first contact with real mill footage; `1.1-pilot` (17–18 August) adds the four object
 categories and is the first build to run on a deployed VM rather than a laptop;
 `1.2-pilot` (19 August) adds object storage, a session archive and the light palette,
-and records the project's first **withdrawn** requirement. Every
+and records the project's first **withdrawn** requirement; `1.3-pilot` (19 August) makes
+the detector a per-camera choice, after establishing that the detector running had never
+been measured and the one that had was not running. Every
 section below is cumulative — the earlier findings are kept, not overwritten, because a
 release note that deletes last week's fault list reads as a product that never had one.
+
+---
+
+## v1.3-pilot — the measured model was not the one running (SAC-61)
+
+### The finding, which is most of this release
+
+Asked: *"is that model enhanced? if no enhance the model and accurate detection"*. The
+honest answer was **no**, and for a reason nothing in the product was showing.
+
+| | measured precision | measured recall | labels | running? |
+|---|---|---|---|---|
+| `sack-detector-cuval-v1` | **none** | **none** | none | **yes — the default** |
+| `sack-detector-north-out-v1` | 0.6851 | 0.6760 | assisted, this camera | no |
+
+The active detector's own evaluation file says, verbatim: *"No precision, no recall, no
+ground truth."* The detector fine-tuned on this site's own camera has both figures. **The
+measured model was not the one running**, and the Settings screen showed one line — "Active
+model" — with no way to change it and nothing about what it had scored.
+
+### What was measured instead, since one model had no labels at all
+
+`tools/compare_detectors.py` ships with this release so the numbers can be re-derived. On
+this site's own 148-second clip, 50 frames sampled one every three seconds, confidence
+≥ 0.35:
+
+| | boxes | on the static sack wall | repeating in place | median box | ms/frame |
+|---|---|---|---|---|---|
+| cuval-v1 (the default) | 112 | **92 (82.1%)** | **83 (75.5%)** | 0.78% of frame | ~296 |
+| north-out-v1 (this camera) | 20 | **0 (0.0%)** | **0 (0.0%)** | 3.13% of frame | ~54 |
+
+The camera watches a bed with a wall of stored sacks behind it. A box on that wall is not
+wrong about there being a sack — it is wrong about the question, which is what is being
+*carried*. A box at the same coordinates three seconds later is furniture, because a carried
+sack moves. **Neither number is precision or recall and neither is presented as one.** What
+they establish is that the running detector spends four fifths of its output on a wall — and
+that a detection *rate*, which is all the default's evaluation contains, cannot tell finding
+many sacks apart from finding one wall many times.
+
+Add `--render out.mp4` to watch it: cuval fires two persistent boxes on the sack wall in
+nearly every frame, and at t = 60 s missed a carried sack north-out found. The letterbox and
+post-process path was checked first and is correct — there is no preprocessing bug here.
+
+### What an operator gets
+
+**A "Detection model" control on each camera card**, showing every installed detector with
+its measured precision and recall, or the words **"never measured"**. The selected model's
+shortfall against NFR-204 is stated on the same screen. Choosing the default is labelled
+with the default's own name and figures, because "use the default" is useless to somebody
+who does not know what the default is.
+
+It says the change **takes effect when that camera's worker next starts** — not "within N
+seconds" like the category checkboxes, because the detector is loaded once at start and the
+other wording would be false in the direction that matters.
+
+### What this release deliberately does not do
+
+- **The default is unchanged.** north-out-v1 was fitted to 1 553 frames of one view and is
+  expected to be worse elsewhere, so promoting it globally trades a known weakness for an
+  unmeasured one. **This means an operator action is still required:** the site's camera goes
+  on counting with cuval-v1 until somebody selects the other model on the Cameras screen.
+- **No model got better.** Nothing here raises accuracy on unlabelled footage. That needs
+  labelled frames from the new 4 MP camera, which do not exist yet.
+- **NFR-204 is still NOT MET.** 0.685/0.676 is progress and it is not the 0.97 floor.
+  DR-102 — one clip with a human tally — remains the only thing that can settle it, and the
+  bring-up banner stays up.
+- **Setting the site model on a camera it was not trained on will make counting worse.**
+  Said on the control itself, not only here.
+
+### Two things a reader should check
+
+**A model that cannot count sacks cannot be selected.** `models/coco-context-yolov8m.onnx`
+is a real file that really loads and whose class 0 is `person`; accepted as a camera's sack
+detector it would report every worker on the bed as a sack, at plausible confidence, with
+"sack" drawn on each box and no other symptom. Validation is therefore against the catalogue
+of *counting* detectors and not against the filesystem, it happens when the value is set
+rather than when a worker starts, and it lives in the resolver rather than the dropdown — a
+list the UI filters is a list an API caller goes around.
+
+**An unusable file is listed with its reason, not hidden.** A detector whose sidecar cannot
+be read appears in the list, greyed, carrying the reason. Filtering it out would leave an
+operator who has just made a typo looking at a list that does not contain their model with
+nothing anywhere saying why.
+
+### One fix in the test harness
+
+The MinIO archive tests guarded on `MINIO_TEST_ENDPOINT` alone while the fixture also
+needed `MINIO_ACCESS_KEY` and `MINIO_SECRET_KEY`. Setting one variable of three gave four
+`KeyError` tracebacks rather than a skip naming what was missing. All three are now
+required and the skip reason lists them.
+
+### A correction to numbers I published earlier today
+
+An earlier ad-hoc pass over the same clip gave 84 boxes, 77% on the wall and 59% repeating.
+The committed tool gives 112, 82.1% and 75.5%, because it runs each file through
+`build_detector` — the real decode path with the real NMS — instead of my own post-process.
+**The tool's figures are the ones in every document**; the earlier ones were corrected
+wherever they appeared. The finding is unchanged and slightly stronger.
+
+### Under the hood
+
+| | |
+|---|---|
+| Schema | `cameras.detect_model text NULL` (migration `d9ec3f4a5b82`). NULL means "follow `model.active`" — a copied path would freeze the camera against a default that has since changed. |
+| API | `GET /api/detectors` (installable detectors with their evidence — distinct from `/api/models`, which lists registry rows); `PUT /api/cameras/{id}` accepts `detect_model`, `""` clears it, an unknown value is a 422 naming what does exist. |
+| Sidecars | `role: counting` / `role: context` added to `<weights>.meta.json`. The two COCO files now declare themselves; `north-out-v1` gained a sidecar stating the facts it had been getting from module defaults. |
+| Uploads | An upload naming a camera is analysed with that camera's detector (FR-804, BR-32). A different one guarantees the upload disagrees with the live count about the same footage, which is the one question an upload exists to settle. |
+| Documents | BRD 1.2 → **1.3** (§10.14b: FR-1701…FR-1703, BR-31, BR-32); FSD 1.2 → **1.3** (module M14: FS-1401…FS-1404) |
+| Matrix | **224 ids**, all 9 new ones COVERED or COVERED-VIA. 1 gap (FR-102 — needs the mill) and 33 implemented-but-untested, both unchanged. |
+| Tests | **1,349 backend + 88 frontend** with a MinIO reachable; 1,344 + 5 skipped without one. 51 new backend, 7 new frontend. ruff, ruff format, mypy (61 modules), tsc clean. |
+| Verification | Three deliberate mutations of the new backend code — validate by `is_file()` instead of the catalogue, ignore the override, drop the role guard — each caught by 3–4 tests; three more on the frontend, each caught. Independent review **NOT PERFORMED** (standing deviation, GATES.md). |
 
 ---
 
@@ -381,23 +494,28 @@ Each is a decision with a reason, recorded in the TDD deviation register (§2.2)
 
 From `docs/test-exit-report.md` and `docs/acceptance-report.json`:
 
-- **1,379 automated tests**, all passing: **1,298 backend + 81 frontend** with a MinIO
-  reachable, or 1,374 without one — the five archive tests that need a real object store
+- **1,437 automated tests**, all passing: **1,349 backend + 88 frontend** with a MinIO
+  reachable, or 1,432 without one — the five archive tests that need a real object store
   skip loudly rather than passing on a double. Plus a CI gate holding the counting engine
-  at 100% branch coverage. *(1.1-pilot: 1,347. 1.0.1-pilot: 997.)*
-- Static analysis clean: ruff, ruff-format, mypy (60 modules), TypeScript; bandit
+  at 100% branch coverage. *(1.2-pilot: 1,379. 1.1-pilot: 1,347. 1.0.1-pilot: 997.)*
+- Static analysis clean: ruff, ruff-format, mypy (61 modules), TypeScript; bandit
   clean apart from one informational finding on the intentional ffmpeg subprocess.
-- Traceability (`docs/traceability.md`, regenerated 19 August): **215 requirement ids**.
-  BRD 1.2 adds FR-1601…FR-1603, FR-1604, FR-1605, BR-29, BR-30, NFR-206 and FSD 1.2 adds
-  FS-1301…FS-1306; every one is covered by code and a test. Still **one** gap (FR-102,
-  additional cameras — needs the mill) and 33 implemented-but-untested, both unchanged
-  since 1.0.1.
+- Traceability (`docs/traceability.md`, regenerated 19 August): **224 requirement ids**.
+  BRD 1.3 adds FR-1701…FR-1703, BR-31, BR-32 and FSD 1.3 adds FS-1401…FS-1404; every one
+  is covered by code and a test. Still **one** gap (FR-102, additional cameras — needs the
+  mill) and 33 implemented-but-untested, both unchanged since 1.0.1.
 - Writing those ids down found three more reporting faults, each fixed: NFR-206 fell
   through an FS whose only reference was a *test*; FS-1305 was named by a module and no
   test; and **FS-603 became a GAP the moment its implementation was withdrawn** — which
   reads as *work somebody should do* about work that was deliberately undone. It is now
   struck through and excluded from the audit by the same block markers the BRD's errata
   uses.
+- **1.3-pilot's verification, in the absence of an independent reviewer:** three deliberate
+  mutations of the new backend code — validating a detector path with `Path.is_file()`
+  instead of against the catalogue, ignoring the per-camera override, removing the sidecar
+  `role` guard — and three on the frontend. Each was caught by 3–4 of the new tests. The
+  `is_file()` mutation is the one worth naming: it is the plausible wrong implementation,
+  and it is the one that would let a COCO export be selected as a sack detector.
 - `npm audit`: **0 vulnerabilities** at any severity. `pip-audit`: clean.
 - Non-functional requirements: **8 met, 11 not verifiable on the build host, 0
   failed.** Each unverifiable one names why and what would settle it.
@@ -447,6 +565,9 @@ This is the first release, so there is nothing to upgrade from. For future relea
 | **Live-session recording still writes no file.** The per-camera recording policy is stored and nothing consumes it. | A live load's SAC-59 archive therefore contains its counts and event log and **no video**. The archive's own README says so in as many words rather than leaving an empty folder. | Upload sessions do carry video. Recording live sessions is a build, not a fix. |
 | A session archive must be created before it can be downloaded | `GET …/archive.zip` is a 404 until `POST …/archive` has run. This is deliberate — a download that built the archive on demand would succeed on a stack whose object store had never worked. | Press **Store in object storage** on the session page first. |
 | MinIO's root credentials are the only control in front of the session video | This stack has no authentication of its own (R-06), and the store publishes ports 9000/9001. | Set `MINIO_ACCESS_KEY`/`MINIO_SECRET_KEY` to real values and keep the ports inside the operator subnet. Compose refuses to start without them rather than defaulting. |
+| **The detector every camera runs by default has no measured precision or recall.** Its own evaluation file says so: *"No precision, no recall, no ground truth."* | Counts are produced by an unmeasured model. On this site's footage it puts 82% of its detections on the static wall of stored sacks, 76% of them recurring in the same place. Nothing about the numbers it produces is validated. | Select `sack-detector-north-out-v1` on the camera it was trained on (Cameras → Detection model). It is measured — 0.685/0.676 — which is short of NFR-204's floor but is the only sack model here with any figures at all. **Do not set it on a camera it was not trained on.** |
+| A camera keeps running the general default until somebody chooses otherwise | SAC-61 shipped the choice, not a change of default: nothing was switched on the operator's behalf. A site whose camera has its own model is being counted by the wrong one until the selection is made. | One dropdown per camera on the Cameras screen. |
+| Changing a camera's detector needs that camera's worker to restart | The model is loaded once at worker start, so the new one is not counting until then. Stated on the control. | Restart the camera worker, or wait for its next supervisor cycle. |
 | No GPU is allocatable on the current Azure subscription | 16 vCPU of CPU inference is the ceiling: ~2.1 fps with both models running. | Request GPU quota, or accept the rate — and read the NFR-205 row above about what a low rate costs. |
 | `docker compose build api` rebuilds one image, not four | Three workers kept running old code after a deploy that looked successful. | Name every service on a rebuild: `api session-manager camera-worker upload-worker`, and the `frontend` image separately. |
 

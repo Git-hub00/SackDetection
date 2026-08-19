@@ -415,3 +415,110 @@ catches the realistic failure.
 | Independent review | **NOT PERFORMED** — standing deviation from SAC-21 onwards. What backs these instead: five tests against a real object store, contrast ratios computed by a test rather than asserted by me, and an audit that disagreed with me three more times — each disagreement a real reporting fault. |
 | Confluence | [Amendment 1.2](https://sharpmindlabs.atlassian.net/wiki/spaces/SackDetect1/pages/166264841) · [SAC-57…SAC-60 solution note](https://sharpmindlabs.atlassian.net/wiki/spaces/SackDetect1/pages/166363138) · mentor log Update 10 |
 | Gate impact | **G1 affected again**: BRD and FSD both changed version, and one requirement was withdrawn. A withdrawal needs a human's acknowledgement more than an addition does — nobody should be able to remove a Must silently. **G5/G6 verdicts unchanged**; R-06's blast radius grows by one service, since MinIO's root credentials are now the only control in front of the session video. |
+
+## SAC-61 · The measured model was not the one running (2026-08-19)
+
+**Asked:** *"is that model enhanced? if no enhance the model and accurate detection"*
+
+**The answer to the question was no**, and establishing that is most of what this entry
+records. A gate reading only the change would see a new dropdown; the finding is the part
+that matters.
+
+### The finding
+
+Two sack detectors ship in this repository, and until today the product exposed neither
+fact about them:
+
+| | measured precision | measured recall | labels | running? |
+|---|---|---|---|---|
+| `sack-detector-cuval-v1` | **none** | **none** | none | **yes — the default** |
+| `sack-detector-north-out-v1` | 0.6851 | 0.6760 | assisted, this camera | no |
+
+The active detector's own `.eval.json` says, in those words: *"No precision, no recall, no
+ground truth."* The one fine-tuned on this site's own camera has both figures. **The
+measured model was not the one running, and no screen said so** — the Settings page showed
+one line, "Active model", with no way to change it and nothing about what it had scored.
+
+That is this project's defining failure shape aimed at the model itself: counts were being
+produced by an unmeasured detector while a measured one sat unused beside it, and nothing
+surfaced the fact.
+
+### What was measured, since precision and recall were not available for both
+
+`tools/compare_detectors.py` — committed, so the numbers can be re-derived — on this site's
+own 148-second clip, 50 frames one every three seconds, confidence ≥ 0.35:
+
+| | boxes | on the static sack wall | repeating in place | median box | ms/frame |
+|---|---|---|---|---|---|
+| cuval-v1 (active) | 112 | **92 (82.1%)** | **83 (75.5%)** | 0.78% of frame | ~296 |
+| north-out-v1 | 20 | **0 (0.0%)** | **0 (0.0%)** | 3.13% of frame | ~54 |
+
+The camera watches a bed with a wall of stored sacks behind it. A box on that wall is not
+wrong about there being a sack — it is wrong about the *question*, which is what is being
+carried. A box at the same coordinates three seconds later is furniture, because a carried
+sack moves. **Neither figure is precision or recall and neither is reported as one**; what
+they establish is that the running detector spends four fifths of its output on a wall.
+
+Confirmed by eye as well, with `--render`: cuval fires two persistent small boxes on the
+sack wall in nearly every frame at 0.39–0.73 confidence, and at t = 60 s missed a real
+carried sack that north-out found. The letterbox and post-process path was checked first
+and is correct — there is no preprocessing bug behind this.
+
+### What shipped, and what deliberately did not
+
+**Shipped:** a camera can nominate its own detector, the choice is offered with its measured
+accuracy attached, and a model that cannot count sacks is refused at the point it is set.
+
+**Not shipped: the default was not changed.** north-out-v1 is fitted to 1 553 frames of one
+view and is expected to be *worse* elsewhere, so promoting it globally would trade a known
+weakness for an unmeasured one. The general model stays the default (BR-31) and the camera
+that has its own model is the thing that changes. **This means an operator action is still
+required** — the site's camera keeps counting with cuval-v1 until somebody selects the other
+one on the Cameras screen. Recorded here rather than left implied.
+
+**Also not shipped: a better model.** Nothing here raises accuracy on unlabelled footage.
+Improving the detector needs labelled frames from the new 4 MP camera, which do not exist
+yet, and NFR-204's 0.97 floor remains **NOT MET** — 0.685/0.676 is progress and is not the
+floor. DR-102, one hand-counted clip, is still the only thing that can settle it.
+
+### Two judgement calls a gate should check
+
+**Validation is against the catalogue, not the filesystem.** `Path.is_file()` accepts
+`models/coco-context-yolov8m.onnx` — a real file that really loads, and whose class 0 is
+`person`. Accepted for counting, that camera would report every worker on the bed as a sack:
+plausible confidence, "sack" drawn on each box, a believable total, and no other symptom.
+Two independent guards keep it out (the sidecar's `role`, and the configured context path),
+and the refusal lives in the resolver rather than in the dropdown — a list the UI filters is
+a list an API caller goes around.
+
+**An unusable file is listed, not hidden.** A bad sidecar puts the reason on the option
+rather than removing it. An operator who has just written a sidecar with a typo would
+otherwise open the screen to a list that simply does not contain their model, with nothing
+anywhere saying why: the install looks broken and the mistake is invisible.
+
+### One thing fixed on the way, in the tests themselves
+
+The MinIO tests guarded on `MINIO_TEST_ENDPOINT` alone while the fixture required
+`MINIO_ACCESS_KEY` and `MINIO_SECRET_KEY` too. Setting one variable of three produced four
+tracebacks reading `KeyError: 'MINIO_ACCESS_KEY'` — a failure whose text the reader has to
+decode, about a configuration mistake nothing named. The guard now requires all three and
+the skip reason lists them. Found by running the archive suite against a real server while
+verifying this release, which is the only way it could have been found.
+
+### A correction to my own numbers
+
+An earlier ad-hoc measurement of the same clip gave 84 boxes, 77% on the wall and 59%
+repeating. The committed tool gives 112, 82.1% and 75.5%, because it runs each file through
+`build_detector` — the real decode path, with the real NMS — rather than my own postprocess.
+**The tool's figures are the ones in the documents**, and every place that carried the
+earlier ones was corrected. The finding is unchanged and slightly stronger.
+
+| Field | Value |
+|---|---|
+| Commit | `3d95a2d` on `main` and `claude/project-flow-review-sp8opa` |
+| **Deployed** | **NO.** Standing instruction — *"never push that to the vm"*. |
+| Documents | BRD 1.2 → **1.3** (§10.14b, FR-1701…FR-1703, BR-31, BR-32); FSD 1.2 → **1.3** (module M14, FS-1401…FS-1404) |
+| Matrix | **224 ids** (was 215), 1 gap (FR-102 — needs the mill), 33 implemented-but-untested. Both unchanged. All 9 new ids COVERED or COVERED-VIA. |
+| Suite | **1,349 backend + 88 frontend with a MinIO reachable**; 1,344 + 5 skipped without one. 51 new backend, 7 new frontend. ruff, ruff format, mypy (61 modules), tsc clean. |
+| Independent review | **NOT PERFORMED** — standing deviation from SAC-21 onwards. What backs this instead: three deliberate mutations of the new code (validate by `is_file()` instead of the catalogue; ignore the override; drop the role guard) each caught by 3–4 tests, and the same on the frontend; plus the audit confirming the 9 new ids without moving the gap or untested counts. |
+| Gate impact | **G1 affected**: BRD and FSD both changed version. Additions only — nothing withdrawn or reworded this time. **G5/G6 unchanged**: no new service, no new credential, no new network surface. The 422 on `detect_model` is a new input path and it is allow-listed against files already on disk rather than validated by pattern. |

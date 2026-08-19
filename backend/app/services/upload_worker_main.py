@@ -134,6 +134,26 @@ def _upload_calibration(factory, camera_id: int | None, path: Path):  # noqa: AN
     return calibration_from_stored(stored, width, height)
 
 
+def _upload_model(factory, camera_id: int | None) -> str | None:  # noqa: ANN001
+    """The detector this file is analysed with — the named camera's own, if it has one.
+
+    SAC-61 · FS-1404, and it is the same argument `_upload_calibration` above makes about the
+    counting region. An upload exists to settle a disputed live count; analysing it with
+    a different detector from the camera that produced the dispute guarantees the two
+    disagree about the same footage, which makes the tool worse than useless.
+
+    A camera deleted between upload and analysis falls back to the global default, for the
+    same reason the calibration does: the footage is still worth counting.
+    """
+    if camera_id is None:
+        return None
+    from app.models import Camera
+
+    with factory() as db:
+        camera = db.get(Camera, camera_id)
+        return camera.detect_model if camera is not None else None
+
+
 def _preexisting_badge(factory, session_id: int):  # noqa: ANN001, ANN202
     """FS-306: mark the session so NET reads as "loaded during this analysis".
 
@@ -189,8 +209,9 @@ def build_pipeline_factory(settings: Settings, factory):  # noqa: ANN201
         )
         tracker_params = params_from_config(settings.tracker, settings.pipeline, settings.fsm)
         # Same resolution the camera workers do, so FS-804's "same model version"
-        # is a fact rather than two code paths reading the same config string.
-        detector = _detector(settings, factory)
+        # is a fact rather than two code paths reading the same config string — including
+        # the named camera's own model (SAC-61).
+        detector = _detector(settings, factory, model=_upload_model(factory, camera_id))
         return CameraPipeline(
             # NO_CAMERA even when the upload names one. `camera_id` here is stamped
             # on every committed EVENT, and an upload event carrying a live camera's
@@ -228,13 +249,18 @@ def build_pipeline_factory(settings: Settings, factory):  # noqa: ANN201
     return make
 
 
-def _detector(settings: Settings, factory=None):  # noqa: ANN001, ANN202
+def _detector(settings: Settings, factory=None, *, model: str | None = None):  # noqa: ANN001, ANN202
     """The active model, loaded the same way a camera worker loads it.
 
     FS-804 requires the *same model version* as the live path, so the version name
     travels with the detector and gets stamped on every observation. An upload
     analysed by a different model than the live session it is being compared
     against would answer the operator's question with the wrong evidence.
+
+    That is exactly why `model` (SAC-61) is threaded through here as well. When an upload
+    names a camera and that camera runs its own detector, the upload has to run the same
+    one — otherwise the tool built to settle a disputed count is guaranteed to disagree
+    with the camera about the same footage, which is the fault FS-804 exists to prevent.
     """
     from app.vision.model_meta import build_counting_detector
 
@@ -242,7 +268,7 @@ def _detector(settings: Settings, factory=None):  # noqa: ANN001, ANN202
     # "same model version" has to mean the same decoding too, and the same set of
     # classes: an upload that could not see the person in the frame would answer a
     # question about a live count with different evidence than the camera had.
-    return build_counting_detector(settings, factory)
+    return build_counting_detector(settings, factory, model=model)
 
 
 def main() -> None:  # pragma: no cover - the loop is exercised via UploadRunner

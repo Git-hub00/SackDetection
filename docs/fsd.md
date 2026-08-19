@@ -3,9 +3,9 @@
 
 | Field | Value |
 |---|---|
-| Document version | 1.2 |
-| Date | 14 August 2026 (M12 added 18 August; M13 added 19 August 2026) |
-| Status | Draft — implements BRD v1.2 |
+| Document version | 1.3 |
+| Date | 14 August 2026 (M12 added 18 August; M13 and M14 added 19 August 2026) |
+| Status | Draft — implements BRD v1.3 |
 | Source documents | BRD v1.0; Requirements Q&A transcript (Q1–Q60) |
 | Companion document | Technical Design Document (TDD) v1.0 |
 
@@ -30,6 +30,7 @@
 | M9 | Recording, Evidence & Retention | FR-1301, FR-1303…FR-1308 |
 | M10 | Corrections, Audit & History | FR-1302, FR-1401, FR-1402, BR-23, BR-24 |
 | M11 | Recovery & Catch-Up | FR-1201…FR-1204, BR-19…BR-22 |
+| M14 | Detector Selection & Model Evidence | FR-1701…FR-1703, BR-31, BR-32 |
 | M12 | Object Categories & Selective Counting | FR-1501…FR-1506, BR-26…BR-28, NFR-205 |
 | M13 | Session Archive, Record & Presentation | FR-1601…FR-1603, FR-1604, FR-1605, BR-29, BR-30, NFR-206 |
 
@@ -474,6 +475,71 @@ only signal.
 
 ---
 
+# 12c. M14 — Detector Selection & Model Evidence
+
+*Added in FSD 1.3 to decompose BRD 1.3's Section 10.14b. Numbered 12c for the reason 12a and
+12b were: Sections 13–15 are cited from the TDD, the tickets and the gate ledger, and
+renumbering them would break references that currently resolve.*
+
+**FS-1401 · The detector catalogue (FR-1702).** The system shall enumerate the counting
+detectors installed on the machine and, for each, the precision, recall, mAP50 and label
+provenance recorded in its evaluation sidecar. A detector with no recorded figures shall be
+reported as *unmeasured* — a distinct state from a recorded zero, which is a measurement
+that failed. A file the build cannot decode shall appear in the enumeration carrying the
+reason it cannot be used, rather than being omitted: a model absent from the list with no
+explanation reads as a failed installation, and the operator cannot see their own mistake.
+
+The enumeration is separate from the model registry (FS-1002). The registry records what has
+been *activated*; this records what is *installable*, and the two answered differently in the
+case that mattered — the registry named an unmeasured detector as active while a measured one
+sat unlisted on disk.
+
+Also enumerated: whether each detector clears NFR-204's 0.97 floor, decided by one rule in
+one place so the catalogue and the bring-up banner cannot disagree. **Unmeasured is not
+unknown-and-permissive**: a model nobody measured has not cleared a floor, and any other
+answer would let the banner come down for a model whose accuracy is still nobody's idea.
+
+**FS-1402 · Setting a camera's detector (FR-1701, FR-1703, BR-31).** A camera shall carry an
+optional detector path. Unset means the installation-wide default, and unset shall be stored
+as such rather than as a copy of the default's path — a copy freezes that camera against a
+default that has since changed, which is a camera running last month's decision with nothing
+on screen to say so.
+
+A value shall be validated against the catalogue at the moment it is set, and refused with a
+422 naming the detectors that do exist. Validation is against the catalogue and **not against
+the filesystem**: a filesystem check accepts the context model, which is a real model file
+whose first class is `person`, and the resulting camera would report workers as sacks with no
+other symptom. A path accepted here and refused at worker start is a camera that goes offline
+hours later behind a status with no explanation, which is why the check is here.
+
+**FS-1403 · The choice is presented with its evidence (FR-1702).** Wherever a detector is
+offered, each option shall carry its measured precision and recall or the words *never
+measured*, and the selected detector's shortfall against NFR-204 shall be stated on the
+screen that selects it. The interface shall also state that the change takes effect when the
+camera's worker next starts, because the detector is loaded once at start — repeating the
+category checkboxes' "applies within N seconds" would be false in the direction that
+matters.
+
+*Comparing two detectors when one of them has no labels.* Not a numbered specification —
+`tools/compare_detectors.py` is a developer tool and lives outside the audited code roots,
+so an FS id here could only ever report as a gap. It is recorded because it is what
+established the finding behind this module: where precision and recall cannot be compared,
+it measures the share of a detector's output falling on the static stored-sack background,
+the share recurring at the same coordinates in a later sample, and the time per frame. None
+of those is accuracy and none is reported as accuracy. They exist because the alternative
+was a detection *rate* — which cannot distinguish finding many sacks from finding one wall
+many times, and the shipped default's evaluation contains nothing else.
+
+**FS-1404 · An upload follows its camera's detector (BR-32, FR-804).** Where an uploaded file
+names a camera, the analysis shall load that camera's detector. FR-804 requires an upload to
+be analysed by the same model version as the live session it is compared against; a
+different detector guarantees the two disagree about the same footage, which is the one
+question an upload exists to settle. A camera deleted between upload and analysis falls back
+to the default, for the same reason its calibration does — the footage is still worth
+counting.
+
+---
+
 # 13. Error-Handling Matrix
 
 | Condition | System behavior | User-visible result |
@@ -496,6 +562,10 @@ only signal.
 | Object store unreachable during an archive | Refused (502); no media row is written, and a note is added to the session | The failure and its reason are on the session record, not only in a container log (FS-1301) |
 | Archive download requested before one was stored | Refused (404) | A message naming the request that creates one — the download never builds it silently (FS-1302) |
 | A session's video file has gone from the media volume | The archive is still built, without it | The manifest lists the file as absent rather than omitting it (FS-1302, BR-29) |
+| A camera is set to a detector that is not installed | Refused (422); nothing is stored | A message naming the detectors that are installed (FS-1402) |
+| A camera is set to the context model, or to a file outside `models/` | Refused (422); nothing is stored | The same message. A real model file whose first class is `person` is not a sack detector (FS-1402) |
+| An installed detector's sidecar cannot be read | The detector is listed and cannot be selected | The reason it cannot be used, on the option itself — never a silent absence from the list (FS-1401) |
+| The selected detector has no measured accuracy | Counting proceeds; the shortfall is stated | "…has no measured accuracy — counts from it are not production-valid (NFR-204)" beside the control (FS-1403) |
 
 ---
 

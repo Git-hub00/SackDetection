@@ -164,6 +164,11 @@ export interface Camera {
    *  counting everything — and is deliberately different from `[]`, which is an operator
    *  having chosen to count nothing. The screen has to tell those apart. */
   detect_categories: string[] | null
+  /** SAC-61. Which sack detector this camera runs. `null` means "the global default",
+   *  and that is different from a copied-in path: a null follows `model.active` when
+   *  somebody changes it, a stored path freezes this camera against a decision that has
+   *  since moved on. */
+  detect_model: string | null
 }
 
 export interface Area {
@@ -211,6 +216,43 @@ export interface ModelVersion {
   dataset: string | null
   /** Cleared NFR-204 (P and R ≥ 0.97). Computed server-side by one rule. */
   validated: boolean
+}
+
+/**
+ * SAC-61. One installed sack detector, offered as a choice for a camera.
+ *
+ * Distinct from `ModelVersion`, which is a registry row — that says what has been
+ * *activated*, this says what is *installable*, and the two differed in the way that
+ * mattered: the registry named an unmeasured detector as active while a measured one sat
+ * unlisted on disk.
+ *
+ * `precision` and `recall` are `null` when nobody measured them. That must be rendered as
+ * "never measured" and never as `0`, because those two are opposite claims and the number
+ * 0 is the more confident of them.
+ */
+export interface Detector {
+  /** The value to send back as `detect_model`. */
+  path: string
+  name: string
+  /** What a camera with no override is running right now. */
+  is_default: boolean
+  layout: string
+  input_size: number
+  classes: string[]
+  precision: number | null
+  recall: number | null
+  map50: number | null
+  /** Where the labels behind those figures came from: `none`, `assisted`, `synthetic`,
+   *  `human`. A precision measured against the model's own guesses is worth less than one
+   *  measured against a person's count, and the difference is invisible in the number. */
+  label_provenance: string | null
+  /** The evaluation's own sentence about what was NOT measured, verbatim. */
+  caveat: string | null
+  meets_floor: boolean
+  measured: boolean
+  /** Why this file cannot be chosen. Listed rather than filtered out, so an operator
+   *  whose sidecar has a typo can see the typo. */
+  problem: string | null
 }
 
 export interface Storage {
@@ -310,7 +352,9 @@ export const api = {
   }) => request<Camera>('/api/cameras', { method: 'POST', body: JSON.stringify(body) }),
   updateCamera: (
     id: number,
-    body: Partial<Pick<Camera, 'name' | 'stream_url' | 'is_primary' | 'detect_categories'>>,
+    body: Partial<
+      Pick<Camera, 'name' | 'stream_url' | 'is_primary' | 'detect_categories' | 'detect_model'>
+    >,
   ) =>
     request<Camera>(`/api/cameras/${id}`, { method: 'PUT', body: JSON.stringify(body) }),
   setCalibration: (
@@ -395,6 +439,8 @@ export const api = {
     }),
   storage: () => request<Storage>('/api/storage'),
   models: () => request<ModelVersion[]>('/api/models'),
+  /** SAC-61. The detectors installed on the box, with what is measured about each. */
+  detectors: () => request<Detector[]>('/api/detectors'),
 
   /** SAC-59. Build this session's zip and put it in the object store.
    *

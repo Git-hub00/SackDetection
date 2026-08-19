@@ -18,10 +18,10 @@ FS providing the chain.
 
 | Family | Total | Covered | Covered via FS | Untested | Untested via FS | Test-only | Gap |
 |---|---|---|---|---|---|---|---|
-| BR | 30 | 16 | 8 | 4 | 2 | 0 | 0 |
-| FR | 74 | 6 | 42 | 17 | 8 | 0 | 1 |
+| BR | 32 | 16 | 10 | 4 | 2 | 0 | 0 |
+| FR | 77 | 6 | 45 | 17 | 8 | 0 | 1 |
 | NFR | 21 | 5 | 2 | 0 | 0 | 14 | 0 |
-| FS | 66 | 55 | 0 | 11 | 0 | 0 | 0 |
+| FS | 70 | 59 | 0 | 11 | 0 | 0 | 0 |
 | DR | 4 | 2 | 0 | 1 | 0 | 1 | 0 |
 
 ## Open questions (OQ) — decisions, not behaviours
@@ -173,6 +173,8 @@ second look: a test naming a rule no module claims may be testing its own fake.
 | BR-28 | COVERED-VIA | via FS-1203 | — |
 | BR-29 | COVERED-VIA | via FS-1302, FS-1305 | — |
 | BR-30 | COVERED-VIA | via FS-1304 | — |
+| BR-31 | COVERED-VIA | via FS-1402 | — |
+| BR-32 | COVERED-VIA | via FS-1404 | — |
 | FR-101 | COVERED | backend/app/schemas/api.py, backend/app/vision/pipeline.py | backend/tests/test_pipeline.py |
 | FR-102 | GAP | — | — |
 | FR-103 | COVERED-VIA | via FS-101 | — |
@@ -206,7 +208,7 @@ second look: a test naming a rule no module claims may be testing its own fake.
 | FR-801 | UNTESTED | backend/app/api/routers/uploads.py, backend/app/services/uploads.py | — |
 | FR-802 | COVERED-VIA | via FS-802 | — |
 | FR-803 | COVERED-VIA | via FS-803 | — |
-| FR-804 | COVERED-VIA | via FS-804 | — |
+| FR-804 | COVERED-VIA | via FS-1404, FS-804 | — |
 | FR-805 | COVERED-VIA | via FS-805 | — |
 | FR-806 | UNTESTED | backend/app/services/annotated_output.py | — |
 | FR-807 | UNTESTED | backend/app/services/annotated_output.py | — |
@@ -247,6 +249,9 @@ second look: a test naming a rule no module claims may be testing its own fake.
 | FR-1603 | COVERED-VIA | via FS-1302 | — |
 | FR-1604 | COVERED-VIA | via FS-1304 | — |
 | FR-1605 | COVERED-VIA | via FS-1304 | — |
+| FR-1701 | COVERED-VIA | via FS-1402 | — |
+| FR-1702 | COVERED-VIA | via FS-1401, FS-1403 | — |
+| FR-1703 | COVERED-VIA | via FS-1402 | — |
 | NFR-101 | TEST-ONLY | — | backend/tests/test_acceptance.py |
 | NFR-102 | TEST-ONLY | — | backend/tests/test_acceptance.py |
 | NFR-103 | TEST-ONLY | — | backend/tests/test_acceptance.py |
@@ -255,7 +260,7 @@ second look: a test naming a rule no module claims may be testing its own fake.
 | NFR-201 | TEST-ONLY | — | backend/tests/test_acceptance.py |
 | NFR-202 | TEST-ONLY | — | backend/tests/test_acceptance.py |
 | NFR-203 | TEST-ONLY | — | backend/tests/test_acceptance.py |
-| NFR-204 | COVERED | backend/app/api/deps.py, backend/app/api/routers/system.py, backend/app/core/settings.py, backend/app/schemas/api.py, frontend/src/App.tsx, frontend/src/api/client.ts, frontend/src/components/common.tsx, training/evaluate.py, training/site_dataset.py, training/synth/generate.py, training/synth/scene.py | backend/tests/test_acceptance.py, backend/tests/test_api.py |
+| NFR-204 | COVERED | backend/app/api/deps.py, backend/app/api/routers/system.py, backend/app/core/settings.py, backend/app/schemas/api.py, backend/app/vision/model_catalog.py, frontend/src/App.tsx, frontend/src/api/client.ts, frontend/src/components/DetectorPicker.tsx, frontend/src/components/common.tsx, training/evaluate.py, training/site_dataset.py, training/synth/generate.py, training/synth/scene.py | backend/tests/test_acceptance.py, backend/tests/test_api.py, backend/tests/test_detector_choice.py |
 | NFR-205 | COVERED-VIA | via FS-1204 | — |
 | NFR-206 | COVERED-VIA | via FS-1306 | — |
 | NFR-301 | TEST-ONLY | — | backend/tests/test_acceptance.py |
@@ -306,7 +311,7 @@ second look: a test naming a rule no module claims may be testing its own fake.
 | FS-801 | COVERED | backend/app/api/routers/uploads.py, frontend/src/pages/Uploads.tsx | frontend/src/__tests__/dashboard.test.tsx |
 | FS-802 | COVERED | backend/app/api/routers/uploads.py, frontend/src/api/client.ts | backend/tests/test_api.py |
 | FS-803 | COVERED | backend/app/api/routers/uploads.py, backend/app/services/sessions.py, backend/app/services/upload_worker_main.py, backend/app/services/uploads.py, frontend/src/pages/Uploads.tsx | backend/tests/test_uploads.py |
-| FS-804 | COVERED | backend/app/models/tables.py, backend/app/services/upload_worker_main.py, backend/app/services/uploads.py, backend/app/vision/calibration_store.py, backend/app/vision/camera_worker.py, backend/app/vision/pipeline.py, frontend/src/pages/Uploads.tsx | backend/tests/test_context_classes.py, backend/tests/test_model_meta.py, backend/tests/test_preexisting_recount.py, backend/tests/test_uploads.py, frontend/src/__tests__/dashboard.test.tsx |
+| FS-804 | COVERED | backend/app/models/tables.py, backend/app/services/upload_worker_main.py, backend/app/services/uploads.py, backend/app/vision/calibration_store.py, backend/app/vision/camera_worker.py, backend/app/vision/model_meta.py, backend/app/vision/pipeline.py, frontend/src/pages/Uploads.tsx | backend/tests/test_context_classes.py, backend/tests/test_model_meta.py, backend/tests/test_per_camera_detector.py, backend/tests/test_preexisting_recount.py, backend/tests/test_uploads.py, frontend/src/__tests__/dashboard.test.tsx |
 | FS-805 | COVERED | backend/app/api/routers/sessions.py, backend/app/schemas/api.py, backend/app/services/uploads.py, frontend/src/pages/SessionDetail.tsx | backend/tests/test_api.py, frontend/src/__tests__/dashboard.test.tsx |
 | FS-806 | COVERED | backend/app/api/routers/sessions.py, backend/app/schemas/api.py, backend/app/services/annotated_output.py, backend/app/services/uploads.py, frontend/src/pages/SessionDetail.tsx | backend/tests/test_api.py, backend/tests/test_upload_preview.py, backend/tests/test_uploads.py, frontend/src/__tests__/dashboard.test.tsx |
 | FS-807 | COVERED | backend/app/services/annotated_output.py, backend/app/services/uploads.py | backend/tests/test_uploads.py |
@@ -334,6 +339,10 @@ second look: a test naming a rule no module claims may be testing its own fake.
 | FS-1304 | COVERED | backend/app/models/tables.py, backend/app/services/events.py | backend/tests/test_session_timings.py |
 | FS-1305 | COVERED | backend/app/services/alerts.py | backend/tests/test_alerts.py |
 | FS-1306 | COVERED | frontend/src/components/common.tsx | backend/tests/test_palette_parity.py |
+| FS-1401 | COVERED | backend/app/api/routers/system.py, backend/app/schemas/api.py, backend/app/vision/model_catalog.py | backend/tests/test_detector_choice.py, backend/tests/test_per_camera_detector.py |
+| FS-1402 | COVERED | backend/app/api/routers/system.py, backend/app/models/tables.py | backend/tests/test_per_camera_detector.py |
+| FS-1403 | COVERED | frontend/src/components/DetectorPicker.tsx, frontend/src/pages/Settings.tsx | frontend/src/__tests__/dashboard.test.tsx |
+| FS-1404 | COVERED | backend/app/services/upload_worker_main.py | backend/tests/test_per_camera_detector.py |
 | DR-101 | UNTESTED | backend/tests/fixtures/scenarios.py, training/evaluate.py, training/site_dataset.py, training/synth/scene.py | — |
 | DR-102 | TEST-ONLY | — | backend/tests/test_preexisting_recount.py |
 | DR-103 | COVERED | backend/app/models/tables.py, backend/app/services/session_archive.py, backend/app/vision/pipeline.py, backend/app/vision/presence.py | backend/tests/test_session_archive.py, backend/tests/test_session_timings.py |

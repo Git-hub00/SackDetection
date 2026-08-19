@@ -52,6 +52,7 @@ from app.schemas.api import (
     CameraPatch,
     DetectionCategoriesIn,
     DetectionCategoriesOut,
+    DetectorOut,
     HealthOut,
     ModelVersionOut,
     RecordingIn,
@@ -62,6 +63,7 @@ from app.services.recovery import WAITING_KEY
 from app.services.retention import storage_verdict
 from app.vision.categories import ALL_CATEGORIES, narrow, to_payload
 from app.vision.geometry import polygon_area
+from app.vision.model_catalog import UnknownDetector, available_detectors, resolve_choice
 
 router = APIRouter(prefix="/api", tags=["system"])
 
@@ -358,6 +360,22 @@ def update_camera(
         # `resolve_selection`): changing a camera mid-load must not silently change what the
         # load in progress is counting.
         row.detect_categories = to_payload(narrow(body.detect_categories))
+    if body.detect_model is not None:
+        # SAC-61 · FS-1402. Validated against the CATALOGUE, not against the filesystem, and the
+        # difference is the whole point: `Path.is_file()` would accept the COCO context
+        # export — a real file, a real ONNX — and leave this camera counting every worker
+        # on the bed as a sack. A typo refused here is a message the operator can read; a
+        # typo accepted here is a worker that dies on next start behind a dot that says
+        # only OFFLINE.
+        wanted = body.detect_model.strip()
+        if not wanted:
+            row.detect_model = None  # Back to `model.active`, whatever it is called.
+        else:
+            try:
+                resolve_choice(settings, wanted)
+            except UnknownDetector as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            row.detect_model = wanted
     db.commit()
     db.refresh(row)
     return _camera_out(row, settings, waiting=row.id in _waiting_cameras(db, [row.id]))
@@ -726,6 +744,40 @@ def _worker_liveness(settings: Settings, camera_ids: list[int]) -> dict[str, boo
         key = f"{service}:{instance}" if instance is not None else service
         out[key] = check(client, service, instance).alive
     return out
+
+
+@router.get("/detectors", response_model=list[DetectorOut])
+def list_detectors(settings: Settings = AppSettings) -> list[DetectorOut]:
+    """The sack detectors installed on this box, with what is measured about each.
+
+    SAC-61 · FS-1401. Separate from `/models`, which lists `model_versions` rows — the
+    registry records what has been *activated*, this records what is *installable*, and
+    for four days the two answers differed in the way that mattered: the registry named
+    an unmeasured detector as active while a measured one sat unlisted in `models/`.
+
+    This is what makes the camera field a choice rather than a free-text path. A field an
+    operator types a filename into is a field that accepts a typo, and the symptom of that
+    typo is a camera worker that will not start.
+    """
+    return [
+        DetectorOut(
+            path=c.path,
+            name=c.name,
+            is_default=c.is_default,
+            layout=c.layout,
+            input_size=c.input_size,
+            classes=c.classes,
+            precision=c.precision,
+            recall=c.recall,
+            map50=c.map50,
+            label_provenance=c.label_provenance,
+            caveat=c.caveat,
+            meets_floor=c.meets_floor,
+            measured=c.measured,
+            problem=c.problem,
+        )
+        for c in available_detectors(settings)
+    ]
 
 
 @router.get("/models", response_model=list[ModelVersionOut])
