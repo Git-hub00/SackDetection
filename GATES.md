@@ -515,7 +515,7 @@ earlier ones was corrected. The finding is unchanged and slightly stronger.
 
 | Field | Value |
 |---|---|
-| Commit | `3d95a2d` on `main` and `claude/project-flow-review-sp8opa` |
+| Commit | `3d91019` on `main` and `claude/project-flow-review-sp8opa` |
 | **Deployed** | **NO.** Standing instruction — *"never push that to the vm"*. |
 | Documents | BRD 1.2 → **1.3** (§10.14b, FR-1701…FR-1703, BR-31, BR-32); FSD 1.2 → **1.3** (module M14, FS-1401…FS-1404) |
 | Matrix | **224 ids** (was 215), 1 gap (FR-102 — needs the mill), 33 implemented-but-untested. Both unchanged. All 9 new ids COVERED or COVERED-VIA. |
