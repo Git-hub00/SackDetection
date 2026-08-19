@@ -51,7 +51,24 @@ CameraKindName = Literal["RTSP", "IPWEBCAM"]
 
 
 class Model(BaseModel):
-    model_config = ConfigDict(from_attributes=True, populate_by_name=True)
+    """Base for every request and response body.
+
+    `extra="forbid"` is the load-bearing part. Without it, a request body carrying a
+    field this schema does not declare was **silently dropped and the call answered
+    200** — so `PUT /api/site {"site_nane": "…"}` reported that a write had happened,
+    returned the row unchanged, and left the operator to work out from the screen that
+    their new site name had gone nowhere. A 2xx on a PUT is a claim the write landed.
+
+    That is this project's defining failure shape at the API boundary: an operation
+    reports success for something it did not do, and nothing surfaces the fact. A 422
+    naming the field it does not recognise is the whole fix, and it is one line.
+
+    Safe on responses too, which share this base: they are built from declared fields
+    (`from_attributes` reads only those), so forbidding extras there catches a typo in
+    an outgoing model rather than shipping a key no client expects.
+    """
+
+    model_config = ConfigDict(from_attributes=True, populate_by_name=True, extra="forbid")
 
 
 # ── Areas & cameras ────────────────────────────────────────────────────────
