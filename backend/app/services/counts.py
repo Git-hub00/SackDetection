@@ -73,21 +73,41 @@ CAMERA_COUNT_CONSTRAINT = "uq_session_camera_counts_session_camera"
 
 @dataclass(frozen=True)
 class CameraTally:
-    """One camera's own tally on one load, as stored."""
+    """One camera's own tally on one load, as stored.
+
+    All three counts are THIS CAMERA's, never a session total. On a load watched by two
+    cameras the session columns hold the sum of both cameras' events — 77 for a truck that
+    took 40 — so a caller that reached for `sessions.loaded_count` to say "77 put on, 0
+    taken off" underneath a headline of 40 would be stating, in the same breath, that 37
+    sacks came back off a truck nothing came off. These are the figures that make that
+    sentence true.
+    """
 
     camera_id: int
     camera_name: str
     net_count: int
+    #: This camera's own +1s and -1s. Defaulted so a caller that only cares about the
+    #: comparison (the resolution itself compares `net_count` alone) need not supply them;
+    #: every reader that displays them reads all three off the same stored row.
+    loaded_count: int = 0
+    removed_count: int = 0
     last_count_at: datetime | None = None
 
 
 @dataclass(frozen=True)
 class PerCameraCount:
-    """A tally with its place in the comparison decided."""
+    """A tally with its place in the comparison decided.
+
+    `loaded_count`/`removed_count`/`net_count` are all this ONE camera's, and the screen
+    that shows "put on" and "taken off" beside a cross-checked load's headline must take
+    them from the winning row here rather than from the session columns — see `CameraTally`.
+    """
 
     camera_id: int
     camera_name: str
     net_count: int
+    loaded_count: int
+    removed_count: int
     last_count_at: datetime | None
     #: True for every camera holding the highest tally — plural on purpose. When two
     #: cameras agree they are both the load's figure, and picking one of them to crown
@@ -153,13 +173,15 @@ def resolve_load_count(
                 camera_id=tally.camera_id,
                 camera_name=tally.camera_name,
                 net_count=tally.net_count,
+                loaded_count=tally.loaded_count,
+                removed_count=tally.removed_count,
                 last_count_at=tally.last_count_at,
                 is_highest=tally.net_count == highest,
             )
             for tally in ranked
         )
         if len(ranked) >= 2:
-            consolidated = _consolidate(ranked)
+            consolidated = _consolidate(ranked, corrected=corrected_count)
 
     # The ranking, and the only place it is written down in Python.
     if corrected_count is not None:
@@ -179,8 +201,22 @@ def resolve_load_count(
     return LoadCount(count=int(session_net), source="session", per_camera=(), consolidated=None)
 
 
-def _consolidate(ranked: Sequence[CameraTally]) -> Consolidation:
-    """The cross-check sentence, for two or more tallies sorted highest first."""
+def _consolidate(ranked: Sequence[CameraTally], *, corrected: int | None = None) -> Consolidation:
+    """The cross-check sentence, for two or more tallies sorted highest first.
+
+    `corrected` is passed in because the sentence has to know whether the figure it is
+    explaining is the one the load actually reports. `note` is documented as shown
+    verbatim on every surface, and the disagreement wording says the load "uses the
+    higher" camera figure — which stops being true the moment an operator corrects the
+    load: a compliant screen then printed "Using the higher: a camera misses a sack" next
+    to a count that came from neither camera.
+
+    So when a correction is in force the camera facts are reported unchanged — the gap is
+    still the gap, and a widening one is still how a mill learns a camera needs moving —
+    and only the clause about which figure the load uses is replaced. Suppressing the whole
+    note instead would have hidden the disagreement, which is the thing the mill asked to
+    be able to see.
+    """
     highest, lowest = ranked[0].net_count, ranked[-1].net_count
     gap = highest - lowest
     if gap == 0:
@@ -189,6 +225,13 @@ def _consolidate(ranked: Sequence[CameraTally]) -> Consolidation:
         # rather than left to say "both" about three cameras.
         who = "Both cameras" if len(ranked) == 2 else f"All {len(ranked)} cameras"
         note = f"{who} counted {highest:,} — they agree."
+        if corrected is not None:
+            note = f"{note} This load's count is a correction entered by hand."
+    elif corrected is not None:
+        note = (
+            f"{gap:,} apart. This load's count is a correction entered by hand, so "
+            "neither camera's figure is being used."
+        )
     else:
         note = f"{gap:,} apart. Using the higher: a camera misses a sack, it does not invent one."
     return Consolidation(count=highest, gap=gap, agree=gap == 0, note=note)
@@ -237,6 +280,11 @@ def load_tallies(db: Session, session_ids: Iterable[int]) -> dict[int, list[Came
             SessionCameraCount.session_id,
             SessionCameraCount.camera_id,
             SessionCameraCount.net_count,
+            # Read alongside the net rather than derived from it: `net_count` is the
+            # database's own GENERATED subtraction of these two, so taking all three off one
+            # row is what keeps the three figures on the screen consistent with each other.
+            SessionCameraCount.loaded_count,
+            SessionCameraCount.removed_count,
             SessionCameraCount.last_count_at,
             Camera.name,
         )
@@ -248,12 +296,14 @@ def load_tallies(db: Session, session_ids: Iterable[int]) -> dict[int, list[Came
         .where(SessionCameraCount.session_id.in_(ids))
     ).all()
     out: dict[int, list[CameraTally]] = {}
-    for session_id, camera_id, net_count, last_count_at, camera_name in rows:
+    for session_id, camera_id, net_count, loaded, removed, last_count_at, camera_name in rows:
         out.setdefault(int(session_id), []).append(
             CameraTally(
                 camera_id=int(camera_id),
                 camera_name=camera_name or f"Camera {camera_id}",
                 net_count=int(net_count),
+                loaded_count=int(loaded),
+                removed_count=int(removed),
                 last_count_at=last_count_at,
             )
         )

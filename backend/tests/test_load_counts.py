@@ -454,6 +454,17 @@ def test_a_correction_outranks_every_camera(client: Any, factory: Any) -> None:
     assert payload["consolidated"]["count"] == 12, "the cameras' own figure is unchanged"
     assert payload["consolidated"]["gap"] == 3
     assert _sql_final_count(factory, session_id) == 14
+    # And the SENTENCE, which is documented as shown verbatim on every surface. It said
+    # "Using the higher: a camera misses a sack, it does not invent one" beside a count of
+    # 14 that came from neither camera — a compliant screen printed a claim about its own
+    # figure that was false. The gap is still reported; only the clause about which figure
+    # the load uses changes.
+    note = payload["consolidated"]["note"]
+    assert note == (
+        "3 apart. This load's count is a correction entered by hand, so neither "
+        "camera's figure is being used."
+    )
+    assert "Using the higher" not in note
 
 
 def test_the_history_filter_finds_a_load_by_the_figure_its_page_shows(
@@ -641,3 +652,277 @@ def test_the_client_and_the_factory_share_one_database(client: Any, factory: Any
     listed = client.get("/api/areas").json()
     assert [row["note"] for row in listed if row["id"] == area_id] == ["Front weighbridge side"]
     assert os.environ["DATABASE_URL"]
+
+
+def test_the_archive_manifest_reports_the_same_count_as_the_screen(
+    client: Any, factory: Any, tmp_path: Any
+) -> None:
+    """The downloadable evidence behind a disputed count must not contradict the page it
+    was downloaded from.
+
+    `session.json` reported `sessions.net_count` alone, which on a two-camera load is the
+    SUM of both cameras' events — so a zip taken from a load displaying 12 stated 21, with
+    no per-camera breakdown to explain the difference and no correction field. An archive
+    that outlives the dashboard and disagrees with it is worse than no archive: it is the
+    artefact somebody takes into the argument.
+    """
+    import json
+    import zipfile
+    from io import BytesIO
+
+    from app.services.session_archive import build_session_zip
+
+    with factory() as db:
+        area_id = _area(db)
+        high, low = _camera(db, area_id, "Over the bed"), _camera(db, area_id, "Side view")
+        session_id = _session(db, area_id)
+
+    _commit(factory, session_id, high, 12)
+    _commit(factory, session_id, low, 9)
+
+    with factory() as db:
+        payload, _videos, _raw = build_session_zip(db, session_id, media_root=tmp_path)
+    with zipfile.ZipFile(BytesIO(payload)) as zf:
+        manifest = json.loads(zf.read(f"session-{session_id:06d}/session.json"))
+    counts = manifest["counts"]
+
+    on_screen = client.get(f"/api/sessions/{session_id}").json()
+    assert counts["count"] == on_screen["final_count"] == 12
+    assert counts["count_from"] == "cameras"
+    # `net` stays, because `events.csv` adds up to it and the two must remain readable
+    # against each other — but it is no longer the figure a reader would quote.
+    assert counts["net"] == 21
+    # `camera_id` included: "which camera counted these 47" is the question the breakdown
+    # exists to answer, and a name alone cannot answer it after a camera is renamed.
+    assert [
+        (row["camera_id"], row["camera_name"], row["net"], row["is_highest"])
+        for row in counts["per_camera"]
+    ] == [
+        (high, "Over the bed", 12, True),
+        (low, "Side view", 9, False),
+    ]
+    assert counts["consolidated"]["gap"] == 3
+    assert counts["consolidated"]["note"] == on_screen["consolidated"]["note"], (
+        "one wording, so the zip and the screen cannot describe one disagreement two ways"
+    )
+
+
+def test_a_corrected_loads_archive_reports_the_correction_as_the_count(
+    client: Any, factory: Any, tmp_path: Any
+) -> None:
+    """FS-1001. And it says so in `count_from`, so a reader does not have to infer which
+    rule produced the figure from whether the other fields happen to agree."""
+    import json
+    import zipfile
+    from io import BytesIO
+
+    from app.services.session_archive import build_session_zip
+
+    with factory() as db:
+        area_id = _area(db)
+        camera_id = _camera(db, area_id, "The only one")
+        session_id = _session(db, area_id)
+
+    _commit(factory, session_id, camera_id, 6)
+    client.post(f"/api/sessions/{session_id}/end")
+    client.post(f"/api/sessions/{session_id}/corrections", json={"corrected_net": 8})
+
+    with factory() as db:
+        payload, _videos, _raw = build_session_zip(db, session_id, media_root=tmp_path)
+    with zipfile.ZipFile(BytesIO(payload)) as zf:
+        counts = json.loads(zf.read(f"session-{session_id:06d}/session.json"))["counts"]
+
+    assert counts["count"] == 8
+    assert counts["count_from"] == "correction"
+    assert counts["corrected"] == 8
+    assert counts["net"] == 6, "what the camera saw is still in the record"
+
+
+def test_the_correction_records_the_figure_the_operator_was_shown(
+    client: Any, factory: Any
+) -> None:
+    """FS-1001's audit trail says what was changed and from what.
+
+    `original_net` was `sessions.net_count`, so correcting a two-camera load displaying 12
+    recorded an "original" of 21 — a number no screen had ever printed — into the one row
+    whose entire purpose is to be quoted later.
+    """
+    with factory() as db:
+        area_id = _area(db)
+        high, low = _camera(db, area_id, "Cam one"), _camera(db, area_id, "Cam two")
+        session_id = _session(db, area_id)
+
+    _commit(factory, session_id, high, 12)
+    _commit(factory, session_id, low, 9)
+    shown = client.get(f"/api/sessions/{session_id}").json()["final_count"]
+    client.post(f"/api/sessions/{session_id}/end")
+    client.post(f"/api/sessions/{session_id}/corrections", json={"corrected_net": 15})
+
+    with factory() as db:
+        stored = db.execute(
+            sa.text("SELECT original_net, corrected_net FROM corrections WHERE session_id = :sid"),
+            {"sid": session_id},
+        ).one()
+    assert (stored[0], stored[1]) == (shown, 15)
+    assert stored[0] == 12, "the figure on the screen, not the sum of both cameras' events"
+
+
+def test_finishing_a_load_reports_the_count_it_finished_with(client: Any, factory: Any) -> None:
+    """Contract non-negotiable #1: a figure never renders as 0 when it is not 0.
+
+    `POST /api/sessions/{id}/end` built its reply from the bare row, so a load that had
+    just counted 12 was reported finished with `final_count: 0` while `GET` on the same
+    load said 12. Zero is the one default that reads as a real count.
+    """
+    with factory() as db:
+        area_id = _area(db)
+        high, low = _camera(db, area_id, "Cam one"), _camera(db, area_id, "Cam two")
+        session_id = _session(db, area_id)
+
+    _commit(factory, session_id, high, 12)
+    _commit(factory, session_id, low, 9)
+
+    finished = client.post(f"/api/sessions/{session_id}/end")
+    assert finished.status_code == 200, finished.text
+    assert finished.json()["final_count"] == 12
+    # The same load, read three ways, reports one number.
+    assert client.get(f"/api/sessions/{session_id}").json()["final_count"] == 12
+    listed = client.get("/api/sessions", params={"area_id": area_id}).json()["items"]
+    assert [item["final_count"] for item in listed] == [12]
+
+
+def test_a_load_started_by_hand_reports_a_count_of_zero_because_it_has_counted_nothing(
+    client: Any, factory: Any
+) -> None:
+    """The other side of the same coin, and the reason the field is required rather than
+    defaulted: a brand-new load really has counted nothing, and it must be able to say 0
+    honestly — which is only meaningful once 0 can no longer arrive by omission."""
+    with factory() as db:
+        area_id = _area(db)
+    started = client.post("/api/sessions/start", json={"area_id": area_id})
+    assert started.status_code == 201, started.text
+    assert started.json()["final_count"] == 0
+    with factory() as db:
+        assert int(db.get(SessionRow, started.json()["id"]).net_count) == 0
+
+
+def test_a_summary_cannot_be_built_without_resolving_the_count(factory: Any) -> None:
+    """`final_count` is REQUIRED, and that is a structural guard rather than a behaviour.
+
+    No test can catch "a handler somebody writes next month forgets to set the count" — so
+    what is pinned here is the property that makes forgetting impossible: validating a bare
+    session row raises instead of quietly producing a payload that says a truck was loaded
+    with nothing. With `= 0` restored, the call below succeeds and reports 0 for a load that
+    counted 6, which is exactly how `POST /api/sessions/{id}/end` came to do it.
+
+    Zero is the one default that reads as a real count. `alert_count` may default to 0
+    because an absent alert count really is none; a sack count may not.
+    """
+    from pydantic import ValidationError
+
+    from app.schemas.api import SessionSummary
+
+    with factory() as db:
+        area_id = _area(db)
+        camera_id = _camera(db, area_id, "Chute A")
+        session_id = _session(db, area_id)
+    _commit(factory, session_id, camera_id, 6)
+
+    assert SessionSummary.model_fields["final_count"].is_required(), (
+        "a default here is a licence to omit the load's count"
+    )
+    with factory() as db:
+        row = db.get(SessionRow, session_id)
+        with pytest.raises(ValidationError, match="final_count"):
+            SessionSummary.model_validate(row)
+
+
+def test_each_camera_reports_its_own_put_on_and_taken_off(
+    client: Any, factory: Any, tmp_path: Any
+) -> None:
+    """The figures a load page needs to say "N put on, M taken off" honestly.
+
+    Built as the case that exposed the fault: two cameras counting 40 and 37 with **nothing
+    taken off**, so the session columns read loaded 77, removed 0 — and a screen printing
+    those under a headline of 40 says "77 put on, 0 taken off" and, in its detail line,
+    "Counted 77 / Final count 40". Both are true about the columns and both assert that 37
+    sacks came back off a truck nothing came off.
+
+    So the assertions here are on the MEANING, not just the presence: every per-camera row
+    is checked against the events that camera committed, the winner's figures are checked
+    against what the headline claims, and the session sums are checked to still be the sums —
+    because repurposing those columns is what caused SAC-62.
+    """
+    with factory() as db:
+        area_id = _area(db)
+        high, low = _camera(db, area_id, "Over the bed"), _camera(db, area_id, "Side view")
+        session_id = _session(db, area_id)
+
+    _commit(factory, session_id, high, 40)
+    _commit(factory, session_id, low, 37)
+
+    # The stored rows first. Nothing was taken off, on either camera.
+    assert _tallies(factory, session_id) == {high: (40, 0, 40), low: (37, 0, 37)}
+    # And the session columns are still the sum of both cameras' events, unchanged.
+    assert _session_counters(factory, session_id) == (77, 0, 77)
+
+    payload = client.get(f"/api/sessions/{session_id}").json()
+    assert payload["final_count"] == 40
+    rows = payload["per_camera"]
+    assert [
+        (r["camera_id"], r["loaded_count"], r["removed_count"], r["net_count"]) for r in rows
+    ] == [
+        (high, 40, 0, 40),
+        (low, 37, 0, 37),
+    ]
+    winner = next(row for row in rows if row["is_highest"])
+    assert winner["loaded_count"] == payload["final_count"], (
+        "the winner's own put-on is the headline; the session's 77 is not"
+    )
+    assert winner["removed_count"] == 0, "nothing came off this truck, and the page must say so"
+    assert payload["loaded_count"] == 77, "the session column keeps its own meaning"
+
+    # And the same three figures per camera in the downloadable evidence.
+    import json
+    import zipfile
+    from io import BytesIO
+
+    from app.services.session_archive import build_session_zip
+
+    with factory() as db:
+        zip_bytes, _videos, _raw = build_session_zip(db, session_id, media_root=tmp_path)
+    with zipfile.ZipFile(BytesIO(zip_bytes)) as zf:
+        counts = json.loads(zf.read(f"session-{session_id:06d}/session.json"))["counts"]
+    assert [
+        (r["camera_id"], r["loaded"], r["removed"], r["net"]) for r in counts["per_camera"]
+    ] == [
+        (high, 40, 0, 40),
+        (low, 37, 0, 37),
+    ]
+
+
+def test_a_cameras_own_taken_off_is_its_own_and_not_the_loads(client: Any, factory: Any) -> None:
+    """Sacks really coming off, seen by one camera and missed by the other.
+
+    Distinguishes "this camera's removed_count" from any session figure and from any
+    constant: a reader that returned the session's `removed_count` would report 2 for both
+    cameras, and one that returned 0 would pass the test above while hiding a real removal.
+    """
+    with factory() as db:
+        area_id = _area(db)
+        sharp, dull = _camera(db, area_id, "Sharp"), _camera(db, area_id, "Dull")
+        session_id = _session(db, area_id)
+
+    _commit(factory, session_id, sharp, 20)
+    _commit(factory, session_id, sharp, 2, event_type="REMOVE", first_track=500)
+    _commit(factory, session_id, dull, 19)
+
+    assert _tallies(factory, session_id) == {sharp: (20, 2, 18), dull: (19, 0, 19)}
+    payload = client.get(f"/api/sessions/{session_id}").json()
+    # `dull` wins on NET (19 > 18) even though `sharp` saw more sacks go on — the
+    # consolidation compares the net, which is the number of sacks left on the truck.
+    rows = {row["camera_id"]: row for row in payload["per_camera"]}
+    assert rows[sharp]["removed_count"] == 2
+    assert rows[dull]["removed_count"] == 0
+    assert payload["final_count"] == 19
+    assert rows[dull]["is_highest"] is True and rows[sharp]["is_highest"] is False

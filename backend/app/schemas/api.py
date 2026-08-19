@@ -400,15 +400,38 @@ class SessionSummary(Model):
     #:
     #: It is also what the FS-706 `count`/`count_min`/`count_max` filters match, so the
     #: figure a row is found by is the figure the row displays.
-    final_count: int = 0
+    #:
+    #: **Required, with no default.** It had `= 0`, and two of the three handlers that
+    #: build a summary did not set it — so `POST /api/sessions/{id}/end` answered
+    #: `final_count: 0` for a load that had just counted 12, while `GET` on the same load
+    #: answered 12. Zero is the one default that reads as a real count rather than as a
+    #: missing one, which is contract non-negotiable #1 exactly. With the default gone, a
+    #: handler that forgets it raises a validation error on the way out instead of
+    #: reporting that a truck was loaded with nothing.
+    final_count: int
 
 
 class PerCameraOut(Model):
-    """One camera's own tally on one load (SAC-67 · FS-503)."""
+    """One camera's own tally on one load (SAC-67 · FS-503).
+
+    **Every count here is THIS CAMERA's, not a session total.** That distinction is the
+    whole reason the three fields are on the wire. On a cross-checked load the session
+    columns hold the sum of both cameras' events — `loaded_count` 77 for a truck that took
+    40 — so a screen that printed those beside the load's headline said "77 put on, 0 taken
+    off" under a count of 40, and its detail line read "Counted 77 / Final count 40". Both
+    sentences are true about the columns and both assert that 37 sacks came back off a truck
+    nothing came off. The figures that make the sentence true are the WINNING camera's own,
+    which is what `is_highest` identifies.
+    """
 
     camera_id: int
     camera_name: str
     net_count: int
+    #: This camera's own +1s: sacks it saw settle on the bed. Never a session total.
+    loaded_count: int
+    #: This camera's own -1s: sacks it saw come back off. Never a session total — and on a
+    #: load where nothing came off this is 0 on every camera, which is the point.
+    removed_count: int
     #: True for EVERY camera holding the highest tally, so a tie reads as a tie. Crowning
     #: one of two cameras that agreed would tell an operator the comparison came out
     #: one-sided when it did not.

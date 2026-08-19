@@ -25,9 +25,8 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from app.models import Alert, CountEvent, SessionRow
 from app.services.counts import (
-    load_tallies,
+    final_count_sql,
     record_camera_count,
-    resolve_load_count,
     restore_camera_counts_from_events,
 )
 
@@ -356,17 +355,19 @@ class EventCommitter(CommitSink):
                     SessionRow.human_count,
                     SessionRow.vehicle_count,
                     SessionRow.animal_count,
-                    SessionRow.corrected_count,
+                    # SAC-67. The resolved count comes back in the SAME statement, as the
+                    # SQL rendering of the ranking — the one `final_count_sql` owns and that
+                    # `test_load_counts.py` pins against the Python function shape by shape.
+                    #
+                    # It was a second query here (`load_tallies` + resolve in Python), on the
+                    # hottest path in the system, for a table this transaction had just
+                    # written: measured at ~1 ms of avoidable publish-side round trip, and it
+                    # made `test_nfr101_commit_to_publish_is_well_inside_the_latency_budget`
+                    # flaky. A flaky acceptance test on the count-to-screen budget is its own
+                    # fault regardless of how much headroom the budget has.
+                    final_count_sql().label("count"),
                 ).where(SessionRow.id == session_id)
             ).one()
-            # Resolved inside the same read, through the one function every other surface
-            # uses. A live push that resolved the count its own way would be a fourth
-            # implementation of the ranking and the one nobody could check against a page.
-            resolved = resolve_load_count(
-                corrected_count=row.corrected_count,
-                session_net=row.net_count,
-                tallies=load_tallies(session, [session_id]).get(session_id, []),
-            )
             # The presence keys are suffixed `_count` and the sack keys are not, which
             # looks inconsistent and is deliberate. `loaded`/`removed`/`net` are the
             # existing wire names and renaming them would break every client mid-upgrade.
@@ -378,7 +379,7 @@ class EventCommitter(CommitSink):
                 "loaded": row.loaded_count,
                 "removed": row.removed_count,
                 "net": row.net_count,
-                "count": resolved.count,
+                "count": row.count,
                 "human_count": row.human_count,
                 "vehicle_count": row.vehicle_count,
                 "animal_count": row.animal_count,

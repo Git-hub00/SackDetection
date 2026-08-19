@@ -467,12 +467,24 @@ class TestCorrections:
             assert (row.loaded_count, row.removed_count, row.net_count) == (10, 1, 9)
 
     def test_corrections_accumulate_rather_than_replace(self, client: Any) -> None:
+        """Each row says what the load went FROM and TO, so the chain reconstructs.
+
+        `original_net` was `sessions.net_count` for every correction, so a second one
+        recorded 9 → 13 on a load that was showing 11 at the time — and the screen renders
+        the pair as an arrow, so it stated a transition that never happened and lost the
+        fact that 11 had ever been in force. SAC-67 routes it through the resolution, which
+        is the figure the operator was actually looking at.
+
+        The AI's own counts are still untouched, which is the invariant that matters and is
+        asserted directly in `test_a_correction_never_changes_the_ai_counts`.
+        """
         _, _, session_id = make_session(client.factory)
         client.post(f"/api/sessions/{session_id}/corrections", json={"corrected_net": 11})
         client.post(f"/api/sessions/{session_id}/corrections", json={"corrected_net": 13})
         detail = client.get(f"/api/sessions/{session_id}").json()
         assert [c["corrected_net"] for c in detail["corrections"]] == [11, 13]
-        assert [c["original_net"] for c in detail["corrections"]] == [9, 9]
+        assert [c["original_net"] for c in detail["corrections"]] == [9, 11]
+        assert detail["net_count"] == 9, "the AI's own net never moved"
         with client.factory() as db:
             assert db.query(Correction).filter_by(session_id=session_id).count() == 2
 

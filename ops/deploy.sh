@@ -9,24 +9,35 @@
 #
 # What it does, in order:
 #
-#   1. Preflight      — docker, .env, credentials, compose syntax, media root.
-#                       Nothing has changed on the host if this stage fails.
-#   2. Record         — the current commit, the current database revision, and a
-#                       `:previous` tag on every image now running. This is what a
-#                       rollback restores.
-#   3. Backup         — pg_dump BEFORE any migration runs. Refuses to continue if the
-#                       dump cannot be written (--skip-backup overrides, deliberately).
-#   4. Update         — git fast-forward (or a named --ref).
-#   5. Build          — every image with a build section. All of them: `build api`
-#                       builds ONE image and three workers silently keep old code.
-#   6. Datastores up  — postgres, redis, minio, waited on their healthchecks.
-#   7. Migrate        — `alembic upgrade head`. NOT automatic on api start; a deploy
-#                       without this step fails later as `column ... does not exist`.
-#   8. Start          — the rest of the stack.
-#   9. Health gate    — through nginx, and it reads the PAYLOAD, not just the 200.
-#                       An api with a dead database answers 200 on purpose.
-#  10. Roll back      — on any failure from step 5 onward: restore the image tags,
-#                       reset the tree, recreate. Never `down -v`. Never a volume.
+#   1/9 Preflight      — docker, .env, credentials, compose syntax, media root.
+#                        Nothing has changed on the host if this stage fails.
+#   2/9 Record         — the current commit, the current database revision, and a
+#                        `:previous` tag on every image now running. This is what a
+#                        rollback restores.
+#   3/9 Datastores up  — postgres, redis, minio, waited on their healthchecks. Before
+#                        the backup because pg_dump needs postgres running, and before
+#                        the build because a stack that cannot bring up its database
+#                        should fail in ten seconds rather than after a five-minute
+#                        image build.
+#   4/9 Backup         — pg_dump BEFORE any migration runs. Refuses to continue if the
+#                        dump cannot be written (--skip-backup overrides, deliberately).
+#   5/9 Update         — git fast-forward (or a named --ref).
+#   6/9 Build          — every image with a build section. All of them: `build api`
+#                        builds ONE image and three workers silently keep old code.
+#   7/9 Migrate        — `alembic upgrade head`. NOT automatic on api start; a deploy
+#                        without this step fails later as `column ... does not exist`.
+#   8/9 Start          — the rest of the stack.
+#   9/9 Health gate    — through nginx, and it reads the PAYLOAD, not just the 200.
+#                        An api with a dead database answers 200 on purpose.
+#
+#   Roll back          — on any failure from the build onward: restore the image tags,
+#                        reset the tree, recreate. Never `down -v`. Never a volume.
+#
+# The step numbers are the ones the script prints, so a header and a console line can be
+# read against each other. They were out of order here — the header listed the backup
+# third and the datastores sixth, while the body runs datastores 3/9 and the backup 4/9 —
+# and this header is the operator-facing summary of a script that can roll back
+# production.
 #
 # It is idempotent: running it twice with nothing new to deploy ends in the same
 # healthy state. It never destroys data — no `down -v`, no volume is ever removed,
@@ -183,11 +194,61 @@ for key in POSTGRES_PASSWORD DATABASE_URL REDIS_URL MINIO_ACCESS_KEY MINIO_SECRE
     value="$(env_value "$key")"
     [ -n "$value" ] || die_preflight "${key} is missing or empty in ${ENV_PATH}. Every credential this stack uses is required and has no default — see .env.example"
 done
+
 # The placeholders in .env.example are not passwords. On a host reachable from the
 # internet with no login in front of it (R-06), shipping one is the whole breach.
-if grep -qE '^[[:space:]]*(POSTGRES_PASSWORD|MINIO_SECRET_KEY|MTX_PUBLISH_PASS)=.*(REPLACE|change-me|changeme|CHANGEME)' "$ENV_PATH"; then
-    die_preflight "${ENV_PATH} still has a placeholder password from .env.example. Set real values — this stack has no login of its own, so these are the only credentials that exist"
+#
+# SCANNED, not listed. This was a hand-written list of three keys, and the list was wrong
+# in both directions at once:
+#
+#   * it MISSED DATABASE_URL, MINIO_ACCESS_KEY and MTX_PUBLISH_USER. DATABASE_URL is the
+#     one .env.example spends twenty lines on, because the password appears in it twice in
+#     two encodings — so the placeholder most likely to survive an edit was the one nobody
+#     checked, and it sailed through preflight to fail an hour later in `alembic upgrade
+#     head`, after a full build, the datastores and a pg_dump, and then roll back;
+#   * it DEMANDED MTX_PUBLISH_PASS, which .env.example documents as optional and
+#     `--profile ingest` only, and which nothing in this script or in the default stack
+#     ever reads. So the documented happy path — `cp .env.example .env`, fill in the three
+#     credentials the stack actually needs — was refused at the gate, while ci.yml
+#     validates the same file and passes it. Two gates in one commit disagreeing about one
+#     file is worse than either verdict.
+#
+# A scan cannot drift from the file it is scanning: a credential added to .env.example is
+# covered the day it is added, with nobody having to remember this line exists.
+# >>> preflight-placeholder-scan
+# Markers, because backend/tests/test_deploy_preflight.py extracts what is between them
+# and runs THIS code against generated .env files. Testing a copy of a preflight is
+# testing a copy: the check that matters is the one that ships, and the reason this one is
+# tested at all is that its predecessor refused the documented happy path while missing
+# the three credentials most likely to be wrong. Keep the block self-contained — it may
+# read ENV_PATH, COMPOSE_PROFILES and die_preflight, and nothing else.
+INGEST_KEYS='MTX_PUBLISH_USER|MTX_PUBLISH_PASS'
+# The ingest services carry `profiles: ["ingest"]`, so they are not started unless a
+# profile selects them. `COMPOSE_PROFILES` is how docker compose is told, and it is what
+# `dc`/`dcrun` inherit — so it is also the honest answer to "is this run deploying the
+# ingest stack". Checked as a substring rather than an exact match because the variable is
+# comma-separated and may name several.
+case ",${COMPOSE_PROFILES:-}," in
+    *,ingest,*) INGEST_KEYS='' ;;   # this run DOES deploy ingest, so those keys are required
+esac
+# Reduced to `<line>: <KEY>` and never the value. The whole point of the message is which
+# lines still need editing, and a preflight that echoed the offending lines verbatim would
+# print half-edited credentials into a terminal, a CI log and whatever scrollback the
+# operator later pastes into a ticket.
+PLACEHOLDERS="$(
+    grep -nE '^[[:space:]]*[A-Z0-9_]+=.*(REPLACE_ME|REPLACE|change-me|changeme|CHANGEME)' "$ENV_PATH" |
+        sed -E 's/^([0-9]+):[[:space:]]*([A-Z0-9_]+)=.*/\1: \2/' || true
+)"
+if [ -n "$INGEST_KEYS" ] && [ -n "$PLACEHOLDERS" ]; then
+    # Only the optional ingest keys are exempt, and only while this run is not deploying
+    # them. Everything else is still a hard stop.
+    PLACEHOLDERS="$(printf '%s\n' "$PLACEHOLDERS" | grep -vE ": (${INGEST_KEYS})\$" || true)"
 fi
+if [ -n "$PLACEHOLDERS" ]; then
+    printf '\nStill holding a placeholder in %s:\n%s\n\n' "$ENV_PATH" "$PLACEHOLDERS" >&2
+    die_preflight "${ENV_PATH} still has placeholder values from .env.example (the lines are listed above). Set real values — this stack has no login of its own, so these are the only credentials that exist"
+fi
+# <<< preflight-placeholder-scan
 if [ "$(printf '%s' "$(env_value MINIO_SECRET_KEY)" | wc -c)" -lt 8 ]; then
     die_preflight "MINIO_SECRET_KEY is shorter than 8 characters; MinIO refuses to start and the whole stack waits on its healthcheck"
 fi

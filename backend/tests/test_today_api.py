@@ -22,10 +22,11 @@ from zoneinfo import ZoneInfo
 
 import pytest
 import sqlalchemy as sa
+from fastapi import HTTPException
 from sqlalchemy import select
 
 from app.api.deps import load_settings
-from app.api.routers.dashboard import AREA_WEEK_DAYS, DASHBOARD_WEEK_DAYS, _loads_over
+from app.api.routers.dashboard import _loads_over
 from app.models import Camera, LoadingArea, SessionRow
 from app.services.events import EventCommitter, EventDraft
 
@@ -147,6 +148,23 @@ def _count(
     return sacks
 
 
+def _assert_span(week: list[dict[str, Any]], days: int, zone: ZoneInfo) -> None:
+    """A chart of `days` bars, oldest first, ending today — checked against the literals.
+
+    The count and the span are BOTH asserted, and the expected length is the literal 7 or 6
+    rather than the endpoint's own constant. Importing `DASHBOARD_WEEK_DAYS` to check the
+    length of a list built from `DASHBOARD_WEEK_DAYS` asserts nothing: mutating that
+    constant from 7 to 5 left the whole file green, so the front page could silently lose
+    two days of history with the suite passing. The span is what makes the length mean
+    something — seven bars that stop at the day before yesterday are not last week.
+    """
+    today = datetime.now(zone).date()
+    assert len(week) == days
+    assert [bar["day"] for bar in week] == [
+        (today - timedelta(days=offset)).isoformat() for offset in range(days - 1, -1, -1)
+    ]
+
+
 def _finish(db: Any, session_id: int, started_at: datetime, minutes: int) -> None:
     """Close a load with a real duration, so `duration_s` — the database's own
     subtraction — has something to derive."""
@@ -183,10 +201,7 @@ def test_the_day_total_is_the_number_of_sacks_that_were_counted(
     assert today["sacks_today"] == put_on
     assert today["date"] == datetime.now(zone).date().isoformat()
     assert today["week"][-1] == {"day": today["date"], "sacks": put_on}, "today is the last bar"
-    assert len(today["week"]) == DASHBOARD_WEEK_DAYS
-    assert [bar["day"] for bar in today["week"]] == sorted(bar["day"] for bar in today["week"]), (
-        "oldest first"
-    )
+    _assert_span(today["week"], 7, zone)
 
 
 def test_sacks_taken_off_the_truck_come_off_the_day_total(
@@ -369,11 +384,13 @@ def test_a_load_from_yesterday_lands_in_yesterdays_bar(
     assert today["loads_finished"] == 0, "yesterday's finished load is not today's"
 
 
-def test_a_day_with_no_loads_is_a_zero_bar_and_not_a_missing_one(client: Any) -> None:
+def test_a_day_with_no_loads_is_a_zero_bar_and_not_a_missing_one(
+    client: Any, zone: ZoneInfo
+) -> None:
     """A missing bar would compress the week and put today's column where yesterday's
     belongs. Zero here is measured — no loads means no sacks — not unknown."""
     week = client.get("/api/dashboard/today").json()["week"]
-    assert len(week) == DASHBOARD_WEEK_DAYS
+    _assert_span(week, 7, zone)
     assert all(bar["sacks"] == 0 for bar in week)
 
 
@@ -403,7 +420,7 @@ def test_a_loading_points_own_day_is_the_same_arithmetic_narrowed(
     assert here_today["loads_finished"] == 2
     assert here_today["avg_per_load"] == (first_sacks + second_sacks) // 2
     assert here_today["minutes_total"] == 50
-    assert len(here_today["week"]) == AREA_WEEK_DAYS
+    _assert_span(here_today["week"], 6, zone)
     assert here_today["week"][-1]["sacks"] == first_sacks + second_sacks
     # And the front page's total is the two points added together, so no operator can find
     # a figure here that contradicts the one on the dashboard.
@@ -485,3 +502,59 @@ def test_a_load_belongs_to_the_plants_calendar_day(factory: Any) -> None:
     assert bucketed[late] == date(2026, 8, 20), (
         "20:00 UTC is half past one the next morning at the mill"
     )
+
+
+def test_a_timezone_this_system_does_not_know_is_a_503_and_not_a_silent_utc(
+    client: Any, factory: Any
+) -> None:
+    """A bad `TZ` must never quietly become UTC.
+
+    Both halves are asserted because they fail differently. `_zone` raising is the
+    mechanism — returning `ZoneInfo("UTC")` instead left every test in this file green,
+    while at +05:30 a whole shift would be filed under the wrong date with the page looking
+    perfectly healthy. The status code is the other half: a 503 says the figures are being
+    refused, and a 500 would read as a broken server rather than a misconfigured one.
+
+    The settings override is reached through `app.dependency_overrides` rather than by
+    patching `_zone`, so what is under test is the real guard on the real request path —
+    patching the function that raises would be asserting on the mock.
+    """
+    from app.api.routers.dashboard import _zone
+
+    good = next(
+        override()
+        for override in client.app.dependency_overrides.values()
+        if _is_settings(override)
+    )
+    bad = good.model_copy(update={"tz": "Mars/Olympus_Mons"})
+
+    with pytest.raises(HTTPException) as raised:
+        _zone(bad)
+    assert raised.value.status_code == 503
+    assert "Mars/Olympus_Mons" in str(raised.value.detail), "the message names the bad value"
+    assert _zone(good).key == good.tz, "and a real zone still resolves"
+
+    key = next(
+        k for k, override in client.app.dependency_overrides.items() if _is_settings(override)
+    )
+    client.app.dependency_overrides[key] = lambda: bad
+    try:
+        with factory() as db:
+            area_id = _area(db)
+        assert client.get("/api/dashboard/today").status_code == 503
+        assert client.get(f"/api/areas/{area_id}/today").status_code == 503
+    finally:
+        client.app.dependency_overrides[key] = lambda: good
+
+
+def _is_settings(override: Any) -> bool:
+    """Whether this dependency override yields the app's Settings object.
+
+    The conftest fixture keys its override on the ORIGINAL `deps.get_settings`, which this
+    module cannot name because the fixture has monkeypatched the attribute — so the entry
+    is found by what it returns rather than by its key.
+    """
+    try:
+        return hasattr(override(), "tz")
+    except Exception:
+        return False

@@ -10,7 +10,9 @@ see" and "what did the operator decide" must both still be answerable.
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 from datetime import UTC, datetime
+from typing import Any
 
 import structlog
 from fastapi import APIRouter, HTTPException, Query, Response
@@ -162,10 +164,9 @@ def list_sessions(
     resolved = resolve_loads(db, list(rows))
     items = []
     for row in rows:
-        summary = SessionSummary.model_validate(row)
+        summary = SessionSummary.model_validate(_CountedLoad(row, resolved[int(row.id)].count))
         summary.alert_count, summary.unreviewed_alert_count = counts.get(row.id, (0, 0))
         summary.has_unverified_gap = row.id in unverified
-        summary.final_count = resolved[int(row.id)].count
         items.append(summary)
     return SessionPage(items=items, page=Page(total=int(total), page=page, per_page=per_page))
 
@@ -233,6 +234,38 @@ def _event_out(event: CountEvent) -> CountEventOut:
     return out
 
 
+@dataclass(frozen=True)
+class _CountedLoad:
+    """A session row paired with its resolved count, for one-step validation.
+
+    `SessionSummary.final_count` is required, and a session row has no such column — so
+    every payload has to carry the resolved figure INTO validation rather than assign it
+    afterwards. Doing it afterwards is what shipped the bug: two of the three handlers
+    validated the bare row and never came back for the count, and `/end` reported 0 sacks
+    for a load that had counted 12.
+
+    A wrapper rather than a dict of fields, because a hand-written field list is one more
+    place a column has to be added twice — and the one that gets forgotten is the new one.
+    Everything except `final_count` is delegated, so a field added to the schema keeps
+    reading straight off the row.
+    """
+
+    row: SessionRow
+    final_count: int
+
+    def __getattr__(self, name: str) -> Any:
+        # Reached only for names this class does not define, which is every schema field
+        # except `final_count`. An attribute the row does not have raises AttributeError,
+        # which pydantic reads as "absent" and fills from the schema default — the
+        # behaviour `alert_count` and friends already relied on.
+        return getattr(self.row, name)
+
+
+def _summary(db: Session, row: SessionRow) -> SessionSummary:
+    """One load's summary, with its count resolved. The only way a handler builds one."""
+    return SessionSummary.model_validate(_CountedLoad(row, _resolve_one(db, row).count))
+
+
 def _session_detail(db: Session, row: SessionRow) -> SessionDetail:
     """The FS-705 payload for one load.
 
@@ -242,18 +275,22 @@ def _session_detail(db: Session, row: SessionRow) -> SessionDetail:
     be the freshly created load — the payload nobody looks at twice.
     """
     session_id = int(row.id)
-    detail = SessionDetail.model_validate(row)
     # SAC-67 · FS-503. The load's count, and the cross-check under it, from the one
     # resolution function. `final_count` is what a screen shows; `per_camera` and
     # `consolidated` are what it shows underneath so a disagreement is readable rather
-    # than averaged away.
+    # than averaged away. Resolved BEFORE validation because the field is required.
     resolved = _resolve_one(db, row)
-    detail.final_count = resolved.count
+    detail = SessionDetail.model_validate(_CountedLoad(row, resolved.count))
     detail.per_camera = [
         PerCameraOut(
             camera_id=tally.camera_id,
             camera_name=tally.camera_name,
             net_count=tally.net_count,
+            # This camera's own put-on and taken-off. The load page needs them to say
+            # "N put on, M taken off" without reaching for the session columns, which on a
+            # cross-checked load are the sum of every counting camera's events.
+            loaded_count=tally.loaded_count,
+            removed_count=tally.removed_count,
             is_highest=tally.is_highest,
             last_count_at=tally.last_count_at,
         )
@@ -351,7 +388,12 @@ def add_correction(session_id: int, body: CorrectionIn, db: Session = DbSession)
                 "count is still moving"
             ),
         )
-    original = int(row.net_count)
+    # The figure the operator is overriding, which is the figure they were SHOWN — so it
+    # goes through the resolution like every other reader. It was `row.net_count`, which on
+    # a load watched by two cameras is the sum of both cameras' events: correcting a load
+    # displaying 40 recorded an "original" of 77, a number no screen had ever printed, into
+    # the one row whose whole purpose is to say what was changed and from what.
+    original = _resolve_one(db, row).count
     correction = Correction(
         session_id=session_id,
         original_net=original,
@@ -445,7 +487,7 @@ def end_session(
     # be told to resume by the next assignment and land counts in a session this call
     # is about to close.
     _announce_assignment(settings, row.area_id, 0)
-    return SessionSummary.model_validate(row)
+    return _summary(db, row)
 
 
 start_router = APIRouter(prefix="/api/sessions", tags=["sessions"])
@@ -552,7 +594,7 @@ def start_session(
     and a second would split one truck's load across two records.
     """
     row = _open_load(db, settings, area_id=body.area_id, detect_categories=body.detect_categories)
-    return SessionSummary.model_validate(row)
+    return _summary(db, row)
 
 
 @area_loads_router.post("/{area_id}/loads", response_model=SessionDetail, status_code=201)

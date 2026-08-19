@@ -708,3 +708,92 @@ def test_a_camera_that_never_counted_is_still_deletable_with_its_tally(
     # The load falls back to its own counters, which is what it reported before the tally
     # existed — not to zero.
     assert client.get(f"/api/sessions/{load_id}").json()["final_count"] == 0
+
+
+# ── SAC-68 AC5: the timeouts the endpoints actually use ────────────────────
+
+
+#: The worst case an operator waits for is one probe per candidate, and there are three.
+#: These ceilings are literals rather than the module's own constants: asserting
+#: `CONNECT_TIMEOUT_S == CONNECT_TIMEOUT_S` is what let a mutation to 600 s leave the whole
+#: camera suite green, because every existing hang test passes an explicit timeout and so
+#: proves the mechanism while never touching the shipped default. `create_camera`,
+#: `update_camera` and `POST /api/cameras/{id}/test` all use the default.
+MAX_CONNECT_TIMEOUT_S = 5.0
+MAX_DECODE_TIMEOUT_S = 10.0
+MAX_IPWEBCAM_CANDIDATES = 3
+
+
+def test_the_shipped_probe_timeouts_are_bounded() -> None:
+    """The defaults, not a mechanism driven by an argument no endpoint passes."""
+    from app.vision import sources
+
+    assert 0 < sources.CONNECT_TIMEOUT_S <= MAX_CONNECT_TIMEOUT_S
+    assert 0 < sources.DECODE_TIMEOUT_S <= MAX_DECODE_TIMEOUT_S
+    assert len(sources.candidate_urls(sources.KIND_IPWEBCAM, "10.0.0.1")) == (
+        MAX_IPWEBCAM_CANDIDATES
+    ), "the worst-case wait is one probe per candidate, so the count is part of the bound"
+
+
+def test_a_sleeping_phone_is_given_up_on_while_the_operator_is_still_watching(
+    client: Any, factory: Any
+) -> None:
+    """A phone asleep or switched off accepts nothing and answers nothing.
+
+    Driven through `POST /api/cameras/{id}/test` with **no timeout argument**, against a
+    real socket that completes the handshake and then never speaks — which is what a
+    sleeping phone looks like and what no existing test covers, because they all pass an
+    explicit timeout and never exercise the value that ships.
+
+    The bound is derived from the literal ceilings above, so a default raised past them
+    fails `test_the_shipped_probe_timeouts_are_bounded` first — a cheap decisive assertion
+    ahead of an expensive behavioural one, rather than a test that would sit for half an
+    hour proving the same thing.
+    """
+    import socket
+    import time
+
+    from app.vision import sources
+
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.bind(("127.0.0.1", 0))
+    # A backlog and no `accept()`: the kernel completes the handshake, so the probe gets a
+    # connected socket and then waits for bytes that never come. A closed port would test
+    # connection-refused instead, which is the fast case and already covered.
+    listener.listen(MAX_IPWEBCAM_CANDIDATES + 2)
+    port = listener.getsockname()[1]
+    try:
+        area = _area(client)
+        with factory() as db:
+            camera = Camera(
+                name="Phone asleep",
+                area_id=area["id"],
+                stream_url=f"127.0.0.1:{port}",
+                kind="IPWEBCAM",
+                status="OK",
+            )
+            db.add(camera)
+            db.commit()
+            camera_id = int(camera.id)
+
+        started = time.monotonic()
+        payload = client.post(f"/api/cameras/{camera_id}/test").json()
+        elapsed = time.monotonic() - started
+    finally:
+        listener.close()
+
+    assert payload["ok"] is False
+    assert payload["url"] is None
+    assert len(payload["attempts"]) == MAX_IPWEBCAM_CANDIDATES
+    assert all(attempt["ok"] is False for attempt in payload["attempts"])
+    assert payload["attempts"][0]["failure"] == sources.TIMED_OUT, (
+        "a socket that accepts and says nothing is a timeout, not a refusal"
+    )
+    # Both directions. The upper bound is the operator's patience; the lower one proves the
+    # default was really applied rather than a zero that would fail instantly and look like
+    # a bounded wait.
+    assert elapsed <= MAX_IPWEBCAM_CANDIDATES * MAX_CONNECT_TIMEOUT_S + 5.0
+    assert elapsed >= sources.CONNECT_TIMEOUT_S
+
+    with factory() as db:
+        assert db.get(Camera, camera_id).status == "UNREACHABLE"
