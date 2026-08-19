@@ -24,6 +24,7 @@ import type {
   ConnectionState,
   LiveHandlers,
   LiveMessage,
+  PerCameraCount,
   SessionDetail,
   SessionSummary,
 } from '../api/client'
@@ -216,6 +217,23 @@ export const camera = (over: Partial<Camera> = {}): Camera => ({
  * every screen reads, including when one fixture is built by spreading another. To model a
  * server that disagrees, spread the result and set the field after: `{ ...load(), final_count: 9 }`.
  */
+/**
+ * One camera's tally on one load.
+ *
+ * `loaded_count` defaults to the net and `removed_count` to 0 — the ordinary case, where nothing
+ * came back off — so a test that cares about removals states them and one that does not is not
+ * quietly asserting a coincidence. Both are THIS camera's own figures, never a session total.
+ */
+export const tally = (over: Partial<PerCameraCount> & { net_count: number }): PerCameraCount => ({
+  camera_id: 1,
+  camera_name: 'Main gate — loading side',
+  loaded_count: over.loaded_count ?? over.net_count + (over.removed_count ?? 0),
+  removed_count: 0,
+  is_highest: false,
+  last_count_at: null,
+  ...over,
+})
+
 export const load = (over: Partial<SessionSummary> = {}): SessionSummary => {
   const row: SessionSummary = {
     id: 1042,

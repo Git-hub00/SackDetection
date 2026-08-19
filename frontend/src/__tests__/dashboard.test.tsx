@@ -28,6 +28,7 @@ import {
   minutesAgo,
   mount,
   page,
+  tally,
   Refuse,
   type FakeApi,
 } from './harness'
@@ -316,8 +317,8 @@ describe('a load two cameras counted', () => {
     removed_count: 0,
     net_count: 77,
     per_camera: [
-      { camera_id: 1, camera_name: 'Main gate — loading side', net_count: 40, is_highest: true },
-      { camera_id: 2, camera_name: 'Main gate — wide', net_count: 37, is_highest: false },
+      tally({ camera_id: 1, camera_name: 'Main gate — loading side', net_count: 40, is_highest: true }),
+      tally({ camera_id: 2, camera_name: 'Main gate — wide', net_count: 37, is_highest: false }),
     ],
     consolidated: {
       count: 40,
@@ -399,6 +400,70 @@ describe('a load two cameras counted', () => {
 
     expect(view.container.querySelector('.live-count')).toHaveTextContent('40')
     expect(view.container.querySelector('.live-count')).not.toHaveTextContent('79')
+  })
+
+  it("shows the winning camera's put-on pair, not the sum of both cameras", async () => {
+    // Camera A saw 42 on and 2 off (net 40); B saw 37 on, 0 off. The session columns hold 79 and
+    // 2, which describe no truck — and this pane states the pair directly under a count of 40.
+    const pair = detail({
+      ...TWO_CAMERAS,
+      loaded_count: 79,
+      removed_count: 2,
+      per_camera: [
+        tally({
+          camera_id: 1,
+          camera_name: 'Main gate — loading side',
+          net_count: 40,
+          loaded_count: 42,
+          removed_count: 2,
+          is_highest: true,
+        }),
+        tally({
+          camera_id: 2,
+          camera_name: 'Main gate — wide',
+          net_count: 37,
+          loaded_count: 37,
+          removed_count: 0,
+          is_highest: false,
+        }),
+      ],
+    })
+    api = fakeApi({
+      '/api/cameras': [camera(), camera({ id: 2, name: 'Main gate — wide', is_primary: false })],
+      '/api/dashboard/today': dashboard(),
+      '/api/sessions': sessionsRoute([pair], [load()]),
+      '/api/sessions/1043': pair,
+    })
+    const { socket, view } = mount(<Dashboard />)
+    const card = await waitFor(() => {
+      const found = view.container.querySelector('.live')
+      expect(found).not.toBeNull()
+      return found as HTMLElement
+    })
+    expect(within(card).getByText('Put on').previousElementSibling).toHaveTextContent('42')
+    expect(within(card).getByText('Taken off').previousElementSibling).toHaveTextContent('2')
+    expect(card.querySelector('.live-count')).toHaveTextContent('40')
+
+    // A count message carries session totals only. It must not put 81 under "Put on" beside a
+    // camera breakdown that adds up to something else; the pair waits for the refetch, exactly
+    // as the headline does.
+    act(() =>
+      socket.emit({
+        t: 'count',
+        session_id: 1043,
+        vehicle: 'Truck',
+        loaded: 81,
+        removed: 2,
+        net: 79,
+        count: 41,
+        human_count: 5,
+        vehicle_count: 1,
+        animal_count: 0,
+        event: 'LOAD',
+        ts: at('07:50'),
+      }),
+    )
+    expect(within(card).getByText('Put on').previousElementSibling).not.toHaveTextContent('81')
   })
 
   it('still shows both cameras and the gap between them', async () => {

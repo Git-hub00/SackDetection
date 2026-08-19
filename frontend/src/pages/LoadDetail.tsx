@@ -22,6 +22,7 @@ import { Btn, Card, CardBody, CardHead, Empty, KV, Pill } from '../components/ui
 import { countSheet, saveBlob } from '../countSheet'
 import {
   addMins,
+  countedByCameras,
   dayIndex,
   dayLabel,
   dayShort,
@@ -31,6 +32,7 @@ import {
   loadMinutes,
   loadRef,
   nfmt,
+  putOnTakenOff,
   startedBy,
 } from '../format'
 import { useFetch } from '../hooks/useFetch'
@@ -125,6 +127,7 @@ export function LoadDetail() {
       ? '—'
       : addMins(detail.started_at, minutes)
   const count = loadCount(detail)
+  const pair = putOnTakenOff(detail)
   const correction = detail.corrections.at(-1)
   const clip = detail.media.find(
     (asset) => CLIP_KINDS.includes(asset.kind) && !asset.path.startsWith('s3://'),
@@ -191,7 +194,7 @@ export function LoadDetail() {
               </span>
               {detail.corrected_net !== null ? (
                 <span className="stat-note">
-                  Counted <b className="num">{nfmt(detail.net_count)}</b> · corrected to{' '}
+                  Counted <b className="num">{nfmt(countedByCameras(detail))}</b> · corrected to{' '}
                   <b className="num">{nfmt(detail.corrected_net)}</b>
                   {correction ? ` by ${correction.actor} at ${hhmm(correction.created_at)}` : ''}
                   {correction?.reason ? (
@@ -202,8 +205,12 @@ export function LoadDetail() {
                   ) : null}
                 </span>
               ) : (
+                // This truck's own pair, which on a cross-checked load is the winning camera's
+                // rather than the sum of every camera's events. It reconciles with the figure
+                // above it: put on minus taken off is that camera's net, and that net is the
+                // load's count.
                 <span className="stat-note">
-                  {nfmt(detail.loaded_count)} put on, {nfmt(detail.removed_count)} taken off again
+                  {nfmt(pair.loaded)} put on, {nfmt(pair.removed)} taken off again
                 </span>
               )}
               {/* What this count covers, where that is not the whole load. */}
@@ -278,9 +285,12 @@ export function LoadDetail() {
                   'How long',
                   <span className="num" key="d">{minutes === null ? 'not recorded' : dur(minutes)}</span>,
                 ],
-                ['Sacks put on', <span className="num" key="p">{nfmt(detail.loaded_count)}</span>],
-                ['Sacks taken off', <span className="num" key="o">{nfmt(detail.removed_count)}</span>],
-                ['Counted', <span className="num" key="c">{nfmt(detail.net_count)}</span>],
+                ['Sacks put on', <span className="num" key="p">{nfmt(pair.loaded)}</span>],
+                ['Sacks taken off', <span className="num" key="o">{nfmt(pair.removed)}</span>],
+                // What the cameras counted, before any correction. On a cross-checked load this
+                // is the winning camera's net, so this row and "Final count" below no longer
+                // read as though 37 sacks came off a truck nothing came off.
+                ['Counted', <span className="num" key="c">{nfmt(countedByCameras(detail))}</span>],
                 ...(detail.corrected_net !== null
                   ? [
                       [
@@ -339,7 +349,10 @@ export function LoadDetail() {
               .then(() => {
                 setCorrecting(false)
                 load.reload()
-                toast(`${point} · ${hhmm(detail.started_at)} corrected: ${nfmt(detail.net_count)} → ${nfmt(corrected)}`, '✎')
+                toast(
+                  `${point} · ${hhmm(detail.started_at)} corrected: ${nfmt(countedByCameras(detail))} → ${nfmt(corrected)}`,
+                  '✎',
+                )
               })
               .catch((exc: unknown) => setError(exc instanceof Error ? exc.message : String(exc)))
               .finally(() => setBusy(false))

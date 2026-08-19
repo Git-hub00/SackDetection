@@ -13,7 +13,7 @@
  */
 
 import type { SessionDetail } from './api/client'
-import { dayShort, dayIndex, hhmm, loadCount, loadRef } from './format'
+import { countedByCameras, dayShort, dayIndex, hhmm, loadCount, loadRef, putOnTakenOff } from './format'
 
 const csvQuote = (value: string): string => `"${value.replace(/"/g, '""')}"`
 
@@ -24,7 +24,12 @@ export function countSheet(load: SessionDetail, pointName: string): string {
     `loading point,${csvQuote(pointName)}`,
     `started,${hhmm(load.started_at)}`,
     `date,${dayShort(dayIndex(load.started_at))}`,
-    `counted,${load.net_count}`,
+    // What the cameras counted: the winning camera's net on a cross-checked load, not the sum
+    // of both. A sheet somebody checks against a gate register cannot print 77 for a truck the
+    // screen said took 40.
+    `counted,${countedByCameras(load)}`,
+    `put on,${putOnTakenOff(load).loaded}`,
+    `taken off,${putOnTakenOff(load).removed}`,
     ...(correction
       ? [
           `corrected to,${correction.corrected_net}`,

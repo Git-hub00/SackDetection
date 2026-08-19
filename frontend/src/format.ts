@@ -115,6 +115,36 @@ export function countedByCameras(load: SessionSummary | SessionDetail): number {
   return consolidated ? consolidated.count : load.net_count
 }
 
+/**
+ * How many sacks went on, and how many came back off — for THIS TRUCK.
+ *
+ * On a load one camera counted, that is the session's own pair and always has been. On a
+ * cross-checked load it is the winning camera's own pair, because the session columns are then
+ * the sum of every camera's events: 77 put on for a truck that took 40, which under a headline
+ * of 40 asserts that 37 sacks came back off a truck nothing came off.
+ *
+ * The pair always reconciles with the figure above it: `loaded - removed` is that camera's net,
+ * which is the load's count. Where two cameras tie for highest, the first is used — they agree
+ * on the net by definition of a tie, so the sentence still adds up, and both are real
+ * observations rather than an average of two.
+ *
+ * The session columns are left exactly as they are; they mean what they mean.
+ */
+export function putOnTakenOff(load: SessionSummary | SessionDetail): {
+  loaded: number
+  removed: number
+  /** The camera the pair belongs to, or null when it is the session's own. */
+  camera: string | null
+} {
+  const detail = load as SessionDetail
+  const highest = detail.consolidated ? detail.per_camera?.find((row) => row.is_highest) : undefined
+  // The `undefined` guard is for a payload from before these two fields existed: falling back
+  // to the session pair is what this screen did then, and it is right for one camera.
+  if (highest && highest.loaded_count !== undefined && highest.removed_count !== undefined)
+    return { loaded: highest.loaded_count, removed: highest.removed_count, camera: highest.camera_name }
+  return { loaded: load.loaded_count, removed: load.removed_count, camera: null }
+}
+
 /** How the load came to exist, in the prototype's words. */
 export const startedBy = (mode: string): string =>
   mode === 'MANUAL' ? 'Started by hand' : 'Automatic'

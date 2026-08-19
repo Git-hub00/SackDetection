@@ -139,15 +139,37 @@ export interface MediaAsset {
   retention_until: string | null
 }
 
-/** One camera's own tally on one load. */
+/**
+ * One camera's own tally on one load.
+ *
+ * **Every count here is THIS CAMERA's, never a session total.** That is the whole reason the
+ * three figures are on the wire: on a cross-checked load the session columns hold the sum of
+ * both cameras' events — `loaded_count` 77 for a truck that took 40 — so a screen printing
+ * those beside the load's headline says "77 put on, 0 taken off" under a count of 40, and
+ * asserts that 37 sacks came back off a truck nothing came off. The figures that make the
+ * sentence true are the winning camera's own.
+ */
 export interface PerCameraCount {
   camera_id: number
   camera_name: string
   net_count: number
-  /** The highest of the cameras that watched this truck — the load's figure. Decided
-   *  server-side by the one consolidation function, so the screen cannot pick a
-   *  different winner than the count sheet. */
+  /** This camera's own +1s: sacks it saw settle on the bed. */
+  loaded_count: number
+  /** This camera's own -1s: sacks it saw come back off. 0 on every camera when nothing came
+   *  off, which is the point — it is not a stand-in for "unknown". */
+  removed_count: number
+  /**
+   * True for EVERY camera holding the highest tally, so a tie reads as a tie rather than one
+   * camera being crowned over another that agreed with it.
+   *
+   * Decided server-side by the one consolidation function, so a screen cannot pick a different
+   * winner than the count sheet.
+   */
   is_highest: boolean
+  /** When this camera's most recent count landed. `null` if it has not counted since the tally
+   *  was rebuilt — a 30-apart pair reads differently depending on whether the low camera
+   *  stopped an hour ago or is still going. */
+  last_count_at: string | null
 }
 
 /**

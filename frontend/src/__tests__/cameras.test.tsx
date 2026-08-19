@@ -27,6 +27,7 @@ import {
   minutesAgo,
   mount,
   page,
+  tally,
   Refuse,
   type FakeApi,
 } from './harness'
@@ -321,8 +322,8 @@ describe('one camera, with a load being counted', () => {
     const two = detail({
       ...RUNNING,
       per_camera: [
-        { camera_id: 1, camera_name: 'Main gate — loading side', net_count: 127, is_highest: true },
-        { camera_id: 2, camera_name: 'Main gate — wide', net_count: 124, is_highest: false },
+        tally({ camera_id: 1, camera_name: 'Main gate — loading side', net_count: 127, is_highest: true }),
+        tally({ camera_id: 2, camera_name: 'Main gate — wide', net_count: 124, is_highest: false }),
       ],
       consolidated: {
         count: 127,
@@ -355,6 +356,49 @@ describe('one camera, with a load being counted', () => {
     // What was being counted on THIS load, from the load's own row.
     expect(within(card).getByText('Sacks, People')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: /Finish this load/ })).toBeInTheDocument()
+  })
+
+  it("states the winning camera's own put-on pair, not the session sum", async () => {
+    const pair = detail({
+      ...RUNNING,
+      loaded_count: 79,
+      removed_count: 2,
+      net_count: 77,
+      per_camera: [
+        tally({
+          camera_id: 1,
+          camera_name: 'Main gate — loading side',
+          net_count: 40,
+          loaded_count: 42,
+          removed_count: 2,
+          is_highest: true,
+        }),
+        tally({
+          camera_id: 2,
+          camera_name: 'Main gate — wide',
+          net_count: 37,
+          loaded_count: 37,
+          removed_count: 0,
+          is_highest: false,
+        }),
+      ],
+      consolidated: { count: 40, gap: 3, agree: false, note: '3 apart.' },
+    })
+    api = fakeApi({
+      '/api/cameras': [camera(), camera({ id: 2, name: 'Main gate — wide' })],
+      '/api/sessions': sessionsRoute([pair]),
+      '/api/sessions/1043': pair,
+    })
+    mount(<CameraDetail />, { route: '/cameras/1', path: '/cameras/:id' })
+    const card = (await screen.findByText('Loading now · started 07:26')).closest(
+      '.card',
+    ) as HTMLElement
+    // This card sits directly above the per-camera breakdown, so a session sum here would
+    // contradict the rows beneath it.
+    expect(within(card).getByText('Put on').nextElementSibling).toHaveTextContent('42')
+    expect(within(card).getByText('Taken off').nextElementSibling).toHaveTextContent('2')
+    expect(card.querySelector('.stat-value')).toHaveTextContent('40')
+    expect(card.textContent).not.toContain('79')
   })
 
   it('refuses to stop the only camera counting here, and says why', async () => {
@@ -437,8 +481,8 @@ describe('when the cameras cannot be read', () => {
 
 describe('two cameras on one truck, in the compact panel', () => {
   const rows = [
-    { camera_id: 1, camera_name: 'Main gate — loading side', net_count: 40, is_highest: true },
-    { camera_id: 2, camera_name: 'Main gate — wide', net_count: 37, is_highest: false },
+    tally({ camera_id: 1, camera_name: 'Main gate — loading side', net_count: 40, is_highest: true }),
+    tally({ camera_id: 2, camera_name: 'Main gate — wide', net_count: 37, is_highest: false }),
   ]
   const con = { count: 40, gap: 3, agree: false, note: '3 apart. Using the higher.' }
 

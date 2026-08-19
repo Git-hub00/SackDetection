@@ -31,6 +31,7 @@ import {
   loadRef,
   minutesSince,
   nfmt,
+  putOnTakenOff,
   startedBy,
 } from '../format'
 import { useFetch } from '../hooks/useFetch'
@@ -259,8 +260,14 @@ export function CameraDetail() {
                         'Running for',
                         <span className="num" key="r">{dur(minutesSince(load.started_at, now))}</span>,
                       ],
-                      ['Put on', <span className="num" key="p">{nfmt(load.loaded_count)}</span>],
-                      ['Taken off', <span className="num" key="o">{nfmt(load.removed_count)}</span>],
+                      // This truck's pair. On a cross-checked load the session columns are the
+                      // sum of both cameras' events, and this card sits directly above the
+                      // per-camera breakdown that would contradict them.
+                      ['Put on', <span className="num" key="p">{nfmt(putOnTakenOff(load).loaded)}</span>],
+                      [
+                        'Taken off',
+                        <span className="num" key="o">{nfmt(putOnTakenOff(load).removed)}</span>,
+                      ],
                       ['Started by', startedBy(load.mode)],
                       ['Counting', watchingWordsFor(load.detect_categories, camera.detect_categories)],
                       // Only when true, and stated as a fact about what was watched rather

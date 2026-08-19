@@ -12,7 +12,7 @@
  */
 
 import type { Camera, SessionDetail } from '../api/client'
-import { dur, hhmm, loadCount, minutesSince, nfmt } from '../format'
+import { dur, hhmm, loadCount, minutesSince, nfmt, putOnTakenOff } from '../format'
 import { useNow } from '../hooks/useNow'
 import { CameraPicture, NoPicture, isConnected } from './CameraPicture'
 import { CountingPill } from './CountingPill'
@@ -37,6 +37,7 @@ export function LiveLoadCard({
   onFinish: () => void
 }) {
   const now = useNow()
+  const pair = putOnTakenOff(load)
 
   return (
     <div className="live">
@@ -68,11 +69,13 @@ export function LiveLoadCard({
               <span>Running for</span>
             </div>
             <div>
-              <b className="num">{nfmt(load.loaded_count)}</b>
+              {/* This truck's pair, not the sum of every camera's events — the same rule as the
+                  load's own page, so the two never disagree about one truck. */}
+              <b className="num">{nfmt(pair.loaded)}</b>
               <span>Put on</span>
             </div>
             <div>
-              <b className="num">{nfmt(load.removed_count)}</b>
+              <b className="num">{nfmt(pair.removed)}</b>
               <span>Taken off</span>
             </div>
             <div>

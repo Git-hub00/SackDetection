@@ -9,6 +9,7 @@
 import { screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import type { SessionDetail } from '../api/client'
 import { LoadDetail, paceBars } from '../pages/LoadDetail'
 import { Loads } from '../pages/Loads'
 import { countSheet } from '../countSheet'
@@ -21,6 +22,7 @@ import {
   load,
   mount,
   page,
+  tally,
   Refuse,
   type FakeApi,
 } from './harness'
@@ -311,8 +313,8 @@ describe("one load's page", () => {
         ...single,
         net_count: 404,
         per_camera: [
-          { camera_id: 1, camera_name: 'Main gate — loading side', net_count: 409, is_highest: true },
-          { camera_id: 2, camera_name: 'Main gate — wide', net_count: 404, is_highest: false },
+          tally({ camera_id: 1, camera_name: 'Main gate — loading side', net_count: 409, is_highest: true }),
+          tally({ camera_id: 2, camera_name: 'Main gate — wide', net_count: 404, is_highest: false }),
         ],
         consolidated: {
           count: 409,
@@ -341,8 +343,8 @@ describe("one load's page", () => {
           ...single,
           net_count: 813,
           per_camera: [
-            { camera_id: 1, camera_name: 'Main gate — loading side', net_count: 409, is_highest: true },
-            { camera_id: 2, camera_name: 'Main gate — wide', net_count: 404, is_highest: false },
+            tally({ camera_id: 1, camera_name: 'Main gate — loading side', net_count: 409, is_highest: true }),
+            tally({ camera_id: 2, camera_name: 'Main gate — wide', net_count: 404, is_highest: false }),
           ],
           consolidated: { count: 409, gap: 5, agree: false, note: '5 apart.' },
         }),
@@ -352,9 +354,12 @@ describe("one load's page", () => {
     const { view } = mount(<LoadDetail />, { route: '/loads/1042', path: '/loads/:id' })
     await screen.findByText('Sacks loaded on this truck')
     expect(view.container.querySelector('.stat-value')).toHaveTextContent('409')
-    // The session's own net is still stated, under Counted, so the two are checkable.
-    const counted = screen.getByText('Counted').nextElementSibling
-    expect(counted).toHaveTextContent('813')
+    // "Counted" is what the CAMERAS counted — the winning camera's net. The session column is
+    // the sum of both cameras' events, and printing it here read as though 404 sacks came back
+    // off a truck nothing came off.
+    expect(screen.getByText('Counted').nextElementSibling).toHaveTextContent('409')
+    // 813 is not a fact about this truck, so it is nowhere on the page.
+    expect(view.container.textContent).not.toContain('813')
   })
 
   it('says nothing about cameras when only one counted', async () => {
@@ -468,8 +473,8 @@ describe("one load's page", () => {
         loaded_count: 77,
         removed_count: 0,
         per_camera: [
-          { camera_id: 1, camera_name: 'Main gate — loading side', net_count: 40, is_highest: true },
-          { camera_id: 2, camera_name: 'Main gate — wide', net_count: 37, is_highest: false },
+          tally({ camera_id: 1, camera_name: 'Main gate — loading side', net_count: 40, is_highest: true }),
+          tally({ camera_id: 2, camera_name: 'Main gate — wide', net_count: 37, is_highest: false }),
         ],
         consolidated: { count: 40, gap: 3, agree: false, note: '3 apart.' },
       }),
@@ -516,6 +521,148 @@ describe("one load's page", () => {
  * caveats the product owner banned. A load with a footage gap presenting as an ordinary load is
  * the same failure as a frozen count presenting as live.
  */
+/**
+ * Two cameras, and the sentence about how the truck got to its count.
+ *
+ * The session columns are the SUM of both cameras' events, so on a cross-checked load they
+ * cannot describe one truck: 77 put on for a truck that took 40, printed under a headline of 40,
+ * asserts that 37 sacks came back off a truck nothing came off. The figures that make the
+ * sentence true are the winning camera's own.
+ *
+ * Every fixture here keeps the session pair and the camera pair DIFFERENT, and one gives the
+ * winning camera real removals so "this camera's removed" is distinguishable from both the
+ * session figure and a hardcoded 0.
+ */
+describe('put on and taken off, on a load two cameras counted', () => {
+  /** Camera A saw 42 on and 2 off (net 40); camera B saw 37 on, 0 off. Session: 79 on, 2 off. */
+  const twoCameras = (over: Partial<SessionDetail> = {}) =>
+    detail({
+      loaded_count: 79,
+      removed_count: 2,
+      net_count: 77,
+      per_camera: [
+        tally({
+          camera_id: 1,
+          camera_name: 'Main gate — loading side',
+          net_count: 40,
+          loaded_count: 42,
+          removed_count: 2,
+          is_highest: true,
+        }),
+        tally({
+          camera_id: 2,
+          camera_name: 'Main gate — wide',
+          net_count: 37,
+          loaded_count: 37,
+          removed_count: 0,
+          is_highest: false,
+        }),
+      ],
+      consolidated: { count: 40, gap: 3, agree: false, note: '3 apart.' },
+      events: [event(1, at('06:13'))],
+      ...over,
+    })
+
+  it("states the winning camera's own figures, not the sum of both cameras", async () => {
+    api = fakeApi({ '/api/sessions/1042': twoCameras() })
+    const { view } = mount(<LoadDetail />, { route: '/loads/1042', path: '/loads/:id' })
+    await screen.findByText('Sacks loaded on this truck')
+
+    // 42 on, 2 off, net 40 — the camera that counted highest, and the pair reconciles with the
+    // headline above it.
+    expect(screen.getByText('42 put on, 2 taken off again')).toBeInTheDocument()
+    expect(view.container.querySelector('.stat-value')).toHaveTextContent('40')
+    // The session pair (79 / 2) and the session net (77) are not facts about this truck.
+    expect(view.container.textContent).not.toContain('79 put on')
+    expect(view.container.textContent).not.toContain('77')
+  })
+
+  it('carries the same pair into the Details rows, so the card cannot contradict itself', async () => {
+    api = fakeApi({ '/api/sessions/1042': twoCameras() })
+    mount(<LoadDetail />, { route: '/loads/1042', path: '/loads/:id' })
+    await screen.findByText('Details')
+    expect(screen.getByText('Sacks put on').nextElementSibling).toHaveTextContent('42')
+    expect(screen.getByText('Sacks taken off').nextElementSibling).toHaveTextContent('2')
+    // 42 − 2 = 40 = Counted = Final count. The rows add up.
+    expect(screen.getByText('Counted').nextElementSibling).toHaveTextContent('40')
+    expect(screen.getByText('Final count').nextElementSibling).toHaveTextContent('40')
+  })
+
+  it("does not mistake this camera's removals for the session's, or for zero", async () => {
+    // Camera A really did see 2 come off. A screen reading the session column would say 2 here
+    // by coincidence, so the low camera's 0 is what separates the two: it is on the same load,
+    // and it is not what the winning camera saw.
+    api = fakeApi({
+      '/api/sessions/1042': twoCameras({
+        removed_count: 9,
+        loaded_count: 86,
+        net_count: 77,
+      }),
+    })
+    mount(<LoadDetail />, { route: '/loads/1042', path: '/loads/:id' })
+    await screen.findByText('Sacks loaded on this truck')
+    // Session says 9 off; this camera saw 2. Neither a session total nor a hardcoded 0.
+    expect(screen.getByText('42 put on, 2 taken off again')).toBeInTheDocument()
+    expect(screen.getByText('Sacks taken off').nextElementSibling).toHaveTextContent('2')
+    expect(screen.getByText('Sacks taken off').nextElementSibling).not.toHaveTextContent('9')
+  })
+
+  it('quotes the same figures in the count sheet', () => {
+    const sheet = countSheet(twoCameras(), 'Main gate')
+    expect(sheet).toContain('counted,40')
+    expect(sheet).toContain('put on,42')
+    expect(sheet).toContain('taken off,2')
+    expect(sheet).toContain('final count,40')
+    // The sum of both cameras' events is not in the file either.
+    expect(sheet).not.toContain('counted,77')
+    expect(sheet).not.toContain('put on,79')
+  })
+
+  it('leaves a one-camera load on the session figures, which are its own', async () => {
+    api = fakeApi({
+      '/api/sessions/1042': detail({
+        loaded_count: 415,
+        removed_count: 3,
+        net_count: 412,
+        events: [event(1, at('06:13'))],
+      }),
+    })
+    mount(<LoadDetail />, { route: '/loads/1042', path: '/loads/:id' })
+    await screen.findByText('Sacks loaded on this truck')
+    // Nothing changed for the ordinary case: with one camera the session columns describe the
+    // truck, and they are what is shown.
+    expect(screen.getByText('415 put on, 3 taken off again')).toBeInTheDocument()
+    expect(screen.getByText('Counted').nextElementSibling).toHaveTextContent('412')
+  })
+
+  it('keeps the pair reconciling when the two cameras tie', async () => {
+    // Both are `is_highest`, and they disagree about HOW the truck got to 40: 40−0 and 42−2.
+    // Either is a real observation and either adds up; what must not happen is an average, or a
+    // pair that contradicts the headline.
+    api = fakeApi({
+      '/api/sessions/1042': detail({
+        loaded_count: 82,
+        removed_count: 2,
+        net_count: 80,
+        per_camera: [
+          tally({ camera_id: 1, camera_name: 'A', net_count: 40, loaded_count: 40, removed_count: 0, is_highest: true }),
+          tally({ camera_id: 2, camera_name: 'B', net_count: 40, loaded_count: 42, removed_count: 2, is_highest: true }),
+        ],
+        consolidated: { count: 40, gap: 0, agree: true, note: 'Both cameras counted 40 — they agree.' },
+        events: [event(1, at('06:13'))],
+      }),
+    })
+    const { view } = mount(<LoadDetail />, { route: '/loads/1042', path: '/loads/:id' })
+    await screen.findByText('Sacks loaded on this truck')
+    const note = view.container.querySelector('.stat-note') as HTMLElement
+    const [on, off] = [/(\d+) put on/, /(\d+) taken off/].map(
+      (re) => Number((note.textContent ?? '').match(re)?.[1]),
+    )
+    expect(on - off).toBe(40)
+    expect(view.container.querySelector('.stat-value')).toHaveTextContent('40')
+  })
+})
+
 describe('a load whose count does not cover everything', () => {
   /** One camera, three events — the ordinary load these facts are added to. */
   const single = detail({
@@ -724,6 +871,10 @@ describe('the count sheet', () => {
   it('says the per-sack rows were not kept rather than printing invented times', () => {
     const sheet = countSheet(detail({ events: [] }), 'Main gate')
     expect(sheet).toContain('no per-sack rows were kept for this load')
-    expect(sheet).not.toContain('put on')
+    // The header still states the totals; what is absent is a per-sack line, and no time is
+    // invented to fill one in.
+    const rows = sheet.slice(sheet.indexOf('sack_number,time,what'))
+    expect(rows).not.toContain('put on')
+    expect(rows).not.toContain('taken off')
   })
 })
