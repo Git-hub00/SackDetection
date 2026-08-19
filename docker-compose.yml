@@ -2,20 +2,55 @@
 # (docker-compose.gpu.yml) so the same file runs on CPU-only dev hosts;
 # the on-site GPU server uses: docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d
 # Postgres and Redis publish no host ports: compose-internal network only (threat model §5).
+#
+# What this stack publishes on the host, and to where — the whole list, because this
+# system has no authentication of its own (BRD C6, R-06) and the published set IS the
+# attack surface:
+#
+#   80    0.0.0.0     dashboard + API through nginx. Deliberate. Restrict at the
+#                     firewall AND the cloud security group (ops/DEPLOY.md §7).
+#   8080  127.0.0.1   api, direct. Loopback default; API_BIND_ADDR overrides.
+#   9000  127.0.0.1   MinIO API.     Loopback default; MINIO_BIND_ADDR overrides.
+#   9001  127.0.0.1   MinIO console. Loopback default; MINIO_BIND_ADDR overrides.
+#   1935  0.0.0.0     RTMP ingest — only under `--profile ingest`, password-protected,
+#                     and it must be restricted to the publishing phone's IP.
+#   5432, 6379, 8554  not published at all.
+
+# Container log rotation. Docker's json-file driver is UNBOUNDED by default: a
+# service that logs steadily fills the VM's disk, and a full disk on this stack
+# stops recording and uploads (FS-905) — it does not stop at a warning. The rate is
+# not hypothetical: SAC-48's first deployed version logged ~29,000 lines a day from
+# one camera waiting for a publisher. 10 MB x 3 files x 8 containers bounds the
+# whole stack's logs at ~240 MB.
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
 
 x-backend: &backend
   build: ./backend
+  logging: *logging
   restart: unless-stopped
   environment:
     SACKCOUNT_CONFIG: /srv/config/config.yaml
-    DATABASE_URL: ${DATABASE_URL}
-    REDIS_URL: ${REDIS_URL}
+    # No default, and `:?` rather than a bare `${...}`: DATABASE_URL carries the
+    # database password, and an *empty* one is worse than a missing one — the
+    # services start, fail to connect, and report a network fault for what is an
+    # unset variable. Compose refuses the stack instead, naming the variable.
+    DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL in .env (see .env.example)}
+    REDIS_URL: ${REDIS_URL:?set REDIS_URL in .env (redis://redis:6379/0)}
     MEDIA_ROOT: /data
     TZ: ${TZ:-Asia/Kolkata}
     # SAC-59. Session archives. Keys come from the environment and never from
     # config.yaml, which is committed and mounted read-only above.
-    MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:-}
-    MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:-}
+    # `:?` and not `:-`, matching the minio service below. These used to default to
+    # the empty string, which let the backend come up believing it had credentials
+    # it did not have; the store then refused every archive write at the moment
+    # somebody tried to keep a session's video. A secret with a default is not a
+    # secret, so there is no default here and none anywhere else in this file.
+    MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:?set MINIO_ACCESS_KEY in .env}
+    MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:?set MINIO_SECRET_KEY in .env}
   volumes:
     - ./config:/srv/config:ro
     # The shipped bring-up detector. Mounted rather than baked into the image so a
@@ -41,7 +76,7 @@ x-backend: &backend
     postgres:
       condition: service_healthy
     redis:
-      condition: service_started
+      condition: service_healthy
     minio:
       condition: service_healthy
 
@@ -49,6 +84,7 @@ services:
   postgres:
     image: postgres:16
     restart: unless-stopped
+    logging: *logging
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-sackcount}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set in .env}
@@ -66,11 +102,13 @@ services:
   #
   # A different failure domain from the media volume on purpose: PostgreSQL keeps the
   # counts, and until now the video they were derived from lived on one machine's disk.
-  # The console port is published for an operator to browse the bucket; the API port is
-  # published so `ops/` scripts and a laptop on the operator subnet can reach it. Both
-  # are inside the same trusted-segment assumption as the dashboard (NFR-501, R-06) —
-  # there is no authentication on this stack and MinIO's own keys are the only control
-  # on this one, which is why they are required rather than defaulted.
+  # The console and API ports are published for a human browsing the bucket and for
+  # `ops/` scripts on the host — to LOOPBACK by default (see the ports block). Nothing
+  # in the product needs them published at all: the backend speaks to `minio:9000` on
+  # the compose network. This store sits inside the same trusted-segment assumption as
+  # the dashboard (NFR-501, R-06) — there is no authentication on this stack and
+  # MinIO's own keys are the only control on this one, which is why they are required
+  # rather than defaulted.
   minio:
     image: minio/minio:RELEASE.2025-09-07T16-13-09Z
     restart: unless-stopped
@@ -79,10 +117,22 @@ services:
       MINIO_ROOT_USER: ${MINIO_ACCESS_KEY:?set MINIO_ACCESS_KEY in .env}
       MINIO_ROOT_PASSWORD: ${MINIO_SECRET_KEY:?set MINIO_SECRET_KEY in .env}
     ports:
-      - "9000:9000"
-      - "9001:9001"
+      # Bound to LOOPBACK by default, not 0.0.0.0. Nothing in the product reaches
+      # MinIO through the host: the backend uses `minio:9000` on the compose
+      # network (config/config.yaml `object_store.endpoint`). The published ports
+      # exist for a human browsing the bucket, and on a VM with a public IP a
+      # 0.0.0.0 publish put the session video of identifiable workers behind
+      # nothing but these two keys, on the open internet.
+      #
+      # To browse the console from an operator laptop, prefer an SSH tunnel:
+      #   ssh -L 9001:127.0.0.1:9001 <user>@<vm>      then http://localhost:9001
+      # or set MINIO_BIND_ADDR=0.0.0.0 in .env *and* restrict 9000/9001 in the
+      # cloud security group first (ops/DEPLOY.md §7).
+      - "${MINIO_BIND_ADDR:-127.0.0.1}:9000:9000"
+      - "${MINIO_BIND_ADDR:-127.0.0.1}:9001:9001"
     volumes:
       - miniodata:/data
+    logging: *logging
     healthcheck:
       # `mc ready local` rather than curling /minio/health/live: the image has no curl,
       # and a healthcheck that silently always fails would hold every backend service
@@ -95,25 +145,74 @@ services:
   redis:
     image: redis:7
     restart: unless-stopped
+    logging: *logging
+    # Redis carries the worker heartbeats, so "is Redis up" and "is anything being
+    # counted" are the same question to /api/health — a worker that cannot beat is
+    # reported down. Waiting for the PING keeps a cold start from looking like a
+    # dead worker for the first few seconds after a deploy.
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
 
   api:
     <<: *backend
+    # Named explicitly so a rollback can re-point a tag instead of rebuilding, and so
+    # `docker images` on the VM says which image is which. Built locally by
+    # `docker compose build`; never pushed to a registry, so do not `docker compose
+    # pull` these — there is nothing to pull them from.
+    image: sackcount-api:latest
     command: uvicorn app.api.main:app --host 0.0.0.0 --port 8080
     ports:
-      - "8080:8080"   # LAN-only exposure is enforced at the host firewall (NFR-501, ops/install.md)
+      # LOOPBACK by default. The product does not use this port: the dashboard and
+      # every API call reach the api through nginx on port 80, container to
+      # container. Publishing it on 0.0.0.0 on a VM with a public IP put an
+      # unauthenticated API — footage of identifiable workers, count corrections —
+      # on the open internet, and "8080 unreachable from outside" is a standing
+      # go-live checklist item (docs/security-verdict.md §3, R-06) that this default
+      # now satisfies at the host, before anybody reaches the firewall.
+      #
+      # For direct API access from an operator laptop, prefer an SSH tunnel:
+      #   ssh -L 8080:127.0.0.1:8080 <user>@<vm>
+      # Setting API_BIND_ADDR=0.0.0.0 restores the old behaviour, and needs the cloud
+      # security group restricted first (ops/DEPLOY.md §7).
+      - "${API_BIND_ADDR:-127.0.0.1}:8080:8080"
+    # Liveness only: "this process is serving HTTP". It deliberately does NOT assert on
+    # the payload, because the api survives a dead database on purpose so the dashboard
+    # can explain the fault rather than refusing to load — and a container marked
+    # unhealthy for that would hide the explanation behind a stopped proxy. Readiness
+    # — db, redis and the worker heartbeats — is asserted by ops/deploy.sh, which reads
+    # those fields and rolls back on them.
+    # The image has no curl (only ffmpeg is installed); python is guaranteed present
+    # because it is what runs the service.
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          python -c "import sys,urllib.request;
+          sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8080/api/health',
+          timeout=5).status == 200 else 1)"
+      interval: 10s
+      timeout: 8s
+      retries: 5
+      start_period: 30s
 
   session-manager:
     <<: *backend
+    image: sackcount-session-manager:latest
     command: python -m app.services.session_manager_main
 
   camera-workers:
     # One supervisor container; it spawns one isolated process per enabled
     # camera (crash containment per TDD §1) and restarts children that die.
     <<: *backend
+    image: sackcount-camera-workers:latest
     command: python -m app.vision.camera_supervisor
 
   upload-worker:
     <<: *backend
+    image: sackcount-upload-worker:latest
     command: python -m app.services.upload_worker_main
 
   # Ingest for a phone that cannot be reached from here — see
@@ -131,6 +230,7 @@ services:
   mediamtx:
     image: bluenviron/mediamtx:1.9.3
     restart: unless-stopped
+    logging: *logging
     profiles: ["ingest"]
     environment:
       # These are a PRECONDITION CHECK, not the mechanism. MediaMTX does not expand
@@ -158,11 +258,29 @@ services:
     # so the dashboard 404'd under a stack that was otherwise fine, and Node became a
     # prerequisite for people who only wanted to run the system.
     build: ./frontend
+    image: sackcount-frontend:latest
     restart: unless-stopped
+    logging: *logging
     ports:
+      # The one port this stack intends to serve people on, and the only one whose
+      # 0.0.0.0 publish is deliberate. There is NO authentication in front of it
+      # (BRD C6, R-06), so restricting it to the operator subnet in the cloud security
+      # group and the host firewall is mandatory rather than advisory — ops/DEPLOY.md
+      # §7 has the exact rules.
       - "80:80"
     volumes:
       - ./ops/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    # busybox wget, present in nginx:alpine. This asks whether the SPA is being
+    # SERVED, not just whether nginx is up: the bundle really can be missing while
+    # nginx is perfectly healthy (it was, when dist/ was bind-mounted from a
+    # gitignored path), and that shows up as a broken dashboard rather than as a
+    # broken deploy.
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1/ || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
     depends_on:
       - api
 

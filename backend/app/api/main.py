@@ -14,7 +14,7 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from app.api.routers import live, sessions, system, uploads
+from app.api.routers import dashboard, live, sessions, site, system, uploads
 from app.core.logging import configure_logging
 from app.core.settings import SettingsError, load_settings
 
@@ -62,10 +62,28 @@ def create_app() -> FastAPI:
     # (/archive, /archive.zip) and `sessions.router` owns /{session_id}/... patterns.
     app.include_router(sessions.archive_router)
     app.include_router(sessions.router)
+    # SAC-66. `POST /api/areas/{id}/loads` — under /api/areas but implemented in
+    # `sessions.py`, because it is the same state transition as /api/sessions/start and
+    # shares its one function. Registered before `system.router`, which owns the area's
+    # other routes; the paths do not overlap, so the order is for readers rather than for
+    # the matcher.
+    app.include_router(sessions.area_loads_router)
+    app.include_router(site.router)
+    app.include_router(dashboard.router)
     app.include_router(system.router)
     app.include_router(system.alerts_router)
     app.include_router(system.media_router)
     app.include_router(uploads.router)
+    # Contract §5 gives the live picture as `/api/live/stream/{id}.mjpeg`, and the router was
+    # mounted with no prefix — so the frontend's picture 404'd while `/stream/...` answered.
+    # The contract's path is the canonical one, so the backend moves.
+    #
+    # Mounted TWICE, and the second line is not redundant: the unprefixed paths keep working
+    # for the WebSocket the SPA already opens at `/ws`, for the `location /stream/` block
+    # nginx still proxies, and for anybody with a bookmarked MJPEG URL. Two paths to one
+    # read-only relay is not the SAC-62 hazard — nothing here transitions state, and the
+    # alternative is breaking a live view to move a URL.
+    app.include_router(live.router, prefix="/api/live")
     app.include_router(live.router)
 
     @app.exception_handler(SettingsError)

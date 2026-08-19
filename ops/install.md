@@ -23,11 +23,21 @@ Dashboard, API, streams, and uploads must be reachable ONLY from the
 operator subnet. Example (ufw):
 
 ```bash
+# Allow SSH FIRST. Enabling ufw without this locks you out of the machine.
+sudo ufw allow from <your-admin-ip> to any port 22 proto tcp
 sudo ufw default deny incoming
 sudo ufw allow from <operator-subnet>/24 to any port 80 proto tcp
-sudo ufw allow from <operator-subnet>/24 to any port 8080 proto tcp
 sudo ufw enable
 ```
+
+Port 8080 needs no rule: the api binds it to `127.0.0.1` by default and the dashboard
+reaches the API through nginx on port 80. `API_BIND_ADDR` in `.env` overrides that, and
+then it needs a rule of its own. The same is true of MinIO's 9000/9001.
+
+**On a cloud VM the host firewall is only half of it** — the provider's security group
+is a separate layer and is the one people forget. `ops/DEPLOY.md` §7 has both, with the
+concrete rules for the deployed Azure VM, whose NSG currently allows port 80 from the
+whole internet.
 
 Verification from a non-operator subnet is a release checklist item (TDD §19.6).
 
@@ -40,8 +50,21 @@ cp .env.example .env         # set POSTGRES_PASSWORD etc. — read the note belo
 media_root="$(grep ^MEDIA_ROOT .env | cut -d= -f2)"
 mkdir -p "${media_root:-data}"
 sudo chown 10001:10001 "${media_root:-data}"
-docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d --build
+
+# Then deploy. This builds every image, runs the migrations, health-checks the
+# result and rolls back if that fails:
+sudo ./ops/deploy.sh
 ```
+
+**`ops/DEPLOY.md` is the deployment runbook** — first run, verification, rollback and
+the network restrictions. Use it rather than a bare `docker compose up`, which skips
+the migrations (see below).
+
+> **Only add `-f docker-compose.gpu.yml` on a host that really has an NVIDIA GPU and
+> the container toolkit.** The overlay reserves an nvidia device, so on a host without
+> one every worker fails to start. The currently deployed VM has **no GPU** — no GPU
+> size can be allocated on that Azure subscription — so it runs CPU-only, and
+> `ops/deploy.sh` refuses `--gpu` unless the nvidia runtime is actually present.
 
 > **The database password is written twice, and not the same way both times.**
 > `POSTGRES_PASSWORD` takes it literally. `DATABASE_URL` is a URL, so `: / ? # @ %`
@@ -204,8 +227,20 @@ the `validated` column explains why.
 ## 4. Logs, upgrades, backups
 
 - Logs: JSON to `/data/logs/<service>/`, 14-day rotation.
-- Upgrade: `git pull && docker compose up -d --build` (Alembic migrations run
-  on api start).
+- Upgrade: `sudo ./ops/deploy.sh`. It pulls, rebuilds every image, migrates,
+  health-checks and rolls back on failure (`ops/DEPLOY.md` §3).
+
+  **Migrations do NOT run on api start.** An earlier version of this line said they
+  did; they do not, and `session-manager` crash-looped on
+  `column sessions.human_count does not exist` after a deploy that looked fine because
+  of it. If you upgrade by hand, the migration is a step of its own:
+
+  ```bash
+  git pull
+  docker compose build                 # every image: `build api` builds ONE of five
+  docker compose run --rm --no-deps -T api alembic upgrade head
+  docker compose up -d
+  ```
 - Backups: nightly `ops/backup.sh` via cron — `pg_dump` + config → 
   `/data/backups/`, 7-day rotation.
 

@@ -18,9 +18,10 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Protocol
 
+import structlog
 from fastapi import APIRouter, HTTPException, Query, Response
 from fastapi.responses import FileResponse
-from sqlalchemy import func, select, text, update
+from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.orm import Session
 
 from app.api.deps import (
@@ -34,9 +35,12 @@ from app.core.settings import Settings
 from app.models import (
     Alert,
     Camera,
+    CountEvent,
+    Gap,
     LoadingArea,
     MediaAsset,
     ModelVersion,
+    SessionCameraCount,
     SessionRow,
     SystemState,
 )
@@ -50,6 +54,7 @@ from app.schemas.api import (
     CameraIn,
     CameraOut,
     CameraPatch,
+    CameraProbeOut,
     DetectionCategoriesIn,
     DetectionCategoriesOut,
     DetectorOut,
@@ -64,6 +69,9 @@ from app.services.retention import storage_verdict
 from app.vision.categories import ALL_CATEGORIES, narrow, to_payload
 from app.vision.geometry import polygon_area
 from app.vision.model_catalog import UnknownDetector, available_detectors, resolve_choice
+from app.vision.sources import Resolution
+
+log = structlog.get_logger("system-api")
 
 router = APIRouter(prefix="/api", tags=["system"])
 
@@ -144,6 +152,9 @@ def _area_out(area: LoadingArea, cameras: list[Camera]) -> AreaOut:
     return AreaOut(
         id=area.id,
         name=area.name,
+        # SAC-65. Passed through exactly as stored, NULL included: "nobody has written a
+        # note" is not "the note is empty", and the screen renders the two differently.
+        note=area.note,
         auto_sessions_possible=_auto_sessions_possible(
             [camera for camera in cameras if camera.area_id == area.id]
         ),
@@ -161,7 +172,7 @@ def list_areas(db: Session = DbSession) -> list[AreaOut]:
 def create_area(body: AreaIn, db: Session = DbSession) -> AreaOut:
     if db.execute(select(LoadingArea).where(LoadingArea.name == body.name)).scalars().first():
         raise HTTPException(status_code=409, detail="an area with that name already exists")
-    row = LoadingArea(name=body.name)
+    row = LoadingArea(name=body.name, note=body.note)
     db.add(row)
     db.commit()
     db.refresh(row)
@@ -185,9 +196,77 @@ def rename_area(area_id: int, body: AreaIn, db: Session = DbSession) -> AreaOut:
     if clash is not None:
         raise HTTPException(status_code=409, detail="an area with that name already exists")
     area.name = body.name
+    if "note" in body.model_fields_set:
+        # Only when the request actually carried the field. `AreaIn.note` defaults to None,
+        # so writing it unconditionally would mean renaming a loading point silently
+        # deleted the note somebody had written about it — and the response would look
+        # entirely correct, because it would report the row it had just emptied.
+        area.note = body.note
     db.commit()
     db.refresh(area)
     return _area_out(area, list(db.execute(select(Camera)).scalars().all()))
+
+
+@router.delete("/areas/{area_id}", status_code=204)
+def delete_area(area_id: int, db: Session = DbSession) -> Response:
+    """Remove a loading point — FS-701.
+
+    The Settings screen has offered a Remove button on every loading point since the
+    approved design, and there was no route behind it: the button answered 405 and the
+    screen reported "could not be removed: Method Not Allowed", which is honest about the
+    failure and useless about the cause.
+
+    **Refused with a 409 while anything still points at it**, and the message names what.
+    Two things can:
+
+    * a **camera** assigned to it. `cameras.area_id` is `NOT NULL` with no `ON DELETE`, so
+      the database would refuse anyway — but as a 500 with a constraint name in it. The
+      operator's actual next step is to move or remove the camera first, and only a 409 can
+      say so.
+    * a **load** recorded at it. `sessions.area_id` is likewise unqualified, and this is the
+      case worth refusing on purpose rather than by accident: a loading point's name is how
+      every finished load at it is identified on screen and in a downloaded count sheet.
+      Deleting the point would leave those loads pointing at a row that no longer exists,
+      so a month-old dispute could no longer be told where it happened.
+
+    Cascading either of those would trade a blocked button for silent history loss, which
+    is the worse failure and the harder one to notice. So an established loading point is
+    permanent by design, and the 409 says which of the two is holding it — a mistyped point
+    created five minutes ago has neither and deletes cleanly, which is the case the button
+    exists for.
+    """
+    area = db.get(LoadingArea, area_id)
+    if area is None:
+        raise HTTPException(status_code=404, detail="loading point not found")
+
+    cameras = list(db.execute(select(Camera).where(Camera.area_id == area_id)).scalars().all())
+    if cameras:
+        names = ", ".join(c.name for c in cameras)
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"{area.name} still has {len(cameras)} camera"
+                f"{'' if len(cameras) == 1 else 's'} on it ({names}). "
+                "Move or remove them first."
+            ),
+        )
+
+    loads = db.execute(
+        select(func.count()).select_from(SessionRow).where(SessionRow.area_id == area_id)
+    ).scalar_one()
+    if loads:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"{area.name} has {loads} load{'' if loads == 1 else 's'} recorded against "
+                "it. Deleting it would leave those loads with nowhere to say they happened, "
+                "so it is kept."
+            ),
+        )
+
+    db.delete(area)
+    db.commit()
+    return Response(status_code=204)
 
 
 @router.put("/areas/{area_id}/mode", response_model=AreaOut)
@@ -271,25 +350,63 @@ def create_camera(
     body: CameraIn, db: Session = DbSession, settings: Settings = AppSettings
 ) -> CameraOut:
     """FS-101: probe before accepting. A camera that cannot be opened is a 422 with
-    the reason, not a row that silently never produces frames."""
-    from app.vision.stream import probe_stream
+    the reason, not a row that silently never produces frames.
+
+    SAC-68. The probe goes through `sources.resolve_source`, which is also what
+    `POST /api/cameras/{id}/test` calls — one resolver, so a camera cannot be accepted by
+    one rule and later reported unreachable by another. For an `RTSP` camera that resolver
+    is exactly the single `probe_stream` of the address as typed that this endpoint has
+    always done. For an `IPWEBCAM` phone it tries the app's candidate endpoints in order
+    and **stores the URL that answered**, because those endpoints differ between builds of
+    the app and a hard-coded guess fails as a blank screen rather than as an error.
+    """
+    from app.vision.sources import AddressError, resolve_source
 
     if db.get(LoadingArea, body.area_id) is None:
         raise HTTPException(status_code=422, detail="area_id does not exist")
-    probe = probe_stream(body.stream_url)
-    if not probe.get("ok"):
+    try:
+        resolution = resolve_source(body.kind, body.stream_url)
+    except AddressError as exc:
+        # The address cannot even be turned into an endpoint — a missing host, a port that
+        # is not a number, credentials on a phone that cannot carry them. A 422 naming
+        # which, rather than a probe of something that was never a URL.
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if not resolution.ok:
         raise HTTPException(
             status_code=422,
-            detail={"error": "the stream could not be opened", "probe": probe},
+            detail={
+                "error": "the stream could not be opened",
+                # SAC-68 · FS-101. Every candidate that was tried and how each one failed,
+                # with the fix named first. `ops/usb-to-cloud.md` records "cannot reach the
+                # camera" with no detail as the message that wasted hours.
+                "detail": resolution.detail,
+                "attempts": [attempt.as_dict() for attempt in resolution.attempts],
+                # Kept in the payload — empty when nothing decoded — because clients read
+                # this key to show what the probe saw, and dropping it would be a silent
+                # change to a response shape that is already in use.
+                "probe": resolution.probe,
+            },
         )
+    probe = resolution.probe
     row = Camera(
         name=body.name,
         area_id=body.area_id,
-        stream_url=body.stream_url,
+        # The URL that ANSWERED, which for a phone is not the address that was typed. This
+        # is the whole point of resolving: the picture the operator sees later comes from
+        # the endpoint that was actually proven, not from the first guess in a list.
+        stream_url=resolution.url or body.stream_url,
+        kind=body.kind,
+        counts_sacks=body.counts_sacks,
         is_primary=body.is_primary,
         status="OK",
         probe=probe,
         below_floor=bool(probe.get("below_floor")),
+        # SAC-42. Omitted stays NULL, which resolves to "count everything" and follows the
+        # global setting; a copied-in list would freeze this camera against a decision that
+        # has since moved on.
+        detect_categories=(
+            None if body.detect_categories is None else to_payload(narrow(body.detect_categories))
+        ),
     )
     db.add(row)
     if body.is_primary:
@@ -321,17 +438,19 @@ def update_camera(
         # scaled against, so a camera repointed at a different stream (or the same
         # one re-encoded at another resolution) would otherwise keep converting the
         # operator's 0-1 zone against a frame size that no longer exists.
-        from app.vision.stream import probe_stream
-
-        probe = probe_stream(body.stream_url)
-        if not probe.get("ok"):
-            raise HTTPException(
-                status_code=422,
-                detail={"error": "the stream could not be opened", "probe": probe},
-            )
-        row.stream_url = body.stream_url
-        row.probe = probe
-        row.below_floor = bool(probe.get("below_floor"))
+        #
+        # SAC-68. Through the resolver, and against the kind this request leaves the camera
+        # with — `body.kind` if it is changing it, the stored kind otherwise. Probing a new
+        # address against the OLD kind would refuse a phone the operator is in the middle of
+        # converting a CCTV row into, and `probe_stream` refuses `http://` by design, so an
+        # IP Webcam address could not be saved here at all.
+        resolution = _resolve_or_422(body.kind or row.kind, body.stream_url)
+        # The URL that answered, not the address that was typed: for a phone those differ,
+        # and storing the typed one would leave the worker opening an endpoint nothing has
+        # ever proved answers.
+        row.stream_url = resolution.url or body.stream_url
+        row.probe = resolution.probe
+        row.below_floor = bool(resolution.below_floor)
         old = (row.calibration or {}).get("current") or {}
         if old:
             # The zone is normalised, so it still MEANS the same thing — but the
@@ -341,6 +460,17 @@ def update_camera(
                 **(row.calibration or {}),
                 "recalibration_recommended": "the stream changed; confirm the zone",
             }
+    if body.counts_sacks is not None:
+        # SAC-65. Several cameras in one area may have this, and no check narrows it to one:
+        # two tallies over one bed ARE the cross-check (`session_camera_counts`), and the
+        # gap between them is the signal a mill acts on. Enforcing one counting camera here
+        # would delete the feature by validation.
+        row.counts_sacks = body.counts_sacks
+    if body.kind is not None:
+        # Stored without re-probing. `POST /api/cameras/{id}/test` is the call that probes,
+        # and separating them is deliberate: correcting a mis-typed kind on a phone that is
+        # currently switched off must not be refused because the phone did not answer.
+        row.kind = body.kind
     if body.is_primary is not None:
         row.is_primary = body.is_primary
         if body.is_primary:
@@ -381,23 +511,89 @@ def update_camera(
     return _camera_out(row, settings, waiting=row.id in _waiting_cameras(db, [row.id]))
 
 
+def _what_holds_the_camera(db: Session, camera_id: int) -> dict[str, int]:
+    """Which durable records name this camera, and how many of each.
+
+    Counted rather than merely detected, because the number is what makes the 409 useful:
+    "3 counts on 1 load" is a decision an operator can make, and "this camera is in use" is
+    not. Every table listed here has a restricting foreign key to `cameras`; a table added
+    to that set later and left out of this dict would come back as a 500 again, so the two
+    are kept together deliberately.
+    """
+    counts = {
+        "count_events": select(func.count(CountEvent.id)).where(CountEvent.camera_id == camera_id),
+        "alerts": select(func.count(Alert.id)).where(Alert.camera_id == camera_id),
+        "gaps": select(func.count(Gap.id)).where(Gap.camera_id == camera_id),
+    }
+    return {
+        name: total
+        for name, query in counts.items()
+        if (total := int(db.execute(query).scalar_one())) > 0
+    }
+
+
 @router.delete("/cameras/{camera_id}", status_code=204)
 def delete_camera(camera_id: int, db: Session = DbSession) -> Response:
     """SAC-43. There was no way to remove a camera at all.
 
     A wrong URL, a phone that moved, a camera created to hold a calibration — every
     mistake was permanent, and a camera whose stream can never open leaves a worker
-    crash-looping and a red row on the screen for ever.
+    crash-looping and a red row on the screen for ever. Every one of those cases has
+    counted nothing, and every one of them is still removable here.
 
-    Count events are NOT deleted with it. `count_events.camera_id` is `SET NULL`, so
-    an analysis that has already been signed off keeps its number; what disappears is
-    the camera, not the history of what it counted. Deleting the counts to tidy up a
-    row would destroy the only record of a load.
+    **A camera that HAS counted is refused with a 409, and this docstring used to claim
+    otherwise.** It said `count_events.camera_id` is `SET NULL` so the history survives the
+    camera. It is not: the constraint is `NO ACTION`, so this endpoint has been answering
+    500 with a foreign-key violation for any camera that ever committed a count — a fault
+    nothing caught, because the tests only ever deleted cameras that had never seen a sack.
+    `alerts.camera_id` and `gaps.camera_id` are the same.
+
+    Reported rather than worked around, because both of the ways to make the delete succeed
+    are worse than refusing it:
+
+    * deleting the events destroys the only record a disputed count can be re-derived from
+      — the audit trail a correction is argued against (FS-1001) — which is exactly why
+      `tables.SessionCameraCount` records those foreign keys as restricting *on purpose*;
+    * nulling `count_events.camera_id` cannot be done safely anyway — the FS-304 dedup
+      UNIQUE is `(session_id, camera_id, track_id, type) NULLS NOT DISTINCT`, so two
+      cameras that counted the same track id on one load would collide the moment their
+      camera reference became NULL, and the delete would fail with a different violation.
+
+    So the answer is a 409 naming what holds the camera, and the message names the two
+    things an operator can actually do instead: stop it counting (`counts_sacks: false`) or
+    point it somewhere else.
+
+    The per-camera tallies in `session_camera_counts` ARE deleted with the camera when
+    nothing else blocks it. They are a projection of counts whose durable record is
+    `count_events`, not evidence in their own right, and a tally belonging to no camera
+    could not answer the one question the table exists for — which camera counted these.
     """
     row = db.get(Camera, camera_id)
     if row is None:
         raise HTTPException(status_code=404, detail="camera not found")
+    holders = _what_holds_the_camera(db, camera_id)
+    if holders:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error": (
+                    "this camera's own record is part of the evidence behind counts that "
+                    "have already been reported, so removing it would delete the only "
+                    "answer to 'which camera counted these'"
+                ),
+                "holds": holders,
+                "instead": (
+                    "to stop it counting, set counts_sacks to false; to move it, change "
+                    "its stream URL — both keep the history it has already produced"
+                ),
+            },
+        )
     was_primary, area_id = row.is_primary, row.area_id
+    # SAC-67. The projection goes with the camera. Reachable only for a camera with tallies
+    # and no events — a load whose events were removed by hand, or a tally rebuilt from an
+    # emptied log — but written because the alternative is the foreign-key 500 this endpoint
+    # was already answering for the neighbouring case.
+    db.execute(delete(SessionCameraCount).where(SessionCameraCount.camera_id == camera_id))
     db.delete(row)
     db.flush()
     if was_primary:
@@ -520,6 +716,98 @@ def set_calibration(
     db.commit()
     db.refresh(row)
     return _camera_out(row, settings, waiting=row.id in _waiting_cameras(db, [row.id]))
+
+
+def _resolve_or_422(kind: str, address: str) -> Resolution:
+    """Resolve a camera source, or raise the 422 that names what was tried.
+
+    One helper for create, update and test, so all three refuse a camera for the same
+    reasons and say so in the same words. Three copies of this would drift, and the one
+    that drifted would be the one an operator meets while a phone is switched off.
+    """
+    from app.vision.sources import AddressError, resolve_source
+
+    try:
+        resolution = resolve_source(kind, address)
+    except AddressError as exc:
+        # Raised rather than silently dropped for credentials on an IP Webcam address:
+        # the app cannot carry a password on the stream, so dropping them would produce a
+        # 401 further down with nothing to connect it to.
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if not resolution.ok:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "error": "the stream could not be opened",
+                "detail": resolution.detail,
+                "attempts": [attempt.as_dict() for attempt in resolution.attempts],
+                "probe": resolution.probe,
+            },
+        )
+    return resolution
+
+
+@router.post("/cameras/{camera_id}/test", response_model=CameraProbeOut)
+def test_camera(
+    camera_id: int, db: Session = DbSession, settings: Settings = AppSettings
+) -> CameraProbeOut:
+    """SAC-66/SAC-68 · contract §3. Probe this camera NOW and say what answered.
+
+    **What was learned is stored**, not just reported. For an IP Webcam phone the address
+    changes routinely — a new DHCP lease, an app update that moved the endpoint — so the
+    candidate that answered becomes `stream_url` and the worker opens what was proven
+    rather than what was typed months ago. Reporting without storing would make the operator
+    press Test, read "it works", and watch the tile stay blank.
+
+    On failure the row's `probe` is deliberately **left alone**. It carries the frame size
+    every calibration is scaled against (`set_calibration` reads it), so overwriting it with
+    a failure blob would silently invalidate the operator's zone — a camera that is merely
+    switched off would come back needing recalibration. `status` does move to UNREACHABLE,
+    because that is what was just learned about it.
+
+    A failed probe is a 200 with `ok: false`, not a 4xx. The request was correct and the
+    answer is a finding about the camera: the screen shows the sentence and the candidates
+    that were tried, which a client's error handler would reduce to a status code.
+    """
+    from app.vision.sources import AddressError, resolve_source
+
+    row = db.get(Camera, camera_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="camera not found")
+    try:
+        resolution = resolve_source(row.kind, row.stream_url)
+    except AddressError as exc:
+        # The stored address cannot be turned into an endpoint at all. Reported as a failed
+        # probe rather than a 422, because that is what it is from the operator's side —
+        # they pressed Test on a camera and this is what is wrong with it.
+        row.status = "UNREACHABLE"
+        db.commit()
+        return CameraProbeOut(ok=False, detail=str(exc))
+    if resolution.ok:
+        row.stream_url = resolution.url or row.stream_url
+        row.probe = resolution.probe
+        row.below_floor = bool(resolution.below_floor)
+        # FS-102. An IP Webcam stream has no readable frame rate — FFmpeg's MJPEG demuxer
+        # has no timestamps, so `CAP_PROP_FPS` there is a fabricated 25.0 — and a rate that
+        # cannot be established is treated as below the quality floor. That is stored and it
+        # is correct; it must not become an accuracy claim on a screen, which is why it
+        # travels as `below_floor` and not as a number.
+        row.status = "OK"
+    else:
+        row.status = "UNREACHABLE"
+    db.commit()
+    log.info(
+        "camera_probed",
+        camera_id=camera_id,
+        kind=row.kind,
+        ok=resolution.ok,
+        tried=[attempt.url for attempt in resolution.attempts],
+    )
+    # `as_dict()` is the resolver's own shape and already carries the contract's fields
+    # plus `url` and `attempts`. Built there rather than here so the words an operator
+    # reads are the words the prober wrote — `fps` included, which is `None` and never a
+    # coerced 25 when the rate is not measurable.
+    return CameraProbeOut.model_validate(resolution.as_dict())
 
 
 @router.post("/cameras/{camera_id}/recording", response_model=CameraOut)

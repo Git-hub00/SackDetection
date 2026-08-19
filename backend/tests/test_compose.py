@@ -85,7 +85,18 @@ def test_datastores_publish_no_host_ports() -> None:
 
 def test_api_exposes_8080_and_frontend_80() -> None:
     services = _compose()["services"]
-    assert "8080:8080" in services["api"]["ports"]
+    # The API's publish spec carries a BIND ADDRESS now, so a literal-string match on
+    # "8080:8080" tests the wrong thing. What actually matters is the security property
+    # the address was added for: 8080 must not be published on every interface, because
+    # the stack has no authentication of its own and the VM has a public IP. So pin the
+    # property, not the spelling — that also means a future change of default host still
+    # has to keep 8080 off 0.0.0.0.
+    api_ports = [str(p) for p in services["api"]["ports"]]
+    assert any(p.endswith("8080:8080") for p in api_ports), api_ports
+    assert not any(p.startswith("0.0.0.0:") for p in api_ports), (
+        "the api must not default to publishing on every interface"
+    )
+    assert "127.0.0.1" in "".join(api_ports), "the default bind address must be loopback"
     assert "80:80" in services["frontend"]["ports"]
 
 
@@ -144,7 +155,13 @@ def test_the_dashboard_is_built_from_source_not_bind_mounted() -> None:
     """
     frontend = _compose()["services"]["frontend"]
     assert frontend.get("build") == "./frontend"
-    assert "image" not in frontend
+    # A local image NAME is fine and is what a rollback re-points. What must never happen
+    # is a REGISTRY reference, which would serve a bundle built somewhere else instead of
+    # this repository's source — the thing this test exists to prevent. `build:` above and
+    # the dist-mount assertion below already carry the rest of the intent.
+    assert "/" not in str(frontend.get("image", "")), (
+        f"that looks like a registry ref: {frontend.get('image')!r}"
+    )
     mounts = [str(m) for m in (frontend.get("volumes") or [])]
     assert not any("frontend/dist" in m for m in mounts), (
         "dist is gitignored; mounting it means a clone serves nothing"
@@ -914,6 +931,17 @@ class TestTheProxySurvivesAnApiRestart:
         directives = [
             line.strip() for line in conf.splitlines() if line.strip().startswith("proxy_pass")
         ]
-        assert len(directives) == 3, f"a proxied location was added or removed: {directives}"
-        for location in ("location /api/", "location /ws", "location /stream/"):
-            assert location in conf
+        # No exact count. The two tests above already iterate EVERY proxy_pass line and
+        # require the variable form and an explicit `$request_uri`, which is what actually
+        # makes a route survive an api restart — so a count here adds nothing and blocks a
+        # legitimate new location. `/api/live/` was added because `/api/live/...` otherwise
+        # falls into `location /api/`, which buffers and drops `Upgrade`: the MJPEG picture
+        # stalls and the WebSocket handshake fails.
+        assert directives, "no location proxies to the api at all"
+        for location in (
+            "location /api/",
+            "location /api/live/",
+            "location /ws",
+            "location /stream/",
+        ):
+            assert location in conf, f"{location} is missing; that route dies on restart"

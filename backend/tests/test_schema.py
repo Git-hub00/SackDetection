@@ -29,6 +29,8 @@ EXPECTED_TABLES = {
     "uploads",
     "gaps",
     "system_state",
+    "session_camera_counts",
+    "site_settings",
     "alembic_version",
 }
 

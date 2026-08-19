@@ -106,6 +106,128 @@ jobs:
         run: cp .env.example .env && docker compose -f docker-compose.yml config -q
       - name: Validate GPU overlay
         run: docker compose -f docker-compose.yml -f docker-compose.gpu.yml config -q
+      - name: Validate the ingest profile
+        # The one service that opens a public port. It is behind a profile, so the
+        # checks above never look at it, and a broken interpolation in it would only
+        # be found by the person trying to attach a phone.
+        run: docker compose -f docker-compose.yml --profile ingest config -q
+      - name: The env template is sufficient for every profile
+        # .env.example is what README.md, ops/install.md and ops/DEPLOY.md all tell an
+        # operator to copy, so it has to be enough on its own — including for the
+        # ingest profile, whose variables nothing else validates. If the stack needs a
+        # variable the template does not carry, the first deploy on a clean host fails
+        # at `up`, which is the worst possible moment to find out.
+        run: cp .env.example .env && docker compose -f docker-compose.yml --profile ingest config -q
+
+      - name: No credential may have a default
+        # The security invariant, encoded so it cannot be undone quietly.
+        #
+        # Every secret in the compose files is written ${VAR:?message}: no default, and
+        # compose refuses to start while it is unset. Changing one to ${VAR:-something}
+        # would make the stack come up with a known password instead of refusing — and
+        # this stack has NO authentication of its own (BRD C6, risk R-06), so on a host
+        # with a public address those credentials are the only control that exists.
+        # A reviewer will not reliably catch a two-character edit; this will.
+        run: |
+          secrets='POSTGRES_PASSWORD|MINIO_SECRET_KEY|MINIO_ACCESS_KEY|DATABASE_URL|MTX_PUBLISH_PASS|MTX_PUBLISH_USER|REDIS_URL'
+          if grep -nE "\\$\\{($secrets):-" docker-compose*.yml; then
+            echo "::error::a credential above has a DEFAULT value. Use \${VAR:?message} instead — see the lines printed."
+            exit 1
+          fi
+          echo "no credential has a default"
+          # And the converse: each one must actually be required somewhere.
+          for var in POSTGRES_PASSWORD MINIO_SECRET_KEY MINIO_ACCESS_KEY DATABASE_URL REDIS_URL; do
+            grep -qE "\\$\\{$var:\\?" docker-compose.yml || {
+              echo "::error::$var is not required (\${$var:?...}) anywhere in docker-compose.yml"; exit 1; }
+          done
+          echo "every credential is required with no default"
+
+      - name: The env template names every required variable
+        # One template, at the path every document points at. A variable compose
+        # REQUIRES but the template never mentions is a variable an operator cannot
+        # know to set, and they find out when the stack refuses to start.
+        #
+        # There is deliberately only one of these files. Two templates drift, and the
+        # one the docs point at is the one that gets copied.
+        run: |
+          test -f ops/env.example && {
+            echo "::error::ops/env.example is back. There is one env template, .env.example, because that is the path README.md, ops/install.md and ops/DEPLOY.md all tell operators to copy."
+            exit 1; }
+          status=0
+          for var in $(grep -ohE '\$\{[A-Z_]+:\?' docker-compose.yml | tr -d '${:?' | sort -u); do
+            grep -qE "^[[:space:]]*$var=" .env.example || {
+              echo "::error file=.env.example::required variable $var is missing from .env.example"; status=1; }
+          done
+          exit $status
+
+  ops-scripts:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install shellcheck
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck
+      - name: Syntax check every shell script in ops/
+        # A deploy script is run once a week by somebody under time pressure and is
+        # never unit tested. A syntax error in a branch that only executes during a
+        # rollback would be found at the exact moment it is needed most.
+        run: |
+          for f in ops/*.sh; do echo "-- $f"; bash -n "$f"; done
+      - name: shellcheck
+        run: shellcheck --severity=warning ops/*.sh
+      - name: ops/deploy.sh is executable and never destroys data
+        run: |
+          test -x ops/deploy.sh || { echo "::error::ops/deploy.sh is not executable"; exit 1; }
+          # `down -v` and `volume rm` delete the database; `system prune` deletes the
+          # :previous images a rollback needs. No script in ops/ may CALL one, in any
+          # branch, however well guarded it looks in review.
+          #
+          # `^[^#]*` in front of each pattern is load-bearing: these scripts talk about
+          # never running `down -v` in their comments, and a guard that fires on its own
+          # documentation gets deleted rather than fixed.
+          if grep -nE '^[^#]*docker[[:space:]]+compose[^#]*down[^#]*(-v|--volumes)|^[^#]*docker[[:space:]]+(volume[[:space:]]+(rm|prune)|system[[:space:]]+prune)' ops/*.sh; then
+            echo "::error::the line(s) above can destroy the database or the rollback images"
+            exit 1
+          fi
+          echo "no data-destroying command in ops/"
+      - name: ops/deploy.sh --help works without touching the host
+        run: ops/deploy.sh --help
+      - name: ops/nginx.conf is valid nginx configuration
+        # Tested in the image that will serve it, because the file is bind-mounted at
+        # runtime rather than baked in: a typo in it is not a build failure, it is a
+        # frontend container that will not start, found on the VM after a deploy.
+        run: |
+          docker run --rm -v "$PWD/ops/nginx.conf:/etc/nginx/conf.d/default.conf:ro" \
+            nginx:alpine nginx -t
+      - name: nginx routes the live paths without buffering them
+        # The MJPEG relay and the live WebSocket must not go through a location that
+        # buffers or drops Upgrade. Both spellings are served — `/stream/` and `/ws`
+        # (what the router answers today) and `/api/live/` (what the contract gives) —
+        # and each needs its own guarantee, so assert on the file rather than trusting
+        # that a reviewer noticed which block a path falls into.
+        run: |
+          python3 - <<'PY'
+          import re, sys
+          text = open("ops/nginx.conf").read()
+          blocks = dict(re.findall(r"location\s+(\S+)\s*\{(.*?)\n    \}", text, re.S))
+          problems = []
+          for path in ("/stream/", "/api/live/"):
+              body = blocks.get(path)
+              if body is None:
+                  problems.append(f"no location block for {path} — MJPEG would be buffered by location /api/")
+              elif "proxy_buffering off" not in body:
+                  problems.append(f"{path} does not set 'proxy_buffering off'; an MJPEG stream through it stalls")
+          for path in ("/ws", "/api/live/"):
+              body = blocks.get(path)
+              if body is None:
+                  problems.append(f"no location block for {path} — the WebSocket handshake would fail")
+              elif "Upgrade $http_upgrade" not in body or "Connection $connection_upgrade" not in body:
+                  problems.append(f"{path} does not forward the WebSocket upgrade headers")
+          if "map $http_upgrade $connection_upgrade" not in text:
+              problems.append("the $connection_upgrade map is missing, so 'Connection: upgrade' cannot follow the client")
+          for p in problems:
+              print("::error file=ops/nginx.conf::" + p)
+          sys.exit(1 if problems else 0)
+          PY
 
   frontend:
     runs-on: ubuntu-latest

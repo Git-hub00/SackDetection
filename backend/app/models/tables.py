@@ -15,6 +15,7 @@ from sqlalchemy import (
     REAL,
     BigInteger,
     Boolean,
+    CheckConstraint,
     Computed,
     DateTime,
     ForeignKey,
@@ -36,6 +37,19 @@ class LoadingArea(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     name: Mapped[str] = mapped_column(Text, nullable=False, unique=True)
+    # SAC-65. The yard's own words for this loading point — "Front weighbridge side",
+    # "behind the old shed". Free text on purpose: it is read by people and parsed by
+    # nothing, so it can carry the sort of detail a name field would have to reject.
+    #
+    # Nullable, and writers keep NULL distinct from '': "nobody has written a note" is
+    # not "the note is empty". The screen leaves the line out entirely for the first and
+    # would have to render a blank one for the second, and a blank line under a name
+    # reads as a note that was lost rather than one that was never written.
+    #
+    # `name` keeps its job unchanged — it is the unique identifier the loads reference
+    # and every screen shows — so the note can be rewritten as often as the yard likes
+    # without touching what a load's history points at.
+    note: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
 class Camera(Base):
@@ -45,7 +59,49 @@ class Camera(Base):
     name: Mapped[str] = mapped_column(Text, nullable=False)
     area_id: Mapped[int] = mapped_column(ForeignKey("loading_areas.id"), nullable=False)
     stream_url: Mapped[str] = mapped_column(Text, nullable=False)
+    # SAC-65. Which KIND of source this is, and therefore what shape `stream_url` has:
+    # RTSP | IPWEBCAM.
+    #
+    # RTSP is CCTV — `rtsp://user:pass@host:554/path`, one URL that works or does not.
+    # IPWEBCAM is an Android phone running the IP Webcam app, which serves several
+    # endpoints on one port and has moved them between versions (`/video`, `/videofeed`,
+    # `/h264_ulaw.sdp`), so for that kind the working URL is DISCOVERED by trying the
+    # candidates and the winner is what lands in `stream_url`.
+    #
+    # Stored rather than derived from the URL scheme, even though the scheme usually
+    # gives it away: an IP Webcam phone can legitimately end up on an `rtsp://` URL,
+    # because the app serves one when that option is switched on. A camera whose kind
+    # was inferred from `rtsp://` would then be re-probed as CCTV — a single fixed URL —
+    # and a phone that had simply been handed a new DHCP lease would read as a dead
+    # camera instead of one at a new address. Which candidate list to retry with is the
+    # thing the column is for, and the address changing is the routine event on this
+    # kind of source and the rare one on the other.
+    #
+    # NOT NULL with a default rather than nullable: every camera in the table today is
+    # CCTV, so there is a right answer for the backfill, and a NULL would invent a third
+    # kind that every reader would have to decide what to do about.
+    kind: Mapped[str] = mapped_column(
+        Text, nullable=False, default="RTSP", server_default=text("'RTSP'")
+    )
     is_primary: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    # SAC-65. Whether THIS camera's own sack tally counts towards the load it is watching.
+    #
+    # Several cameras in one area may have it set, and that is the whole point rather than
+    # a mistake to guard against: two cameras over the same bed produce two independent
+    # tallies (`session_camera_counts`), and the gap between them is the cross-check the
+    # mill asked for. The rule that turns several tallies into the one figure a load shows
+    # lives in one function in the services layer — not in a default or a view here,
+    # because it has a third input (an operator correction) this table cannot see.
+    #
+    # Deliberately NOT `is_primary`, which is left exactly as it was. Primary answers a
+    # different question — which camera's picture is this area's main view, and only one
+    # camera per area can be it (FS-501). Overloading it would mean a site could not start
+    # cross-checking a count without also moving the picture on the dashboard, and could
+    # not choose which picture to show without changing which cameras count. The two
+    # decisions are made by different people for different reasons.
+    counts_sacks: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default=text("false")
     )
     # OK | OFFLINE | POOR_VIEW | UNREACHABLE  (FS-101/FS-104)
@@ -200,6 +256,98 @@ class SessionRow(Base):
     notes: Mapped[list] = mapped_column(
         JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb")
     )
+
+
+class SessionCameraCount(Base):
+    """SAC-65 · FS-503 — one camera's own tally within one load.
+
+    Two cameras watching the same vehicle bed do not agree, and until now there was
+    nowhere to say so: `sessions.loaded_count`/`net_count` hold ONE number per load, so
+    whichever camera's events reached them was the entire record and a second camera's
+    view of the same load was unrepresentable. This table holds each contributing
+    camera's tally separately, which is what lets a load still show a single figure —
+    FS-503's rule that a load has one count whichever camera you are looking at — while
+    the disagreement underneath it stays readable.
+
+    The disagreement is the feature, not noise to be averaged away. A camera undercounts
+    when a sack passes behind a worker or leaves the frame early; a camera does not invent
+    a sack nobody carried. So a difference between two tallies is nearly always a miss by
+    the lower one, the consolidation takes the HIGHEST, and the lower figure is reported
+    beside it with the gap named — a gap that widens over days is how a mill learns a
+    camera needs moving. That rule lives in one function in the services layer rather
+    than in a view or a generated column here, because it has a third input this table
+    knows nothing about: an operator correction outranks every camera.
+
+    `sessions.loaded_count`, `removed_count` and `net_count` keep their present meaning
+    and are still written. Every load that finished before this table existed has no rows
+    here at all, and that absence is a state the consolidation must read as "no per-camera
+    evidence" and fall back on the session row — never as a load that counted nothing.
+    """
+
+    __tablename__ = "session_camera_counts"
+    __table_args__ = (
+        # One tally row per camera per load. This is the constraint that makes the
+        # consolidation arithmetic meaningful: with two rows for one camera, MAX over the
+        # rows could return a stale duplicate and a per-camera breakdown would list the
+        # same camera twice with different numbers, which is unreadable on a screen and
+        # unresolvable afterwards. Writers therefore UPSERT on this key rather than
+        # insert-if-absent, and the database is what guarantees it rather than their care.
+        UniqueConstraint("session_id", "camera_id", name="uq_session_camera_counts_session_camera"),
+        # The hot read is "every camera's tally for THIS load" — the load-detail screen and
+        # the consolidation both start there. Note that the UNIQUE above already indexes
+        # (session_id, camera_id) and can serve a session_id lookup by prefix; this index
+        # is the narrower one for that read and is declared explicitly because the read is
+        # on the path of every load view rather than something a future reader should have
+        # to infer from a constraint's implementation.
+        Index("ix_session_camera_counts_session_id", "session_id"),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    # ON DELETE CASCADE, unlike every other session reference in this schema, which is
+    # deliberate: these rows are not evidence, they are a per-camera projection of counts
+    # whose durable record is `count_events`. A deleted load must not leave tallies behind
+    # that no load owns — they would keep showing up in any per-camera aggregate — and
+    # there is nothing here worth preserving a load's deletion for. `count_events` and
+    # `corrections` keep their restricting foreign keys precisely because they ARE the
+    # evidence a disputed count is re-derived from.
+    session_id: Mapped[int] = mapped_column(
+        ForeignKey("sessions.id", ondelete="CASCADE"), nullable=False
+    )
+    # No ON DELETE clause, i.e. RESTRICT: a camera cannot be deleted while a load's count
+    # sheet still attributes part of its total to it. The alternative — SET NULL — would
+    # leave a tally belonging to no camera, and "which camera counted these 47?" is the
+    # question the whole table exists to answer.
+    camera_id: Mapped[int] = mapped_column(ForeignKey("cameras.id"), nullable=False)
+    # This camera's own +1s and -1s, on the same meanings FS-301 gives the session
+    # counters. NOT NULL DEFAULT 0 rather than nullable, for the reason SAC-41's category
+    # counters are: a camera that is counting and has seen nothing has counted zero, and a
+    # blank in that position would read as a number that went missing.
+    loaded_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    removed_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    # GENERATED STORED, exactly as `sessions.net_count` is, and for the same reason: this
+    # is the figure the consolidation compares across cameras, and a subtraction the
+    # application performs is a subtraction one of several writers can get wrong while
+    # every screen goes on displaying it with total confidence. The database cannot
+    # disagree with the two columns it derives from.
+    net_count: Mapped[int] = mapped_column(
+        Integer, Computed("loaded_count - removed_count", persisted=True)
+    )
+    # FS-1304's `last_count_at` rule, one scope down: the event's OWN timestamp, not the
+    # moment of the write, so a catch-up replay does not date hours-old counts to now.
+    #
+    # At session scope the question it answers is "is this load still counting?"; at
+    # camera scope it answers the sharper one the cross-check needs — WHICH camera has
+    # gone quiet. A load whose two cameras disagree by 30 is a different problem depending
+    # on whether the low one stopped counting an hour ago or is still counting and simply
+    # seeing less.
+    #
+    # NULL until this camera's first count lands, and that is not the same as a zero
+    # tally: a camera can be attached to a load and contribute nothing.
+    last_count_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class CountEvent(Base):
@@ -381,3 +529,95 @@ class SystemState(Base):
     key: Mapped[str] = mapped_column(Text, primary_key=True)
     value: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class SiteSettings(Base):
+    """SAC-65 — this installation's own settings, in exactly one row.
+
+    One row is enforced by the database, not by the code that writes it. A settings table
+    that CAN hold two rows eventually does — an UPDATE that lost its WHERE, a restored
+    backup merged into a live table, two operators saving at once through a route written
+    later — and the second row is invisible: every reader takes the first one it finds,
+    they are not all ordered the same way, and the site name then depends on which screen
+    you are looking at. `CHECK (id = 1)` turns that into a failed write at the moment
+    somebody makes the mistake instead of a contradiction discovered weeks afterwards.
+
+    Deliberately NOT `system_state`, even though that table would hold these values. Its
+    keys (`last_frame_ts:<camera_id>`, `restart_marker`) are recovery bookkeeping: written
+    on the startup path by a subsystem that treats them as scratch, and meaningless to
+    anybody outside it. What a person typed on the Settings screen has to survive
+    everything that path does, and must not be reachable by a key collision from it.
+    These are also typed columns with real defaults and constraints, which a JSONB
+    key/value bag cannot be — `clip_retention_days` there would be a JSON value of
+    whatever type the last writer used.
+
+    The row is created by the migration, so readers can rely on it existing rather than
+    each inventing defaults for an empty table; those defaults live here, once.
+    """
+
+    __tablename__ = "site_settings"
+    __table_args__ = (CheckConstraint("id = 1", name="ck_site_settings_single_row"),)
+
+    # Pinned to 1 by the CHECK above, and deliberately not a serial. A sequence on a table
+    # that can hold one row only ever hands out values the CHECK refuses, and an INSERT
+    # that has to name `id = 1` says plainly that it is writing THE row and not a row.
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
+    # The name shown top-right on every screen. A default rather than NULL or '': the
+    # heading is always rendered, so an unset name would have to be turned into something
+    # by whichever screen drew it, and two screens would not choose the same something.
+    site_name: Mapped[str] = mapped_column(
+        Text, nullable=False, default="Sack Count", server_default=text("'Sack Count'")
+    )
+    # Whether a load may start BY ITSELF when a vehicle and sack activity appear — FS-405's
+    # Automatic / Manual selector in stored form.
+    #
+    # FS-405 specifies that selector per loading area; this is the site-wide switch, which
+    # is what the Settings screen offers and what a single-yard installation actually
+    # needs. No per-area override is stored today, so this is the only place the choice
+    # lives. `sessions.mode` is not that choice and is not replaced by it: it records how
+    # a particular load DID start, which stays true about that load however the setting is
+    # changed afterwards.
+    auto_start_loads: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default=text("true")
+    )
+    # How many days a saved clip is kept — the site-wide number the Settings screen shows.
+    #
+    # What consumes it: nothing yet. FS-904's daily job deletes by each asset's own
+    # `media_assets.retention_until`, stamped when the asset is written, so this column is
+    # the default that stamping should read; how it composes with a camera's own
+    # `recording_retention_days` is a decision for whoever wires it up, and it is
+    # deliberately not pre-empted with a rule here that no code follows.
+    #
+    # Note for whoever reconciles this with the FSD: FS-904 fixes clip retention at 90
+    # days. This makes the window a setting, and the default asked for is 30 — SHORTER
+    # than the specification's, so a site that never opens the Settings screen keeps less
+    # than FS-904 promises. That is a change to record in the FSD, not one to smuggle in
+    # through a default.
+    #: FS-904 fixes clip retention at 90 days. This column makes it settable, and the
+    #: DEFAULT therefore has to be 90 rather than the 30 the Settings mock happened to
+    #: show: a site that never opens Settings must get what the specification promised,
+    #: not a third of it. 30 is still selectable — the mock was displaying a configured
+    #: value, not asserting a default.
+    #:
+    #: The asymmetry is the reason this is not a coin-flip. Keeping video too long costs
+    #: disk, which is recoverable; sweeping it too early destroys the only evidence
+    #: behind a disputed count, which is not. When a default decides between those two,
+    #: it defaults to the one that can be undone.
+    clip_retention_days: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=90, server_default=text("90")
+    )
+    # When somebody last changed a setting. `now()` on insert and on update, evaluated by
+    # the database rather than by the API container, whose clock is a different clock —
+    # the same mechanism `uploads.updated_at` uses, and comparable with it for that reason.
+    #
+    # `onupdate` is NOT a trigger, and the difference is worth knowing before it bites: it
+    # is SQLAlchemy that writes `now()` into the UPDATE, so a statement issued outside
+    # SQLAlchemy — a psql fix-up, a migration's `op.execute` — leaves the old timestamp
+    # standing. Any such write should set this column itself. A stale `updated_at` is
+    # invisible, because it reads exactly like a setting nobody has touched.
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now(),
+    )

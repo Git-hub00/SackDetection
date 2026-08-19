@@ -24,6 +24,12 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.models import Alert, CountEvent, SessionRow
+from app.services.counts import (
+    load_tallies,
+    record_camera_count,
+    resolve_load_count,
+    restore_camera_counts_from_events,
+)
 
 log = structlog.get_logger("events")
 
@@ -239,6 +245,31 @@ class EventCommitter(CommitSink):
                 # log line inside a worker container is not telling anybody.
                 self._raise_system_alert(draft, RuntimeError("session is not open"))
                 return CommitResult(status="refused")
+            # SAC-67 / FS-503. This camera's OWN tally, in the SAME transaction and the
+            # same statement sequence as the session counter above.
+            #
+            # Deliberately here and not in a follow-up write: the per-camera figures are
+            # what a load's single count is consolidated from, so a tally that can be
+            # rolled back while the session total stands — or that lands a moment later —
+            # is two numbers for one thing, with the cross-check contradicting the total
+            # it exists to check. That is the fault the prototype was built to expose.
+            #
+            # Skipped when `camera_id` is None: an upload or a catch-up replay runs over a
+            # file and no camera produced those frames, so there is no camera to attribute
+            # a tally to. Such a load has no per-camera evidence and the resolution falls
+            # back to these session counters, which is correct rather than a gap.
+            if draft.camera_id is not None:
+                record_camera_count(
+                    session,
+                    session_id=draft.session_id,
+                    camera_id=draft.camera_id,
+                    event_type=draft.type,
+                    # `draft.ts`, matching the session-level `last_count_at` above rather
+                    # than improving on it: the two answer the same question at two
+                    # scopes, and a per-camera "last counted at" computed by a different
+                    # rule than the session's would disagree with it on a catch-up replay.
+                    ts=draft.ts,
+                )
             # Added only once the session is known to exist and be open. Inserting
             # first meant a missing session tripped the foreign key before this guard
             # ran and came back `failed` — which puts it on the retry queue, for a
@@ -307,6 +338,14 @@ class EventCommitter(CommitSink):
         leave the People figure frozen until the operator reloaded the page — and a
         counter that is right in the database and stale on screen is the failure this
         project is least willing to ship.
+
+        SAC-67 adds `count`: **the load's resolved figure**, which is what a screen should
+        print. It is not the same number as `net` once two cameras count into one load —
+        `net` is then the sum of both cameras' events, and publishing only that would put
+        816 on the live card of a truck carrying 412 while the load's own page said 412.
+        Both travel: `net` because it is the existing wire name every client already reads
+        and it is still the truthful count of this session's events, `count` because it is
+        the figure the resolution produces and the only one a person should be shown.
         """
         with self._factory() as session:
             row = session.execute(
@@ -317,8 +356,17 @@ class EventCommitter(CommitSink):
                     SessionRow.human_count,
                     SessionRow.vehicle_count,
                     SessionRow.animal_count,
+                    SessionRow.corrected_count,
                 ).where(SessionRow.id == session_id)
             ).one()
+            # Resolved inside the same read, through the one function every other surface
+            # uses. A live push that resolved the count its own way would be a fourth
+            # implementation of the ranking and the one nobody could check against a page.
+            resolved = resolve_load_count(
+                corrected_count=row.corrected_count,
+                session_net=row.net_count,
+                tallies=load_tallies(session, [session_id]).get(session_id, []),
+            )
             # The presence keys are suffixed `_count` and the sack keys are not, which
             # looks inconsistent and is deliberate. `loaded`/`removed`/`net` are the
             # existing wire names and renaming them would break every client mid-upgrade.
@@ -330,6 +378,7 @@ class EventCommitter(CommitSink):
                 "loaded": row.loaded_count,
                 "removed": row.removed_count,
                 "net": row.net_count,
+                "count": resolved.count,
                 "human_count": row.human_count,
                 "vehicle_count": row.vehicle_count,
                 "animal_count": row.animal_count,
@@ -422,4 +471,9 @@ def restore_counters_from_events(session: Session, session_id: int) -> tuple[int
         .where(SessionRow.id == session_id)
         .values(**totals, last_count_at=last_ts)
     )
+    # SAC-67. The per-camera tallies are rebuilt from the same event log, in the same
+    # transaction, for the reason this docstring already gives one level up: restoring the
+    # session's totals from events while leaving the cross-check under them as it was
+    # would produce exactly the half-derived, half-remembered row it warns about.
+    restore_camera_counts_from_events(session, session_id)
     return totals["loaded_count"], totals["removed_count"]

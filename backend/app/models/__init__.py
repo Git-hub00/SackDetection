@@ -10,7 +10,9 @@ from app.models.tables import (
     LoadingArea,
     MediaAsset,
     ModelVersion,
+    SessionCameraCount,
     SessionRow,
+    SiteSettings,
     SystemState,
     Upload,
 )
@@ -25,7 +27,9 @@ __all__ = [
     "LoadingArea",
     "MediaAsset",
     "ModelVersion",
+    "SessionCameraCount",
     "SessionRow",
+    "SiteSettings",
     "SystemState",
     "Upload",
 ]
