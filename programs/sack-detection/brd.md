@@ -3,8 +3,8 @@
 
 | Field | Value |
 |---|---|
-| Document version | 1.3 |
-| Date | 14 August 2026 (errata 15 August; scope additions 18 and 19 August 2026) |
+| Document version | 1.4 |
+| Date | 14 August 2026 (errata 15 August; scope additions 18 and 19 August 2026; product-build scope 19 August 2026) |
 | Status | Draft — pending resolution of Open Questions (Section 15) |
 | Project stage | MVP requirements |
 | Deployment scope | Single mill location |
@@ -21,6 +21,33 @@
 
 - FR-105 cited `FR-1102` for poor-view detection. No such requirement is defined anywhere in this document, and the traceability audit flagged it as a dangling cross-reference. Corrected to FR-1003 (Poor-view alert), which lists camera movement among its triggers and is what FR-105's sentence describes.
 <!-- traceability:ignore-end -->
+
+**Scope change (1.3 → 1.4), 19 August 2026 — the product build.** An approved prototype was
+built into the product (SAC-64 … SAC-74), and four of its features are new scope rather than
+new screens for old scope. Written here because the traceability audit reads its requirement
+ids out of this document: a feature with no id here is a feature the audit reports nothing
+about, and silence that reads as coverage is the failure this project exists to refuse.
+
+- **New Section 10.14c: FR-1801…FR-1807, BR-33…BR-35.** More than one counting camera per
+  loading point, with the disagreement between them shown rather than averaged away; a phone
+  as a camera source; starting a load by hand at a loading point; the day and week figures;
+  the site's own settings; and what a screen says when live updates stop arriving.
+- **One existing requirement is CONTRADICTED and the contradiction is not resolved here.**
+  FR-1702 (1.3) says a detector cannot be chosen without its measured accuracy beside it.
+  The build instruction for the new dashboard was *"never show model names, accuracy,
+  bring-up warnings or calibration in the UI"*, and the detector picker was removed with the
+  rest. The API still refuses an invalid detector and still carries every figure; **no screen
+  presents them.** A requirement and an instruction that cannot both be obeyed is a decision
+  for a person, not for the agent that noticed it, so it is recorded as an open conflict —
+  see OQ-21 — and FR-1702 is left standing and unmet in its user-facing half.
+- **FR-1308's clip retention becomes a setting** whose default is the 90 days the FSD
+  specified (FS-904). Nothing yet reads that setting, which is stated in the FSD and in the
+  release notes rather than left to be discovered.
+- **No requirement is withdrawn or reworded by this change.** Two of them lost their user
+  interface — FR-801…FR-810 (uploaded video: the screen is gone, the API is not) and FR-105
+  (zone calibration: the editor is gone) — which is recorded as descoped *interface*, exactly
+  as the 17 August deletions were. **NFR-204's 0.97 floor is untouched and still NOT MET**;
+  this build measured nothing about accuracy and changed no detector. DR-102 remains open.
 
 **Scope change (1.2 → 1.3), 19 August 2026.** One request — *"is that model enhanced? if
 no enhance the model and accurate detection"* — and the answer to the question it asked was
@@ -121,7 +148,7 @@ M3 exists because the business accepted that errors will occur (Q10, Q60): the s
 
 ## 4.1 In Scope (MVP)
 
-AI sack detection; individual sack tracking; net counting per vehicle; loading and removal event detection; vehicle detection with temporary IDs (Vehicle 1, 2, 3…); multiple simultaneous vehicles; multiple cameras with cross-camera sack de-duplication; automatic and manual session start/end; 24/7 automatic mode and manual mode; live web dashboard with annotated CCTV video and session details; camera health monitoring; AI uncertainty detection with evidence clips; loading-session history with search and filters; first/final vehicle images; optional full-session recording with operator-chosen retention and download; annotated (overlay) saved/downloaded video; manual count correction with audit trail; server-restart session recovery; catch-up analysis from recorded NVR footage where technically available; **uploaded-video analysis (≤ 2 GB per file) with counting results and annotated playback**; **recognition and separate counting of people, road vehicles and animals, under operator control per camera and per session (Section 10.14)**; one mill location.
+AI sack detection; individual sack tracking; net counting per vehicle; loading and removal event detection; vehicle detection with temporary IDs (Vehicle 1, 2, 3…); multiple simultaneous vehicles; multiple cameras with cross-camera sack de-duplication; automatic and manual session start/end; 24/7 automatic mode and manual mode; live web dashboard with annotated CCTV video and session details; camera health monitoring; AI uncertainty detection with evidence clips; loading-session history with search and filters; first/final vehicle images; optional full-session recording with operator-chosen retention and download; annotated (overlay) saved/downloaded video; manual count correction with audit trail; server-restart session recovery; catch-up analysis from recorded NVR footage where technically available; **uploaded-video analysis (≤ 2 GB per file) with counting results and annotated playback**; **recognition and separate counting of people, road vehicles and animals, under operator control per camera and per session (Section 10.14)**; **more than one counting camera per loading point with their tallies cross-checked, an Android phone as a camera source, loads started by hand at a loading point, the day's and the week's figures, and the site's own settings (Section 10.14c)**; one mill location.
 
 ## 4.2 Out of Scope (MVP)
 
@@ -339,7 +366,7 @@ uncertainty events and for significant loading/removal events where useful.~~
 
 **FR-1307 · AI overlay on saved video · Must · Q27, Q28.** Saved and downloaded videos carry a clean overlay: per-sack bounding boxes, running count, vehicle ID, load/remove markers, session status, and warning indicators, without obscuring the loading action.
 
-**FR-1308 · Retention rules · Must · Q26, Q27.** Images: kept until manually deleted. Full session videos: operator-chosen period. Session archives (FR-1601): kept until manually deleted — an archive is something an operator deliberately made. Storage sizing and disk-full behaviour: OQ-10, NFR-401. *(1.2: the two 90-day clip rules are struck with FR-1304. An installation that already holds clips can still expire them.)*
+**FR-1308 · Retention rules · Must · Q26, Q27.** Images: kept until manually deleted. Full session videos: operator-chosen period. Session archives (FR-1601): kept until manually deleted — an archive is something an operator deliberately made. Storage sizing and disk-full behaviour: OQ-10, NFR-401. *(1.2: the two 90-day clip rules are struck with FR-1304. An installation that already holds clips can still expire them.)* *(1.4: the clip retention window is a site setting (FR-1806) whose default is the 90 days the FSD specified. Nothing yet reads the setting when an asset's expiry is stamped, so changing it does not yet change what is deleted — stated in FSD FS-904 and in the known issues rather than implied by the presence of the control.)*
 
 **FR-1604 · What a session row records about its own time · Must · Req 19/08.** Each
 session shall store its start time, its end time, and its **duration**, alongside the counts
@@ -415,6 +442,76 @@ model shall never become the default by accident of file ordering or of being ne
 uploaded file names a camera, it shall be analysed with that camera's nominated detector.
 An upload exists to settle a disputed live count (FR-801, FR-804); analysed with a
 different detector it is guaranteed to disagree about the same footage.
+
+## 10.14c Cross-Checked Counting, Camera Sources, Day Figures and Site Settings
+
+*Added in 1.4 for the product build of 19 August 2026, cited as **Req 19/08c**. The
+requests behind it: "if the two cameras at the same place(area) and counting sacks of same
+vechicale means the two count should consolidate and compare and give the result seperately
+or as one"; "dont forget the camera connecting cctv and the mobile camera by ip webcame …
+and this also wanna correctly connect the cameras and live stream that correctly"; and the
+approved prototype, which is the specification for the screens.*
+
+**FR-1801 · More than one counting camera per loading point · Must · Req 19/08c.** A loading
+point shall be able to have several cameras each keeping **its own sack tally** for the same
+load. This supersedes the single-counting-camera model in FSD FS-501: a second camera over
+one vehicle bed is how a missed sack becomes visible, and a system that permits only one
+counting camera cannot see its own misses. Which camera's picture is the point's main view
+remains a separate decision from which cameras count.
+
+**FR-1802 · One figure, with the disagreement shown · Must · Req 19/08c.** A load shall show
+**one** count, and where its cameras disagree the losing tally and the size of the gap shall
+be shown beside it. Asked directly which figure wins, the product owner chose the higher one
+with both shown. Where fewer than two cameras counted, no cross-check shall be presented —
+an agreement reported between one camera and itself is a corroboration that never happened,
+and it reads as confirmation.
+
+**FR-1803 · Two kinds of camera source · Must · Req 19/08c.** The system shall accept both an
+RTSP CCTV feed and an **Android phone running an IP Webcam server**, as camera *kinds* it
+understands rather than as an operational workaround outside the product. For a phone the
+operator shall be able to type an address rather than a URL; the system shall discover which
+of the app's endpoints answers, store it, and — where none does — report **every candidate it
+tried and the fix for each failure**. A bare "cannot reach the camera" is recorded in this
+project's own operational notes as the message that wasted hours.
+
+**FR-1804 · Start a load by hand at a loading point · Must · Req 19/08c.** An operator shall
+be able to open a load at a named loading point and have it count immediately, without
+waiting for automatic detection (FR-601) to decide. Starting a second load where one is
+already open shall be refused, naming the load that is open.
+
+**FR-1805 · The day's and the week's figures · Should · Req 19/08c.** The dashboard shall
+state, for today: sacks counted, loads finished, loads counting now, people counted, and the
+busiest loading point; and shall show the last seven days as a chart with **each day's figure
+written on it**. Every figure that includes a load still running shall be computed when it is
+read, never cached: a frozen day total beside a live count that has passed it is two answers
+to one question with nothing to say which is stale.
+
+**FR-1806 · The site's own settings · Should · Req 19/08c.** The installation shall carry its
+own name, whether loads may start by themselves, and the clip retention window (FR-1308), as
+settings an operator can change on a screen. There shall be exactly one set of them.
+
+**FR-1807 · The age of the count on screen · Must · Req 19/08c.** Where the live feed stops
+delivering, the screen shall state **when the figure it is showing was last true** instead of
+continuing to present it as current, and shall keep the figure — it is the last count that
+really happened. An open connection that has stopped delivering is indistinguishable from a
+healthy one to a viewer, which is why this is a requirement and not a nicety. It is a
+statement of age, not an alarm: nothing here judges whether the count is good.
+
+**BR-33 · The higher tally is the load's figure · Req 19/08c.** Where two cameras' tallies
+for one load disagree, the higher is the load's count. A camera undercounts when a sack
+passes behind a worker or leaves the frame early; **a camera does not invent a sack that
+nobody carried.** The lower figure is kept and shown with the gap named, because a gap that
+widens over days is how a mill learns a camera needs moving — and an average would destroy
+that signal while producing a number no camera saw.
+
+**BR-34 · A load with no per-camera tallies reports what it always reported · Req 19/08c.** Every load finished before FR-1801 existed has no per-camera evidence, and that
+absence means *no evidence*, never *counted nothing*. A consolidation that silently changed
+historical counts would be worse than not having one.
+
+**BR-35 · A correction still outranks every camera · Req 19/08c.** BR-23's rule is unchanged
+by cross-checking: an operator's corrected count outranks the cameras' figures, the counted
+figure remains visible beside it, and the cameras' own tallies remain readable underneath so
+the correction can be judged against what each camera saw.
 
 ## 10.14 Object Categories & Selective Counting
 
@@ -581,6 +678,7 @@ Each item blocks or bounds part of this BRD. Working assumptions apply until the
 | OQ-18 | Business acceptance of the boundary-proxy definition of "inside the vehicle" (Section 6) | Q19/Q20 as literally written are unverifiable by a 2D camera for enclosed bodies | Accepted as defined |
 | OQ-19 | Model update / retraining policy: cadence, validation gate before deploying a new model, version records in session history | Accuracy drifts as conditions change; sessions must record which model produced them | Model version stored per session |
 | OQ-20 | Acceptance authority: who signs off validation results (Section 17) and against which sample size | Prevents an unfalsifiable "as close to 100%" dispute at handover | Mill owner; ≥ 30 sessions, ≥ 3,000 sacks total |
+| OQ-21 | **FR-1702 versus the instruction that the dashboard shows no model name, accuracy or bring-up warning.** Which one holds? | FR-1702 exists so nobody chooses a detector blind, and NFR-204's shortfall is stated on the screen that chooses. The new dashboard shows neither. Both cannot be obeyed, and the answer decides whether the pilot's own "not production-valid" statement appears anywhere an operator looks | **None. Recorded as an unresolved conflict**, not as a decision — the API still refuses an invalid detector and still carries every figure, so nothing has been lost that a screen could not restore |
 
 ---
 

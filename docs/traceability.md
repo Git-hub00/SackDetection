@@ -18,15 +18,15 @@ FS providing the chain.
 
 | Family | Total | Covered | Covered via FS | Untested | Untested via FS | Test-only | Gap |
 |---|---|---|---|---|---|---|---|
-| BR | 32 | 16 | 10 | 4 | 2 | 0 | 0 |
-| FR | 77 | 6 | 45 | 17 | 8 | 0 | 1 |
+| BR | 35 | 16 | 11 | 4 | 2 | 0 | 2 |
+| FR | 84 | 6 | 47 | 17 | 8 | 0 | 6 |
 | NFR | 21 | 5 | 2 | 0 | 0 | 14 | 0 |
-| FS | 70 | 59 | 0 | 11 | 0 | 0 | 0 |
+| FS | 77 | 60 | 0 | 10 | 0 | 0 | 7 |
 | DR | 4 | 2 | 0 | 1 | 0 | 1 | 0 |
 
 ## Open questions (OQ) — decisions, not behaviours
 
-8 of 20 have a working assumption recorded in
+8 of 21 have a working assumption recorded in
 `programs/sack-detection/program.yaml`, approved by the human at Gate 0. The rest
 are still open, and each one is a question the mill has to answer — not a defect.
 
@@ -52,6 +52,7 @@ are still open, and each one is a question the mill has to answer — not a defe
 | OQ-18 | OPEN | — |
 | OQ-19 | ANSWERED | program.yaml |
 | OQ-20 | ANSWERED | program.yaml |
+| OQ-21 | OPEN | — |
 
 ## Implemented but not named by any test
 
@@ -94,8 +95,7 @@ requirement, but no test says so.
 | FS-105 | backend/app/api/routers/live.py |
 | FS-201 | backend/app/vision/counting_fsm.py |
 | FS-202 | backend/app/vision/tracker.py |
-| FS-301 | backend/app/vision/counting_fsm.py |
-| FS-701 | backend/app/api/routers/system.py, frontend/src/pages/Settings.tsx |
+| FS-301 | backend/app/models/tables.py, backend/app/vision/counting_fsm.py |
 | FS-702 | backend/app/services/sessions.py |
 | FS-703 | backend/app/api/routers/live.py, backend/app/vision/overlay.py |
 | FS-704 | backend/app/api/routers/live.py |
@@ -112,7 +112,21 @@ never decomposed, which is a documentation gap rather than a code one.
 
 | Requirement | Defined in |
 |---|---|
+| BR-34 | brd.md |
+| BR-35 | brd.md |
 | FR-102 | brd.md |
+| FR-1802 | brd.md |
+| FR-1803 | brd.md |
+| FR-1804 | brd.md |
+| FR-1805 | brd.md |
+| FR-1807 | brd.md |
+| FS-106 | fsd.md |
+| FS-406 | fsd.md |
+| FS-505 | fsd.md |
+| FS-506 | fsd.md |
+| FS-708 | fsd.md |
+| FS-709 | fsd.md |
+| FS-710 | fsd.md |
 
 ## Asserted by a test, named by no module
 
@@ -175,6 +189,9 @@ second look: a test naming a rule no module claims may be testing its own fake.
 | BR-30 | COVERED-VIA | via FS-1304 | — |
 | BR-31 | COVERED-VIA | via FS-1402 | — |
 | BR-32 | COVERED-VIA | via FS-1404 | — |
+| BR-33 | COVERED-VIA | via FS-501 | — |
+| BR-34 | GAP | — | — |
+| BR-35 | GAP | — | — |
 | FR-101 | COVERED | backend/app/schemas/api.py, backend/app/vision/pipeline.py | backend/tests/test_pipeline.py |
 | FR-102 | GAP | — | — |
 | FR-103 | COVERED-VIA | via FS-101 | — |
@@ -252,6 +269,13 @@ second look: a test naming a rule no module claims may be testing its own fake.
 | FR-1701 | COVERED-VIA | via FS-1402 | — |
 | FR-1702 | COVERED-VIA | via FS-1401, FS-1403 | — |
 | FR-1703 | COVERED-VIA | via FS-1402 | — |
+| FR-1801 | COVERED-VIA | via FS-501 | — |
+| FR-1802 | GAP | — | — |
+| FR-1803 | GAP | — | — |
+| FR-1804 | GAP | — | — |
+| FR-1805 | GAP | — | — |
+| FR-1806 | COVERED-VIA | via FS-904 | — |
+| FR-1807 | GAP | — | — |
 | NFR-101 | TEST-ONLY | — | backend/tests/test_acceptance.py |
 | NFR-102 | TEST-ONLY | — | backend/tests/test_acceptance.py |
 | NFR-103 | TEST-ONLY | — | backend/tests/test_acceptance.py |
@@ -273,44 +297,51 @@ second look: a test naming a rule no module claims may be testing its own fake.
 | NFR-702 | TEST-ONLY | — | backend/tests/test_acceptance.py |
 | NFR-801 | TEST-ONLY | — | backend/tests/test_acceptance.py |
 | NFR-802 | TEST-ONLY | — | backend/tests/test_acceptance.py |
-| FS-101 | COVERED | backend/app/api/routers/system.py, backend/app/models/tables.py, backend/app/vision/stream.py | backend/tests/test_api.py |
-| FS-102 | COVERED | backend/app/api/routers/system.py, backend/app/models/tables.py, backend/app/vision/health.py, backend/app/vision/stream.py, frontend/src/components/CalibrationEditor.tsx | backend/tests/test_health.py |
+| FS-101 | COVERED | backend/app/api/routers/system.py, backend/app/models/tables.py, backend/app/vision/sources.py, backend/app/vision/stream.py | backend/tests/test_api.py, backend/tests/test_camera_sources.py |
+| FS-102 | COVERED | backend/app/api/routers/system.py, backend/app/models/tables.py, backend/app/vision/health.py, backend/app/vision/stream.py, frontend/src/components/CalibrationEditor.tsx | backend/tests/test_camera_sources.py, backend/tests/test_health.py |
 | FS-103 | COVERED | backend/app/api/routers/system.py, backend/app/models/tables.py, backend/app/schemas/api.py, backend/app/vision/calibration_store.py, backend/app/vision/geometry.py, backend/app/vision/pipeline.py, frontend/src/api/client.ts, frontend/src/components/CalibrationEditor.tsx, frontend/src/pages/Settings.tsx | backend/tests/test_api.py, backend/tests/test_geometry.py, backend/tests/test_health.py |
 | FS-104 | COVERED | backend/app/models/tables.py, backend/app/vision/health.py, backend/app/vision/pipeline.py, backend/app/vision/stream.py | backend/tests/test_health.py, backend/tests/test_settings.py |
 | FS-105 | UNTESTED | backend/app/api/routers/live.py | — |
+| FS-106 | GAP | — | — |
 | FS-201 | UNTESTED | backend/app/vision/counting_fsm.py | — |
 | FS-202 | UNTESTED | backend/app/vision/tracker.py | — |
 | FS-203 | COVERED | backend/app/vision/observations.py, backend/app/vision/pipeline.py, backend/app/vision/tracker.py | backend/tests/test_pipeline.py |
-| FS-301 | UNTESTED | backend/app/vision/counting_fsm.py | — |
+| FS-301 | UNTESTED | backend/app/models/tables.py, backend/app/vision/counting_fsm.py | — |
 | FS-302 | COVERED | backend/app/services/alerts.py, backend/app/vision/counting_fsm.py, backend/tests/fixtures/scenarios.py | backend/tests/test_counting_fsm.py |
 | FS-303 | COVERED | backend/app/vision/counting_fsm.py, backend/tests/fixtures/scenarios.py | backend/tests/test_counting_fsm.py |
-| FS-304 | COVERED | backend/app/models/tables.py, backend/app/services/events.py, backend/app/services/recovery.py, backend/app/services/upload_worker_main.py, backend/app/vision/counting_fsm.py, backend/app/vision/pipeline.py, backend/app/vision/presence.py, backend/app/vision/tracker.py | backend/tests/test_counting_fsm.py, backend/tests/test_preexisting_recount.py, backend/tests/test_recovery.py, backend/tests/test_schema.py, backend/tests/test_uploads.py |
+| FS-304 | COVERED | backend/app/api/routers/system.py, backend/app/models/tables.py, backend/app/services/events.py, backend/app/services/recovery.py, backend/app/services/upload_worker_main.py, backend/app/vision/counting_fsm.py, backend/app/vision/pipeline.py, backend/app/vision/presence.py, backend/app/vision/tracker.py | backend/tests/test_counting_fsm.py, backend/tests/test_load_counts.py, backend/tests/test_preexisting_recount.py, backend/tests/test_recovery.py, backend/tests/test_schema.py, backend/tests/test_site_api.py, backend/tests/test_uploads.py |
 | FS-305 | COVERED | backend/app/services/events.py, backend/app/vision/counting_fsm.py, backend/app/vision/overlay.py, frontend/src/components/LiveCount.tsx | backend/tests/test_events.py, frontend/src/__tests__/dashboard.test.tsx |
 | FS-306 | COVERED | backend/app/api/routers/system.py, backend/app/schemas/api.py, backend/app/services/upload_worker_main.py, backend/app/vision/calibration_store.py, backend/app/vision/camera_worker.py, backend/app/vision/detect.py, backend/app/vision/geometry.py, backend/app/vision/health.py, backend/app/vision/pipeline.py, frontend/src/api/client.ts, frontend/src/components/CalibrationEditor.tsx, training/site_dataset.py | backend/tests/test_api.py, backend/tests/test_geometry.py, backend/tests/test_health.py, backend/tests/test_pipeline.py, backend/tests/test_postprocess_equivalence.py, backend/tests/test_uploads.py, frontend/src/__tests__/dashboard.test.tsx |
 | FS-307 | COVERED | backend/app/vision/counting_fsm.py, backend/app/vision/geometry.py | backend/tests/test_counting_fsm.py, backend/tests/test_pipeline.py |
 | FS-308 | COVERED | backend/app/vision/calibration_store.py, backend/app/vision/geometry.py, backend/app/vision/pipeline.py | backend/tests/test_api.py, backend/tests/test_geometry.py, backend/tests/test_pipeline.py |
-| FS-401 | COVERED | backend/app/models/tables.py, backend/app/services/session_manager_main.py, backend/app/services/session_store.py, backend/app/services/sessions.py, backend/app/vision/detect.py | backend/tests/test_detection_categories.py, backend/tests/test_session_manager.py, backend/tests/test_session_store.py, backend/tests/test_sessions.py |
+| FS-401 | COVERED | backend/app/api/routers/dashboard.py, backend/app/models/tables.py, backend/app/schemas/api.py, backend/app/services/session_manager_main.py, backend/app/services/session_store.py, backend/app/services/sessions.py, backend/app/vision/detect.py | backend/tests/test_detection_categories.py, backend/tests/test_session_manager.py, backend/tests/test_session_store.py, backend/tests/test_sessions.py, backend/tests/test_today_api.py |
 | FS-402 | COVERED | backend/app/services/events.py, backend/app/services/session_store.py, backend/app/services/sessions.py, backend/app/vision/camera_worker.py | backend/tests/test_sessions.py |
 | FS-403 | COVERED | backend/app/models/tables.py, backend/app/services/detection_settings.py, backend/app/services/session_manager.py, backend/app/services/session_store.py, backend/app/services/sessions.py | backend/tests/test_session_manager.py, backend/tests/test_session_store.py, backend/tests/test_sessions.py |
 | FS-404 | COVERED | backend/app/services/sessions.py, backend/app/services/upload_worker_main.py, backend/app/vision/camera_worker.py, backend/app/vision/counting_fsm.py, backend/app/vision/overlay.py, backend/app/vision/pipeline.py, backend/tests/fixtures/scenarios.py, frontend/src/pages/SessionDetail.tsx | backend/tests/test_counting_fsm.py, backend/tests/test_pipeline.py, backend/tests/test_preexisting_recount.py, backend/tests/test_sessions.py |
-| FS-405 | COVERED | backend/app/api/routers/sessions.py, backend/app/api/routers/system.py, backend/app/services/events.py, backend/app/services/sessions.py, frontend/src/pages/SessionDetail.tsx | backend/tests/test_closed_session_counts.py, backend/tests/test_sessions.py |
-| FS-501 | COVERED | backend/app/api/routers/system.py, backend/app/services/events.py, backend/app/services/session_store.py, backend/app/services/sessions.py, backend/app/vision/camera_worker.py, backend/app/vision/overlay.py | backend/tests/test_api.py, backend/tests/test_overlay.py, backend/tests/test_pipeline.py, backend/tests/test_session_store.py, backend/tests/test_sessions.py |
+| FS-405 | COVERED | backend/app/api/routers/sessions.py, backend/app/api/routers/system.py, backend/app/models/tables.py, backend/app/schemas/api.py, backend/app/services/events.py, backend/app/services/sessions.py, frontend/src/pages/SessionDetail.tsx | backend/tests/test_closed_session_counts.py, backend/tests/test_sessions.py |
+| FS-406 | GAP | — | — |
+| FS-501 | COVERED | backend/app/api/routers/system.py, backend/app/models/tables.py, backend/app/services/events.py, backend/app/services/session_store.py, backend/app/services/sessions.py, backend/app/vision/camera_worker.py, backend/app/vision/overlay.py | backend/tests/test_api.py, backend/tests/test_overlay.py, backend/tests/test_pipeline.py, backend/tests/test_session_store.py, backend/tests/test_sessions.py |
 | FS-502 | COVERED | backend/app/services/session_store.py, backend/app/services/sessions.py, backend/app/vision/health.py, backend/app/vision/pipeline.py | backend/tests/test_pipeline.py |
-| FS-503 | COVERED | backend/app/api/routers/sessions.py, backend/app/services/sessions.py | backend/tests/test_api.py, backend/tests/test_sessions.py |
+| FS-503 | COVERED | backend/app/api/routers/sessions.py, backend/app/models/tables.py, backend/app/schemas/api.py, backend/app/services/counts.py, backend/app/services/events.py, backend/app/services/session_archive.py, backend/app/services/sessions.py | backend/tests/test_api.py, backend/tests/test_sessions.py, backend/tests/test_site_api.py, backend/tests/test_worker_counting_gate.py |
 | FS-504 | COVERED | backend/app/core/timebase.py, backend/app/vision/health.py | backend/tests/test_health.py |
+| FS-505 | GAP | — | — |
+| FS-506 | GAP | — | — |
 | FS-601 | COVERED | backend/app/models/tables.py, backend/app/services/alerts.py, backend/app/services/session_store.py, backend/app/services/sessions.py, backend/app/vision/camera_worker.py, backend/app/vision/overlay.py, backend/app/vision/pipeline.py, frontend/src/components/LiveCamera.tsx | backend/tests/test_alerts.py, backend/tests/test_health.py, backend/tests/test_overlay.py, backend/tests/test_pipeline.py |
 | FS-602 | COVERED | backend/app/api/routers/system.py, backend/app/services/alerts.py, frontend/src/App.tsx, frontend/src/components/common.tsx | backend/tests/test_api.py |
 | FS-604 | COVERED | backend/app/models/tables.py, backend/app/services/alerts.py, backend/app/services/recovery.py, backend/app/services/retention.py, backend/app/services/sessions.py, backend/app/vision/camera_worker.py, backend/app/vision/counting_fsm.py, backend/app/vision/health.py, backend/app/vision/pipeline.py, frontend/src/api/client.ts | backend/tests/test_alerts.py, backend/tests/test_pipeline.py, backend/tests/test_session_store.py, backend/tests/test_sessions.py |
-| FS-701 | UNTESTED | backend/app/api/routers/system.py, frontend/src/pages/Settings.tsx | — |
+| FS-701 | COVERED | backend/app/api/routers/system.py, frontend/src/pages/Settings.tsx | backend/tests/test_delete_area.py |
 | FS-702 | UNTESTED | backend/app/services/sessions.py | — |
 | FS-703 | UNTESTED | backend/app/api/routers/live.py, backend/app/vision/overlay.py | — |
 | FS-704 | UNTESTED | backend/app/api/routers/live.py | — |
 | FS-705 | UNTESTED | backend/app/api/routers/sessions.py, backend/app/schemas/api.py, backend/app/vision/health.py, frontend/src/pages/SessionDetail.tsx | — |
-| FS-706 | COVERED | backend/app/api/routers/sessions.py, backend/app/schemas/api.py | backend/tests/test_api.py |
+| FS-706 | COVERED | backend/app/api/routers/sessions.py, backend/app/schemas/api.py, backend/app/services/counts.py | backend/tests/test_api.py, backend/tests/test_load_counts.py |
 | FS-707 | COVERED | backend/app/api/routers/live.py, backend/app/services/events.py, frontend/src/api/client.ts, frontend/src/ws/LiveContext.tsx | backend/tests/test_events.py |
+| FS-708 | GAP | — | — |
+| FS-709 | GAP | — | — |
+| FS-710 | GAP | — | — |
 | FS-801 | COVERED | backend/app/api/routers/uploads.py, frontend/src/pages/Uploads.tsx | frontend/src/__tests__/dashboard.test.tsx |
 | FS-802 | COVERED | backend/app/api/routers/uploads.py, frontend/src/api/client.ts | backend/tests/test_api.py |
-| FS-803 | COVERED | backend/app/api/routers/uploads.py, backend/app/services/events.py, backend/app/services/sessions.py, backend/app/services/upload_worker_main.py, backend/app/services/uploads.py, frontend/src/pages/Uploads.tsx | backend/tests/test_upload_counts_land.py, backend/tests/test_uploads.py |
+| FS-803 | COVERED | backend/app/api/routers/sessions.py, backend/app/api/routers/uploads.py, backend/app/services/events.py, backend/app/services/sessions.py, backend/app/services/upload_worker_main.py, backend/app/services/uploads.py, frontend/src/pages/Uploads.tsx | backend/tests/test_upload_counts_land.py, backend/tests/test_uploads.py |
 | FS-804 | COVERED | backend/app/models/tables.py, backend/app/services/upload_worker_main.py, backend/app/services/uploads.py, backend/app/vision/calibration_store.py, backend/app/vision/camera_worker.py, backend/app/vision/model_meta.py, backend/app/vision/pipeline.py, frontend/src/pages/Uploads.tsx | backend/tests/test_context_classes.py, backend/tests/test_model_meta.py, backend/tests/test_per_camera_detector.py, backend/tests/test_preexisting_recount.py, backend/tests/test_upload_counts_land.py, backend/tests/test_uploads.py, frontend/src/__tests__/dashboard.test.tsx |
 | FS-805 | COVERED | backend/app/api/routers/sessions.py, backend/app/schemas/api.py, backend/app/services/uploads.py, frontend/src/pages/SessionDetail.tsx | backend/tests/test_api.py, frontend/src/__tests__/dashboard.test.tsx |
 | FS-806 | COVERED | backend/app/api/routers/sessions.py, backend/app/schemas/api.py, backend/app/services/annotated_output.py, backend/app/services/uploads.py, frontend/src/pages/SessionDetail.tsx | backend/tests/test_api.py, backend/tests/test_upload_preview.py, backend/tests/test_uploads.py, frontend/src/__tests__/dashboard.test.tsx |
@@ -320,11 +351,11 @@ second look: a test naming a rule no module claims may be testing its own fake.
 | FS-901 | COVERED | backend/app/models/tables.py, backend/app/services/vehicle_images.py, backend/app/vision/camera_worker.py | backend/tests/test_vehicle_images.py |
 | FS-902 | UNTESTED | backend/app/models/tables.py, frontend/src/pages/Settings.tsx | — |
 | FS-903 | UNTESTED | backend/app/api/routers/system.py, backend/app/schemas/api.py, frontend/src/pages/Settings.tsx | — |
-| FS-904 | COVERED | backend/app/models/tables.py, backend/app/services/retention.py, backend/app/services/retention_worker_main.py, backend/app/services/vehicle_images.py | backend/tests/test_alerts.py, backend/tests/test_vehicle_images.py |
+| FS-904 | COVERED | backend/app/models/tables.py, backend/app/schemas/api.py, backend/app/services/retention.py, backend/app/services/retention_worker_main.py, backend/app/services/vehicle_images.py | backend/tests/test_alerts.py, backend/tests/test_schema_sac65.py, backend/tests/test_site_api.py, backend/tests/test_vehicle_images.py |
 | FS-905 | COVERED | backend/app/api/routers/uploads.py, backend/app/services/retention.py, backend/app/services/retention_worker_main.py, backend/app/vision/counting_fsm.py | backend/tests/test_alerts.py, backend/tests/test_api.py |
-| FS-1001 | COVERED | backend/app/api/routers/sessions.py | backend/tests/test_api.py |
+| FS-1001 | COVERED | backend/app/api/routers/sessions.py, backend/app/api/routers/system.py, backend/app/services/counts.py | backend/tests/test_api.py, backend/tests/test_load_counts.py |
 | FS-1002 | COVERED | backend/app/services/session_store.py, backend/app/services/sessions.py, training/site_dataset.py | backend/tests/test_recovery.py, backend/tests/test_sessions.py |
-| FS-1101 | COVERED | backend/app/models/tables.py, backend/app/services/events.py, backend/app/services/recovery.py, backend/app/services/session_manager_main.py, backend/app/services/session_store.py, backend/app/vision/camera_worker.py, backend/app/vision/pipeline.py | backend/tests/test_category_counting_end_to_end.py, backend/tests/test_closed_session_counts.py, backend/tests/test_events.py, backend/tests/test_pipeline.py, backend/tests/test_recovery.py, backend/tests/test_session_store.py, backend/tests/test_session_timings.py |
+| FS-1101 | COVERED | backend/app/models/tables.py, backend/app/services/counts.py, backend/app/services/events.py, backend/app/services/recovery.py, backend/app/services/session_manager_main.py, backend/app/services/session_store.py, backend/app/vision/camera_worker.py, backend/app/vision/pipeline.py | backend/tests/test_category_counting_end_to_end.py, backend/tests/test_closed_session_counts.py, backend/tests/test_events.py, backend/tests/test_load_counts.py, backend/tests/test_pipeline.py, backend/tests/test_recovery.py, backend/tests/test_session_store.py, backend/tests/test_session_timings.py |
 | FS-1102 | COVERED | backend/app/services/catchup_worker_main.py, backend/app/services/recovery.py, backend/app/services/session_store.py | backend/tests/test_recovery.py |
 | FS-1103 | COVERED | backend/app/api/routers/sessions.py, backend/app/models/tables.py, backend/app/schemas/api.py, backend/app/services/catchup_worker_main.py, backend/app/services/recovery.py, backend/app/services/session_manager_main.py, backend/app/services/session_store.py, backend/app/services/sessions.py | backend/tests/test_alerts.py, backend/tests/test_api.py, backend/tests/test_recovery.py, backend/tests/test_sessions.py |
 | FS-1201 | COVERED | backend/app/vision/categories.py | backend/tests/test_detection_categories.py |
@@ -332,7 +363,7 @@ second look: a test naming a rule no module claims may be testing its own fake.
 | FS-1203 | COVERED | backend/app/services/events.py, backend/app/vision/pipeline.py, backend/app/vision/presence.py | backend/tests/test_category_counting_end_to_end.py |
 | FS-1204 | COVERED | backend/app/vision/detect.py | backend/tests/test_context_classes.py |
 | FS-1205 | COVERED | backend/app/api/routers/system.py, backend/app/services/detection_settings.py, backend/app/vision/camera_worker.py | backend/tests/test_category_scope.py, backend/tests/test_detection_categories.py |
-| FS-1206 | COVERED | backend/app/api/routers/sessions.py, backend/app/vision/overlay.py, frontend/src/components/DetectionCategories.tsx, frontend/src/components/LiveCount.tsx | backend/tests/test_category_counting_end_to_end.py, backend/tests/test_detection_categories.py, frontend/src/__tests__/dashboard.test.tsx |
+| FS-1206 | COVERED | backend/app/api/routers/sessions.py, backend/app/vision/overlay.py, frontend/src/components/DetectionCategories.tsx, frontend/src/components/LiveCount.tsx | backend/tests/test_category_counting_end_to_end.py, backend/tests/test_detection_categories.py, backend/tests/test_site_api.py, frontend/src/__tests__/dashboard.test.tsx |
 | FS-1301 | COVERED | backend/app/api/routers/sessions.py, backend/app/services/object_store.py | backend/tests/test_session_archive.py, backend/tests/test_session_archive_api.py |
 | FS-1302 | COVERED | backend/app/api/routers/sessions.py, backend/app/services/session_archive.py | backend/tests/test_session_archive.py, backend/tests/test_session_archive_api.py |
 | FS-1303 | COVERED | backend/app/services/session_archive.py | backend/tests/test_session_archive.py |
@@ -367,3 +398,4 @@ second look: a test naming a rule no module claims may be testing its own fake.
 | OQ-18 | OPEN | backend/app/schemas/api.py, backend/app/vision/calibration_store.py, backend/app/vision/pipeline.py, frontend/src/api/client.ts | — |
 | OQ-19 | ANSWERED | backend/app/services/model_stamp.py, backend/app/services/session_store.py, backend/app/services/uploads.py, backend/app/vision/detect.py, backend/app/vision/observations.py, backend/app/vision/tracker.py | backend/tests/test_recovery.py |
 | OQ-20 | ANSWERED | — | — |
+| OQ-21 | OPEN | — | — |
