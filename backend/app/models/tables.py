@@ -588,11 +588,6 @@ class SiteSettings(Base):
     # `recording_retention_days` is a decision for whoever wires it up, and it is
     # deliberately not pre-empted with a rule here that no code follows.
     #
-    # Note for whoever reconciles this with the FSD: FS-904 fixes clip retention at 90
-    # days. This makes the window a setting, and the default asked for is 30 — SHORTER
-    # than the specification's, so a site that never opens the Settings screen keeps less
-    # than FS-904 promises. That is a change to record in the FSD, not one to smuggle in
-    # through a default.
     #: FS-904 fixes clip retention at 90 days. This column makes it settable, and the
     #: DEFAULT therefore has to be 90 rather than the 30 the Settings mock happened to
     #: show: a site that never opens Settings must get what the specification promised,
