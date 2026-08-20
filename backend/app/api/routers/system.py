@@ -69,7 +69,7 @@ from app.services.retention import storage_verdict
 from app.vision.categories import ALL_CATEGORIES, narrow, to_payload
 from app.vision.geometry import polygon_area
 from app.vision.model_catalog import UnknownDetector, available_detectors, resolve_choice
-from app.vision.sources import Resolution
+from app.vision.sources import Resolution, redacted
 
 log = structlog.get_logger("system-api")
 
@@ -806,7 +806,7 @@ def test_camera(
         camera_id=camera_id,
         kind=row.kind,
         ok=resolution.ok,
-        tried=[attempt.url for attempt in resolution.attempts],
+        tried=[redacted(attempt.url) for attempt in resolution.attempts],
     )
     # `as_dict()` is the resolver's own shape and already carries the contract's fields
     # plus `url` and `attempts`. Built there rather than here so the words an operator

@@ -175,8 +175,21 @@ class Attempt:
     status: int | None = None
 
     def as_dict(self) -> dict[str, Any]:
+        """The wire shape. `url` is redacted here and NOT on the dataclass.
+
+        `resolution.url` is what gets written to `cameras.stream_url`, and an RTSP camera's
+        stored URL has to keep its credentials or it will not open. So the field stays
+        whole and only the serialised form is cleaned — storage reads the dataclass, every
+        caller that puts this in an HTTP body or a log reads this.
+
+        Missed when `redacted()` was introduced: it was wired into `failure_detail()` and
+        the `camera_source_unresolved` log line, and this dict rides into the 422 body from
+        `create_camera` alongside the cleaned sentence. Measured on the deployed API — the
+        message read `rtsp://…@10.0.0.5:554/ch1` while `attempts[0].url` two keys later
+        read `rtsp://cctv:s3cret@10.0.0.5:554/ch1`. The same defect, one field over.
+        """
         return {
-            "url": self.url,
+            "url": redacted(self.url),
             "ok": self.ok,
             "failure": self.failure,
             "detail": self.detail,
@@ -211,7 +224,10 @@ class Resolution:
         return {
             "ok": self.ok,
             "detail": self.detail,
-            "url": self.url,
+            # Redacted for the same reason as `Attempt.as_dict`, and it matters more here:
+            # `/test` can be called against a camera somebody else configured, so this
+            # would hand its password to a caller who never had it.
+            "url": redacted(self.url) if self.url else self.url,
             "width": self.width,
             "height": self.height,
             "fps": self.fps,

@@ -810,3 +810,76 @@ def test_a_sleeping_phone_is_given_up_on_while_the_operator_is_still_watching(
 
     with factory() as db:
         assert db.get(Camera, camera_id).status == "UNREACHABLE"
+
+
+class TestNoCredentialReachesAnHttpResponse:
+    """The 422 body, not just the sentence inside it.
+
+    `redacted()` was introduced for the message and the log line and missed the one place
+    a machine reads: `Attempt.as_dict()["url"]`, which `create_camera` serialises into
+    `detail.attempts`. Measured on the deployed API — the sentence read
+    `rtsp://…@10.0.0.5:554/ch1` while `attempts[0].url` two keys later read
+    `rtsp://cctv:s3cret@10.0.0.5:554/ch1`.
+
+    So these assert on the **whole serialised body**, not on any field of it. A test that
+    picks a field to check is a test that can miss the field nobody thought of — which is
+    exactly what happened, and the previous test class checked `failure_detail()` and
+    `redacted()` in isolation while the endpoint leaked.
+
+    RTSP is the case that matters: a CCTV URL legitimately carries `user:pass@`, so these
+    are the addresses the product is built to accept.
+    """
+
+    def test_an_rtsp_credential_never_reaches_the_response_body(self, client: Any) -> None:
+        area_id = client.post("/api/areas", json={"name": f"C {uuid4().hex[:6]}"}).json()["id"]
+        response = client.post(
+            "/api/cameras",
+            json={
+                "name": "Gate CCTV",
+                "area_id": area_id,
+                "kind": "RTSP",
+                "stream_url": "rtsp://cctv:s3cret@10.0.0.5:554/ch1",
+            },
+        )
+        assert response.status_code == 422
+        body = response.text
+        assert "s3cret" not in body, "the password reached the response body"
+        assert "cctv" not in body, "the account name reached the response body"
+        # The host, port and path must survive, or the operator cannot tell which of
+        # several cameras was refused.
+        assert "10.0.0.5:554/ch1" in body
+
+    def test_the_same_holds_for_an_ip_webcam_probe(self, client: Any) -> None:
+        area_id = client.post("/api/areas", json={"name": f"C {uuid4().hex[:6]}"}).json()["id"]
+        response = client.post(
+            "/api/cameras",
+            json={
+                "name": "Phone",
+                "area_id": area_id,
+                "kind": "IPWEBCAM",
+                "stream_url": "http://admin:hunter2@192.0.2.77:8080",
+            },
+        )
+        assert response.status_code == 422
+        body = response.text
+        assert "hunter2" not in body
+        assert "192.0.2.77:8080" in body
+
+    def test_a_credential_free_address_is_reported_in_full(self, client: Any) -> None:
+        """The redaction must be a no-op where there is nothing to hide.
+
+        Without this, "no credential in the body" could be satisfied by dropping the
+        address altogether, which would take the diagnosis with it.
+        """
+        area_id = client.post("/api/areas", json={"name": f"C {uuid4().hex[:6]}"}).json()["id"]
+        response = client.post(
+            "/api/cameras",
+            json={
+                "name": "Gate CCTV",
+                "area_id": area_id,
+                "kind": "RTSP",
+                "stream_url": "rtsp://10.0.0.5:554/ch1",
+            },
+        )
+        assert response.status_code == 422
+        assert "rtsp://10.0.0.5:554/ch1" in response.text
