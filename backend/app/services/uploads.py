@@ -493,6 +493,13 @@ class UploadRunner:
             frames_analysed=int(getattr(result, "frames_processed", 0) or 0),
             frames_with_region=int(getattr(result, "frames_with_region", 0) or 0),
             frames_with_sacks=int(getattr(result, "frames_with_sacks", 0) or 0),
+            # SAC-76. The third counter, wired the same defensive way as its two
+            # neighbours: a caller-supplied result object that does not carry it reports
+            # nothing thrown away, which is the same answer as a zone that threw nothing
+            # away and leaves case 2's silence exactly where it was.
+            frames_with_sacks_thrown_away=int(
+                getattr(result, "frames_with_sacks_outside_zone", 0) or 0
+            ),
             bed_traced=bool(getattr(calibration, "uses_fixed_bed", False)),
             camera_named=camera_id is not None,
         ).note()

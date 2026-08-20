@@ -54,8 +54,20 @@ export const hasCaveats = (load: SessionSummary): boolean =>
  * two flags beside it travel on the list payload precisely so a day of loads can be scanned
  * without opening each one, and a load whose count was never attemptable deserves the same.
  * Closing it means putting the fact on `SessionSummary`.
+ *
+ * `TRUCK_BED_NOT_WATCHED` is the third, added for SAC-76: the truck bed was marked out and so
+ * was the part of the picture the camera watches, and the two do not meet — so every sack was
+ * thrown away before it could be counted onto the bed, and the zero above it was never a
+ * measurement. It earns its place here by the test above: without it the figure looks like an
+ * answer. The list is kept as bare strings, one a line and no comments between them, because
+ * `backend/tests/test_unexplained_zero.py` reads this declaration out of this file to prove
+ * the page renders every kind the server writes.
  */
-export const COUNT_NOTE_KINDS = ['NO_TRUCK_BED', 'TRUCK_SEEN_PART_OF_THE_TIME']
+export const COUNT_NOTE_KINDS = [
+  'NO_TRUCK_BED',
+  'TRUCK_SEEN_PART_OF_THE_TIME',
+  'TRUCK_BED_NOT_WATCHED',
+]
 
 export const countNotes = (load: SessionDetail): SessionNote[] =>
   (load.notes ?? []).filter(

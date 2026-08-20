@@ -24,7 +24,7 @@ system saying it.
 ## The ruling
 
 **A count of zero must never be indistinguishable from a count that could not be
-attempted.** When an analysis finishes there are exactly three states, and it must say
+attempted.** When an analysis finishes there are exactly four states, and it must say
 which:
 
 1. **No counting region could exist.** Nothing was ever there for a sack to be inside of.
@@ -36,6 +36,22 @@ which:
    as much as no warning at all.
 3. **A region existed for part of the run.** The proportion is reported, because a count
    from a region that appeared late is a partial count of the file.
+4. **A region existed throughout, and every sack was thrown away before it could reach
+   it.** SAC-76. The fourth route, and the one that hides inside case 2: on a camera with
+   a hand-traced bed, a loading zone drawn so that it misses that bed leaves the bed
+   region present on every frame and the sack list empty on all of them, because the
+   zone filter discards each sack before the bed is ever tested. Case 2 then holds its
+   tongue — correctly, by its own rule — over a zero that was never a measurement. The
+   only thing that separates the two is how much the zone threw away, which is why this
+   state could not exist until `PipelineResult.frames_with_sacks_outside_zone` did.
+
+   This is the one state whose sentence is not about something the operator drew or
+   failed to draw: **both** shapes exist and they disagree. Named as such, and it can only
+   ever turn silence into a sentence — cases 1 and 3 describe runs this state's own
+   conditions exclude, so it never overwrites either. Guarded twice on purpose: it is
+   checked last AND `bed_was_never_watched` refuses those runs itself. Moving it to the
+   front of the chain changes no answer, which was verified by mutation rather than
+   assumed — and the belt is there because the braces are one edit from being cut.
 
 The state that matters most is **1 with sacks detected**: sacks in the picture on almost
 every frame beside a region on none is a contradiction the system can see in its own
@@ -50,6 +66,14 @@ operator's word for the thing is **the truck bed**. Not "zone", not "calibration
 to do about it, and every sentence in it has to be true in its own state and in no other —
 a note that is nearly right about a load is a note that sends somebody to look at the
 wrong thing.
+
+The loading zone has no operator word to borrow: this product has no screen that draws one
+(`frontend/src/api/client.ts` removed `setCalibration` "with the screens that called
+them"), so nobody at a mill has ever been shown a name for it. Case 4 therefore calls it
+what it is — **the part of the picture this camera watches** — and, where it has to name
+the pair, **the two shapes marked out on this camera**. That phrase carries the whole
+difference between this state and the other three, which each name one thing the operator
+drew or did not draw.
 """
 
 from __future__ import annotations
@@ -57,17 +81,35 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
-#: The note kinds written to `sessions.notes`. TWO, not one, because they are different
+#: The note kinds written to `sessions.notes`. THREE, not one, because they are different
 #: facts about a load: the first is a fault to go and fix, the second is the scope of a
-#: count that did happen. A single kind covering both would have to be named for one of
-#: them, and `NO_TRUCK_BED` on a load whose message says the truck WAS in shot for half
-#: the video is the sort of nearly-true label this whole change exists to stop shipping.
+#: count that did happen, the third is two drawings that do not meet. A single kind
+#: covering them would have to be named for one, and `NO_TRUCK_BED` on a load whose
+#: message says the truck WAS in shot for half the video is the sort of nearly-true label
+#: this whole change exists to stop shipping.
 NOTE_NO_TRUCK_BED = "NO_TRUCK_BED"
 NOTE_PART_OF_THE_VIDEO = "TRUCK_SEEN_PART_OF_THE_TIME"
-#: Both together, for anything that wants every note bearing on whether the count could be
-#: taken — the load page's filter and the tests. A third kind added below belongs here too,
-#: or it will be written to the record and rendered by nothing.
-COUNT_COVERAGE_KINDS = frozenset({NOTE_NO_TRUCK_BED, NOTE_PART_OF_THE_VIDEO})
+#: SAC-76. The bed was marked out, and every sack was outside the part of the picture the
+#: camera watches — so nothing ever reached the bed to be counted onto it. Its own kind
+#: for the reason the second has its own kind: the sentence under it names neither a
+#: missing bed nor a partial count, and filing it under either label would contradict its
+#: own text.
+NOTE_BED_NOT_WATCHED = "TRUCK_BED_NOT_WATCHED"
+#: All of them together, for anything that wants every note bearing on whether the count
+#: could be taken — the load page's filter and the tests. A fourth kind added below
+#: belongs here too, or it will be written to the record and rendered by nothing.
+COUNT_COVERAGE_KINDS = frozenset({NOTE_NO_TRUCK_BED, NOTE_PART_OF_THE_VIDEO, NOTE_BED_NOT_WATCHED})
+
+#: SAC-76. How much of a run the loading zone has to throw away before the two drawn
+#: shapes are called disagreeing. A sack passing outside the watched part on a handful of
+#: frames is ordinary yard traffic and says nothing about where the bed is; a fifth of the
+#: whole run discarded with not one sack ever surviving to be tested against the bed is
+#: not a coincidence. It is also the whole reason an empty yard says nothing: no sack seen
+#: is nothing discarded, and nothing discarded is below any share above zero. A second
+#: `> 0` test beside this one was removed for being unkillable — with the share positive it
+#: could never change an answer, and it hid a mutation of this constant to 0.0 from the one
+#: fixture written to catch it (`test_an_empty_yard_is_not_reported_as_a_badly_drawn_one`).
+DISCARDED_SHARE_THAT_MEANS_DISAGREEMENT = 0.2
 
 
 def _plural(count: int) -> str:
@@ -79,11 +121,17 @@ def _plural(count: int) -> str:
 class RegionReport:
     """What one finished analysis can say about whether counting was possible at all.
 
-    Every field is a measurement, not an opinion: `frames_with_region` and
-    `frames_with_sacks` are counted by `CameraPipeline._process` frame by frame, and
-    `bed_traced`/`camera_named` are read off the upload row and the camera it names. The
-    decision and the wording are both derived here so that there is one place where "this
-    zero is unexplained" is defined, and one place where it is put into words.
+    Every field is a measurement, not an opinion: `frames_with_region`,
+    `frames_with_sacks` and `frames_with_sacks_thrown_away` are counted by
+    `CameraPipeline._process` frame by frame, and `bed_traced`/`camera_named` are read off
+    the upload row and the camera it names. The decision and the wording are both derived
+    here so that there is one place where "this zero is unexplained" is defined, and one
+    place where it is put into words.
+
+    No field has a default. A missing measurement would default to a number that reads as
+    "nothing to report", so a caller that forgot one would be given silence — which is the
+    fault this module exists to end, one layer further out. Better a TypeError naming the
+    field it wants.
     """
 
     #: Frames the run actually analysed (`PipelineResult.frames_processed`) — the
@@ -96,9 +144,16 @@ class RegionReport:
     #: because that is where the pipeline's own sack list is formed: a loading zone drawn
     #: so that it excludes the bed leaves this at 0, and the contradiction sentence is then
     #: correctly withheld — the run genuinely saw no sack it could act on. That case is a
-    #: silent zero of its own (a region existed, so this reports nothing) and diagnosing it
-    #: needs a count of detections the loading zone discarded, which nothing measures yet.
+    #: silent zero of its own (a region existed, so this reports nothing); it is case 4
+    #: below, and the field under this one is the measurement it was waiting for.
     frames_with_sacks: int
+    #: SAC-76. Frames on which a sack was in the picture and the loading-zone filter threw
+    #: it away before the tracker — and so the bed test — could see it
+    #: (`PipelineResult.frames_with_sacks_outside_zone`). The measurement that makes case 4
+    #: distinguishable from case 2: on a genuine zero over an overlapping zone and bed this
+    #: is 0 while `frames_with_sacks` is full, and on the misconfiguration the two swap
+    #: places. On the same denominator as everything else here, `frames_analysed`.
+    frames_with_sacks_thrown_away: int
     #: Whether the camera this footage was attributed to has a hand-traced truck bed.
     bed_traced: bool
     #: Whether the upload named a camera at all. False changes the fix, not the fault:
@@ -121,8 +176,51 @@ class RegionReport:
         return self.frames_analysed > 0 and 0 < self.frames_with_region < self.frames_analysed
 
     @property
+    def region_existed_throughout(self) -> bool:
+        """Case 2's shape: something to count onto on every frame the run analysed.
+
+        Stated as its own property rather than left implicit in the order the cases are
+        tested, so that case 4 asserts the fact it depends on instead of inheriting it
+        from its position in a chain.
+        """
+        return self.frames_analysed > 0 and self.frames_with_region == self.frames_analysed
+
+    @property
     def sacks_were_seen(self) -> bool:
         return self.frames_with_sacks > 0
+
+    @property
+    def bed_was_never_watched(self) -> bool:
+        """Case 4. The bed was drawn, the watched part was drawn, and they do not meet.
+
+        Four conditions, and each one is load-bearing:
+
+        * `bed_traced` — the sentence names the marked-out bed, so this state may only be
+          reached on a camera that has one. Without it the run is case 1, whose own
+          sentence is about a bed nobody drew.
+        * `region_existed_throughout` — anything less is case 1 or case 3, which are
+          already reported and are not this.
+        * `frames_with_sacks == 0` — not one sack survived the filter, so the bed was
+          never once tested against a sack. A run where sacks DID reach the bed and simply
+          never settled on it is a genuine zero and must stay silent, however much the
+          zone threw away elsewhere in the yard.
+        * a substantial share thrown away — see the constant. This is also what keeps an
+          empty yard silent: nothing seen is nothing discarded, and the share of a run
+          that discarded nothing is below any threshold worth having.
+
+        `region_existed_throughout` is pinned on THIS property by its own tests, not only
+        through the verdict: the verdict tries cases 1 and 3 first, so dropping that clause
+        changes no note anybody reads and a suite that only asked for the note would not
+        notice. The other three clauses each change a note, and the tests for them go
+        through the verdict as an operator would.
+        """
+        return (
+            self.bed_traced
+            and self.region_existed_throughout
+            and self.frames_with_sacks == 0
+            and self.frames_with_sacks_thrown_away
+            >= self.frames_analysed * DISCARDED_SHARE_THAT_MEANS_DISAGREEMENT
+        )
 
     def _verdict(self) -> tuple[str, str] | None:
         """(kind, sentence), or None when the count needs no explaining.
@@ -137,6 +235,11 @@ class RegionReport:
         only the first and last vary, and stitching whole sentences per case is how the
         three drift apart. The contradiction sits in the middle deliberately: it is the
         reason the note exists, and it belongs between what happened and what to do.
+
+        Case 4 is tested LAST, after the two states that describe a different run, so that
+        cases 1 and 3 keep every load they had before this state existed. Its predicate
+        refuses those runs on its own as well, so the order here is the second lock rather
+        than the only one.
         """
         if self.region_never_existed:
             parts = [
@@ -157,6 +260,26 @@ class RegionReport:
                 f"{_plural(self.frames_with_region)} of the "
                 f"{_plural(self.frames_analysed)} frames looked at — so this is a count of "
                 "that part and not of the whole file.",
+            )
+        if self.bed_was_never_watched:
+            # Same three parts in the same order as case 1 — what happened, the numbers,
+            # what to do — and written out rather than assembled from `_cause`/`_fix`,
+            # because none of it varies: there is exactly one way for two drawn shapes to
+            # miss each other. "Two shapes marked out on this camera" is the whole point
+            # of the sentence and the one thing the other three never say; the fix is a
+            # "check that", not a "do this", because what is measured is that every sack
+            # fell outside the watched part, and the bed sitting outside it is the
+            # explanation the operator has to confirm on their own picture.
+            return (
+                NOTE_BED_NOT_WATCHED,
+                "No sacks were counted on this video: every sack seen was outside the part "
+                "of the picture this camera watches, so none of them could be counted onto "
+                "the truck bed marked out for this camera. Sacks were in the picture and "
+                f"outside the watched part on {_plural(self.frames_with_sacks_thrown_away)} "
+                f"of the {_plural(self.frames_analysed)} frames looked at, so this count of "
+                "nothing is about the two shapes marked out on this camera and not about "
+                "the video. Check that the part of the picture being watched takes in the "
+                "whole truck bed, and put the file through again.",
             )
         return None
 

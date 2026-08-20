@@ -61,7 +61,7 @@ from app.vision.counting_fsm import (
     SackObservation,
     VehicleZone,
 )
-from app.vision.detect import Detector
+from app.vision.detect import Detection, Detector
 from app.vision.geometry import (
     Box,
     bottom_center,
@@ -266,6 +266,18 @@ class PipelineResult:
     #: of that comparison: sacks on almost every frame beside a region on none is a
     #: contradiction, and it is the one this project shipped in silence.
     frames_with_sacks: int = 0
+    #: SAC-76. Frames on which the loading-zone filter threw a sack away — it was in the
+    #: picture and outside the part of the frame this camera watches, so the tracker never
+    #: received it and the bed test above never saw it. The third number the diagnosis
+    #: needs, and the one that was missing: a bed drawn where the loading zone does not
+    #: reach makes `frames_with_region` full, `frames_with_sacks` empty and the count zero,
+    #: which is indistinguishable from a truck that was simply never loaded.
+    #:
+    #: Counted per FRAME and not per box, so that `frames_processed` is its denominator
+    #: like the two above. A count of discarded BOXES would need a second denominator (how
+    #: many boxes there were), and two denominators counted at two moments is how a
+    #: proportion comes out above 1 — the mill video averaged 2.13 boxes a frame.
+    frames_with_sacks_outside_zone: int = 0
     #: Caller-supplied callbacks that raised and were absorbed.
     callback_failures: int = 0
     #: Set when the loop stopped because of a fatal error rather than end-of-stream.
@@ -707,7 +719,19 @@ class CameraPipeline:
             detections = self.detector.detect(frame.image)
         except Exception as exc:
             raise _FatalPipelineError(f"detector failed: {exc}") from exc
-        in_zone = [d for d in detections if self.calibration.contains(d.bbox)]
+        in_zone: list[Detection] = []
+        # SAC-76. The rejected half of the same filter, counted instead of dropped in
+        # silence. Only the category that is counted as loading events (`COUNTS_EVENTS`,
+        # i.e. sacks) is tallied: the presence categories are counted on the WHOLE frame
+        # further down, so a person outside the watched part is not a lost count and says
+        # nothing about where the bed was drawn. Tallied here, where the fact is known,
+        # and added to the result beside `frames_processed` at the end of the frame.
+        sacks_thrown_out = 0
+        for detection in detections:
+            if self.calibration.contains(detection.bbox):
+                in_zone.append(detection)
+            elif CATEGORY_OF_CLASS.get(detection.class_name) in COUNTS_EVENTS:
+                sacks_thrown_out += 1
         # Media time: association and expiry are identity questions, and the
         # tracker must see the same intervals the FSM does.
         sacks, vehicles = self.tracker.update(in_zone, ts=frame.video_ts)
@@ -850,15 +874,17 @@ class CameraPipeline:
         # FS-804 progress bar built on this would otherwise read 100% having
         # counted nothing.
         #
-        # The two region counters are incremented HERE, beside it, for the same reason:
+        # The three region counters are incremented HERE, beside it, for the same reason:
         # they are reported as proportions of `frames_processed`, and incrementing them
-        # next to `_derive_zones` (which is where the facts are known) would let a frame
-        # that raised afterwards be counted in the numerator and not the denominator —
-        # "a truck was in shot on 1,776 of 1,775 frames".
+        # next to `_derive_zones` or the zone filter (which is where the facts are known)
+        # would let a frame that raised afterwards be counted in the numerator and not the
+        # denominator — "a truck was in shot on 1,776 of 1,775 frames".
         if any(not vehicle_zone.zone.is_degenerate() for vehicle_zone in zones.values()):
             result.frames_with_region += 1
         if sacks:
             result.frames_with_sacks += 1
+        if sacks_thrown_out:
+            result.frames_with_sacks_outside_zone += 1
         result.frames_processed += 1
 
     def _observe_backpressure(self, frame: Frame, elapsed_s: float, result: PipelineResult) -> None:
@@ -1112,14 +1138,27 @@ class CameraPipeline:
     def _maybe_adopt_preexisting(
         self, observation: FrameObservation, zones: dict[str, VehicleZone]
     ) -> None:
-        """FS-404 once, at the start of a run that begins with its own footage.
+        """FS-404 for a run that begins with its own footage, over the whole window.
 
-        Runs on the first frame that yields any sack, not on the first frame full
-        stop: a detector that misses the bed on frame one would otherwise skip
-        adoption entirely and count the whole standing load. Bounded by
-        `t_confirm_in_s` from the first frame processed, because past that a sack
-        could legitimately have arrived and earned its count, and adopting it then
-        would suppress a real load instead of a phantom one.
+        Bounded by `t_confirm_in_s` from the first frame processed, because past that a
+        sack could legitimately have arrived and earned its count, and adopting it then
+        would suppress a real load instead of a phantom one. Nothing can be counted
+        before the window closes either — `t_confirm_in_s` IS the dwell a load has to
+        earn — so adopting anything found on the bed inside it cannot take a count away
+        that would otherwise have been made.
+
+        **Every frame of that window, not the first one that happens to hold a sack.**
+        The earlier version latched on the first sack-bearing frame whether or not any
+        of those sacks were on the bed, and that is not the same test: measured on the
+        owner's tailgate footage, frame one holds exactly one sack box — the folded
+        tarpaulin at the top of the picture, centred *above* the traced bed. So
+        `inside` came out empty, adoption was spent, and the standing pile that was
+        plainly in shot from the first frame was never adopted. `preexisting_sacks`
+        read false on a truck that arrived part-loaded.
+
+        `adopt_preexisting` skips a track it has already ghosted and a track that was
+        ever seen outside a zone, so running it repeatedly inside the window adopts
+        each sack at most once and still cannot swallow a sack that crossed in.
         """
         if not self.adopt_preexisting_on_start or self._preexisting_done:
             return
@@ -1128,9 +1167,6 @@ class CameraPipeline:
         if observation.video_ts - self._first_media_ts > self.fsm.params.t_confirm_in_s:
             self._preexisting_done = True
             return
-        if not observation.sacks:
-            return
-        self._preexisting_done = True
         inside = {
             sack.track_id: key
             for sack in observation.sacks

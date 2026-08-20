@@ -934,6 +934,47 @@ describe('a count that could not be attempted', () => {
     expect(sheet).toContain('final count,0')
   })
 
+  /**
+   * SAC-76. The server's own words again, copied from `app/services/counting_region.py`.
+   *
+   * The third kind of unattemptable count, and the one that says two things the operator
+   * drew do not meet rather than naming one they did not draw. It reaches this page for the
+   * same reason the first one does: without it the zero above reads as an answer, and this
+   * one has the system's own coverage check agreeing there is nothing to explain.
+   */
+  const BED_NOT_WATCHED =
+    'No sacks were counted on this video: every sack seen was outside the part of the ' +
+    'picture this camera watches, so none of them could be counted onto the truck bed ' +
+    'marked out for this camera. Sacks were in the picture and outside the watched part ' +
+    'on 1,770 of the 1,775 frames looked at, so this count of nothing is about the two ' +
+    'shapes marked out on this camera and not about the video. Check that the part of the ' +
+    'picture being watched takes in the whole truck bed, and put the file through again.'
+
+  it('says why a zero over an unwatched truck bed is not an answer', async () => {
+    api = fakeApi({
+      '/api/sessions/1042': unexplained({
+        notes: [{ kind: 'TRUCK_BED_NOT_WATCHED', message: BED_NOT_WATCHED, at: at('06:13') }],
+      }),
+    })
+    const { view } = mount(<LoadDetail />, { route: '/loads/1042', path: '/loads/:id' })
+    expect(await screen.findByText(BED_NOT_WATCHED)).toBeInTheDocument()
+    // Same voice as the other two: a fact about what was watched, no red and no alarm.
+    expect(screen.getByText(BED_NOT_WATCHED)).toHaveClass('stat-note')
+    expect(view.container.querySelector('[role="alert"]')).toBeNull()
+    // And the figure is left as the zero it was.
+    expect(document.querySelector('.stat-value')).toHaveTextContent('0')
+  })
+
+  it('carries that sentence into the count sheet too', () => {
+    const sheet = countSheet(
+      unexplained({
+        notes: [{ kind: 'TRUCK_BED_NOT_WATCHED', message: BED_NOT_WATCHED, at: at('06:13') }],
+      }),
+      'Main gate',
+    )
+    expect(sheet.split('\n')).toContain(`about this count,"${BED_NOT_WATCHED}"`)
+  })
+
   it('reports a partial count too, which is the same fault with a number on it', async () => {
     const partial =
       'The truck was only in shot for part of this video — 412 of the 1,775 frames looked ' +
