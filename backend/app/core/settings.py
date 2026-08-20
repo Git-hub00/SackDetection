@@ -56,6 +56,10 @@ class PipelineCfg(_Section):
     reconnect_max_s: float = Field(gt=0)
     idle_poll_s: float = Field(gt=0)
     min_analysis_fps: float = Field(ge=0)
+    #: SAC-77. Widest a single sack box may be as a fraction of the TRACED bed's width,
+    #: before the pipeline drops it ahead of tracking. 0 disables the rule; it never
+    #: applies without a traced bed. See `geometry.width_fraction` for the measurement.
+    max_sack_bed_width_frac: float = Field(ge=0.0, le=4.0)
 
 
 class FsmCfg(_Section):
@@ -72,6 +76,9 @@ class FsmCfg(_Section):
     lost_retention_s: float = Field(gt=0)
     #: 0 disables the re-detected-ghost check; see FsmParams.ghost_footprint_iou.
     ghost_footprint_iou: float = Field(ge=0, le=1)
+    #: 0 disables the exit-continuity check; see FsmParams.exit_continuity_iou for the
+    #: measurement behind the default and the count it was wrong about.
+    exit_continuity_iou: float = Field(ge=0, le=1)
 
 
 class TrackerCfg(_Section):
@@ -178,10 +185,26 @@ class ModelCfg(_Section):
     #: registry to test against.
     autoregister: bool = True
     #: SAC-40: a general-purpose detector run beside the mill model so the video also
-    #: shows people, vehicles and animals. Empty string switches it off. It cannot
-    #: affect the count — the trackers consume only `sack` and `vehicle`.
+    #: shows people, vehicles and animals. Empty string switches it off.
+    #:
+    #: It reaches the count in exactly one direction and no other: with
+    #: `human_veto_iou` non-zero, a `sack` box that IS one of its people is dropped
+    #: before any tracker sees it. Nothing else it finds can be counted — the trackers
+    #: consume only `sack` and `vehicle` — and the veto can only ever REMOVE a count.
+    #: Switching this off therefore switches the veto off with it, and workers go back
+    #: to being countable as sacks; `detect.HUMAN_VETO_IOU` says what that cost.
     context: str = ""
     context_confidence: float = Field(default=0.45, ge=0.0, le=1.0)
+    #: A `sack` box overlapping a `human` box by at least this IoU is that person, and is
+    #: dropped before anything can count it (`detect.HUMAN_VETO_IOU` records the
+    #: measurement this default comes from). 0 disables the rule entirely.
+    #:
+    #: This is the one place where the context model reaches the count, and it does so in
+    #: one direction only: the veto can remove a count, never create one. It is here as a
+    #: named key rather than a constant because it is the kind of number validation
+    #: retunes against a site's own footage, and because switching it off has to be
+    #: possible without a code change on a site where it costs real counts.
+    human_veto_iou: float = Field(default=0.35, ge=0.0, le=1.0)
 
 
 class ObjectStoreCfg(_Section):

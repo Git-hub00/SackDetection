@@ -29,6 +29,23 @@ pipeline:
   # number in a comment goes stale silently and a number in the message does not.
   # Lower it only alongside evidence that counts stay right.
   min_analysis_fps: 4.0
+  # SAC-77. The widest a single `sack` box may be, as a fraction of the operator's own
+  # traced bed, before it is thrown away before tracking. Only applies with a traced bed
+  # (FS-103) — it is the bed's width the rule is relative to, and without one there is no
+  # measurement of the truck to be relative to.
+  #
+  # A 50 kg woven sack is about 0.9 m long against a bed 2.2-2.4 m wide, so one sack is
+  # under half the bed width however the camera is mounted. Measured on the owner's two
+  # cameras: the boxes that counted correctly span 0.23-0.39 (clip 1) and 0.47-0.65
+  # (clip 2) of the bed; the whole standing pile spans 0.85 and 1.00, and the folded
+  # tarpaulin at the top of clip 2's picture spans 1.06 on nearly every frame.
+  #
+  # 0.75 sits in that gap. The margin on clip 2 is 0.65 against 0.85 — real, and thinner
+  # than the physical bound suggests, because that camera sits close to the tailgate.
+  # **Its failure mode is an undercount**, so it is counted and logged rather than
+  # silent: a bed traced narrower than the sacks in view would reject real boxes, and
+  # `sack_boxes_wider_than_bed` in the run's log is what says so. 0 disables it.
+  max_sack_bed_width_frac: 0.75
 
 fsm:
   # SAC-55. How long a sack must be seen INSIDE before the load is committed.
@@ -59,6 +76,24 @@ fsm:
   iou_ambig_exit_margin: 0.10   # ambiguity hysteresis (enter 0.6, leave 0.5)
   alert_cooldown_s: 5           # one clip-bearing alert per track per cooldown
   lost_retention_s: 1800        # LOST_* tracks evicted after this (ghosts never)
+  # A -1 says a counted sack left the bed. This is how much the observation that leaves
+  # has to overlap the SAME track's previous observation before that claim is believed.
+  # Measured over 5,363 consecutive observations across the owner's two clips: 98.1% and
+  # 95.0% of them overlap their predecessor at IoU >= 0.8, because a sack carried at
+  # 12 fps moves a few pixels a frame. The 36 pairs below 0.2 are the tracker's
+  # re-identification branch putting a live id onto a different object, and one of them
+  # booked the only wrong count on clip 1. Deliberately equal to tracker.min_iou: the
+  # rule is "believe a -1 only when the tracker's OVERLAP test vouches for the identity,
+  # not its jump gate". 0 restores the old behaviour exactly.
+  #
+  # It is 0.01 and not 0.2, and the difference is a lesson rather than a tweak: 0.2 is the
+  # tracker's own min_iou, and at that value the product's OWN scenario table flagged a
+  # legitimate removal, because `load_then_remove` glides a 24 px sack 20.6 px a frame
+  # (0.076 overlap) — twenty times faster, relative to its size, than anything measured on
+  # the real cameras. 0.01 is how "the boxes must overlap at all" is written in a field
+  # that also uses 0 to mean off; the 20 real pairs at exactly 0.00 are identity jumps and
+  # one of them booked the wrong -1. Raise it towards 0.2 on footage where that is too lax.
+  exit_continuity_iou: 0.01
   # A new track id whose first box overlaps a known ghost's last box by this much
   # IS that ghost, re-detected after a detector dropout longer than track_buffer_s.
   # Measured on real mill footage: without it one stationary sack in the stacked
@@ -203,6 +238,18 @@ model:
   # cargo or a person in dark clothing. Keep this equal to the LOWEST per-class floor there
   # (currently 0.40); raise it and you silently raise the floor for people too.
   context_confidence: 0.40
+  # A `sack` box overlapping a `human` box by at least this IoU is that person, and is
+  # thrown away before any tracker or counter sees it. Measured on the owner's own tailgate
+  # footage: four real carries scored 0.13-0.16 because a shouldered sack sits BESIDE the
+  # person's box, while the frame where a worker's torso was counted as a sack scored 0.54.
+  # 0.35 is the middle of that gap. Set to 0 to switch the rule off — which is a decision
+  # to let a worker be counted, so it belongs in config where somebody owns it.
+  #
+  # This is the only route by which the context model can change a number, and it runs in
+  # one direction: it can remove a count, never add one. With it non-zero the context model
+  # runs whenever sacks are counted even if People is unticked, because a checkbox that is
+  # documented as unable to affect the count must not affect it.
+  human_veto_iou: 0.35
 
 # SAC-59. Session archives in MinIO. Credentials come from the environment
 # (MINIO_ACCESS_KEY / MINIO_SECRET_KEY) and never from this file, which is committed

@@ -114,6 +114,35 @@ def interior_zone(vehicle_bbox: BBox, bed_band: tuple[float, float], bed_inset: 
     return Box(zx1 + dx, zy1 + dy, zx2 - dx, zy2 - dy)
 
 
+def width_fraction(bbox: BBox, zone: Box) -> float:
+    """How much of ``zone``'s width this box spans. 0.0 when the zone is unusable.
+
+    One sack is a bounded fraction of a truck bed and the bed is the thing the operator
+    measured for us. A 50 kg woven sack is about 0.9 m long against a bed 2.2–2.4 m wide,
+    so a single sack cannot span much more than 40% of the bed however the camera is
+    mounted — and a box that spans most of it is the load, or the tarpaulin over it, or
+    the bed itself.
+
+    A ratio rather than a pixel bound, because pixels are a property of the encoder and
+    this is a property of the truck. Measured across the owner's two cameras, whose
+    frames are 352x288 and 478x268 and whose sacks occupy very different pixel areas:
+
+        clip 1, the nine boxes that counted       0.23 - 0.39 of the bed width
+        clip 2, the boxes that counted correctly  0.47 - 0.65
+        clip 2, the whole standing pile           0.85, 1.00
+        clip 2, the folded tarpaulin (every frame) 1.06
+
+    Returns a fraction, not a verdict: the threshold is a config value and belongs to
+    the caller, and a pure ratio is what a test can pin exactly.
+    """
+    width = zone.x2 - zone.x1
+    if width <= 0.0:
+        # A degenerate zone means "no measurement of the bed this frame", and a rule
+        # that answered anyway would silently throw every detection away.
+        return 0.0
+    return max(0.0, bbox[2] - bbox[0]) / width
+
+
 def polygon_area(polygon: list[Point]) -> float:
     """Shoelace area in px². Used to refuse a calibration too small to hold a sack."""
     if len(polygon) < 3:

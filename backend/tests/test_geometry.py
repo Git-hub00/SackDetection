@@ -14,6 +14,7 @@ from app.vision.geometry import (
     overlap_area,
     point_in_polygon,
     polygon_area,
+    width_fraction,
 )
 
 SQUARE = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)]
@@ -218,3 +219,31 @@ class TestBoundingBox:
         silently counts zero.
         """
         assert bounding_box([(0.0, 5.0), (4.0, 5.0), (9.0, 5.0)]).is_degenerate()
+
+
+# ── width_fraction: how much of the bed one box spans ──────────────────────
+
+
+def test_width_fraction_is_a_ratio_of_the_zone_width() -> None:
+    zone = Box(100.0, 100.0, 200.0, 200.0)
+    assert width_fraction((110.0, 0.0, 185.0, 10.0), zone) == pytest.approx(0.75)
+    assert width_fraction((0.0, 0.0, 100.0, 10.0), zone) == pytest.approx(1.0)
+
+
+def test_width_fraction_ignores_position_and_height() -> None:
+    """Only the width matters: a box far outside the zone, or one much taller than it,
+    still spans whatever fraction of the bed's width it spans."""
+    zone = Box(100.0, 100.0, 200.0, 200.0)
+    assert width_fraction((900.0, 900.0, 950.0, 5000.0), zone) == pytest.approx(0.5)
+
+
+def test_width_fraction_of_a_degenerate_zone_is_zero() -> None:
+    """ "No measurement of the bed this frame" — a rule that answered anyway would
+    throw every detection away on a frame where the vehicle was not detected."""
+    assert width_fraction((0.0, 0.0, 500.0, 20.0), Box(150.0, 150.0, 150.0, 150.0)) == 0.0
+    assert width_fraction((0.0, 0.0, 500.0, 20.0), Box(200.0, 100.0, 100.0, 200.0)) == 0.0
+
+
+def test_width_fraction_of_an_inverted_box_is_zero_not_negative() -> None:
+    zone = Box(100.0, 100.0, 200.0, 200.0)
+    assert width_fraction((80.0, 0.0, 40.0, 10.0), zone) == 0.0

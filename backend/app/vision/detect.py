@@ -20,6 +20,7 @@ import numpy as np
 import structlog
 
 from app.vision.categories import ALL_CATEGORIES, DETECTION_CLASS
+from app.vision.geometry import iou
 
 log = structlog.get_logger("detect")
 
@@ -85,6 +86,29 @@ CONTEXT_MIN_CONFIDENCE: dict[str, float] = {
     "animal": 0.65,
     "road_vehicle": 0.40,
 }
+
+#: A `sack` box overlapping a `human` box by at least this much IS that person.
+#:
+#: **Measured on the product owner's own footage, on the frames where a count was
+#: committed.** The mill model has a single class and no notion of a worker, and on the
+#: tailgate camera it boxed a man's torso at 0.86 confidence and the counting engine
+#: booked him as a sack. The two box sets are already both in this class's hands, so the
+#: evidence needed to refuse that was present and unused.
+#:
+#: The separation is not marginal, which is the only reason a threshold is defensible
+#: here. A worker *carrying* a sack produces two boxes that are adjacent rather than
+#: coincident — the sack rides on the shoulder or the head, so it sits beside or above
+#: the person's box:
+#:
+#:     clip 2, four real carries      IoU(sack, human) = 0.126, 0.134, 0.145, 0.161
+#:     clip 2, the man counted        IoU(sack, human) = 0.541   (96% of the sack box
+#:                                    was inside the human box)
+#:     clip 1, nine real carries      IoU(sack, human) = 0.000 — no human box near any
+#:
+#: 0.35 sits between the two clusters with more than a factor of two of margin on each
+#: side. It is a judgement about where a gap is, not a fitted number, and the gap is what
+#: makes it safe: a threshold tuned to sit just under 0.541 would be a different thing.
+HUMAN_VETO_IOU: float = 0.35
 
 # RF-DETR two-class fine-tune convention (TDD §14): index → class name.
 DEFAULT_CLASS_MAP: dict[int, ClassName] = {1: "sack", 2: "vehicle"}
@@ -531,14 +555,30 @@ class CompositeDetector(Detector):
         *,
         class_floors: dict[str, float] | None = None,
         categories: frozenset[str] | None = None,
+        human_veto_iou: float = 0.0,
     ) -> None:
         self._primary = primary
         self._context = context
         self._floors = dict(CONTEXT_MIN_CONFIDENCE if class_floors is None else class_floors)
+        self._human_veto_iou = float(human_veto_iou)
+        #: How many `sack` boxes the veto has thrown away, for the lifetime of this
+        #: detector. Public because a suppression nobody can see is indistinguishable
+        #: from a detector that missed the sack, and this is the number that tells them
+        #: apart without a log line per frame.
+        self.vetoed_sacks = 0
         self.model_version_name = primary.model_version_name
         self.set_categories(
             frozenset(ALL_CATEGORIES) if categories is None else frozenset(categories)
         )
+        if self._human_veto_iou > 0.0 and context is None:
+            # Said once, because a veto that cannot run is indistinguishable from a veto
+            # that ran and found nothing — and the difference is whether workers are
+            # being counted as sacks on this installation.
+            log.warning(
+                "human_veto_inert_without_context_model",
+                iou=self._human_veto_iou,
+                detail="model.context is unset, so there are no human boxes to veto against",
+            )
 
     def set_categories(self, categories: frozenset[str]) -> None:
         """Follow the operator's checkboxes (SAC-41, FS-1202).
@@ -580,6 +620,15 @@ class CompositeDetector(Detector):
     def categories(self) -> frozenset[str]:
         return self._categories
 
+    @property
+    def _veto_active(self) -> bool:
+        """Whether the human veto has anything to do this frame.
+
+        It needs a threshold, a context model to get human boxes from, and sacks being
+        counted — vetoing a class nobody is counting changes nothing and costs a frame.
+        """
+        return self._human_veto_iou > 0.0 and self._context is not None and self._run_primary
+
     def detect(self, image: np.ndarray) -> list[Detection]:
         # The mill model is skipped entirely when sacks are not being counted. This is
         # the whole speed argument for the checkboxes: it is ~750 ms of the frame budget
@@ -589,22 +638,77 @@ class CompositeDetector(Detector):
             if self._run_primary
             else []
         )
-        if self._context is None or not self._run_context:
+        # The context model runs when its boxes will be DRAWN, and also when the veto
+        # needs them even though they will not be. That second case is deliberate and it
+        # is the whole reason `_veto_active` is separate from `_run_context`: with the
+        # veto tied to the People checkbox, unticking People would change the count.
+        # A checkbox documented as unable to affect the count must not affect it, so the
+        # cost of the context model is paid whenever sacks are counted and the veto is on.
+        if self._context is None or not (self._run_context or self._veto_active):
             return found
         try:
             extra = self._context.detect(image)
         except Exception as exc:  # noqa: BLE001 - context is decoration, counting is not
             log.warning("context_detector_failed", error=str(exc))
             return found
-        # Context detections are appended, never merged or de-duplicated against the
-        # primary's. A sack and a person can legitimately overlap almost completely —
-        # a worker carrying one — and suppressing either would delete the very frame the
-        # operator wants to look at.
+        if self._veto_active:
+            found = self._veto_people(found, extra)
+        # When the boxes were fetched only for the veto, `_admits` is what keeps them off
+        # the screen: it refuses any class outside the selection, so FS-1202's rule that
+        # an unselected category is not drawn holds here without a second guard. An
+        # early return would have been that second guard, and a branch no test can
+        # distinguish from its absence is a branch that will one day be wrong quietly.
+        #
+        # Context detections are otherwise appended, never merged or de-duplicated
+        # against the primary's: a sack and a person legitimately overlap when a worker
+        # carries one, and dropping either box would delete the very frame the operator
+        # wants to look at. The veto above is narrower than that — see `HUMAN_VETO_IOU`
+        # for the measured gap between "carrying a sack" and "is the sack".
         #
         # The per-class floor is applied HERE and not in the context detector, because
         # this class is already the boundary that decides what the context model is
         # allowed to contribute.
         return [*found, *(d for d in extra if self._admits(d))]
+
+    def _veto_people(self, found: list[Detection], extra: list[Detection]) -> list[Detection]:
+        """Drop primary detections that are a person the context model also found.
+
+        Only `human` boxes that clear the same confidence floor used to decide whether a
+        person is worth drawing count as evidence — one standard of proof for "there is a
+        person there", not a laxer one because this use is invisible.
+
+        Only the counted class is vetoed. The mill model's `vehicle` class drives the
+        session lifecycle rather than a count, and a truck box legitimately contains
+        every person in the bay.
+        """
+        floor = self._floors.get("human")
+        if floor is None:
+            return found
+        people = [d.bbox for d in extra if d.class_name == "human" and d.confidence >= floor]
+        if not people:
+            return found
+        kept: list[Detection] = []
+        for detection in found:
+            if detection.class_name == "sack":
+                overlap = max(iou(detection.bbox, person) for person in people)
+                if overlap >= self._human_veto_iou:
+                    # Counted always, logged once. A worker standing in shot is vetoed
+                    # on every frame he is in, so a line per veto is tens of thousands
+                    # of identical lines an hour — the same reasoning as the unfloored
+                    # class above, and filling the disk is worse than the fault it
+                    # reports. `vetoed_sacks` is the honest total for anyone who asks.
+                    self.vetoed_sacks += 1
+                    if self.vetoed_sacks == 1:
+                        log.info(
+                            "sack_box_vetoed_as_person",
+                            iou=round(overlap, 3),
+                            confidence=round(detection.confidence, 3),
+                            bbox=[round(v, 1) for v in detection.bbox],
+                            detail="further vetoes are counted in vetoed_sacks, not logged",
+                        )
+                    continue
+            kept.append(detection)
+        return kept
 
     def _admits(self, detection: Detection) -> bool:
         """Whether one context detection is trustworthy enough to draw (FS-1204)."""

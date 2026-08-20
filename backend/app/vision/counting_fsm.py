@@ -28,7 +28,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Literal, Protocol
 
-from app.vision.geometry import BBox, Box, center, iou, overlap_area
+from app.vision.geometry import BBox, Box, center, iou, overlap_area, width_fraction
 
 # Track states (FSD FS-301 table; LOST_* per FS-302).
 OUTSIDE = "OUTSIDE"
@@ -98,6 +98,7 @@ class FsmNote:
         "REMOVAL_SUPPRESSED",
         "DWELL_FORFEITED",
         "PREEXISTING_REDETECTED",
+        "TOO_WIDE_FOR_ONE_SACK",
     ]
     track_id: int
     ts: float
@@ -126,12 +127,14 @@ class _FsmCfgLike(Protocol):
     alert_cooldown_s: float
     lost_retention_s: float
     ghost_footprint_iou: float
+    exit_continuity_iou: float
 
 
 class _PipelineCfgLike(Protocol):
     fps: int
     conf_display: float
     conf_commit: float
+    max_sack_bed_width_frac: float
 
 
 @dataclass
@@ -168,6 +171,8 @@ class FsmParams:
             alert_cooldown_s=fsm.alert_cooldown_s,
             lost_retention_s=fsm.lost_retention_s,
             ghost_footprint_iou=fsm.ghost_footprint_iou,
+            exit_continuity_iou=fsm.exit_continuity_iou,
+            max_sack_bed_width_frac=pipeline.max_sack_bed_width_frac,
         )
 
     t_confirm_in_s: float = 1.5
@@ -219,6 +224,56 @@ class FsmParams:
     #: area of one stacked in the wall behind it, so it cannot reach 0.5 against a
     #: pile footprint however precisely it passes over one.
     ghost_footprint_iou: float = 0.5
+    #: A −1 says a counted sack left the bed. This is how much the observation that
+    #: leaves has to overlap the same track's previous observation before that claim is
+    #: believed. 0 disables the check.
+    #:
+    #: **Measured on the owner's own footage.** Over 3,726 consecutive observations of
+    #: the same track id on clip 1 and 1,637 on clip 2, 98.1% and 95.0% overlap their
+    #: predecessor at IoU >= 0.8: a sack carried across a bed at 12 fps moves a few
+    #: pixels a frame, so the boxes sit almost on top of each other. Only 16 and 20
+    #: pairs fall below 0.2, and every one inspected is the tracker's re-identification
+    #: branch putting a live id onto a different object across the frame.
+    #:
+    #: One of those produced the only counting error on clip 1. A sack was counted at
+    #: t=35.3 s, and at t=41.26 its id jumped from a box centred (218,161) to one
+    #: centred (315,210) — the NEXT sack, still being carried up outside the bed, IoU
+    #: 0.0, in a single frame. The engine read that as the counted sack leaving and
+    #: booked −1 at t=42.8; FS-304 then refused the second sack's +1 as a duplicate.
+    #: Two errors that cancel in the LOAD column and leave NET one short, with a
+    #: `RELOAD_SUPPRESSED` note the only trace.
+    #:
+    #: **The default is "the boxes must overlap at all", not a fitted number.** 0.01 is
+    #: how "greater than zero" is written in a float field that also uses 0 to mean off.
+    #:
+    #: It started at 0.2 — the tracker's own `min_iou`, the overlap at which it will call
+    #: two boxes the same object without falling back to its distance gate. That is a
+    #: tidy argument and the product's own scenario table refuted it: `load_then_remove`
+    #: glides a 24 px sack 20.6 px per frame, so consecutive boxes overlap at 0.076, and
+    #: a perfectly legitimate exit was flagged. Real footage does not move like that —
+    #: the measured 5,363 pairs above sit at 0.8+, about 0.04 box-lengths a frame — but a
+    #: rule has to survive the fast case as well as the measured one, and a threshold
+    #: chosen to sit just under 0.076 would be fitted to a fixture.
+    #:
+    #: Requiring only that the boxes touch keeps everything the measurement supports: the
+    #: 20 real pairs at exactly 0.00 IoU are identity jumps, and the one that booked a
+    #: wrong −1 is among them. Raise it towards 0.2 on footage where that is too lax.
+    exit_continuity_iou: float = 0.01
+    #: The widest a single sack box may be, as a fraction of the counting zone's width,
+    #: before a +1 on it is declined. 0 disables the rule.
+    #:
+    #: One sack is a bounded fraction of a truck bed, and the bed is the one thing about
+    #: the truck the operator has measured for us. `geometry.width_fraction` carries the
+    #: figures; the short version is that the boxes which counted CORRECTLY on the owner's
+    #: two cameras span 0.23-0.39 and 0.47-0.65 of the traced bed, while the whole
+    #: standing pile spans 0.85 and 1.00 and the folded tarpaulin over it spans 1.06.
+    #:
+    #: Declining rather than deleting: the dwell resets and the track tries again, the
+    #: same shape as the confidence gate below. A box that later resolves into one sack
+    #: still counts, and a box that never does never counts. Which way this fails matters
+    #: — it fails towards an UNDERCOUNT, so every decline leaves a
+    #: `TOO_WIDE_FOR_ONE_SACK` note on the session record rather than being silent.
+    max_sack_bed_width_frac: float = 0.75
 
 
 @dataclass
@@ -233,9 +288,16 @@ class _Track:
     ambiguity_active: bool = False
     ambiguity_since: float | None = None
     low_conf_alerted: bool = False  # once per attempt (FS-303 decision-time gate)
+    too_wide_noted: bool = False  # once per attempt, like low_conf_alerted
     last_alert_ts: float | None = None
     exit_frozen_since: float | None = None  # owner zone unobservable (see _step_track)
     exit_frozen_alerted: bool = False  # one alert per freeze EPISODE, not per cooldown
+    #: Latched when the box this id is on jumped somewhere a sack could not have gone
+    #: (see `FsmParams.exit_continuity_iou`). While it is set, this track's absence from
+    #: its owner zone is not evidence that the sack left, so no −1 can be booked. It
+    #: clears the moment the id is seen back inside the zone, or after a track loss,
+    #: because both re-establish where the object actually is.
+    exit_unverified: bool = False
     #: Ever observed clear of every vehicle zone. FS-404 turns on this and not on the
     #: current state: a pre-existing sack that has been visible for a few frames is
     #: CROSSING exactly like the sack that just arrived, so "is it inside now" cannot
@@ -449,6 +511,10 @@ class CountingFsm:
             # The latch must clear too: a second unverified-exit episode after
             # a track loss would otherwise go unflagged (M3 coverage).
             track.exit_frozen_alerted = False
+            # And the continuity latch, for the same reason presence is re-earned: the
+            # tracker has just vouched for this identity again, and the evidence bar for
+            # a −1 after that is a fresh, full `t_confirm_out_s` of being outside.
+            track.exit_unverified = False
 
         # Only elapsed time up to max_dwell_credit_s counts toward a dwell: a
         # detection gap is an absence, and an absence is not presence.
@@ -493,6 +559,7 @@ class CountingFsm:
                 # sack on a routine detection dropout.
                 self._freeze_exit(obs.track_id, track, frame.ts, result)
             elif not owner_zone.zone.contains(center(obs.bbox)):
+                self._flag_exit_discontinuity(track, obs, frame.ts, result)
                 track.state = EXIT_PENDING
                 track.dwell = 0.0
                 track.ambiguity_active = False
@@ -517,7 +584,9 @@ class CountingFsm:
                 track.low_conf_alerted = False
                 track.exit_frozen_since = None
                 track.exit_frozen_alerted = False
+                track.exit_unverified = False
             else:
+                self._flag_exit_discontinuity(track, obs, frame.ts, result)
                 track.exit_frozen_since = None
                 track.exit_frozen_alerted = False
                 self._advance_exit(track, obs, frame, occluded_long, dt, result)
@@ -582,6 +651,52 @@ class CountingFsm:
             return None
         return owner
 
+    def _flag_exit_discontinuity(
+        self, track: _Track, obs: SackObservation, ts: float, result: StepResult
+    ) -> None:
+        """Flag a −1 whose exit began with the box jumping, and let it stand.
+
+        **It flags and does not block, and that choice is the measured one.** A −1 on a
+        track whose box jumped is usually wrong — the one wrong count on clip 1 is
+        exactly this — so refusing it is tempting. What stops that is where the number
+        this rule would have to trust comes from: the overlap distribution was measured
+        on the UPLOAD path, which analyses every frame at the configured 12 fps, and on
+        the deployed CPU-only host the live path manages about 1.8 (see
+        `pipeline.min_analysis_fps`). Seven times the gap between looks is seven times
+        the distance a carried sack covers between them, and neither clip contains a
+        single genuine removal to measure that against. Blocking would trade one wrong
+        −1 on an upload for an unknown number of missed real removals on a live camera.
+
+        So the count stands and the doubt is recorded. UNCERTAIN_EXIT already means "this
+        removal needs a human look", the reviewer gets an evidence clip with it, and BRD
+        metric M3 counts it as a flagged error rather than a silent one.
+
+        Latched per episode: the frame AFTER a jump overlaps the jumped-to box almost
+        perfectly, so an unlatched test would fire once and then go quiet while the
+        removal it doubted completed — and a latch that never cleared would silence the
+        next genuine episode. It clears on re-entry to the zone and on re-identification.
+        """
+        if self.params.exit_continuity_iou <= 0.0 or track.exit_unverified:
+            return
+        if iou(obs.bbox, track.last_bbox) >= self.params.exit_continuity_iou:
+            return
+        track.exit_unverified = True
+        if not self._may_alert(track, ts):
+            return
+        track.last_alert_ts = ts
+        result.alerts.append(
+            FsmAlert(
+                code="UNCERTAIN_EXIT",
+                track_id=obs.track_id,
+                ts=ts,
+                vehicle_key=track.vehicle_key,
+                detail=(
+                    f"exit began with the box jumping (overlap "
+                    f"{iou(obs.bbox, track.last_bbox):.2f} with its own previous frame)"
+                ),
+            )
+        )
+
     def _freeze_exit(self, track_id: int, track: _Track, ts: float, result: StepResult) -> None:
         """No evidence about the owner zone: hold state, alert ONCE if it persists.
 
@@ -622,6 +737,10 @@ class CountingFsm:
         track.ambiguity_active = False
         track.ambiguity_since = None
         track.low_conf_alerted = False
+        # A fresh entry is a fresh exit story. Without this, a sack removed, re-loaded
+        # and then removed again on a jumped box would have the second removal go
+        # unflagged, because the latch from the first one was still set.
+        track.exit_unverified = False
 
     def _abandon_entry(self, track: _Track) -> None:
         # Left the zone before confirmation: nothing counted (BR-04); a later
@@ -658,6 +777,24 @@ class CountingFsm:
             return
 
         # Decision time (FS-301/FS-303/BR-16).
+        #
+        # Is this one sack at all? Asked before confidence, because "that box is the
+        # whole pile" and "that box might not be a sack" are different objections, and
+        # reporting the first as the second sends a reviewer looking for the wrong thing.
+        bound = self.params.max_sack_bed_width_frac
+        if bound > 0.0 and width_fraction(obs.bbox, containing[0].zone) > bound:
+            if not track.too_wide_noted:
+                track.too_wide_noted = True
+                result.notes.append(
+                    FsmNote(
+                        kind="TOO_WIDE_FOR_ONE_SACK",
+                        track_id=obs.track_id,
+                        ts=frame.ts,
+                        vehicle_key=containing[0].vehicle_key,
+                    )
+                )
+            track.dwell = 0.0  # retry if the box resolves into one sack
+            return
         if obs.confidence < self.params.conf_commit:
             if not track.low_conf_alerted:
                 result.alerts.append(
@@ -678,6 +815,7 @@ class CountingFsm:
         track.vehicle_key = vehicle_key
         track.dwell = 0.0
         track.low_conf_alerted = False
+        track.too_wide_noted = False
         if (vehicle_key, "LOAD") not in track.committed:
             track.committed.add((vehicle_key, "LOAD"))
             result.events.append(
