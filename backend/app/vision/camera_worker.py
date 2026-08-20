@@ -23,6 +23,7 @@ double-count.
 from __future__ import annotations
 
 import json
+import signal
 import time
 from collections import deque
 
@@ -646,9 +647,33 @@ class LiveReporter:
             log.debug("publish_failed", error=str(exc))
 
 
+def _stop_on_sigterm() -> None:  # pragma: no cover - signal wiring, see run()
+    """Make SIGTERM run this process's shutdown path instead of skipping it.
+
+    SIGTERM is how this worker is actually stopped: `docker stop`, `compose down`,
+    systemd, and the supervisor's own `terminate()` when a camera is removed. Python's
+    default action for it is to end the process immediately, so the `finally` in `run()`
+    — the only place that writes `Camera.status = OFFLINE` on the way out — never ran
+    under the one signal the deployment sends. Measured: SIGTERM to a live worker left
+    the row on OK with no `camera_worker_stopped` line, and the dashboard kept the green
+    dot until the heartbeat's own TTL expired (`BEAT_TTL_S`, 20 s).
+
+    `KeyboardInterrupt` rather than a new exception type, and deliberately not an
+    `Exception` subclass: the pipeline and its sinks catch `Exception` broadly so one bad
+    frame cannot kill a camera, and a shutdown that those handlers can swallow is not a
+    shutdown. Raised at the next bytecode boundary, which at a frame a second is prompt.
+    """
+
+    def raise_stop(signum: int, _frame: object) -> None:
+        raise KeyboardInterrupt(f"signal {signum}")
+
+    signal.signal(signal.SIGTERM, raise_stop)
+
+
 def run(camera_id: int) -> None:  # pragma: no cover - the loop is a process entry point
     """Run one camera until the process is stopped."""
     configure_logging(f"{SERVICE}-{camera_id}")
+    _stop_on_sigterm()
     settings = load_settings()
     factory = make_session_factory(make_engine(settings.database_url))
     with factory() as db:
@@ -773,6 +798,10 @@ def run(camera_id: int) -> None:  # pragma: no cover - the loop is a process ent
     reporter.set_status("OK")
     try:
         pipeline.run()
+    except KeyboardInterrupt:
+        # SIGTERM, or Ctrl-C in a terminal. Not a fault: it is somebody stopping this
+        # camera, and the `finally` below is the whole point of catching it here.
+        log.info("camera_worker_stopping", camera_id=camera_id)
     finally:
         # A worker stopping mid-session still holds the best frames it saw. Writing
         # them is better than discarding them: a session that ends because the process
