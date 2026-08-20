@@ -10,7 +10,7 @@ import { screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { SessionDetail } from '../api/client'
-import { LoadDetail, paceBars } from '../pages/LoadDetail'
+import { LoadDetail, paceAbsence, paceBars } from '../pages/LoadDetail'
 import { Loads } from '../pages/Loads'
 import { countSheet } from '../countSheet'
 import {
@@ -54,6 +54,31 @@ afterEach(() => {
 })
 
 describe('the loads table', () => {
+  /**
+   * The columns, asserted as a list, so a change to them is a decision and not a drift.
+   *
+   * People was removed at the product owner's request after they looked at the real table:
+   * on their data it read 0 in every row, and it was occupying a column of a table meant to
+   * be read across a room. The figure is not deleted — `human_count` is still counted,
+   * still stored, and still on the load's own page as "People seen".
+   *
+   * Asserted on the full ordered list rather than `queryByText('People')` being null,
+   * because that weaker form passes just as happily if the whole table failed to render.
+   */
+  it('shows these columns and no others — no People', async () => {
+    api = fakeApi({ '/api/sessions': sessionsRoute([], [load({ id: 1042 })]) })
+    mount(<Loads />)
+    await screen.findByText('L-1042')
+    const headers = [...document.querySelectorAll('table.tbl thead th')].map((th) =>
+      (th.textContent || '').trim(),
+    )
+    // Six, not seven: the trailing unlabelled column carries the Finished/Counting pill.
+    expect(headers).toEqual(['Load', 'Loading point', 'When', 'How long', 'Sacks', ''])
+    // The body must match the head, or the pill lands under the wrong heading.
+    const cells = document.querySelectorAll('table.tbl tbody tr:first-child td')
+    expect(cells).toHaveLength(headers.length)
+  })
+
   it('lists the loads with the figure a mill would quote', async () => {
     api = fakeApi({
       '/api/areas': [area(), area({ id: 2, name: 'Godown 2 dock' })],
@@ -872,12 +897,64 @@ describe('how the count built up', () => {
     expect(legend.textContent).not.toContain('each bar')
   })
 
-  it('draws no chart at all when there are no events to draw', async () => {
+  /**
+   * No events: no bars, but the block stays and says which of three things happened.
+   *
+   * Suppressing the whole block was the previous behaviour, on the reasoning that a shape
+   * drawn from nothing looks like an answer. That half stands. But it collapsed the left
+   * card to 191px against a 386px Details card beside it — a 196px hole between two
+   * side-by-side cards, which is the exact fault the product owner rejected once already
+   * in this exact place, reintroduced by the fix for it.
+   *
+   * So these assert three things at once: no invented bars, the heading still there, and
+   * the reason named. The reasons are separated because they call for different responses,
+   * and a single "no data" would hide which one a reader is looking at.
+   */
+  it('draws no bars when there are no events, and says why instead', async () => {
     api = fakeApi({ '/api/sessions/1042': detail({ events: [] }) })
     mount(<LoadDetail />, { route: '/loads/1042', path: '/loads/:id' })
     await screen.findByText('Sacks loaded on this truck')
-    // A shape drawn from nothing looks like an answer.
-    expect(screen.queryByText('How the count built up')).toBeNull()
+    // The heading stays, so the card keeps its height and the columns still end level.
+    const chart = (await screen.findByText('How the count built up')).closest(
+      '.card-body',
+    ) as HTMLElement
+    // Nothing is drawn. This is the half of the old behaviour that was right.
+    expect(chart.querySelectorAll('.bar-n')).toHaveLength(0)
+    expect(chart.querySelector('.spark')).toBeNull()
+    // A count that stands, with only its breakdown missing — the wording must not cast
+    // doubt on the figure itself, or somebody goes looking for a fault that is not there.
+    expect(
+      screen.getByText('The per-sack times were not kept for this load, so only the total can be shown.'),
+    ).toBeInTheDocument()
+  })
+
+  it('says the load counted nothing rather than blaming missing times', async () => {
+    api = fakeApi({
+      '/api/sessions/1042': detail({ events: [], net_count: 0, loaded_count: 0, removed_count: 0 }),
+    })
+    mount(<LoadDetail />, { route: '/loads/1042', path: '/loads/:id' })
+    await screen.findByText('How the count built up')
+    expect(
+      screen.getByText('Nothing was counted in this load, so there is no build-up to show.'),
+    ).toBeInTheDocument()
+    // The other two reasons must not also appear — they are mutually exclusive.
+    expect(screen.queryByText(/per-sack times were not kept/)).toBeNull()
+    expect(screen.queryByText(/no start time stored/)).toBeNull()
+  })
+
+  it('reports a load with no start time as the record fault it is', () => {
+    // Asserted on the function rather than the screen: `started_at` is non-null in the
+    // rendered type, and the guard exists for rows that predate it. A screen test would
+    // have to lie about the type to reach this branch.
+    expect(paceAbsence(detail({ events: [], started_at: null as unknown as string }))).toBe(
+      'This load has no start time stored, so the build-up cannot be shown.',
+    )
+  })
+
+  it('says nothing when there is a chart to draw', () => {
+    // The negative case, so a reason cannot leak onto a load that has one. The fixture's
+    // default carries no events, which is why this passes its own.
+    expect(paceAbsence(detail({ events: [event(1, at('06:13'))] }))).toBeNull()
   })
 
   it('puts every event in a bucket, first and last included', () => {

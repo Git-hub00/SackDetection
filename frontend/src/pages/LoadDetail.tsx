@@ -81,6 +81,36 @@ export function paceBars(load: SessionDetail): number[] {
   return slices
 }
 
+/**
+ * Why there is no pace chart, in the operator's words. `null` when there is one.
+ *
+ * `paceBars` returning empty had been rendering nothing at all, with this reasoning: "a
+ * shape drawn from nothing looks like an answer." That half is right and is kept — no
+ * invented bars. But suppressing the block collapsed the left card to 191px while Details
+ * beside it stayed 386px, putting a 196px hole between two side-by-side cards. That is the
+ * exact fault the product owner rejected once already, in this exact place, and it came
+ * back through the fix for a different fault.
+ *
+ * So the block keeps its height and says what is missing instead. Three causes, three
+ * sentences, because they call for different responses and a single "no data" would hide
+ * which one happened:
+ *
+ *   - no start time stored — the load's own record is incomplete, a fault to report
+ *   - counted nothing — the load is fine and the answer is zero, nothing to investigate
+ *   - counted something, but no per-sack times — the figure stands; only the breakdown is
+ *     gone, which is what retention pruning leaves behind
+ *
+ * The last is the one that matters most to get right. The count is still trustworthy; only
+ * its detail is missing, and a message implying the count itself is doubtful would send
+ * somebody looking for a problem that is not there.
+ */
+export function paceAbsence(load: SessionDetail): string | null {
+  if (paceBars(load).length > 0) return null
+  if (!load.started_at) return 'This load has no start time stored, so the build-up cannot be shown.'
+  if (loadCount(load) === 0) return 'Nothing was counted in this load, so there is no build-up to show.'
+  return 'The per-sack times were not kept for this load, so only the total can be shown.'
+}
+
 export function LoadDetail() {
   const { id } = useParams()
   const loadId = Number(id)
@@ -140,6 +170,7 @@ export function LoadDetail() {
     (asset) => CLIP_KINDS.includes(asset.kind) && !asset.path.startsWith('s3://'),
   )
   const pace = paceBars(detail)
+  const absence = paceAbsence(detail)
 
   return (
     <div className="page">
@@ -253,28 +284,50 @@ export function LoadDetail() {
              *  of each other. A page that ends above the fold is not a gap; dead space
              *  between two side-by-side cards is.
              *
-             *  No events, no chart: a shape drawn from nothing looks like an answer. */}
-            {pace.length > 0 && (
-              <div
-                style={{
-                  marginTop: 'var(--s5)',
-                  borderTop: '1px solid var(--border)',
-                  paddingTop: 'var(--s4)',
-                }}
-              >
-                <span className="stat-label">How the count built up</span>
+             *  No events, no chart: a shape drawn from nothing looks like an answer. The
+             *  block still renders, at the same height, saying which of the three reasons
+             *  applies — see `paceAbsence`. Removing it instead reopened the hole this
+             *  comment exists to warn about. */}
+            <div
+              style={{
+                marginTop: 'var(--s5)',
+                borderTop: '1px solid var(--border)',
+                paddingTop: 'var(--s4)',
+              }}
+            >
+              <span className="stat-label">How the count built up</span>
+              {absence === null ? (
                 <div style={{ marginTop: 'var(--s3)' }}>
                   <BarChart bars={pace.map((value) => ({ value }))} />
                 </div>
+              ) : (
+                /* The chart's own 104px, so the two columns still end level. Centred text
+                   rather than a stretched empty frame: an outlined box with nothing in it
+                   reads as a chart that failed to load. */
                 <div
-                  className="legend"
-                  style={{ marginTop: 'var(--s2)', justifyContent: 'space-between' }}
+                  style={{
+                    marginTop: 'var(--s3)',
+                    height: '104px',
+                    display: 'flex',
+                    alignItems: 'center',
+                  }}
                 >
-                  <span>{hhmm(detail.started_at)}</span>
-                  <span>{ended}</span>
+                  <span className="sub">{absence}</span>
                 </div>
+              )}
+              {/* Outside the branch on purpose. These two times are the load's own start and
+                  finish, true whether or not there are per-sack times to plot between them,
+                  and keeping the row in both cases is what makes the block one height. With
+                  it inside the chart branch the card came out 22.5px short of Details beside
+                  it — a smaller version of the same hole, which is how this fault returns. */}
+              <div
+                className="legend"
+                style={{ marginTop: 'var(--s2)', justifyContent: 'space-between' }}
+              >
+                <span>{hhmm(detail.started_at)}</span>
+                <span>{ended}</span>
               </div>
-            )}
+            </div>
           </CardBody>
         </Card>
 
