@@ -803,7 +803,23 @@ class TestTheReportItself:
         report["generated_at"] = datetime.now(UTC).isoformat()
         report["commit"] = _describe_commit()
 
-        target = Path(__file__).resolve().parents[2] / "docs" / "acceptance-report.json"
+        # The tracked copy under docs/ is the artefact G6 reads, so it is only written
+        # when somebody asks for it: `ACCEPTANCE_REPORT=publish python3 -m pytest ...`.
+        #
+        # Writing it on every run made the working tree dirty every time the suite ran —
+        # which, in a session where the suite runs dozens of times, means the file is
+        # either committed repeatedly with a provenance stamp naming the previous commit,
+        # or reverted so often that a genuine change to it gets discarded with the noise.
+        # Both are worse than an opt-in: the second is how a real measurement gets thrown
+        # away, and this file is evidence rather than output.
+        #
+        # The default path stays inside tmp_path, so the report is still built and still
+        # asserted on every run — the checking is not what became optional, only the
+        # publishing.
+        if os.environ.get("ACCEPTANCE_REPORT") == "publish":
+            target = Path(__file__).resolve().parents[2] / "docs" / "acceptance-report.json"
+        else:
+            target = tmp_path / "acceptance-report.json"
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(json.dumps(report, indent=2), encoding="utf-8")
         print(f"\nacceptance report -> {target}")
