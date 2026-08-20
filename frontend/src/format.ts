@@ -173,17 +173,76 @@ export function countingCamera(load: SessionSummary | SessionDetail): PerCameraC
  * carried, and a chart drawn from a different set of rows than the figure beside it is two
  * answers to one question, which is the fault this module exists to prevent.
  *
- * Falls back to every event when the winning camera has no events attributed to it, which
- * is a payload that predates per-event `camera_id`: an empty chart and a sheet with no
- * per-sack rows would both read as "nothing was counted", and that is a worse claim than
- * the log as stored.
+ * **The winner's rows are an assertion, not a best effort.** They are checked against that
+ * camera's own tally — `loaded_count` and `removed_count`, the two figures the sheet prints
+ * as `put on` and `taken off` — and enumerated only where the two agree. `[]` otherwise, in
+ * either direction, and the caller says the breakdown is unavailable.
+ *
+ * It used to fall back to EVERY event when the winner had no attributed rows, reasoning that
+ * an empty chart "would read as 'nothing was counted', and that is a worse claim". Both
+ * halves of that are spent. The fallback re-created the exact fault above: a cross-checked
+ * load whose 79 events all carry `camera_id: null` — an upload or a catch-up replay, which
+ * commits no per-camera tally (`services/events.py`) — numbered sacks 1 to 79 under a header
+ * saying `put on,42`. And `mine.length > 0` could not see partial attribution at all: 20 of
+ * the winner's 42 rows carrying its `camera_id` enumerated 20 and dropped 22 sacks out of the
+ * sheet with nothing said. Meanwhile the empty state stopped being mute — `paceAbsence` has
+ * a sentence for it and the sheet prints one — so silence is no longer what withholding
+ * costs.
+ *
+ * A missing breakdown beside a correct total is a small loss. A breakdown that numbers sacks
+ * the truck never carried, in the file whose whole purpose is to be checked against a paper
+ * register, is a wrong answer with a stamp of authority on it.
  */
 export function countingEvents(load: SessionDetail): CountEvent[] {
+  const attributed = attributedToCounter(load)
+  return attributed.agrees ? attributed.events : []
+}
+
+/**
+ * True when this load has a count but no breakdown to enumerate: the winning camera's rows
+ * and its own tally disagree, so `countingEvents` withholds them.
+ *
+ * For the wording, not the arithmetic. A caller has to tell "no per-sack rows were kept"
+ * apart from "the rows that were kept cannot be squared with the total", because they are
+ * different facts about the load and only one of them is about this camera. Answered through
+ * the same resolver `countingEvents` uses, so a sheet cannot decide the question one way and
+ * print rows chosen the other.
+ */
+export function countingEventsWithheld(load: SessionDetail): boolean {
+  return !attributedToCounter(load).agrees
+}
+
+/**
+ * The winning camera's rows, and whether they are all of them.
+ *
+ * `agrees` is true wherever there is no cross-check: the log IS the truck there, the
+ * session's own rows are the answer, and no second camera's events are mixed into them. Only
+ * a cross-checked load has a per-camera tally to be checked against, and only there was
+ * anything ever wrong.
+ */
+function attributedToCounter(load: SessionDetail): { events: CountEvent[]; agrees: boolean } {
   const events = load.events ?? []
   const camera = countingCamera(load)
-  if (!camera) return events
+  if (!camera) return { events, agrees: true }
   const mine = events.filter((event) => event.camera_id === camera.camera_id)
-  return mine.length > 0 ? mine : events
+  return { events: mine, agrees: matchesTally(camera, mine) }
+}
+
+/**
+ * Do these rows come to what that camera says it counted?
+ *
+ * Each side against its own figure rather than one sum against the other: the sheet prints
+ * `put on` and `taken off` as two numbers and numbers the sacks of the first, so 43 put on
+ * against a tally of 42 on and 2 off has to fail — 44 rows being 44 rows does not make the
+ * sheet's own header true.
+ */
+function matchesTally(camera: PerCameraCount, mine: CountEvent[]): boolean {
+  // A payload from before these two fields existed — the shape `putOnTakenOff` guards for.
+  // Nothing to check against, and "these are the winning camera's rows" is not a claim this
+  // file will make on trust.
+  if (camera.loaded_count === undefined || camera.removed_count === undefined) return false
+  const rows = (type: CountEvent['type']) => mine.filter((event) => event.type === type).length
+  return rows('LOAD') === camera.loaded_count && rows('REMOVE') === camera.removed_count
 }
 
 /** How the load came to exist, in the prototype's words. */
