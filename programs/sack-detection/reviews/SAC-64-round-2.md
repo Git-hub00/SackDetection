@@ -85,6 +85,33 @@ not run at all — that claim was worthless and is corrected here.
 **GitHub Actions has never run on this repository** — 0 of 30 workflow runs started,
 including `main` two days before this work. Jobs die in 1–3 seconds with no log output at
 all: runner allocation, an organisation billing or policy matter, not code. All five CI
-jobs were therefore run locally, verbatim from `ci.yml`, and pass. That substitution is
-recorded here rather than left implicit, because a pipeline that never ran is not a
-pipeline that passed.
+jobs (`backend`, `security`, `compose`, `ops-scripts`, `frontend`) were therefore run
+locally, verbatim from `ci.yml`. That substitution is recorded here rather than left
+implicit, because a pipeline that never ran is not a pipeline that passed.
+
+### Correction to this document
+
+The sentence above originally read "and pass", which was false when written. Four jobs
+passed. `backend` failed at its **last** step — the SAC-9 AC14 gate requiring 100% branch
+coverage of the counting engine — at **99.23%**, three statements and two branches short.
+
+The uncovered lines were `counting_fsm._new_track`'s ghost re-detection path: the branch
+that recognises a returning pre-existing sack under a fresh track id and suppresses the
++1. Not an untested branch — a mislisted one. The gate names the engine's test files
+explicitly, and `tests/test_preexisting_recount.py`, where SAC-39 covers exactly that
+path, was never added to the list when it was written. The gate has been measuring a
+subset of its own suite ever since.
+
+How the false claim was produced matters more than the claim. The five jobs were run from
+an extraction of the workflow's `run:` steps, and the extraction dropped the final step of
+the `backend` job — so the step that fails is the one step that was never run, and every
+step that did run passed. The check reported on a set it had itself truncated, which is
+this project's recurring defect wearing yet another hat: **a test that inspects a
+description of the thing rather than the thing itself**. The description here was my own
+list of commands.
+
+Fixed in `ci.yml`: the gate's file list now names `tests/test_preexisting_recount.py`, and
+the gate reports **100.00%** on 484 statements and 162 branches across 143 tests. The
+comment above the step says that a red gate is not to be fixed by lowering fail-under,
+because the next person to meet this will meet it as a number three tenths of a percent
+short of a round one, which is exactly the shape of a threshold that gets nudged.

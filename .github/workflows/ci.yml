@@ -52,10 +52,17 @@ jobs:
       - name: Tests (unit + integration, coverage)
         working-directory: backend
         run: pytest -q -m "not slow" --cov=app --cov-branch --cov-report=term-missing
+      # The file list is the counting engine's own test suite, named explicitly so the
+      # gate measures coverage earned by tests that target the engine, not incidental
+      # coverage from integration tests elsewhere. Adding an engine test file means
+      # adding it here too. A red gate is never to be fixed by lowering fail-under:
+      # every branch of the code that decides the number a mill acts on is exercised,
+      # or the reason it is not gets written down.
       - name: Counting engine 100% branch coverage gate (SAC-9 AC14)
         working-directory: backend
         run: >
           pytest -q tests/test_counting_fsm.py tests/test_geometry.py
+          tests/test_preexisting_recount.py
           --cov=app.vision.counting_fsm --cov=app.vision.geometry
           --cov-branch --cov-fail-under=100
 
