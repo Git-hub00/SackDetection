@@ -12,6 +12,35 @@ traced. That was the single largest defect found in this product, and it is now 
 
 ---
 
+## 0. Before anything: can the VM even reach your camera?
+
+**Read this first. It decides which of two completely different setups you are doing.**
+
+The counting stack runs on a VM in Azure. Your camera will be on the mill's own network.
+A cable and an IP address only reach the things they physically touch, so:
+
+> **A camera on your mill LAN is not reachable from Azure.** `rtsp://192.168.x.x/...`
+> means "on the network of whoever is asking", and the VM is asking from a data centre.
+> The probe will refuse it with a 422 and it will be right to.
+
+Three ways out. Pick one before you buy anything.
+
+| option | what it means | when it is right |
+| --- | --- | --- |
+| **Push to the VM** | something on the mill LAN pushes the stream *out* to the VM's RTMP port 1935. Nothing inbound needs opening | the pilot. This is what the VM is already set up for |
+| **Port-forward** | your router forwards a port to the camera, and the camera's RTSP is exposed to the internet | fastest to try, worst to keep — it puts a camera with a default-ish password on the public internet |
+| **Run the stack on site** | the stack moves to a machine on the mill LAN | the real answer for production, and out of scope for tomorrow |
+
+**For the push option, one thing is already wired and one is not.** `ops/mediamtx.yml`
+defines exactly **one** path — `phone/live` — with two internal credentials scoped to it
+and no anonymous access. A second camera needs a new path and new credentials generated
+into that file by `ops/make-ingest-config.sh` **before** `rtsp://…@mediamtx:8554/<path>`
+resolves to anything. Until then, one camera at a time.
+
+The phone route in step 1 sidesteps all of this, which is the other reason to start there.
+
+---
+
 ## 1. What to buy
 
 For a **network (IP) camera** such as the CP Plus CP-UNC-TA41L3C-LQ:
@@ -107,6 +136,22 @@ Open the dashboard. Then:
    phone" is a different message from "something answered but not with video", because
    they have different fixes.
 
+**The one field that will catch you: `counts_sacks` defaults to `false`.**
+
+A camera saved without it streams a picture, appears healthy, shows a live tile — and
+contributes **nothing** to any load's count. The camera already on the pilot VM is in
+exactly that state. If you are adding through the API rather than the screens, send it:
+
+```json
+{"name":"Unload North CCTV","area_id":1,
+ "stream_url":"rtsp://admin:PASS@10.0.0.42:554/cam/realmonitor?channel=1&subtype=1",
+ "kind":"RTSP","counts_sacks":true,"is_primary":true}
+```
+
+`is_primary: true` demotes whatever was primary before, which is what you want when
+replacing a test camera. Unknown keys are refused with a 422 naming the key, so a typo
+cannot silently do nothing.
+
 **On credentials in the URL:** the system stores them because an RTSP camera will not
 open without them, but it never prints them back. A refusal quotes the address with the
 username and password replaced, so a password cannot leak into a response body or a log
@@ -126,6 +171,25 @@ or the detector.
 
 A live load that closes at zero for this reason now says so on its own record. That is
 a report, not a fix — the count is still zero.
+
+### A bed that is the whole frame is worse than no bed
+
+The camera on the pilot VM has a `fixed_bed_zone` of
+`[[0.02,0.02],[0.98,0.02],[0.98,0.98],[0.02,0.98]]` — **the entire picture**, byte-identical
+to its watched region. Somebody stored a placeholder to get past the form.
+
+It is worse than leaving it empty, for two reasons that are easy to miss:
+
+* **It silences the diagnostics.** A load that counts zero is explained when *no bed was
+  traced* — and one is traced here. Or when *the bed sits outside the watched part* — and
+  here they are the same shape. So a zero on that camera is still a **silent** zero,
+  which is the exact failure the explanation was built to remove.
+* **It disables automatic load start.** Any zone of three or more points makes the system
+  treat the camera as pointed into a bed, so the loading point reports
+  `auto_sessions_possible: false` even with "start a load on its own" switched on.
+
+Clear it by sending `fixed_bed_zone: null` — omitting the field does the same thing — or
+trace a real one. Do not leave a rectangle covering the frame.
 
 ### Trace it generously
 
