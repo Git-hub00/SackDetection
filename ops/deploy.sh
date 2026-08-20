@@ -656,7 +656,19 @@ cat <<SUMMARY
 $( [ -n "$PREV_SHA" ] && printf 'commit    %s' "$(git rev-parse HEAD)" || true )
 database  ${PREV_DB_REV} -> ${NEW_DB_REV:-unchanged}
 $( [ -n "$PREDEPLOY_DUMP" ] && printf 'backup    %s' "$PREDEPLOY_DUMP" || true )
-rollback  ./ops/deploy.sh --ref ${PREV_SHA:-<previous-commit>}   (or see ops/DEPLOY.md §6)
+$( if [ "$DO_GIT" -eq 1 ] && [ -n "$PREV_SHA" ]; then
+      printf 'rollback  ./ops/deploy.sh --ref %s   (or see ops/DEPLOY.md §6)' "$PREV_SHA"
+   else
+      # Under --no-git this script never moves HEAD, so PREV_SHA recorded in step 2 IS the
+      # commit just deployed. Printing `--ref $PREV_SHA` here told the operator to redeploy
+      # what they were trying to undo — a rollback hint that rolls nothing back, offered at
+      # the one moment somebody is reading it in a hurry. The image tags are the real path
+      # in this mode, so name them instead of guessing a commit.
+      printf 'rollback  retag each sackdetection-*:previous -> :latest, then\n'
+      printf '          docker compose up -d --force-recreate   (ops/DEPLOY.md §6)\n'
+      printf '          no --ref is offered: --no-git deployed the tree as it stood, so\n'
+      printf '          this script does not know which commit preceded it'
+   fi )
 
 The dashboard is on port 80. There is no login on it (BRD C6, risk R-06), so if the
 cloud security group and host firewall are not restricted to the operator subnet,

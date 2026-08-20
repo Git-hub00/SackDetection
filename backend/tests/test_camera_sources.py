@@ -311,7 +311,38 @@ class TestTheAddressAnOperatorTyped:
             parse_endpoint("http://admin:secret@192.168.1.42:8080/video")
         message = str(raised.value)
         assert "Login and Password" in message
-        assert "secret" not in message.replace("admin:secret@192.168.1.42:8080", "")
+        # Absent from the WHOLE message, with no carve-out. The previous form of this
+        # assertion excised the echoed address before searching it, which meant the test
+        # passed while the password sat inside the string it had just deleted — and that
+        # string reaches an HTTP response body and structlog on a stack with no login of
+        # its own, whose port 80 answers the internet.
+        assert "secret" not in message
+        assert "admin" not in message
+        # The host and port still have to be there: an operator trying several addresses
+        # has to be able to tell which one was refused.
+        assert "192.168.1.42:8080" in message
+
+    def test_a_password_containing_at_and_colon_is_still_redacted(self) -> None:
+        """The case a substring removal leaks.
+
+        `p$s@w:rd` contains both delimiters `urlsplit` uses, so any redaction that edits
+        the raw text rather than rebuilding from the parse will leave part of it behind —
+        which is the shape of redaction bug that leaks the thing it was written to hide.
+        """
+        with pytest.raises(AddressError) as raised:
+            parse_endpoint("admin:p$s@w:rd@10.1.2.3:8080")
+        message = str(raised.value)
+        for fragment in ("p$s", "w:rd", "admin"):
+            assert fragment not in message, f"{fragment!r} survived redaction"
+        assert "10.1.2.3:8080" in message
+
+    def test_a_username_with_no_password_is_refused_and_redacted_too(self) -> None:
+        """Half a credential is still a credential, and still names the operator."""
+        with pytest.raises(AddressError) as raised:
+            parse_endpoint("http://admin@192.168.1.42:8080")
+        message = str(raised.value)
+        assert "admin" not in message
+        assert "192.168.1.42:8080" in message
 
     @pytest.mark.parametrize("bad", ["", "   ", "http://", "192.168.1.42:notaport", ":8080"])
     def test_an_unusable_address_is_refused_with_a_reason(self, bad: str) -> None:

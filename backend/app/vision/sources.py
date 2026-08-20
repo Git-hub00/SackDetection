@@ -56,7 +56,7 @@ from __future__ import annotations
 import socket
 from dataclasses import dataclass, field
 from typing import Any, Literal
-from urllib.parse import urlsplit
+from urllib.parse import SplitResult, urlsplit
 
 import structlog
 
@@ -258,11 +258,37 @@ def parse_endpoint(address: str, *, default_port: int = DEFAULT_IPWEBCAM_PORT) -
             f"{text!r} does not contain a host: type the phone's address, e.g. 192.168.1.42:8080"
         )
     if parsed.username or parsed.password:
+        # The address is echoed with the credential replaced, not with it printed back.
+        #
+        # This message reaches an HTTP response body and structlog. The stack has no
+        # authentication of its own (R-06) and the deployment's port 80 answers the whole
+        # internet, so echoing what was typed puts an operator's phone password somewhere
+        # neither of them chose to put it. They typed it; they do not need it read back.
+        #
+        # The host and port survive, which is the whole diagnostic value of quoting the
+        # address at all — the operator has to be able to tell which address was refused
+        # when several are being tried.
         raise AddressError(
-            f"{text!r} carries a username or password. IP Webcam cannot carry one on the "
-            "stream — clear Login and Password in the app and type the address on its own"
+            f"{_without_credentials(parsed)!r} carries a username or password. IP Webcam "
+            "cannot carry one on the stream — clear Login and Password in the app and type "
+            "the address on its own"
         )
     return Endpoint(host=host, port=port or default_port)
+
+
+def _without_credentials(parsed: SplitResult) -> str:
+    """The address as typed, with any userinfo replaced by a fixed marker.
+
+    Reconstructed from the parse rather than edited out of the raw string, so a password
+    that happens to contain an `@` or a `:` cannot survive a substring removal — which is
+    exactly the shape of redaction bug that leaks the thing it was written to hide.
+    """
+    host = parsed.hostname or ""
+    authority = f"[{host}]" if ":" in host else host
+    if parsed.port is not None:
+        authority = f"{authority}:{parsed.port}"
+    scheme = f"{parsed.scheme}://" if parsed.scheme else ""
+    return f"{scheme}\u2026@{authority}"
 
 
 def candidate_urls(kind: str, address: str) -> list[str]:
