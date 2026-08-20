@@ -33,9 +33,24 @@
  *
  * Both, not either: the message alone cannot cover a process that died without speaking,
  * and a poll alone would leave up to `CAMERA_POLL_MS` of a picture that is not live.
+ *
+ * The message path is THROTTLED, because `camera` is not only a status change. Every worker
+ * also publishes one whenever its measured analysis rate moves by 0.25 fps
+ * (`LiveReporter._write_rate`), per camera, for as long as it is running — and this hook is
+ * mounted on the dashboard, the camera list and every camera's own screen. Re-reading the
+ * whole list on each of those is a request every few seconds per camera, which is the same
+ * arithmetic `useLoads` states about refetching on every sack.
+ *
+ * The throttle keeps its TRAILING edge, which `useLoads` does not need: a count message
+ * carries the new figure, so that screen is already right while it waits for the refetch,
+ * whereas a camera's status is only trustworthy from `list_cameras` (it is the API, not the
+ * worker, that applies the heartbeat TTL). A message merely dropped inside the window would
+ * therefore leave the picture stale until the poll — up to `CAMERA_POLL_MS`, the exact delay
+ * the fast path exists to remove. One deferred re-read at the end of the window instead: at
+ * most one request per window, and no status change held longer than one window.
  */
 
-import { useCallback } from 'react'
+import { useCallback, useEffect, useRef } from 'react'
 import { api, type Camera } from '../api/client'
 import { useLive, useLiveMessages } from '../ws/LiveContext'
 import { useFetch, useInterval, type Fetched } from './useFetch'
@@ -47,21 +62,70 @@ import { useFetch, useInterval, type Fetched } from './useFetch'
  * `app/core/heartbeat.py`): a worker killed outright is reported down by the API one TTL
  * after its last beat, and this is how long after that the screen finds out. Change it
  * with that constant in view — longer than the TTL and the screen is the slow half.
+ *
+ * Both ends of that sizing are asserted in `cameras.test.tsx`. The TTL it is compared
+ * against is a literal in that test, not a reading of `heartbeat.py`; the test says why, and
+ * what that leaves uncovered.
  */
 export const CAMERA_POLL_MS = 10_000
+
+/**
+ * No more than one message-driven re-read of the camera list in this window.
+ *
+ * The same three seconds as `useLoads`' `REFETCH_THROTTLE_MS`, for the same reason it gives:
+ * it is what the workers already take to notice a settings change, so nothing here is slower
+ * than the rest of the system already feels.
+ */
+export const CAMERA_REFETCH_THROTTLE_MS = 3_000
 
 export function useCameras(): Fetched<Camera[]> {
   const { resyncKey } = useLive()
   const cameras = useFetch(() => api.cameras(), [resyncKey])
   const { reload } = cameras
+
+  /** When the last message-driven re-read went out. */
+  const sent = useRef(0)
+  /** The one re-read owed to messages that arrived while the window was open. */
+  const deferred = useRef(0)
+
+  const bump = useCallback(() => {
+    const wait = CAMERA_REFETCH_THROTTLE_MS - (Date.now() - sent.current)
+    if (wait <= 0) {
+      // The leading edge: the first message after a quiet window is served at once, so a
+      // status change on an idle camera is as fast as it was before the throttle.
+      sent.current = Date.now()
+      reload()
+      return
+    }
+    // Inside the window. One re-read is owed however many more messages arrive, and it is
+    // scheduled rather than dropped — see the note at the top of the file.
+    if (deferred.current !== 0) return
+    deferred.current = window.setTimeout(() => {
+      deferred.current = 0
+      sent.current = Date.now()
+      reload()
+    }, wait)
+  }, [reload])
+
+  // A screen that is navigated away from mid-window must not re-read after it is gone.
+  useEffect(
+    () => () => {
+      if (deferred.current !== 0) window.clearTimeout(deferred.current)
+    },
+    [],
+  )
+
   useLiveMessages(
     useCallback(
       (message) => {
-        if (message.t === 'camera') reload()
+        if (message.t === 'camera') bump()
       },
-      [reload],
+      [bump],
     ),
   )
+  // Deliberately NOT through the throttle: the poll is the mechanism that covers a worker
+  // which published nothing at all, so it must not be suppressed by a burst of messages
+  // from the cameras that are still talking.
   useInterval(reload, CAMERA_POLL_MS)
   return cameras
 }
