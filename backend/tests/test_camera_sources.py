@@ -1,4 +1,9 @@
-"""SAC-68 · FS-101: connecting a CCTV camera and a phone, and saying which one answered.
+"""SAC-68 · FS-106: connecting a CCTV camera and a phone, and saying which one answered.
+
+FS-106 is the id for what is under test — the two kinds, the candidate order a phone is
+probed in, and the six failures each named with its own fix. FS-101 is kept beside it below
+because that is the narrower sentence these probe-failure assertions were first written
+against, and both are held here.
 
 The product owner asked for this by name: "dont forget the camera connecting cctv and
 the mobile camera by ip webcame". Two kinds of camera, one of which is an Android phone
@@ -139,7 +144,15 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             time.sleep(1.5)
             return
         try:
-            for _ in range(20):
+            # Endless, because the app it stands in for is: "the body of an MJPEG
+            # response never ends on its own" (see the OSError below, which is how
+            # every caller here finishes). It used to stop after 20 passes over
+            # FRAMES, and against a long-running reader — the live relay serving a
+            # browser, rather than a probe taking one frame — that end-of-body is a
+            # dropped connection: the source reconnects, and the gap it leaves in the
+            # picture reads as a fault in the relay instead of an artifact of the
+            # stand-in. A phone streams until somebody stops it, so this does too.
+            while True:
                 for jpeg in FRAMES:
                     self.wfile.write(f"--{BOUNDARY}\r\n".encode())
                     self.wfile.write(b"Content-Type: image/jpeg\r\n")

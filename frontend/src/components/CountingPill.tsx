@@ -1,6 +1,10 @@
 /**
- * The pill on a load that is open: whether the count on screen is current, and if not, when
- * it was last true.
+ * FS-709 — the pill on a load that is open: whether the count on screen is current, and if
+ * not, when it was last true.
+ *
+ * This is the one place on a card that makes a claim about time, so it is the place that
+ * stops making it. FS-709 is a timestamp and not a warning, which is why there is no tone
+ * here for alarm.
  *
  * This is a timestamp, not a warning. "142 sacks, now" and "142 sacks, as of four minutes
  * ago" are two different facts, and a count that has stopped arriving while still labelled

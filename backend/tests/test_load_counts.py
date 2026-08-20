@@ -1,4 +1,8 @@
-"""SAC-67 — what a load's count is, held to what the DATABASE holds.
+"""SAC-67 · FS-506, FS-505 — what a load's count is, held to what the DATABASE holds.
+
+FS-506 is the ranking, and the last of the four properties below is the one that keeps its
+two renderings honest. FS-505 is the per-camera tally the ranking reads: the second property
+is that id's same-transaction rule, proved in the negative as well as the positive.
 
 Every assertion here reads a stored row back. Nothing asserts on a response echoing its
 own input, on a mock having been called, or on `CommitResult.status` — the committer's own

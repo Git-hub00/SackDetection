@@ -1,4 +1,9 @@
-"""SAC-66 — today's figures, checked by counting and then reading them back.
+"""SAC-66 · FS-708 — today's figures, checked by counting and then reading them back.
+
+Every clause of FS-708's arithmetic is checked here through the endpoint: the plant-local day
+boundary, a running load's sacks counting towards today while the load does not count as
+finished, uploads excluded, a failed load's sacks kept, and every load contributing its
+resolved figure rather than its session counters.
 
 **The method matters more than the coverage here.** Every day figure in this file is
 established by committing a known number of counts through the real `EventCommitter` and

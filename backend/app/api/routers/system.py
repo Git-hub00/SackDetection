@@ -751,7 +751,12 @@ def _resolve_or_422(kind: str, address: str) -> Resolution:
 def test_camera(
     camera_id: int, db: Session = DbSession, settings: Settings = AppSettings
 ) -> CameraProbeOut:
-    """SAC-66/SAC-68 · contract §3. Probe this camera NOW and say what answered.
+    """SAC-66/SAC-68 · FS-106 · contract §3. Probe this camera NOW and say what answered.
+
+    FS-106's storing half. `vision/sources.py` decides which candidate answers; this is where
+    what it learned is written down, and the three paragraphs below are that id's three
+    clauses about persistence — store the URL that was proven, leave the frame size alone on
+    failure, and report a failed probe as a finding rather than as a failed request.
 
     **What was learned is stored**, not just reported. For an IP Webcam phone the address
     changes routinely — a new DHCP lease, an app update that moved the endpoint — so the

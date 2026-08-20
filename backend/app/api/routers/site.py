@@ -1,4 +1,10 @@
-"""The site's own settings — one row, read and written (SAC-66, contract §3).
+"""The site's own settings — one row, read and written (SAC-66, FS-710, contract §3).
+
+FS-710's reading and writing half; the one-row rule itself is the CHECK constraint on
+`tables.SiteSettings`. The three clauses this module owes that id are the ones below: only
+the fields a request carried are written, the answer is read back off the stored row rather
+than echoed from the request, and a missing row is a 503 naming the migration instead of a
+set of invented defaults.
 
 Deliberately not part of `/api/system/settings` or of `system_state`. `system_state` is
 recovery bookkeeping written on the startup path, and what somebody typed on the Settings

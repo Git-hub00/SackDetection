@@ -604,7 +604,15 @@ def start_load_at_area(
     db: Session = DbSession,
     settings: Settings = AppSettings,
 ) -> SessionDetail:
-    """SAC-66 · contract §3. Start a load by hand at this loading point.
+    """SAC-66 · FS-406 · contract §3. Start a load by hand at this loading point.
+
+    FS-406's first clause is the one this function is arranged to satisfy rather than merely
+    to pass: the identical state transition through the identical code. `_open_load` is what
+    both this route and `POST /api/sessions/start` call, so they are two ways of addressing
+    one action and not two implementations of it — two paths to one state is how this project
+    produced SAC-62. The three refusals are FS-406's three: the 409 that names the load
+    already open here, the 404 below, and `_open_load`'s 422 for an explicitly empty category
+    selection, which is not the same as omitting one.
 
     The same state transition as `POST /api/sessions/start` — literally the same function
     — addressed the way the screens address a loading point. 409 when a load is already
