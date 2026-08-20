@@ -1,5 +1,5 @@
 /**
- * What a load's count covers — the two facts that are not visible in the figure itself.
+ * What a load's count covers — the facts that are not visible in the figure itself.
  *
  * These are the same category as the timestamp on a live count, not the category the product
  * owner banned. A footage gap and a truck that arrived already loaded are facts about **what
@@ -16,7 +16,7 @@
  * downloaded count sheet all say the same thing about the same load.
  */
 
-import type { SessionSummary } from '../api/client'
+import type { SessionDetail, SessionNote, SessionSummary } from '../api/client'
 import { Pill } from './ui'
 
 /** Some window of the load went unwatched. */
@@ -31,6 +31,37 @@ export const PREEXISTING_SHORT = 'arrived with sacks'
 export const hasCaveats = (load: SessionSummary): boolean =>
   load.has_unverified_gap || load.preexisting_sacks
 
+/**
+ * The third fact, and the one the figure can be wholly made of: whether this count could
+ * be attempted at all.
+ *
+ * A count of nothing and a count that had nowhere to happen used to reach this screen in
+ * identical words — the product owner's own mill video, sacks visible on 99.7% of the
+ * frames looked at, reported 0 with a green tick and nothing said. The server decides
+ * which of those happened and writes the sentence (`app/services/counting_region.py`);
+ * this shows it, VERBATIM, for the same reason the cross-check note is shown verbatim.
+ * Re-wording it here would give the mill two versions of one fact — and the count sheet a
+ * third.
+ *
+ * Filtered by kind rather than rendering every note. A load's record also carries its own
+ * bookkeeping — which file was analysed, per-track counting notes, who pressed Start — and
+ * this page has deliberately never had a "what happened" timeline (see `LoadDetail`). What
+ * belongs beside a number is what changes how to read it, which is this and no more. A new
+ * kind earns its place here by being that.
+ *
+ * **Not on the loads table**, unlike the two facts above it, and that is a gap rather than
+ * a decision: `notes` is on the DETAIL payload only, so a row in the table cannot know. The
+ * two flags beside it travel on the list payload precisely so a day of loads can be scanned
+ * without opening each one, and a load whose count was never attemptable deserves the same.
+ * Closing it means putting the fact on `SessionSummary`.
+ */
+export const COUNT_NOTE_KINDS = ['NO_TRUCK_BED', 'TRUCK_SEEN_PART_OF_THE_TIME']
+
+export const countNotes = (load: SessionDetail): SessionNote[] =>
+  (load.notes ?? []).filter(
+    (note) => COUNT_NOTE_KINDS.includes(note.kind) && note.message.trim() !== '',
+  )
+
 /** Full sentences, for a load's own page. */
 export function LoadCaveats({ load }: { load: SessionSummary }) {
   if (!hasCaveats(load)) return null
@@ -38,6 +69,28 @@ export function LoadCaveats({ load }: { load: SessionSummary }) {
     <>
       {load.has_unverified_gap && <span className="stat-note">{GAP_SENTENCE}</span>}
       {load.preexisting_sacks && <span className="stat-note">{PREEXISTING_SENTENCE}</span>}
+    </>
+  )
+}
+
+/**
+ * Why this count is the number it is, where the system knows.
+ *
+ * Rendered FIRST, above the other caveats and directly under the figure: it is the one
+ * sentence that can mean the number above it was never a measurement. `stat-note` and no
+ * red — this is a fact about what was watched, in the same voice as the other two, which
+ * is the standard this product holds a caveat to.
+ */
+export function CountNotes({ load }: { load: SessionDetail }) {
+  const notes = countNotes(load)
+  if (notes.length === 0) return null
+  return (
+    <>
+      {notes.map((note, index) => (
+        <span className="stat-note" key={`${note.kind}-${note.at ?? index}`}>
+          {note.message}
+        </span>
+      ))}
     </>
   )
 }

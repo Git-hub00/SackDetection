@@ -834,6 +834,123 @@ describe('a load whose count does not cover everything', () => {
   })
 })
 
+/**
+ * A count of nothing, and whether it could have been anything else.
+ *
+ * The product owner's own mill video reported 0 with a green tick and no word about why:
+ * sacks in the picture on 99.7% of the frames looked at, and no truck bed marked out for the
+ * camera to count them onto, so nothing could ever have been counted. The server decides
+ * which kind of zero a load is and writes the sentence; this screen is where a person reads
+ * it. A note nobody sees is not a report, which is why these tests are on the rendered page
+ * and on the file it downloads rather than on the payload.
+ */
+describe('a count that could not be attempted', () => {
+  /** The server's own words, copied from `app/services/counting_region.py`. Copied and not
+   *  generated: the point of showing it verbatim is that nothing on the way to the screen
+   *  rewords it, and a test that built the string the same way the page does could not
+   *  tell. */
+  const NO_BED =
+    'No sacks were counted on this video: the truck bed has not been marked out for this ' +
+    'camera, and no whole truck was ever in shot for the system to work it out on its own, ' +
+    'so there was nowhere for a sack to be counted onto. Sacks were in the picture on ' +
+    '1,770 of the 1,775 frames looked at, so this count of nothing is about the truck ' +
+    "bed and not about the video. Mark out the truck bed on this camera's picture and put " +
+    'the file through again.'
+
+  /** An upload that finished, counted nothing, and knows why. */
+  const unexplained = (over: Partial<SessionDetail> = {}) =>
+    detail({
+      id: 1042,
+      type: 'UPLOAD',
+      loaded_count: 0,
+      removed_count: 0,
+      net_count: 0,
+      notes: [
+        { kind: 'UPLOAD_SOURCE', message: 'Uploaded video analysis of mill.mp4', at: at('06:12') },
+        { kind: 'NO_TRUCK_BED', message: NO_BED, at: at('06:13') },
+      ],
+      ...over,
+    })
+
+  it('says why the count is nothing, in the server’s own words', async () => {
+    api = fakeApi({ '/api/sessions/1042': unexplained() })
+    mount(<LoadDetail />, { route: '/loads/1042', path: '/loads/:id' })
+    expect(await screen.findByText(NO_BED)).toBeInTheDocument()
+    // The figure is not softened, hidden or guessed at: it stays the zero it was.
+    expect(document.querySelector('.stat-value')).toHaveTextContent('0')
+  })
+
+  it('leaves a genuine zero as a bare zero', async () => {
+    // The same load with the same count and no note — which is what the server sends when a
+    // bed WAS marked out and nothing crossed it. A page that explained every zero would be
+    // as much use as one that explained none.
+    api = fakeApi({ '/api/sessions/1042': unexplained({ notes: [] }) })
+    const { view } = mount(<LoadDetail />, { route: '/loads/1042', path: '/loads/:id' })
+    await screen.findByText('Sacks loaded on this truck')
+    expect(document.querySelector('.stat-value')).toHaveTextContent('0')
+    expect(view.container.textContent).not.toContain('truck bed')
+  })
+
+  it('says it neutrally, like every other fact about what was watched', async () => {
+    api = fakeApi({ '/api/sessions/1042': unexplained() })
+    const { view } = mount(<LoadDetail />, { route: '/loads/1042', path: '/loads/:id' })
+    await screen.findByText(NO_BED)
+    expect(screen.getByText(NO_BED)).toHaveClass('stat-note')
+    const words = (view.container.textContent ?? '').toLowerCase()
+    for (const alarm of ['warning', 'error', 'invalid', 'unreliable', '!'])
+      expect(words).not.toContain(alarm)
+    expect(view.container.querySelector('[role="alert"]')).toBeNull()
+  })
+
+  it('still has no "what happened" timeline — the other notes stay off the page', async () => {
+    api = fakeApi({
+      '/api/sessions/1042': unexplained({
+        notes: [
+          { kind: 'UPLOAD_SOURCE', message: 'Uploaded video analysis of mill.mp4', at: at('06:12') },
+          { kind: 'NO_TRUCK_BED', message: NO_BED, at: at('06:13') },
+          { kind: 'GHOST_EXIT', message: 'ghost exit on track 7 at 42.1s into the video' },
+        ],
+      }),
+    })
+    const { view } = mount(<LoadDetail />, { route: '/loads/1042', path: '/loads/:id' })
+    await screen.findByText(NO_BED)
+    // What changes how to read the number is on the page; the record's own bookkeeping is not.
+    expect(view.container.textContent).not.toContain('ghost exit on track 7')
+    expect(view.container.textContent).not.toContain('Uploaded video analysis')
+  })
+
+  it('carries the same sentence into the count sheet, quoted as one CSV field', () => {
+    const sheet = countSheet(unexplained(), 'Main gate')
+    const line = sheet.split('\n').find((row) => row.startsWith('about this count,'))
+    expect(line).toBe(`about this count,"${NO_BED}"`)
+    // Above the figure it explains, and the figure is unchanged.
+    expect(sheet.indexOf('about this count,')).toBeLessThan(sheet.indexOf('final count,'))
+    expect(sheet).toContain('final count,0')
+  })
+
+  it('leaves the count sheet alone when there is nothing to explain', () => {
+    const sheet = countSheet(unexplained({ notes: [] }), 'Main gate')
+    expect(sheet).not.toContain('about this count')
+    expect(sheet).toContain('final count,0')
+  })
+
+  it('reports a partial count too, which is the same fault with a number on it', async () => {
+    const partial =
+      'The truck was only in shot for part of this video — 412 of the 1,775 frames looked ' +
+      'at — so this is a count of that part and not of the whole file.'
+    api = fakeApi({
+      '/api/sessions/1042': unexplained({
+        loaded_count: 2,
+        net_count: 2,
+        notes: [{ kind: 'TRUCK_SEEN_PART_OF_THE_TIME', message: partial, at: at('06:13') }],
+      }),
+    })
+    mount(<LoadDetail />, { route: '/loads/1042', path: '/loads/:id' })
+    expect(await screen.findByText(partial)).toBeInTheDocument()
+    expect(document.querySelector('.stat-value')).toHaveTextContent('2')
+  })
+})
+
 describe('a load that cannot be read', () => {
   it('quotes the server and keeps a way back', async () => {
     api = fakeApi({ '/api/sessions/1042': new Refuse(500, 'the query timed out') })

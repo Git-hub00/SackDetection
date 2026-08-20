@@ -693,7 +693,7 @@ class TestCancelRace:
             frozen = row.updated_at
 
         UploadRunner(factory, pipeline_factory=lambda **_: FakePipeline(50))._checkpoint(
-            upload_id, done=10, total_frames=None
+            upload_id, frames_read=10, total_frames=None
         )
 
         with factory() as db:

@@ -21,8 +21,8 @@ from app.core.db import make_session_factory
 from app.models import Camera, CountEvent, LoadingArea, SessionRow
 from app.services.events import EventCommitter
 from app.vision.counting_fsm import CountingFsm, FsmParams
-from app.vision.health import CameraHealth
-from app.vision.pipeline import Calibration, CameraPipeline, ShadowSink
+from app.vision.health import CameraHealth, HealthPeriod
+from app.vision.pipeline import Calibration, CameraPipeline, PipelineResult, ShadowSink
 from app.vision.stream import FileSource, Sampler
 from app.vision.tracker import TrackerBundle
 from tests.dbutil import fresh_migrated_engine
@@ -973,6 +973,47 @@ class TestHealthTick:
         assert persisted[0].kind == "OFFLINE"
         assert persisted[0].ended_at is not None
         assert health.periods == [], "and must not be retained after draining"
+
+    def test_a_period_that_closes_after_the_last_tick_is_still_persisted(
+        self, tmp_path: Path, factory: Any
+    ) -> None:
+        """The outage that closes on the way out must not be lost with the process.
+
+        Draining happens on a tick inside the loop, so a period closing after the final
+        tick used to be handed to nobody: it sat in `health.periods` until the worker
+        exited, and the record went with it. BR-17/BR-18 say these are persisted, and the
+        last outage before a stop is the one most likely to explain the stop.
+
+        Asserted through the callback rather than by inspecting `health.periods`, because
+        "not retained" and "handed over" are different claims and only the second is worth
+        anything — a period dropped on the floor also satisfies "not retained".
+        """
+        health = CameraHealth(offline_after_s=5.0, started_at=0.0)
+        pipeline, _, _ = _build(
+            scenarios.CLEAN_LOAD, tmp_path, factory, health=health, measure_health=True
+        )
+        persisted: list = []
+        pipeline.persist_health_periods = lambda cam, periods: persisted.extend(periods)
+
+        # Driven by hand rather than through `run()`, and with a 5 s threshold so no
+        # outage opens by itself. Waiting for one to close near the end of a real run is
+        # what made the neighbouring test flaky: whether it closed before or after the
+        # final tick depended on how busy the box was, so the fault it should have caught
+        # showed up as a flake instead — and a first attempt at this test, written that
+        # way, still passed with the drain deleted.
+        frames = pipeline.iter_frames(PipelineResult())
+        next(frames)
+        closed = HealthPeriod(kind="OFFLINE", started_at=1.0, ended_at=2.0, reason="stopped")
+        health.periods.append(closed)
+        assert not persisted, "nothing should have been handed over yet"
+
+        frames.close()
+
+        assert closed in persisted, (
+            "a period closed after the last tick must still reach the persistence callback; "
+            "without the drain on the way out it is lost with the process"
+        )
+        assert [period for period in health.periods if not period.open] == []
 
 
 # ─────────────────────────────────────────────────────────────────────────────

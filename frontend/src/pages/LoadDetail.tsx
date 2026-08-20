@@ -14,7 +14,7 @@ import { useState, type ReactNode } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
 import { api, mediaUrl, type SessionDetail } from '../api/client'
 import { BarChart } from '../components/BarChart'
-import { LoadCaveats } from '../components/Caveats'
+import { CountNotes, LoadCaveats } from '../components/Caveats'
 import { CorrectCountDialog } from '../components/LoadDialogs'
 import { PerCameraCard } from '../components/PerCamera'
 import { useToast } from '../components/Toast'
@@ -322,6 +322,11 @@ export function LoadDetail() {
                   </span>
                 )
               )}
+              {/* Whether this count could be attempted at all — first, because it is the
+                  one line that can mean the figure above it was never a measurement. A
+                  zero here reading exactly like a measured zero is this project's
+                  defining failure; the sentence is the server's own words. */}
+              <CountNotes load={detail} />
               {/* What this count covers, where that is not the whole load. */}
               <LoadCaveats load={detail} />
             </div>

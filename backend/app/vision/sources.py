@@ -291,6 +291,42 @@ def _without_credentials(parsed: SplitResult) -> str:
     return f"{scheme}\u2026@{authority}"
 
 
+def redacted(url: str) -> str:
+    """A URL safe to put in a response body or a log line.
+
+    RTSP is the case that matters. A CCTV camera's URL *legitimately* carries
+    `user:pass@` — `resolve_source` accepts one and deliberately never inspects RTSP first,
+    because a server that answers an unauthenticated DESCRIBE with 401 would otherwise get
+    a working camera rejected with "clear the password". So the addresses most likely to
+    hold a credential are exactly the ones this product is designed to accept, and every
+    failure message quoting one back was publishing it: to an HTTP body on a stack with no
+    authentication of its own (R-06), and to structlog.
+
+    Rebuilt from the parse, never edited out of the string: a password containing `@` or `:`
+    survives a substring removal, which is the shape of redaction bug that leaks the thing
+    it was written to hide.
+
+    A URL with no userinfo comes back unchanged, so this is safe to apply everywhere and
+    there is no second code path deciding whether to call it.
+    """
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        # Unparseable: return nothing rather than the raw string. A caller that cannot be
+        # told which address failed is a worse outcome than a leak only in the sense that
+        # nobody is harmed by it.
+        return "<unreadable address>"
+    if not (parsed.username or parsed.password):
+        return url
+    host = parsed.hostname or ""
+    authority = f"[{host}]" if ":" in host else host
+    if parsed.port is not None:
+        authority = f"{authority}:{parsed.port}"
+    rest = url.split(f"@{authority}", 1)[-1] if f"@{authority}" in url else ""
+    scheme = f"{parsed.scheme}://" if parsed.scheme else ""
+    return f"{scheme}\u2026@{authority}{rest}"
+
+
 def candidate_urls(kind: str, address: str) -> list[str]:
     """Every URL worth trying for this camera, in the order to try them.
 
@@ -609,7 +645,7 @@ def resolve_source(
     log.warning(
         "camera_source_unresolved",
         kind=kind,
-        tried=[attempt.url for attempt in attempts],
+        tried=[redacted(attempt.url) for attempt in attempts],
         failures=[attempt.failure for attempt in attempts],
     )
     return resolution
@@ -643,12 +679,12 @@ def failure_detail(kind: str, address: str, attempts: tuple[Attempt, ...]) -> st
         return f"No address could be built for {address!r}."
     if kind != KIND_IPWEBCAM:
         first = attempts[0]
-        return f"{first.url} could not be opened: {first.detail}."
+        return f"{redacted(first.url)} could not be opened: {first.detail}."
     failures = {attempt.failure for attempt in attempts}
     leading = next((name for name in _FIX_PRECEDENCE if name in failures), None)
     fix = FIXES[leading].rstrip(".") if leading else ""
     numbered = " ".join(
-        f"({index}) {attempt.url} — {attempt.detail}."
+        f"({index}) {redacted(attempt.url)} — {attempt.detail}."
         for index, attempt in enumerate(attempts, start=1)
     )
     count = len(attempts)

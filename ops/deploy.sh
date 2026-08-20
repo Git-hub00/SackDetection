@@ -63,6 +63,13 @@ cd "${REPO_ROOT}"
 # ── Options ─────────────────────────────────────────────────────────────────────
 REF=""                                   # deploy this git ref instead of pulling
 DO_GIT=1                                 # --no-git: deploy the tree as it stands
+# The prefix of the images this stack builds locally, so step 2's filter and the rollback
+# hint printed at the end cannot drift apart. They already had: the hint said
+# `sackdetection-*` (the compose PROJECT prefix, which also names stale untagged images, so
+# the glob looks plausible) while the tags only ever exist as `sackcount-*`. An operator
+# following it during a rollback finds nothing to retag, at the one moment nobody has time
+# to work out why.
+IMAGE_PREFIX="sackcount-"
 DO_BUILD=1                               # --no-build: reuse the images already built
 DO_BACKUP=1                              # --skip-backup: no pre-migration dump
 USE_GPU=0                                # --gpu: add docker-compose.gpu.yml
@@ -303,7 +310,7 @@ fi
 # later is covered without anybody remembering to edit this list.
 BUILT_IMAGES=()
 while IFS= read -r image; do
-    case "$image" in sackcount-*) BUILT_IMAGES+=("$image") ;; esac
+    case "$image" in "${IMAGE_PREFIX}"*) BUILT_IMAGES+=("$image") ;; esac
 done < <(dc config --images 2>/dev/null | sort -u)
 info "locally built images: ${BUILT_IMAGES[*]:-none}"
 
@@ -664,7 +671,7 @@ $( if [ "$DO_GIT" -eq 1 ] && [ -n "$PREV_SHA" ]; then
       # what they were trying to undo — a rollback hint that rolls nothing back, offered at
       # the one moment somebody is reading it in a hurry. The image tags are the real path
       # in this mode, so name them instead of guessing a commit.
-      printf 'rollback  retag each sackdetection-*:previous -> :latest, then\n'
+      printf 'rollback  retag each %s*:previous -> :latest, then\n' "$IMAGE_PREFIX"
       printf '          docker compose up -d --force-recreate   (ops/DEPLOY.md §6)\n'
       printf '          no --ref is offered: --no-git deployed the tree as it stood, so\n'
       printf '          this script does not know which commit preceded it'

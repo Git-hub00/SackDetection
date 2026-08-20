@@ -58,7 +58,9 @@ from app.vision.sources import (
     AddressError,
     Attempt,
     candidate_urls,
+    failure_detail,
     parse_endpoint,
+    redacted,
     resolve_source,
 )
 from app.vision.stream import RtspSource, Sampler, is_mjpeg_url, probe_mjpeg, probe_stream
@@ -349,6 +351,97 @@ class TestTheAddressAnOperatorTyped:
         with pytest.raises(AddressError) as raised:
             parse_endpoint(bad)
         assert str(raised.value)
+
+
+class TestNoFailureMessageEchoesACredential:
+    """RTSP is the case that matters, and it is the one that was leaking.
+
+    A CCTV camera's URL legitimately carries `user:pass@` — `resolve_source` accepts one and
+    never inspects RTSP first, precisely so a server that 401s an unauthenticated DESCRIBE
+    cannot get a working camera rejected with "clear the password". So the addresses most
+    likely to hold a credential are exactly the ones this product is built to accept, and
+    every failure message quoting one back published it to an HTTP body on a stack with no
+    authentication of its own, and to structlog.
+    """
+
+    def test_an_rtsp_credential_is_redacted_from_the_failure_detail(self) -> None:
+        detail = failure_detail(
+            KIND_RTSP,
+            "rtsp://cctv:s3cret@10.0.0.5:554/ch1",
+            (
+                Attempt(
+                    url="rtsp://cctv:s3cret@10.0.0.5:554/ch1",
+                    ok=False,
+                    failure="unopenable",
+                    detail="the stream could not be opened",
+                ),
+            ),
+        )
+        assert "s3cret" not in detail
+        assert "cctv" not in detail
+        # The host, port and path survive: an operator with several cameras has to be able
+        # to tell which one failed, and the path is how they tell two channels apart.
+        assert "10.0.0.5:554/ch1" in detail
+
+    def test_a_password_holding_both_delimiters_is_redacted(self) -> None:
+        """The case a substring removal leaks."""
+        url = "rtsp://admin:p$s@w:rd@10.0.0.5:554/Streaming/101"
+        detail = failure_detail(
+            KIND_RTSP,
+            url,
+            (
+                Attempt(
+                    url=url, ok=False, failure="unopenable", detail="the stream could not be opened"
+                ),
+            ),
+        )
+        for fragment in ("p$s", "w:rd", "admin"):
+            assert fragment not in detail, f"{fragment!r} survived redaction"
+        assert "10.0.0.5:554/Streaming/101" in detail
+
+    def test_an_ip_webcam_message_names_every_candidate_without_credentials(self) -> None:
+        """The numbered list is the diagnostic; it must stay complete AND clean."""
+        attempts = tuple(
+            Attempt(url=url, ok=False, failure="refused", detail="nothing is listening")
+            for url in (
+                "http://user:pw@192.168.1.42:8080/video",
+                "http://user:pw@192.168.1.42:8080/videofeed",
+                "rtsp://user:pw@192.168.1.42:8080/h264_ulaw.sdp",
+            )
+        )
+        detail = failure_detail(KIND_IPWEBCAM, "192.168.1.42:8080", attempts)
+        assert "pw" not in detail.replace("192.168.1.42", "")
+        assert "user" not in detail
+        for suffix in ("/video", "/videofeed", "/h264_ulaw.sdp"):
+            assert suffix in detail, f"{suffix} dropped from the candidate list"
+
+    def test_a_username_with_no_password_is_redacted_too(self) -> None:
+        """The case that separates rebuilding from editing, and the reason for rebuilding.
+
+        A substring form — `url.replace(f"{username}:{password}@", "...@")` — looks for
+        `operator:@`, which is not in the string, so it silently returns the URL untouched
+        and the account name survives. It passes every other test in this class, because
+        wherever both a username and a password exist `urlsplit` hands back exactly the
+        substring that is present.
+
+        An account name alone is worth hiding: it is half a credential, it names a person,
+        and on a system with no login of its own it is the half an attacker does not have to
+        guess.
+        """
+        url = "rtsp://operator@10.0.0.5:554/ch1"
+        assert "operator" not in redacted(url)
+        assert "10.0.0.5:554/ch1" in redacted(url)
+        detail = failure_detail(
+            KIND_RTSP,
+            url,
+            (Attempt(url=url, ok=False, failure="unopenable", detail="could not be opened"),),
+        )
+        assert "operator" not in detail
+
+    def test_an_address_with_no_credential_is_passed_through_unchanged(self) -> None:
+        """No second code path deciding whether to redact — so this must be a no-op."""
+        assert redacted("rtsp://10.0.0.5:554/ch1") == "rtsp://10.0.0.5:554/ch1"
+        assert redacted("http://192.168.1.42:8080/video") == "http://192.168.1.42:8080/video"
 
 
 class TestTheCandidatesAndTheirOrder:

@@ -13,6 +13,7 @@
  */
 
 import type { SessionDetail } from './api/client'
+import { countNotes } from './components/Caveats'
 import {
   countedByCameras,
   countingEvents,
@@ -60,6 +61,12 @@ export function countSheet(load: SessionDetail, pointName: string): string {
     // could check against the load it came from.
     ...(load.has_unverified_gap ? ['footage,some is missing'] : []),
     ...(load.preexisting_sacks ? ['truck on arrival,already had sacks'] : []),
+    // Whether the count could be attempted at all. A sheet printing `final count,0` beside
+    // a gate register that says 9, with nothing to say the system never had a truck bed to
+    // count onto, is the same silence this project exists to refuse — in the one file the
+    // mill checks by hand. The server's own sentence, so the sheet and the screen cannot
+    // word one fact two ways.
+    ...countNotes(load).map((note) => `about this count,${csvQuote(note.message)}`),
     `final count,${loadCount(load)}`,
     '',
     'sack_number,time,what',

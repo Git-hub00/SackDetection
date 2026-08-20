@@ -263,6 +263,16 @@ class FileSource(_CaptureBase):
         super().__init__(sampler=sampler, clock=clock, capture_factory=capture_factory)
         self.path = path
         self._nominal_fps = nominal_fps
+        #: Frames READ from the file so far, whether or not the sampler chose to analyse
+        #: them. Exposed because it is the only honest numerator for "how far through
+        #: this file are we": the file's frame count is the denominator a progress bar
+        #: has, and the count of ANALYSED frames is in different units — the sampler
+        #: thins a 25 fps file to the pipeline's 12, so an upload that had read every
+        #: frame of the product owner's own mill video reported 48% and stopped there,
+        #: with an ETA twice as long as the work remaining. A bar that stops at 48% on a
+        #: finished job is the same dishonesty as a count of zero with no reason beside
+        #: it, in a smaller place.
+        self.frames_decoded = 0
 
     def _target(self) -> str:
         return self.path
@@ -284,6 +294,7 @@ class FileSource(_CaptureBase):
             raise OSError(f"cannot open video file: {self.path}")
         fps = self.nominal_fps or float(self.sampler.pipeline_fps)
         decoded = 0
+        self.frames_decoded = 0
         try:
             while True:
                 ok, image = self._capture.read()
@@ -291,6 +302,7 @@ class FileSource(_CaptureBase):
                     break
                 video_ts = decoded / fps
                 decoded += 1
+                self.frames_decoded = decoded
                 if not self.sampler.should_emit(video_ts):
                     self.health.dropped_frames += 1
                     continue

@@ -20,10 +20,18 @@ Three isolation rules, each with a reason an operator would recognise:
   live processing needs the CPU and yields if so, reporting `PREEMPTED` rather than
   looking stalled — a progress bar that stops with no explanation reads as a crash.
 
-Progress is *frames processed ÷ total frames*. When the container does not report a
-frame count the progress stays `None` rather than being invented; FS-803 shows this
-to somebody waiting on a 2 GB file, and a fabricated 80% that sits still for ten
-minutes is worse than an honest "unknown".
+Progress is *frames read from the file ÷ the file's frame count* — both in the same unit,
+which they were not: the numerator used to be the frames ANALYSED, and the sampler thins a
+25 fps file to the pipeline's 12, so a finished upload of the product owner's own mill
+video reported 48% and an ETA about twice the work left. When the container does not report
+a frame count the progress stays `None` rather than being invented; FS-803 shows this to
+somebody waiting on a 2 GB file, and a fabricated 80% that sits still for ten minutes is
+worse than an honest "unknown".
+
+**A finished analysis says whether it could be attempted.** A count of zero and a count
+that had nowhere to happen are different answers and used to be reported in identical
+words. `app/services/counting_region.py` decides which of the three states a run ended in
+and puts it on `sessions.notes`; `_region_note` below is the wiring.
 """
 
 from __future__ import annotations
@@ -65,6 +73,15 @@ class LiveDemand(Protocol):
 
 @dataclass
 class UploadProgress:
+    """One progress reading, published to the browser and stored on the row.
+
+    **`frames_done` is frames of the FILE, not frames analysed.** `total_frames` is the
+    file's own frame count, and the two are divided, so they have to be the same thing.
+    The numerator used to be the analysed count — a different quantity, smaller by the
+    sampler's thinning — and a finished upload of a 25 fps file therefore reported 48%.
+    See `UploadRunner._read_so_far`.
+    """
+
     upload_id: int
     status: str
     frames_done: int
@@ -76,6 +93,21 @@ class UploadProgress:
         if not self.total_frames or self.total_frames <= 0:
             return None
         return min(1.0, self.frames_done / self.total_frames)
+
+
+@dataclass(frozen=True)
+class AnalysisTally:
+    """What one finished analysis got through, in the two units that are not the same.
+
+    `analysed` is how many frames the detector actually looked at; `read` is how far
+    through the file the decoder got. They differ by the sampler's thinning — 1,775
+    against 3,699 on the mill video — and keeping them as one number is what made a
+    completed upload report 48%. Returned as a pair so neither can be quietly used where
+    the other belongs.
+    """
+
+    analysed: int
+    read: int
 
 
 class CancelledUpload(RuntimeError):
@@ -237,7 +269,7 @@ class UploadRunner:
 
         session_id = self._open_session(upload_id, filename)
         try:
-            frames = self._analyse(upload_id, session_id, source_path, total_frames, camera_id)
+            tally = self._analyse(upload_id, session_id, source_path, total_frames, camera_id)
         except CancelledUpload:
             # A cancelled upload keeps its partial session so the operator can see
             # what was analysed before they stopped it, clearly marked CANCELLED.
@@ -259,8 +291,17 @@ class UploadRunner:
                 upload.progress = 1.0
                 upload.session_id = session_id
                 db.commit()
-        self._publish(UploadProgress(upload_id, "COMPLETED", frames, total_frames))
-        log.info("upload_complete", upload_id=upload_id, session_id=session_id, frames=frames)
+        # `read` and not `analysed`: this message carries the same fraction the row does,
+        # and the row is 1.0. Publishing the analysed count here republished the 48% the
+        # bar had been stuck on, one message after the row said the job was finished.
+        self._publish(UploadProgress(upload_id, "COMPLETED", tally.read, total_frames))
+        log.info(
+            "upload_complete",
+            upload_id=upload_id,
+            session_id=session_id,
+            frames=tally.analysed,
+            frames_read=tally.read,
+        )
         return session_id
 
     # ── Internals ──────────────────────────────────────────────────────────
@@ -317,7 +358,7 @@ class UploadRunner:
         path: Path,
         total_frames: int | None,
         camera_id: int | None = None,
-    ) -> int:
+    ) -> AnalysisTally:
         from app.vision.pipeline import PipelineResult
 
         pipeline = self._make_pipeline(session_id=session_id, path=path, camera_id=camera_id)
@@ -363,8 +404,11 @@ class UploadRunner:
             for _frame in pipeline.iter_frames(result):
                 done += 1
                 if done % self._progress_every == 0:
-                    self._checkpoint(upload_id, done, total_frames)
-            self._checkpoint(upload_id, done, total_frames, force=True)
+                    self._checkpoint(upload_id, self._read_so_far(pipeline, done), total_frames)
+            # And once more at the end, because a run almost never stops on a checkpoint
+            # boundary: without this the bar's last reading is wherever the final whole
+            # batch fell, which on a short file is a long way from finished.
+            self._checkpoint(upload_id, self._read_so_far(pipeline, done), total_frames)
         finally:
             # In `finally` so a cancelled or failed run still keeps what it rendered:
             # the frames up to the stop are exactly what an operator wants to look at
@@ -377,38 +421,94 @@ class UploadRunner:
                 # in progress.
                 preview.close()
 
-        with self._factory() as db:
-            row = db.get(SessionRow, session_id)
-            if row is not None and result.notes:
-                # FsmNote carries (kind, track_id, ts), not prose. The message is
-                # composed here so the session record explains itself to a reader —
-                # "GHOST_EXIT" alone tells an operator nothing about why a count is
-                # lower than they expected.
-                row.notes = [
-                    *(row.notes or []),
-                    *[
-                        {
-                            "kind": note.kind,
-                            "message": (
-                                f"{note.kind.replace('_', ' ').lower()} on track "
-                                f"{note.track_id} at {note.ts:.1f}s into the video"
-                            ),
-                            "at": None,
-                        }
-                        for note in result.notes
-                    ],
-                ]
-                db.commit()
-        return done
+        added: list[dict[str, Any]] = [
+            # FsmNote carries (kind, track_id, ts), not prose. The message is
+            # composed here so the session record explains itself to a reader —
+            # "GHOST_EXIT" alone tells an operator nothing about why a count is
+            # lower than they expected.
+            {
+                "kind": note.kind,
+                "message": (
+                    f"{note.kind.replace('_', ' ').lower()} on track "
+                    f"{note.track_id} at {note.ts:.1f}s into the video"
+                ),
+                "at": None,
+            }
+            for note in result.notes
+        ]
+        # Whether this count could be attempted at all, and it goes FIRST: it is the
+        # sentence that decides whether the number above it means anything, so a reader
+        # scanning the record must not have to get past a list of per-track notes to
+        # reach it.
+        region = self._region_note(pipeline, result, camera_id)
+        if region is not None:
+            added.insert(0, region)
+        if added:
+            with self._factory() as db:
+                row = db.get(SessionRow, session_id)
+                if row is not None:
+                    row.notes = [*(row.notes or []), *added]
+                    db.commit()
+        return AnalysisTally(analysed=done, read=self._read_so_far(pipeline, done))
+
+    @staticmethod
+    def _read_so_far(pipeline: Any, analysed: int) -> int:  # noqa: ANN401
+        """How much of the FILE has been read — the numerator `total_frames` belongs to.
+
+        The two numbers are in different units and only one of them belongs over the
+        file's frame count. The sampler analyses at `pipeline.fps`, so on the product
+        owner's 25 fps mill video it emitted 1,775 of 3,699 frames: dividing the analysed
+        count by the file's gave **48% on a job that had read the file to the end**, and
+        `_with_eta` — which derives the estimate from that same fraction — then promised
+        about twice the wall-clock actually left. A bar that stops at 48% on a finished
+        job is the same fault as a count of zero with no reason beside it, smaller.
+
+        Falls back to the analysed count when the source does not report a decode
+        position, which is the pre-existing behaviour and still the best available answer:
+        a source that emits every frame it reads makes the two identical.
+        """
+        source = getattr(pipeline, "source", None)
+        read = getattr(source, "frames_decoded", None)
+        return int(read) if isinstance(read, int) and read >= analysed else analysed
+
+    @staticmethod
+    def _region_note(pipeline: Any, result: Any, camera_id: int | None) -> dict[str, str] | None:  # noqa: ANN401
+        """Say whether there was ever anywhere to count sacks onto (`counting_region`).
+
+        A zero this run could not have avoided must not read like a zero it measured.
+        See `app/services/counting_region.py` for the three states and why silence is
+        right for one of them.
+
+        `bed_traced` is read off the calibration the analysis ACTUALLY RAN WITH rather
+        than from the camera row a second time. The row can be edited while a long
+        analysis is in flight, and a note that named the fix from a bed traced after this
+        run started would be describing a different run. `getattr` because the pipeline
+        here is a caller-supplied object: the ones that carry no calibration also carry
+        no traced bed, which is the same answer.
+        """
+        from app.services.counting_region import RegionReport
+
+        calibration = getattr(pipeline, "calibration", None)
+        return RegionReport(
+            frames_analysed=int(getattr(result, "frames_processed", 0) or 0),
+            frames_with_region=int(getattr(result, "frames_with_region", 0) or 0),
+            frames_with_sacks=int(getattr(result, "frames_with_sacks", 0) or 0),
+            bed_traced=bool(getattr(calibration, "uses_fixed_bed", False)),
+            camera_named=camera_id is not None,
+        ).note()
 
     #: The statuses a checkpoint is allowed to move between. Anything else — CANCELLED
     #: above all — is a decision made elsewhere that this worker must not overwrite.
     RUNNING = ("QUEUED", "PROCESSING", "PREEMPTED")
 
-    def _checkpoint(
-        self, upload_id: int, done: int, total_frames: int | None, *, force: bool = False
-    ) -> None:
+    def _checkpoint(self, upload_id: int, frames_read: int, total_frames: int | None) -> None:
         """Persist progress, honour cancellation, and yield to live work.
+
+        `frames_read`, not `done`: the number here is divided by the FILE's frame count, so
+        it has to be in the file's units. It was called `done` and given the count of
+        frames ANALYSED, which is a different quantity — see `_read_so_far`. The name is
+        the guard rail: the two numbers are both integers a few hundred apart and nothing
+        else would catch putting the wrong one here again.
 
         Cancellation is read from the database rather than a flag in memory: the
         operator clicks Cancel in the API process, not this one.
@@ -439,7 +539,7 @@ class UploadRunner:
                 total = db.execute(
                     select(Upload.total_frames).where(Upload.id == upload_id)
                 ).scalar_one_or_none()
-            fraction = UploadProgress(upload_id, next_status, done, total).fraction
+            fraction = UploadProgress(upload_id, next_status, frames_read, total).fraction
             values: dict[str, object] = {
                 "status": next_status,
                 "updated_at": func.now(),
@@ -464,8 +564,13 @@ class UploadRunner:
                 if status is None:
                     raise CancelledUpload("the upload row disappeared")
                 raise CancelledUpload(f"stopped by {status.lower()}")
-        if force or yielding or done % self._progress_every == 0:
-            self._publish(UploadProgress(upload_id, next_status, done, total_frames))
+        # Every checkpoint publishes, and there is no `force` flag any more. The condition
+        # was `force or yielding or done % self._progress_every == 0`, and `_analyse` only
+        # ever calls this ON that boundary or as the final write — so the gate was always
+        # open and the flag never decided anything. Now that the argument is a position in
+        # the FILE rather than the analysed count, that modulo would have become an
+        # accident of arithmetic deciding whether the browser hears about a checkpoint.
+        self._publish(UploadProgress(upload_id, next_status, frames_read, total_frames))
 
     def _finish_session(self, session_id: int, *, status: str) -> None:
         with self._factory() as db:

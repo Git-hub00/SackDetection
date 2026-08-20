@@ -256,6 +256,16 @@ class PipelineResult:
     retries_dropped: int = 0
     #: Frames that raised and were tolerated (distinct from frames_processed).
     frames_failed: int = 0
+    #: Frames on which a counting region existed at all — a non-degenerate zone for the
+    #: FSM to test a sack against. Counted because its absence is invisible in every
+    #: other number a run produces: with no region no sack can be inside anything, so
+    #: the FSM commits nothing, and the run reports a confident zero. Compared against
+    #: `frames_processed` it separates "nothing crossed the bed" from "there was no bed".
+    frames_with_region: int = 0
+    #: Frames on which the detector produced at least one tracked sack. The other half
+    #: of that comparison: sacks on almost every frame beside a region on none is a
+    #: contradiction, and it is the one this project shipped in silence.
+    frames_with_sacks: int = 0
     #: Caller-supplied callbacks that raised and were absorbed.
     callback_failures: int = 0
     #: Set when the loop stopped because of a fatal error rather than end-of-stream.
@@ -460,10 +470,28 @@ class CameraPipeline:
         return result
 
     def iter_frames(self, result: PipelineResult) -> Iterator[Frame]:
-        """Process frames one at a time, yielding each after it is handled."""
+        """Process frames one at a time, yielding each after it is handled.
+
+        The `finally` drains health periods one last time. Draining happens on a tick
+        inside the loop, so any period that CLOSED after the final tick was handed to
+        nobody: it sat in `health.periods` until the process exited and the record of that
+        outage was lost. BR-17/BR-18 say these are persisted, and the last one before a
+        worker stops is the one most likely to be the reason it stopped.
+
+        Found by a test that asserted nothing is retained after draining. It had been
+        passing on timing — with a 1 ms offline threshold, whether the last outage closed
+        before or after the final tick depended on how busy the box was — so the fault
+        surfaced as a flake rather than as a failure, which is how it survived.
+        """
         self._reset_run_state()
         flashes: list[FlashEvent] = []
 
+        try:
+            yield from self._frames(result, flashes)
+        finally:
+            self.drain_health_periods()
+
+    def _frames(self, result: PipelineResult, flashes: list[FlashEvent]) -> Iterator[Frame]:
         for frame in self.source.frames():
             try:
                 if self._skip_out_of_order(frame, result):
@@ -821,6 +849,16 @@ class CameraPipeline:
         # Counted last, so a frame that failed is not reported as processed: an
         # FS-804 progress bar built on this would otherwise read 100% having
         # counted nothing.
+        #
+        # The two region counters are incremented HERE, beside it, for the same reason:
+        # they are reported as proportions of `frames_processed`, and incrementing them
+        # next to `_derive_zones` (which is where the facts are known) would let a frame
+        # that raised afterwards be counted in the numerator and not the denominator —
+        # "a truck was in shot on 1,776 of 1,775 frames".
+        if any(not vehicle_zone.zone.is_degenerate() for vehicle_zone in zones.values()):
+            result.frames_with_region += 1
+        if sacks:
+            result.frames_with_sacks += 1
         result.frames_processed += 1
 
     def _observe_backpressure(self, frame: Frame, elapsed_s: float, result: PipelineResult) -> None:
