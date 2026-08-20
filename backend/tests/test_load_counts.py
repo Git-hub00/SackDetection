@@ -930,3 +930,158 @@ def test_a_cameras_own_taken_off_is_its_own_and_not_the_loads(client: Any, facto
     assert rows[dull]["removed_count"] == 0
     assert payload["final_count"] == 19
     assert rows[dull]["is_highest"] is True and rows[sharp]["is_highest"] is False
+
+
+class TestPresenceEventsOnTheLoadPage:
+    """A person walking past must not make the load's own page unopenable.
+
+    `count_events` holds LOAD and REMOVE rows for sacks, and HUMAN, VEHICLE and ANIMAL
+    rows written one-per-individual by the same committer (SAC-41). `CountEventOut.type`
+    is `Literal["LOAD", "REMOVE"]`, and `_session_detail` used to select every row for the
+    session with no type filter — so `model_validate` raised on the first presence row and
+    the whole request answered **500**.
+
+    Measured before the filter existed: a session with two LOAD events returned 200 with
+    two events; inserting a single HUMAN row turned the same request into a 500. Reachable
+    by any site with people counting switched on, which is an operator-selectable feature
+    the product ships and the dashboard reports as "People seen".
+
+    The rows are inserted with raw SQL rather than through the committer, so the fixture
+    cannot have been shaped by the code under test — and the counts are chosen so that
+    every wrong answer is a different number: 3 sack rows against 4 presence rows, so a
+    missing filter yields 7.
+    """
+
+    @staticmethod
+    def _seed(client: Any, factory: Any) -> int:
+        area_id = client.post("/api/areas", json={"name": f"P {uuid4().hex[:6]}"}).json()["id"]
+        with factory() as db:
+            session_id = int(
+                db.execute(
+                    sa.text(
+                        "INSERT INTO sessions (type, area_id, vehicle_label, status,"
+                        " loaded_count, removed_count, human_count, animal_count,"
+                        " started_at, ended_at, finalized_at, notes)"
+                        " VALUES ('LIVE', :area, 'Vehicle 9', 'COMPLETED', 3, 0, 3, 1,"
+                        " :ts, :ts, :ts, '[]'::jsonb) RETURNING id"
+                    ),
+                    {"area": area_id, "ts": TS},
+                ).scalar_one()
+            )
+            for track, kind in ((1, "LOAD"), (2, "LOAD"), (3, "LOAD")):
+                db.execute(
+                    sa.text(
+                        "INSERT INTO count_events (session_id, camera_id, track_id,"
+                        " vehicle_label, type, source, ts, confidence)"
+                        " VALUES (:s, NULL, :t, 'Vehicle 9', :k, 'LIVE', :ts, 0.9)"
+                    ),
+                    {"s": session_id, "t": track, "k": kind, "ts": TS},
+                )
+            for track, kind in ((11, "HUMAN"), (12, "HUMAN"), (13, "HUMAN"), (21, "ANIMAL")):
+                db.execute(
+                    sa.text(
+                        "INSERT INTO count_events (session_id, camera_id, track_id,"
+                        " vehicle_label, type, source, ts, confidence)"
+                        " VALUES (:s, NULL, :t, 'Vehicle 9', :k, 'LIVE', :ts, 0.8)"
+                    ),
+                    {"s": session_id, "t": track, "k": kind, "ts": TS},
+                )
+            db.commit()
+        return session_id
+
+    def test_the_page_still_opens_with_presence_events_in_the_log(
+        self, client: Any, factory: Any
+    ) -> None:
+        session_id = self._seed(client, factory)
+        response = client.get(f"/api/sessions/{session_id}")
+        assert response.status_code == 200, (
+            "a presence row must not 500 the load page; before the type filter it did"
+        )
+
+    def test_the_sack_list_holds_only_sack_events(self, client: Any, factory: Any) -> None:
+        """Three, not seven. Filtering to the right rows, not merely to valid ones."""
+        session_id = self._seed(client, factory)
+        events = client.get(f"/api/sessions/{session_id}").json()["events"]
+        assert len(events) == 3
+        assert {event["type"] for event in events} == {"LOAD"}
+
+    def test_the_presence_figures_are_still_reported(self, client: Any, factory: Any) -> None:
+        """Filtered out of the list, not out of the product — the counts still stand.
+
+        This is the assertion that makes the filter a filter rather than a deletion: the
+        page must still say three people and one animal were seen.
+        """
+        session_id = self._seed(client, factory)
+        payload = client.get(f"/api/sessions/{session_id}").json()
+        assert (payload["human_count"], payload["animal_count"]) == (3, 1)
+        assert payload["final_count"] == 3, "the sack count is unaffected by presence rows"
+
+    def test_a_removal_stays_in_the_list_beside_the_loads(self, client: Any, factory: Any) -> None:
+        """REMOVE is a sack event, and dropping it would empty the sheet's taken-off rows.
+
+        Added because narrowing the filter to `type == "LOAD"` passed 165 tests: the three
+        cases above all use LOAD-only sack rows, so they cannot tell "sack events" from
+        "loading events". A sack lifted back off the truck would have disappeared from the
+        per-sack list and from the count sheet built off it, while the header kept saying
+        one was taken off — a load whose own evidence contradicts its own total.
+        """
+        area_id = client.post("/api/areas", json={"name": f"P {uuid4().hex[:6]}"}).json()["id"]
+        with factory() as db:
+            session_id = int(
+                db.execute(
+                    sa.text(
+                        "INSERT INTO sessions (type, area_id, vehicle_label, status,"
+                        " loaded_count, removed_count, human_count, started_at, ended_at,"
+                        " finalized_at, notes)"
+                        " VALUES ('LIVE', :area, 'Vehicle 9', 'COMPLETED', 2, 1, 1,"
+                        " :ts, :ts, :ts, '[]'::jsonb) RETURNING id"
+                    ),
+                    {"area": area_id, "ts": TS},
+                ).scalar_one()
+            )
+            for track, kind in ((41, "LOAD"), (42, "LOAD"), (43, "REMOVE"), (44, "HUMAN")):
+                db.execute(
+                    sa.text(
+                        "INSERT INTO count_events (session_id, camera_id, track_id,"
+                        " vehicle_label, type, source, ts, confidence)"
+                        " VALUES (:s, NULL, :t, 'Vehicle 9', :k, 'LIVE', :ts, 0.9)"
+                    ),
+                    {"s": session_id, "t": track, "k": kind, "ts": TS},
+                )
+            db.commit()
+        events = client.get(f"/api/sessions/{session_id}").json()["events"]
+        # Three sack rows of four, and both sack types present — not two, and not four.
+        assert len(events) == 3
+        assert sorted(event["type"] for event in events) == ["LOAD", "LOAD", "REMOVE"]
+
+    def test_every_presence_type_is_excluded_not_just_the_first(
+        self, client: Any, factory: Any
+    ) -> None:
+        """HUMAN, VEHICLE and ANIMAL — a filter naming only one would pass the others."""
+        area_id = client.post("/api/areas", json={"name": f"P {uuid4().hex[:6]}"}).json()["id"]
+        with factory() as db:
+            session_id = int(
+                db.execute(
+                    sa.text(
+                        "INSERT INTO sessions (type, area_id, vehicle_label, status,"
+                        " loaded_count, removed_count, started_at, ended_at, finalized_at,"
+                        " notes)"
+                        " VALUES ('LIVE', :area, 'Vehicle 9', 'COMPLETED', 0, 0,"
+                        " :ts, :ts, :ts, '[]'::jsonb) RETURNING id"
+                    ),
+                    {"area": area_id, "ts": TS},
+                ).scalar_one()
+            )
+            for track, kind in ((31, "HUMAN"), (32, "VEHICLE"), (33, "ANIMAL")):
+                db.execute(
+                    sa.text(
+                        "INSERT INTO count_events (session_id, camera_id, track_id,"
+                        " vehicle_label, type, source, ts, confidence)"
+                        " VALUES (:s, NULL, :t, 'Vehicle 9', :k, 'LIVE', :ts, 0.7)"
+                    ),
+                    {"s": session_id, "t": track, "k": kind, "ts": TS},
+                )
+            db.commit()
+        response = client.get(f"/api/sessions/{session_id}")
+        assert response.status_code == 200
+        assert response.json()["events"] == []

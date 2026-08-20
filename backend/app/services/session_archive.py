@@ -87,10 +87,17 @@ session.json   the session record: counts, start, end, duration, and the caveats
                and `counts.count_from` says which rule produced it: a hand
                correction, the highest of several cameras, or the session's own
                total. `counts.per_camera` lists what each camera counted.
-events.csv     every count event, oldest first. `counts.net` is these rows added
-               up and can be recomputed from them; on a load watched by two
-               cameras that total is both cameras' events and is therefore
-               higher than the load's count, which is deliberate.
+events.csv     every count event, oldest first — including the HUMAN, VEHICLE and
+               ANIMAL rows, one per individual, which `counts.human_seen`,
+               `counts.vehicle_seen` and `counts.animal_seen` report. Filter on
+               the `type` column.
+               `counts.net` is the LOAD rows minus the REMOVE rows and can be
+               recomputed from them. It is NOT every row in this file added up:
+               a load where somebody walked past has presence rows here too, and
+               counting those in would overstate the sacks. On a load watched by
+               two cameras the LOAD-minus-REMOVE total is both cameras' events
+               and is therefore higher than the load's count, which is
+               deliberate — `counts.per_camera` is where that is broken down.
 video/         the session's video, if any was recorded.
 
 The counts and the video come from the same frames: a box drawn in the wrong place
