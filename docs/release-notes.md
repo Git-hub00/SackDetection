@@ -26,6 +26,99 @@ release note that deletes last week's fault list reads as a product that never h
 
 ---
 
+## v1.6-pilot — the round that went and checked (SAC-64 … SAC-77)
+
+Nothing new was built here. Everything below is something the product was already doing
+wrong, found by running it rather than reading it.
+
+### A real video counted zero, and said nothing about it
+
+The mill footage supplied for this project, through the production upload endpoint with the
+shipped detector:
+
+```
+frames analysed          1,775
+frames with sack boxes   1,770   (99.7%), carried sacks at 0.84-0.92 confidence
+"+1" boxes                   0
+net count                    0        status COMPLETED, 0 alerts, no note
+hand tally                   9
+```
+
+Without a traced truck bed, the counting region is derived from a **detected vehicle** — and
+the shipped detector has no vehicle class at all. No vehicle, no region, and nothing can be
+inside one. Trace the bed once and the same clip returns 8.
+
+**A count of zero must never be indistinguishable from a count that could not be attempted.**
+That is the rule now. A load whose region could not exist says so, in the operator's own words
+— truck bed, not zone or calibration — and adds *"sacks were in the picture on 1,770 of the
+1,775 frames looked at, so this count of nothing is about the truck bed and not about the
+video"* only when sacks really were seen.
+
+A load whose region existed and simply had nothing cross it **stays silent**, deliberately. A
+real zero is a real answer, and a warning on every zero is worth as much as no warning.
+
+**A live load has no such message yet** — SAC-75. That is the state a mill meets first, and
+until it lands the answer is procedural: **trace the truck bed on each camera before the first
+load.**
+
+### What the same footage says about accuracy
+
+With the bed traced: clip 1 counts **9 of 9**, precision and recall 1.00, plus one phantom −1.
+The same procedure on clip 2 counts **9 against 12** — precision **0.44**, recall **0.33**. Two
+of those counts were the entire standing stack boxed as one sack; **two were workers**. The
+errors partly cancel, so the headline looked only 25% low while under half the events were
+real.
+
+**NFR-204's 0.97 floor is not met.** Nothing was tuned — no threshold touched, no model
+retrained — on purpose, because a tuned figure would have hidden the above. DR-102 is *partly*
+answered: there are now two human tallies with per-carry timestamps beside machine counts on
+real footage, which this project did not have. Neither is a mill operator's own tally of their
+own load, so it stays open.
+
+### Five more, and none of them was visible in the code
+
+* **A camera that stopped sending kept looking live.** An `<img>` on an MJPEG stream does not
+  fire `onerror` when the response ends — measured, contradicting what two of our own comments
+  asserted — so the state that takes the picture down was unreachable. A tile showed a frozen
+  frame under a green "Live" dot at +65 s while the API had said OFFLINE at +20 s.
+* **The count sheet numbered 77 sacks for a truck that took 40**, under its own header reading
+  `final count,40` — in the file whose whole purpose is to be checked against a paper register.
+  Then the fix for it re-created the same wrong number in a branch nobody had tested.
+* **One person walking past made a load's page unopenable** — a single presence row in the
+  event log returned 500. Live on the mill machine until this release.
+* **A stopping worker lost its last outage record**, against BR-17/BR-18. It had been showing
+  up as a flaky test, which is why it survived: a fault that looks like a flake is a fault
+  nobody fixes.
+* **Two credential leaks.** A camera password echoed back in its own refusal, into an HTTP body
+  *and* structlog on a stack with no login of its own. Then the same for RTSP — worse, because a
+  CCTV URL legitimately carries `user:pass@`.
+
+Also: the progress bar stopped near **48%** on any source faster than 12 fps, with an ETA about
+twice too long. A progress bar that stops at 48% on a finished job is a smaller version of the
+same dishonesty.
+
+### Deployed
+
+The mill machine runs this release. Verified by hashing the tree on both sides rather than by
+trusting the deploy script: `git ls-tree -r` excluding binaries matches **byte for byte**,
+9,090 entries, one hash. Schema unchanged, no migration, no downgrade, `pg_dump` taken first.
+14 of 14 checks passed on the machine itself, including the 500 measured **before and after**:
+500 → 200.
+
+### Known issues
+
+| | |
+|---|---|
+| A **live** load counting zero for want of a traced bed is still silent | SAC-75 — trace the bed before the first load |
+| A loading zone drawn to exclude the bed is a fourth silent zero | SAC-76 — a misconfiguration, not a default |
+| **CI has never run.** 183 runs, 0 billable milliseconds | SAC-77 — every figure here is a labelled local run |
+| Accuracy: 0.44 precision / 0.33 recall on the second clip | NFR-204 unmet; DR-102 open |
+| No real phone and no real CCTV camera has been connected | both kinds proven against faithful local servers |
+| The dashboard has no login, and port 80 answers the internet | R-06; restricting it needs the owner's own source IP |
+| Nothing on any screen says the counts are not production-valid | OQ-21, awaiting a decision |
+
+---
+
 ## v1.5-pilot — the prototype built into the product (SAC-64 … SAC-74)
 
 Ten tickets, six specialist agents, one written contract with per-file ownership. What follows is

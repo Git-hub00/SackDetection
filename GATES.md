@@ -655,6 +655,81 @@ on this camera's own frames.
 | Independent review | **NOT PERFORMED** — standing deviation. What backs it: the Blocker was reproduced against real footage before the fix, both fixes were verified by restoring the fault, and the model comparison was scored against a tally verified frame by frame. |
 | Gate impact | **G1 unaffected** — no requirement changed. **G5/G6 unchanged.** G6's package is materially better informed: the release notes can now state a measured count error on real footage instead of "unvalidated". |
 
+## The verification round, and a real video that counted zero (2026-08-20)
+
+The round after the build. Its value is what it found, so the findings come first.
+
+**A real video counted zero and said nothing.** The product owner's own mill footage through
+`POST /api/uploads` with the shipped detector: sack boxes on **1,770 of 1,775 frames** at
+0.84–0.92 confidence, **zero** "+1" boxes, net **0**, status COMPLETED, no alert, no note. Hand
+tally: **9**.
+
+Cause, walked stage by stage from the production artefacts: without a traced bed the counting
+region is derived from a *detected vehicle*, and the shipped detector has **no vehicle class** —
+a class histogram gave `sack` 31, `human` 4, `road_vehicle` 1, `vehicle` **0**. No vehicle, no
+region, nothing can ever be inside one. `_upload_calibration`'s own docstring already said "a
+region that holds nothing, which reads as a confident zero". The mechanism was known and
+nobody made the system say it.
+
+Fixed in `80d68cd`: three states, and only one of them speaks. No region could exist → say so
+and name the fix, in the operator's words, adding the "sacks were in the picture on N of M
+frames" contradiction **only** when sacks were actually seen. A region existed and nothing
+crossed it → **silence**, because a real zero is a real answer and a warning on every zero is
+worth as much as no warning. A region existed part of the time → report the proportion. Two
+note kinds rather than one, because `NO_TRUCK_BED` on a load whose message says the truck *was*
+in shot is the same nearly-true labelling the change exists to remove.
+
+**Accuracy, measured and not improved.** With the bed traced, clip 1 gives 9 of 9 — precision
+and recall 1.00 — plus one phantom −1. The same procedure on clip 2 gives **9 against 12,
+precision 0.44, recall 0.33**: two counts were the entire standing stack boxed as one sack, and
+**two were workers**. Errors partly cancel, so the headline read only 25% low while under half
+the events were real. **NFR-204's 0.97 floor is not met.** Nothing was tuned — no threshold
+touched, no model retrained — deliberately, because a tuned figure would have hidden this.
+
+**DR-102 is partly answered.** There are now two human tallies with per-carry timestamps beside
+machine counts on real footage, which this project did not have. Neither is a mill operator's
+own tally of their own load, so it stays open.
+
+### Five more faults, each found by running something
+
+| Fault | Consequence |
+| --- | --- |
+| `<img>` `onerror` does **not** fire when an MJPEG response ends — measured, contradicting two of our own comments | `CameraPicture`'s `dropped` state was unreachable; a tile showed a frozen frame under a green "Live" dot at +65 s while the API said OFFLINE at +20 s |
+| `run()`'s `finally` never ran under SIGTERM | a stopping worker left its row on OK — and `docker stop` never reaches a worker at all, because a daemonic multiprocessing child receives nothing when its parent is signalled |
+| the count sheet numbered **77 sacks for a truck that took 40** | under its own header reading `final count,40`, in the file whose purpose is to be checked against a paper register |
+| one HUMAN row → **500** on the load page | any load where a person was detected was unopenable, on a site with people counting switched on |
+| health periods closing after the final tick were never drained | the last outage before a worker stops was lost with the process, against BR-17/BR-18 — and it had been surfacing as a **flake**, which is why nobody fixed it |
+
+Plus two credential leaks: a camera password echoed back in a refusal, into an HTTP body **and**
+structlog on a stack with no authentication of its own; and the same for RTSP, which is worse
+because a CCTV URL legitimately carries `user:pass@` and the code deliberately never inspects
+RTSP first.
+
+### The pattern, and the counter-measure
+
+Most of the above are one defect wearing different clothes: **a check that inspects a
+description of the thing instead of the thing.** A two-camera fixture with **one** event, where
+the right and wrong answers are the same number. Comments asserting browser and signal
+behaviour nobody had measured. A hand-made list of CI commands standing in for the workflow
+file. Tests that installed a signal handler themselves and never checked the worker installs
+it. A redaction test that deleted the echoed address and then searched what was left.
+
+The counter-measure was mutation, every time. It also caught **six tests that were vacuous when
+written** — three of them mine, and one ruling of mine that was too weak — and each is recorded
+in the commit that fixed it rather than quietly corrected.
+
+| Field | Value |
+|---|---|
+| Commits | `f4f8547` … `80d68cd` on `main`, via PR #10 (`b355cdc`) |
+| **Deployed** | **YES.** VM tree of `fbbcafb` verified by `git ls-tree -r` excluding binaries matching **byte for byte on both sides** (9,090 entries, one hash). Schema unchanged at `f1b3d76c8e59`; no migration, no downgrade. 14 of 14 VM checks passed, including the HUMAN-row regression measured **500 before → 200 after** on the machine itself. `80d68cd` deploying at the time of writing. |
+| Independent review | **PERFORMED** — `d2f799c..217e0c0`, by a reviewer that did not write the code, with a mandate to break the new logic. **13 findings, all closed.** Recorded in PR #10 with mutation results and pass counts. GitHub mechanically refuses a self-submitted approval, so that substitution is recorded in the merge commit. |
+| Suite | **1,613 backend passed / 5 skipped** (1,569 / 0 with MinIO and mediamtx up); **245 frontend**; ruff, ruff format, `python3 -m mypy app` (66 files), `tsc --noEmit`, `vite build` clean |
+| CI | **Never ran. SAC-77.** Run 182: five jobs, `billable.UBUNTU.total_ms` **0**, logs 404, no steps array, `started_at == created_at`. 183 runs, none ever started. All 26 `run:` steps executed locally instead, driven by parsing `ci.yml` rather than a transcription of it. |
+| Gate impact | **G5/G6 unchanged and still AWAITING HUMAN, so G7 is unreachable.** G1 outstanding at four document versions. **OQ-21 open**, and while it is, nothing on any screen tells an operator the counts are not production-valid. |
+| Open, ticketed | **SAC-75** the live path has no zero diagnosis — the state a mill meets first. **SAC-76** a fourth silent zero via a loading zone drawn to exclude the bed. **SAC-77** CI. |
+
+---
+
 ## SAC-64 … SAC-74 · The approved prototype built into the product (2026-08-19)
 
 **Asked:** *"the prototype is ok first we need to create this as a full actual product"*, with
