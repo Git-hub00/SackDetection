@@ -101,9 +101,10 @@ def build_pipeline(settings: Settings, factory, camera: Camera, session_id: int)
             reconnect_start_s=settings.pipeline.reconnect_start_s,
             reconnect_max_s=settings.pipeline.reconnect_max_s,
             idle_poll_s=settings.pipeline.idle_poll_s,
-            # SAC-48. Assigned after the reporter exists (see below), because the source is
-            # built as an argument to the pipeline and the reporter needs the pipeline's
-            # health. Wiring it here as a lambda over a name defined later would capture a
+            # SAC-48. `on_waiting` is assigned by `run()` once this pipeline has been
+            # built, not here: the source is constructed as an argument to the pipeline,
+            # and this function is not given the reporter that consumes the callback.
+            # Wiring it here as a lambda over a name defined later would capture a
             # reporter that does not exist yet on the first transition.
         ),
         detector=detector,
@@ -411,6 +412,17 @@ class LiveReporter:
         #: video the operator is actually watching rather than only sent to a card.
         self._health = health
 
+    def watch(self, health) -> None:  # noqa: ANN001
+        """Attach the pipeline's CameraHealth, once there is a pipeline to take it from.
+
+        Separate from the constructor so `run()` can build the reporter BEFORE the
+        pipeline: the shutdown path needs something that can write OFFLINE before the
+        model load, not after it, and the health object does not exist until afterwards.
+        Nothing reads it until the first frame, so attaching it here is the same as
+        passing it in.
+        """
+        self._health = health
+
     def on_frame(self, observation, frame_image) -> None:  # noqa: ANN001
         """Publish the annotated frame, the observation, and the heartbeat.
 
@@ -650,18 +662,50 @@ class LiveReporter:
 def _stop_on_sigterm() -> None:  # pragma: no cover - signal wiring, see run()
     """Make SIGTERM run this process's shutdown path instead of skipping it.
 
-    SIGTERM is how this worker is actually stopped: `docker stop`, `compose down`,
-    systemd, and the supervisor's own `terminate()` when a camera is removed. Python's
-    default action for it is to end the process immediately, so the `finally` in `run()`
-    — the only place that writes `Camera.status = OFFLINE` on the way out — never ran
-    under the one signal the deployment sends. Measured: SIGTERM to a live worker left
-    the row on OK with no `camera_worker_stopped` line, and the dashboard kept the green
-    dot until the heartbeat's own TTL expired (`BEAT_TTL_S`, 20 s).
+    Python's default action for SIGTERM is to end the process where it stands, so the
+    `try/except/finally` in `run()` — the only place that writes `Camera.status = OFFLINE`
+    and writes the FS-901 stills on the way out — never ran under it. Measured before the
+    fix: SIGTERM to a live worker left the row on OK with no `camera_worker_stopped` line,
+    and the dashboard kept the green dot until the heartbeat's own TTL expired
+    (`BEAT_TTL_S`, 20 s).
+
+    **Which stops actually deliver SIGTERM to this process**, because the first version of
+    this docstring claimed more than is true. A worker is normally a `multiprocessing`
+    child of `camera_supervisor`, and the supervisor is PID 1 in its own container
+    (`docker-compose.yml`: `command: python -m app.vision.camera_supervisor`, no `init`),
+    so `docker stop` and `compose down` signal the SUPERVISOR and not this process.
+    Measured: a daemonic child whose parent is SIGTERMed receives nothing, is reparented
+    to init, and runs on until the container teardown SIGKILLs it. What does arrive here
+    is the supervisor's own `Process.terminate()` when a camera is removed — a SIGTERM,
+    and the one stop the supervisor does not follow with an OFFLINE write of its own — and
+    any SIGTERM sent to a worker started as its own process through the `__main__` block
+    below.
 
     `KeyboardInterrupt` rather than a new exception type, and deliberately not an
     `Exception` subclass: the pipeline and its sinks catch `Exception` broadly so one bad
     frame cannot kill a camera, and a shutdown that those handlers can swallow is not a
-    shutdown. Raised at the next bytecode boundary, which at a frame a second is prompt.
+    shutdown.
+
+    **When it is raised.** A handler runs when the main thread next executes bytecode,
+    which the first version of this comment called prompt "at a frame a second". It is,
+    except inside a C call that has released the GIL — and one of those is exactly the
+    case where somebody stops a worker. Measured on this host:
+
+    * `time.sleep`, and the lock waits behind `_Drainer.take` and `_Drainer.stop`:
+      0.3-2 ms. PEP 475 makes them interruptible, so the frame loop itself is prompt.
+    * `open_capture` at `READ_TIMEOUT_S` against an address that drops packets — the
+      worker's own reconnect path, on the main thread: **9.74 s**, which is the whole of
+      Docker's default 10 s grace. One ONNX inference is the same effect at a scale that
+      does not matter (275-470 ms on the deployment VM, see `config.yaml`).
+
+    `cv2.VideoCapture.read()` on a dead stream is not one of those windows: it runs on
+    `_Drainer`'s thread, where signals are never delivered, and that thread is a daemon so
+    it cannot hold the process open either. What it can still do is delay the shutdown
+    *after* the exception is raised — `_read_until_failure` joins the drainer for up to
+    `_Drainer._join_timeout_s` (15 s, in practice the 10 s read timeout) as the exception
+    unwinds. So stopping a worker whose camera is already dead can take longer than the
+    grace it is given, and bounding that means bounding the open and the read, which is
+    `stream.py`'s to fix rather than this module's.
     """
 
     def raise_stop(signum: int, _frame: object) -> None:
@@ -671,150 +715,188 @@ def _stop_on_sigterm() -> None:  # pragma: no cover - signal wiring, see run()
 
 
 def run(camera_id: int) -> None:  # pragma: no cover - the loop is a process entry point
-    """Run one camera until the process is stopped."""
+    """Run one camera until the process is stopped.
+
+    **Startup is inside the `try`, and the reporter is built before the pipeline**, because
+    a stop arrives during startup as readily as during the frame loop. `build_pipeline`
+    loads two ONNX models (~187 MB together) and opens a capture, so it is where a worker
+    spends much of its first seconds — and a SIGTERM there used to raise
+    `KeyboardInterrupt` straight out of this function past no `finally` at all: the row
+    left on OK, no `camera_worker_stopped`, and a traceback the unfixed version did not
+    even produce. Reproduced and then fixed in `tests/test_camera_worker_process.py`,
+    which signals a real worker in each phase and asserts on the row and the log line.
+    That file is the only thing that can test any of this: the body below is
+    `# pragma: no cover` precisely because it is a process entry point, so the two
+    in-process tests of the handler pass whether or not this function installs it.
+    """
     configure_logging(f"{SERVICE}-{camera_id}")
     _stop_on_sigterm()
-    settings = load_settings()
-    factory = make_session_factory(make_engine(settings.database_url))
-    with factory() as db:
-        camera = db.get(Camera, camera_id)
-        if camera is None:
-            log.error("camera_missing", camera_id=camera_id)
-            return
-        db.expunge(camera)
-
-    # SAC-57: no media root, no clip knobs. An uncertainty is a sentence on a row
-    # now, not twenty seconds of video, so AlertService has nothing to configure.
-    alerts = AlertService(factory, make_redis(settings.redis_url))
-    pipeline = build_pipeline(settings, factory, camera, session_id=NO_SESSION)
-    # Built after the pipeline so it can be handed the pipeline's own CameraHealth: the
-    # low-rate warning has to reach the burned-in overlay, not only the camera card.
-    reporter = LiveReporter(settings, factory, camera, health=pipeline.health)
-    gate = pipeline.sink if isinstance(pipeline.sink, SessionGatedSink) else None
-    assignments = AssignmentListener(make_redis(settings.redis_url), camera.area_id)
-    # FS-901 stills are taken by the PRIMARY only. A secondary would write a second
-    # pair of "first sighting" images for the same truck, and Session detail shows the
-    # first match of each kind — so which camera's view an operator saw would depend
-    # on insertion order.
-    images = (
-        VehicleImageCapture(factory, settings.media_root, camera.id) if camera.is_primary else None
-    )
-    # Adopt whatever is already open BEFORE the first frame, so a restart mid-load
-    # keeps counting instead of waiting for the next transition.
-    opening = assignments.current(factory)
-    pipeline.session_id = opening
-    if gate is not None:
-        gate.session_id = opening
-    if images is not None and opening != NO_SESSION:
-        # A restart mid-load has already missed the arrival window, so the first
-        # sighting is genuinely gone. Opening the capture anyway is still right: the
-        # final image is the one that shows the loaded truck, and that is still ahead.
-        images.session_opened(opening, time.time())
-    if opening != NO_SESSION:
-        # Seed the burned-in NET from the durable counters. `opening_counters` exists
-        # for exactly this and was unset, so a worker restarted mid-load drew NET 0
-        # over the video until it happened to commit something — and that video is
-        # the evidence an operator shows at the gate.
-        # `seed_counters`, not `opening_counters = ...`: the field is read once in
-        # __post_init__, so assigning it here changed nothing and the overlay kept
-        # drawing NET 0. See CameraPipeline.seed_counters.
-        pipeline.seed_counters(*_durable_counters(factory, opening))
-        log.info(
-            "adopted_open_session",
-            camera_id=camera_id,
-            session_id=opening,
-            opening_counters=pipeline.opening_counters,
-        )
-
-    def on_uncertainty(code: str, track_id: int, detail: str, wall_ts: float) -> None:
-        """Put an FS-601 counting uncertainty into the review queue (FS-604).
-
-        This is the consumer that did not exist. The FSM decided these, the pipeline
-        collected them into `result.alerts`, and nothing read the list — so six of the
-        ten catalogue codes had no producer, the live path never wrote an alert row,
-        and BRD metric M3 (flagged-error coverage) was zero by construction. A count
-        the system itself judged doubtful reached the operator looking as sound as any
-        other.
-
-        Declined when no session is open: an uncertainty about a crossing that belongs
-        to no load has nothing to attach to, and `alerts.session_id` is a foreign key.
-        """
-        session = pipeline.session_id
-        if session == NO_SESSION:
-            return
-        message = UNCERTAINTY_MESSAGES.get(code, "The system was not confident about a crossing")
-        if detail:
-            message = f"{message} — {detail}"
-        try:
-            alerts.raise_uncertainty(
-                code,
-                session_id=session,
-                camera_id=camera_id,
-                message=f"{message} (track {track_id})",
-            )
-        except Exception as exc:  # noqa: BLE001 - a flag failing must not stop counting
-            log.error("uncertainty_alert_failed", code=code, session_id=session, error=str(exc))
-
-    def on_frame(observation, image) -> None:  # noqa: ANN001
-        assigned = assignments.poll()
-        if assigned is not None:
-            previous = pipeline.session_id
-            pipeline.session_id = assigned
-            if gate is not None:
-                gate.session_id = assigned
-            if assigned != NO_SESSION and assigned != previous:
-                _adopt_preexisting(pipeline, factory, observation, assigned)
-            if images is not None and assigned != previous:
-                # The transition IS the trigger. A session that closes writes its
-                # stills now, because the frames they are cut from are in memory and
-                # will not be a moment later.
-                if previous != NO_SESSION:
-                    images.session_closed(observation.ts)
-                if assigned != NO_SESSION:
-                    images.session_opened(assigned, observation.ts)
-            log.info("session_assigned", camera_id=camera_id, session_id=assigned)
-        if images is not None:
-            images.offer(observation.ts, image, observation.vehicles)
-        reporter.on_frame(observation, image)
-
-    pipeline.on_frame = on_frame
-    pipeline.persist_last_frame_ts = reporter.persist_last_frame_ts
-    pipeline.last_frame_ts_interval_s = LAST_FRAME_INTERVAL_S
-    pipeline.on_alert = reporter.on_alert
-    # Only the primary raises counting uncertainties. A secondary runs the same FSM
-    # for failover warmth (FS-501), so leaving this wired on both would file two
-    # alerts per ambiguous crossing and double the review queue.
-    if camera.is_primary:
-        pipeline.on_uncertainty = on_uncertainty
-
-    # SAC-48. Now that the reporter exists, let the source tell it when it is waiting for
-    # a publisher. This is the only path by which that state can reach the screen: it is
-    # true exactly when no frames are arriving, so nothing driven by `on_frame` can see it.
-    source = pipeline.source
-    if hasattr(source, "on_waiting"):
-        source.on_waiting = reporter.set_waiting
-
-    log.info("camera_worker_started", camera_id=camera_id, primary=camera.is_primary)
-    reporter.set_status("OK")
+    #: What the shutdown path has to work with, filled in as startup produces it. A stop
+    #: before the reporter exists can only log — there is no database connection yet —
+    #: which is why the reporter is built as early as it can be rather than last.
+    reporter: LiveReporter | None = None
+    images: VehicleImageCapture | None = None
     try:
+        settings = load_settings()
+        factory = make_session_factory(make_engine(settings.database_url))
+        with factory() as db:
+            camera = db.get(Camera, camera_id)
+            if camera is None:
+                log.error("camera_missing", camera_id=camera_id)
+                return
+            db.expunge(camera)
+
+        # Built here rather than after the pipeline so the OFFLINE write exists BEFORE the
+        # longest phase of startup instead of after it. Its one dependency on the pipeline
+        # — the CameraHealth the low-rate warning is written to — is attached below, once
+        # there is a pipeline to take it from.
+        reporter = LiveReporter(settings, factory, camera)
+        # SAC-57: no media root, no clip knobs. An uncertainty is a sentence on a row
+        # now, not twenty seconds of video, so AlertService has nothing to configure.
+        alerts = AlertService(factory, make_redis(settings.redis_url))
+        pipeline = build_pipeline(settings, factory, camera, session_id=NO_SESSION)
+        # The low-rate warning has to reach the burned-in overlay, not only the camera
+        # card, and the health it is written to belongs to the pipeline.
+        reporter.watch(pipeline.health)
+        gate = pipeline.sink if isinstance(pipeline.sink, SessionGatedSink) else None
+        assignments = AssignmentListener(make_redis(settings.redis_url), camera.area_id)
+        # FS-901 stills are taken by the PRIMARY only. A secondary would write a second
+        # pair of "first sighting" images for the same truck, and Session detail shows the
+        # first match of each kind — so which camera's view an operator saw would depend
+        # on insertion order.
+        images = (
+            VehicleImageCapture(factory, settings.media_root, camera.id)
+            if camera.is_primary
+            else None
+        )
+        # Adopt whatever is already open BEFORE the first frame, so a restart mid-load
+        # keeps counting instead of waiting for the next transition.
+        opening = assignments.current(factory)
+        pipeline.session_id = opening
+        if gate is not None:
+            gate.session_id = opening
+        if images is not None and opening != NO_SESSION:
+            # A restart mid-load has already missed the arrival window, so the first
+            # sighting is genuinely gone. Opening the capture anyway is still right: the
+            # final image is the one that shows the loaded truck, and that is still ahead.
+            images.session_opened(opening, time.time())
+        if opening != NO_SESSION:
+            # Seed the burned-in NET from the durable counters. `opening_counters` exists
+            # for exactly this and was unset, so a worker restarted mid-load drew NET 0
+            # over the video until it happened to commit something — and that video is
+            # the evidence an operator shows at the gate.
+            # `seed_counters`, not `opening_counters = ...`: the field is read once in
+            # __post_init__, so assigning it here changed nothing and the overlay kept
+            # drawing NET 0. See CameraPipeline.seed_counters.
+            pipeline.seed_counters(*_durable_counters(factory, opening))
+            log.info(
+                "adopted_open_session",
+                camera_id=camera_id,
+                session_id=opening,
+                opening_counters=pipeline.opening_counters,
+            )
+
+        def on_uncertainty(code: str, track_id: int, detail: str, wall_ts: float) -> None:
+            """Put an FS-601 counting uncertainty into the review queue (FS-604).
+
+            This is the consumer that did not exist. The FSM decided these, the pipeline
+            collected them into `result.alerts`, and nothing read the list — so six of the
+            ten catalogue codes had no producer, the live path never wrote an alert row,
+            and BRD metric M3 (flagged-error coverage) was zero by construction. A count
+            the system itself judged doubtful reached the operator looking as sound as any
+            other.
+
+            Declined when no session is open: an uncertainty about a crossing that belongs
+            to no load has nothing to attach to, and `alerts.session_id` is a foreign key.
+            """
+            session = pipeline.session_id
+            if session == NO_SESSION:
+                return
+            message = UNCERTAINTY_MESSAGES.get(
+                code, "The system was not confident about a crossing"
+            )
+            if detail:
+                message = f"{message} — {detail}"
+            try:
+                alerts.raise_uncertainty(
+                    code,
+                    session_id=session,
+                    camera_id=camera_id,
+                    message=f"{message} (track {track_id})",
+                )
+            except Exception as exc:  # noqa: BLE001 - a flag failing must not stop counting
+                log.error("uncertainty_alert_failed", code=code, session_id=session, error=str(exc))
+
+        def on_frame(observation, image) -> None:  # noqa: ANN001
+            assigned = assignments.poll()
+            if assigned is not None:
+                previous = pipeline.session_id
+                pipeline.session_id = assigned
+                if gate is not None:
+                    gate.session_id = assigned
+                if assigned != NO_SESSION and assigned != previous:
+                    _adopt_preexisting(pipeline, factory, observation, assigned)
+                if images is not None and assigned != previous:
+                    # The transition IS the trigger. A session that closes writes its
+                    # stills now, because the frames they are cut from are in memory and
+                    # will not be a moment later.
+                    if previous != NO_SESSION:
+                        images.session_closed(observation.ts)
+                    if assigned != NO_SESSION:
+                        images.session_opened(assigned, observation.ts)
+                log.info("session_assigned", camera_id=camera_id, session_id=assigned)
+            if images is not None:
+                images.offer(observation.ts, image, observation.vehicles)
+            reporter.on_frame(observation, image)
+
+        pipeline.on_frame = on_frame
+        pipeline.persist_last_frame_ts = reporter.persist_last_frame_ts
+        pipeline.last_frame_ts_interval_s = LAST_FRAME_INTERVAL_S
+        pipeline.on_alert = reporter.on_alert
+        # Only the primary raises counting uncertainties. A secondary runs the same FSM
+        # for failover warmth (FS-501), so leaving this wired on both would file two
+        # alerts per ambiguous crossing and double the review queue.
+        if camera.is_primary:
+            pipeline.on_uncertainty = on_uncertainty
+
+        # SAC-48. Now that the source exists, let it tell the reporter when it is waiting
+        # for a publisher. This is the only path by which that state can reach the screen:
+        # it is true exactly when no frames are arriving, so nothing driven by `on_frame`
+        # can see it.
+        source = pipeline.source
+        if hasattr(source, "on_waiting"):
+            source.on_waiting = reporter.set_waiting
+
+        log.info("camera_worker_started", camera_id=camera_id, primary=camera.is_primary)
+        reporter.set_status("OK")
         pipeline.run()
     except KeyboardInterrupt:
         # SIGTERM, or Ctrl-C in a terminal. Not a fault: it is somebody stopping this
-        # camera, and the `finally` below is the whole point of catching it here.
+        # camera, and the `finally` below is the whole point of catching it here. Caught
+        # rather than left to propagate so the process also exits 0 — the supervisor logs
+        # `camera_worker_died` with an exit code, and an ordinary stop is not a death.
         log.info("camera_worker_stopping", camera_id=camera_id)
     finally:
         # A worker stopping mid-session still holds the best frames it saw. Writing
         # them is better than discarding them: a session that ends because the process
         # died is exactly the one somebody will want a picture of.
+        #
+        # Guarded, which it was not: this step writes files and rows of its own, and a
+        # failure in it must not cost the status write below — the one part of a shutdown
+        # anybody can see.
         if images is not None:
-            images.session_closed()
-        # The worker is stopping, so the camera is no longer being watched. Saying so
-        # is the whole point: a stale OK is what this module exists to prevent.
-        reporter.set_status("OFFLINE")
-        # And it is no longer WAITING either — a stopped worker is not about to receive a
-        # frame, so leaving the flag set would put "press start on the phone" on screen for
-        # a camera nothing is reading.
-        reporter.set_waiting(False)
+            try:
+                images.session_closed()
+            except Exception as exc:  # noqa: BLE001 - a lost still is not a lost shutdown
+                log.warning("final_images_failed", camera_id=camera_id, error=str(exc))
+        if reporter is not None:
+            # The worker is stopping, so the camera is no longer being watched. Saying so
+            # is the whole point: a stale OK is what this module exists to prevent.
+            reporter.set_status("OFFLINE")
+            # And it is no longer WAITING either — a stopped worker is not about to receive a
+            # frame, so leaving the flag set would put "press start on the phone" on screen for
+            # a camera nothing is reading.
+            reporter.set_waiting(False)
         log.warning("camera_worker_stopped", camera_id=camera_id)
 
 
