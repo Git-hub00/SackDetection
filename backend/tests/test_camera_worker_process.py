@@ -98,12 +98,20 @@ class StubPipeline:
         self.source = object()  # no `on_waiting`, so run() leaves it alone
         self.session_id = worker.NO_SESSION
         self.opening_counters = (0, 0)
+        # SAC-75: `run()` builds its own `PipelineResult` bounded by `retain`, and asks the
+        # calibration whether this camera's truck bed was traced by hand.
+        self.retain = 512
+        self.calibration = None
 
     def seed_counters(self, loaded, removed):
         pass
 
-    def run(self):
+    def iter_frames(self, result):
+        # SAC-75: `run()` drives the loop itself now, over a result it holds, so that a
+        # load's coverage note can be taken from the counters mid-run. The frame loop is
+        # still where a signal has to land, so this is still where the phase parks.
         park("running")
+        return iter(())
 
 
 real_load_settings = worker.load_settings

@@ -74,6 +74,14 @@ what it is — **the part of the picture this camera watches** — and, where it
 the pair, **the two shapes marked out on this camera**. That phrase carries the whole
 difference between this state and the other three, which each name one thing the operator
 drew or did not draw.
+
+That "true in its own state" rule is also why there are two report classes and not one. The
+same four states arise on an **uploaded file** and on a **live load** (SAC-75), decided
+from the same counters by the same code — but a file can be put through again and a truck
+that has already been driven away cannot, and "this video" is not what an operator calls
+the load that was at the bay ten minutes ago. So the *judgement* is inherited whole and the
+handful of *words* that differ are class attributes: `RegionReport` speaks about a file,
+`LiveLoadReport` about a load, and neither can reach a verdict the other would not.
 """
 
 from __future__ import annotations
@@ -160,6 +168,30 @@ class RegionReport:
     #: with no camera named there is no stored bed to use and none to draw on either.
     camera_named: bool
 
+    # ── The words that are not the same for a live load ────────────────────────
+    #
+    # SAC-75. Deliberately class attributes and NOT fields: a field would put the choice
+    # of words in every caller's argument list, where the two that matter (`uploads.py`
+    # and the live worker) would each be free to pick either — and a live load told to
+    # "put the file through again" names a screen that holds no such file. As attributes,
+    # the choice is the class, `LiveLoadReport` overrides exactly these six, and the case
+    # analysis below is inherited whole so the two cannot come to different verdicts.
+    #
+    # Unannotated on purpose: an annotation would make each of them a dataclass field.
+
+    #: What was analysed, in the operator's word for it.
+    SUBJECT = "video"
+    #: The thing a partial count does not cover the whole of.
+    WHOLE = "file"
+    #: What the contradiction rules OUT, having ruled the truck bed in.
+    NOT_ABOUT = "the video"
+    #: Whose picture a bed that covers nothing was measured against.
+    PICTURE = "this video's picture"
+    #: What to do once the bed has been marked out.
+    AFTER_MARKING = "and put the file through again."
+    #: What to do once a bed that covers nothing has been looked at.
+    AFTER_CHECKING = "and put the file through again."
+
     @property
     def region_never_existed(self) -> bool:
         """Case 1. A run that analysed nothing is not this case — it is a different fault.
@@ -243,8 +275,8 @@ class RegionReport:
         """
         if self.region_never_existed:
             parts = [
-                f"No sacks were counted on this video: {self._cause()}, so there was "
-                "nowhere for a sack to be counted onto.",
+                f"No sacks were counted on this {self.SUBJECT}: {self._cause()}, so "
+                "there was nowhere for a sack to be counted onto.",
                 self._contradiction(),
                 self._fix(),
             ]
@@ -256,10 +288,10 @@ class RegionReport:
             # truck the detector found for part of the run.
             return (
                 NOTE_PART_OF_THE_VIDEO,
-                "The truck was only in shot for part of this video — "
+                f"The truck was only in shot for part of this {self.SUBJECT} — "
                 f"{_plural(self.frames_with_region)} of the "
                 f"{_plural(self.frames_analysed)} frames looked at — so this is a count of "
-                "that part and not of the whole file.",
+                f"that part and not of the whole {self.WHOLE}.",
             )
         if self.bed_was_never_watched:
             # Same three parts in the same order as case 1 — what happened, the numbers,
@@ -272,14 +304,15 @@ class RegionReport:
             # explanation the operator has to confirm on their own picture.
             return (
                 NOTE_BED_NOT_WATCHED,
-                "No sacks were counted on this video: every sack seen was outside the part "
-                "of the picture this camera watches, so none of them could be counted onto "
+                f"No sacks were counted on this {self.SUBJECT}: every sack seen was "
+                "outside the part of the picture this camera watches, so none of them "
+                "could be counted onto "
                 "the truck bed marked out for this camera. Sacks were in the picture and "
                 f"outside the watched part on {_plural(self.frames_with_sacks_thrown_away)} "
                 f"of the {_plural(self.frames_analysed)} frames looked at, so this count of "
                 "nothing is about the two shapes marked out on this camera and not about "
-                "the video. Check that the part of the picture being watched takes in the "
-                "whole truck bed, and put the file through again.",
+                f"{self.NOT_ABOUT}. Check that the part of the picture being watched takes "
+                f"in the whole truck bed, {self.AFTER_CHECKING}",
             )
         return None
 
@@ -320,7 +353,7 @@ class RegionReport:
         # marked-out shape covers no area at this video's frame size, which the calibration
         # endpoint refuses at save time. Said plainly rather than answered with either
         # sentence above, both of which would be false here.
-        return "the truck bed marked out for this camera covers nothing on this video's picture"
+        return f"the truck bed marked out for this camera covers nothing on {self.PICTURE}"
 
     def _contradiction(self) -> str:
         """The run reporting on itself, and the whole point of this module.
@@ -339,7 +372,7 @@ class RegionReport:
         return (
             f"Sacks were in the picture on {_plural(self.frames_with_sacks)} of the "
             f"{_plural(self.frames_analysed)} frames looked at, so this count of nothing is "
-            "about the truck bed and not about the video."
+            f"about the truck bed and not about {self.NOT_ABOUT}."
         )
 
     def _fix(self) -> str:
@@ -350,5 +383,45 @@ class RegionReport:
                 "camera's picture, and put the file through again."
             )
         if not self.bed_traced:
-            return "Mark out the truck bed on this camera's picture and put the file through again."
-        return "Check the marked-out bed on this camera and put the file through again."
+            return f"Mark out the truck bed on this camera's picture {self.AFTER_MARKING}"
+        return f"Check the marked-out bed on this camera {self.AFTER_CHECKING}"
+
+
+@dataclass(frozen=True)
+class LiveLoadReport(RegionReport):
+    """The same three states, said about a **live load** instead of an uploaded file.
+
+    SAC-75. `80d68cd` gave an uploaded video a sentence explaining its zero and left the
+    live path silent, and the live path is the one a mill meets first: somebody connects a
+    bed-mounted camera, before anybody has told them a bed has to be traced, and the first
+    real truck of the day closes at 0 with a green dot and nothing said.
+
+    **It overrides words, never judgement.** Every property and method that decides
+    anything — `region_never_existed`, `region_was_partial`, `_verdict` and the three parts
+    of case 1's sentence — is inherited unchanged, so a state that speaks on an upload
+    speaks here and a genuine zero stays silent on both. A subclass that overrode
+    `_verdict` would be the second copy of the decision this module exists to prevent, and
+    a note kind is *not* overridden either: the load page matches on the same two literals
+    whichever path wrote them.
+
+    What differs is what is true. There is no file to put through again — the truck has
+    gone — so the fix names the next load; and the count is a load's, not a video's.
+
+    `camera_named` is always True on this path and there is no branch for False: a live
+    load is opened by a camera worker for one camera, so the state "no camera was named"
+    cannot arise. Passing False here would produce a sentence telling somebody to say
+    which camera a live feed came from.
+    """
+
+    SUBJECT = "load"
+    WHOLE = "load"
+    #: Not "the video": there is none to be about. What the contradiction rules out on a
+    #: live load is the camera's view of the bay — sacks were plainly in it, so a count of
+    #: nothing is about the bed that was never marked out and not about what was seen.
+    NOT_ABOUT = "what the camera saw"
+    PICTURE = "this camera's picture"
+    #: The load is over and cannot be recounted; what marking the bed out buys is the next
+    #: one. Saying "put the file through again" here would send an operator looking for an
+    #: upload of a live truck.
+    AFTER_MARKING = "so the next load can be counted."
+    AFTER_CHECKING = "before the next load."

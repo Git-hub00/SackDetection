@@ -14,6 +14,11 @@ offline run does not:
    one that has been unplugged since Tuesday.
 4. **Capture the FS-901 vehicle stills.** Only the live path sees the truck arrive
    and leave, so this is the only place FR-1303's first/final images can be taken.
+5. **Measure each load's own counting coverage and say when a zero could not have
+   been anything else** (SAC-75, `LoadCoverage`). One pipeline serves every load this
+   worker ever sees, so the pipeline's `frames_with_region` / `frames_with_sacks` are
+   worker-LIFETIME figures; a load's own share has to be windowed between the frame
+   its session attaches on and the frame it detaches on, which only this module knows.
 
 Only the **primary** camera commits counts (FS-501). A secondary runs the identical
 pipeline into a `ShadowSink`, so it is warm and correct for failover but cannot
@@ -26,6 +31,7 @@ import json
 import signal
 import time
 from collections import deque
+from dataclasses import dataclass
 
 import structlog
 
@@ -301,6 +307,212 @@ class SessionGatedSink(CommitSink):
         # assignment listener keeps in step; re-stamping here means a stale pipeline
         # field can never outvote the assignment.
         return self._inner.commit(_replace(draft, session_id=self.session_id))
+
+
+@dataclass(frozen=True)
+class RegionCounters:
+    """The frame counts a coverage note rests on, read at one instant.
+
+    Read off `PipelineResult`, never recomputed. The pipeline decides what each of them
+    means — "a non-degenerate zone for the FSM to test a sack against", "a sack the
+    loading-zone filter threw away" — and a second opinion here would be a measurement
+    that could disagree with the one the count itself was taken from.
+
+    One field per counter `RegionReport` requires, and adding a counter there means adding
+    one here. `RegionReport` takes no defaults, deliberately, so a measurement this class
+    forgets to window is a `TypeError` naming the field rather than a load quietly reported
+    against the wrong span.
+    """
+
+    frames_analysed: int = 0
+    frames_with_region: int = 0
+    frames_with_sacks: int = 0
+    #: SAC-76's measurement, windowed the same way as the rest. Frames on which a sack was
+    #: in the picture and the loading-zone filter discarded it before the bed could be
+    #: tested against it. Needed live for the same reason it is needed on an upload — both
+    #: shapes come from the same `camera.calibration`, which the live worker reads — and it
+    #: has to be per-load for the same reason as the others: measured over a worker's
+    #: lifetime, one badly drawn week would push every later load over the "the two shapes
+    #: disagree" threshold.
+    frames_with_sacks_thrown_away: int = 0
+
+    @classmethod
+    def read(cls, result) -> RegionCounters:  # noqa: ANN001
+        """The counters as they stand now, defensively: a stub result reads as zeros."""
+        return cls(
+            frames_analysed=int(getattr(result, "frames_processed", 0) or 0),
+            frames_with_region=int(getattr(result, "frames_with_region", 0) or 0),
+            frames_with_sacks=int(getattr(result, "frames_with_sacks", 0) or 0),
+            frames_with_sacks_thrown_away=int(
+                getattr(result, "frames_with_sacks_outside_zone", 0) or 0
+            ),
+        )
+
+    def since(self, opened: RegionCounters) -> RegionCounters:
+        """This reading minus the one taken when the load opened — the load's own span.
+
+        Subtraction rather than zeroing the pipeline's fields, and the difference matters:
+        these counters are also what `stopped_on_error`, the health card and any future
+        worker-lifetime report read, so resetting them in place would make a load's note
+        correct by making every other reader of them wrong. The counters only ever
+        increase, so a difference between two readings is exactly the frames between them.
+
+        `max(0, ...)` guards the one case that would produce a lie rather than an error: a
+        counter that somehow went backwards would otherwise yield a negative numerator and
+        a note reading "-4 of the 96 frames looked at".
+        """
+        return RegionCounters(
+            frames_analysed=max(0, self.frames_analysed - opened.frames_analysed),
+            frames_with_region=max(0, self.frames_with_region - opened.frames_with_region),
+            frames_with_sacks=max(0, self.frames_with_sacks - opened.frames_with_sacks),
+            frames_with_sacks_thrown_away=max(
+                0, self.frames_with_sacks_thrown_away - opened.frames_with_sacks_thrown_away
+            ),
+        )
+
+
+class LoadCoverage:
+    """Whether each live load could be counted at all, measured over that load (SAC-75).
+
+    ## What this is for
+
+    `80d68cd` made an uploaded video explain its zero. The live path had no equivalent, so
+    a load opened on a bed-mounted camera whose bed has never been traced closed at **0**
+    with a green dot and nothing said — and that is the state a mill meets first, because
+    the upload path is the diagnostic tool and the live path is the product. On the product
+    owner's own footage the detector put sacks on 1,770 of 1,775 frames and the count was
+    still zero: with no hand-traced bed FS-306 derives the counting region from a *detected
+    vehicle*, and the shipped detector has no `vehicle` class at all.
+
+    ## Why it needed its own machinery rather than the upload path's
+
+    The upload path builds one `CameraPipeline` and one `PipelineResult` per file, so
+    `frames_with_region` and `frames_with_sacks` are that file's own measurements. A live
+    worker builds **one** of each for its whole lifetime and swaps `session_id` in and out
+    as loads open and close, so the same fields are worker-lifetime figures — a worker up
+    since Tuesday has seen a hundred trucks in them. Reporting them against one load would
+    state a proportion measured over a different span: a number that looks like evidence
+    and is not, which is the failure this project keeps finding. So the reading is windowed
+    between the frame the session attached on and the frame it detached on, and the note
+    carries only that.
+
+    ## Where the judgement lives
+
+    Not here. `follow` measures and `_write` persists; which state a load ended in, and the
+    sentence for it, come from `counting_region.LiveLoadReport` — the same case analysis,
+    inherited whole, that the upload path uses. In particular a **genuine** zero (a region
+    that was there throughout, nothing crossing it and nothing thrown away on the way in)
+    gets no note here for the same reason it gets none there: a warning printed on every
+    zero is worth exactly what no warning is worth.
+
+    Every counter that analysis needs therefore has to be windowed here, and a new one
+    arriving there is a `TypeError` naming it rather than a load reported over the wrong
+    span — which is how SAC-76's `frames_with_sacks_outside_zone` came to be measured per
+    load on this path as well as per file on the other.
+    """
+
+    #: Session ids already reported on, newest last. Bounded because a worker runs for
+    #: months: one entry per load and nothing to evict it would be a list that only grows.
+    #: FS-403 lets a completed session REOPEN inside half an hour, which the worker sees as
+    #: an attach to an id it has already closed — so without this a re-associated load
+    #: would collect a second note, measured over the second half of itself, sitting under
+    #: the first and disagreeing with it about the same truck.
+    RECENT_LOADS = 64
+
+    def __init__(self, factory, *, camera_id: int, calibration) -> None:  # noqa: ANN001
+        self._factory = factory
+        self._camera_id = camera_id
+        #: Read ONCE, from the calibration this pipeline is actually counting with, rather
+        #: than from the camera row at write time. An operator who traces the bed while a
+        #: truck is being loaded has not changed the run that is finishing, and a note that
+        #: named the fix from a bed traced after the load began would describe a different
+        #: load. Same rule, and the same reason, as `uploads._region_note`.
+        self._bed_traced = bool(getattr(calibration, "uses_fixed_bed", False))
+        self._session_id = NO_SESSION
+        self._opened_at = RegionCounters()
+        self._reported: deque[int] = deque(maxlen=self.RECENT_LOADS)
+
+    def follow(self, session_id: int, result) -> None:  # noqa: ANN001
+        """Re-base the counters on an assignment change, reporting the load that closed.
+
+        Called with every assignment the worker learns, and returns immediately when
+        nothing moved: the session manager republishes on any change to an area, so this
+        is reached with the same id repeatedly and re-basing then would silently shorten
+        the load's span to the gap between two identical messages.
+
+        Both ends in one method on purpose. A load closing IS another load's chance to
+        open — the worker can be moved straight from session A to session B between two
+        frames — so an `attach` and a `detach` a caller had to remember to pair would have
+        exactly one ordering that works and no way to notice the other.
+        """
+        if session_id == self._session_id:
+            return
+        closing, self._session_id = self._session_id, session_id
+        if closing != NO_SESSION:
+            self._write(closing, RegionCounters.read(result).since(self._opened_at))
+        # Re-based whichever way the transition went, including to NO_SESSION: the frames
+        # between one truck leaving and the next arriving belong to neither load, so they
+        # must not be sitting in the baseline when the next one opens.
+        self._opened_at = RegionCounters.read(result)
+
+    def _write(self, session_id: int, span: RegionCounters) -> None:
+        """Append this load's coverage note, if it has one to make.
+
+        Guarded whole. This runs inside `CameraPipeline.on_frame`, where a raise is
+        absorbed by the pipeline as a callback failure — but the frame callback also
+        publishes the live view and offers the FS-901 stills after this, and a database
+        that is briefly unreachable must cost a note rather than the picture on the wall.
+        """
+        if session_id in self._reported:
+            return
+        self._reported.append(session_id)
+        from app.services.counting_region import LiveLoadReport
+
+        note = LiveLoadReport(
+            frames_analysed=span.frames_analysed,
+            frames_with_region=span.frames_with_region,
+            frames_with_sacks=span.frames_with_sacks,
+            frames_with_sacks_thrown_away=span.frames_with_sacks_thrown_away,
+            bed_traced=self._bed_traced,
+            # A live load is always attributable to the camera that counted it, which is
+            # this one. The "no camera was named" state belongs to uploads alone.
+            camera_named=True,
+        ).note()
+        if note is None:
+            # Case 2: a region that was there throughout, nothing crossed it, and nothing
+            # thrown away on the way in. A real answer to a real question, and it gets no
+            # sentence.
+            return
+        try:
+            from app.services.session_store import SqlSessionStore
+            from app.services.sessions import SessionNote
+
+            SqlSessionStore(self._factory).append_note(
+                session_id,
+                # Through the store rather than a read-modify-write of `sessions.notes`:
+                # its append is a single `||` in SQL, so this note and one written by the
+                # session manager finalising the same load at the same moment concatenate
+                # instead of one erasing the other.
+                SessionNote(kind=note["kind"], message=note["message"], ts=time.time()),
+            )
+        except Exception as exc:  # noqa: BLE001 - a lost note must not stop counting
+            log.error(
+                "coverage_note_failed",
+                camera_id=self._camera_id,
+                session_id=session_id,
+                error=str(exc),
+            )
+            return
+        log.info(
+            "coverage_note_written",
+            camera_id=self._camera_id,
+            session_id=session_id,
+            kind=note["kind"],
+            frames_analysed=span.frames_analysed,
+            frames_with_region=span.frames_with_region,
+            frames_with_sacks=span.frames_with_sacks,
+            frames_with_sacks_thrown_away=span.frames_with_sacks_thrown_away,
+        )
 
 
 class AssignmentListener:
@@ -659,6 +871,99 @@ class LiveReporter:
             log.debug("publish_failed", error=str(exc))
 
 
+class FrameHandler:
+    """`CameraPipeline.on_frame` for a live worker: follow the assignment, then report.
+
+    A class rather than the closure it replaces, and the reason is the whole of SAC-75's
+    fifth acceptance criterion. Everything that happens at a session boundary happened
+    inside a closure defined in `run()` — which is a process entry point carrying
+    `# pragma: no cover`, so no in-process test could reach it. Three mechanisms lived in
+    there untested: FS-404's adoption of sacks already on the bed, FS-901's first/final
+    stills, and now the per-load coverage measurement. This project has already shipped
+    one fix that could be **deleted from `run()` with the whole suite still green**
+    (`5f0d204`: the SIGTERM handler). A writer wired up where nothing can see it is the
+    same defect, so the wiring moved to somewhere a test can hold it.
+
+    Order inside a transition is deliberate and is not alphabetical:
+
+    1. the session id reaches the pipeline and the sink, because a commit arriving on the
+       next frame must land on the right load;
+    2. the coverage counters are re-based, because that must survive a failure in either
+       of the steps below — a lost still must not cost the *next* load its measurement;
+    3. FS-404 ghosts, before the new load's first count can be decided;
+    4. the FS-901 stills, last of the four because they are cut from frames that are in
+       memory now and will not be a moment later, and because they write files.
+    """
+
+    def __init__(  # noqa: PLR0913 - each argument is a distinct collaborator
+        self,
+        *,
+        pipeline,  # noqa: ANN001
+        gate,  # noqa: ANN001
+        factory,  # noqa: ANN001
+        camera_id: int,
+        assignments,  # noqa: ANN001
+        result,  # noqa: ANN001
+        opening: int = NO_SESSION,
+        reporter=None,  # noqa: ANN001
+        images=None,  # noqa: ANN001
+    ) -> None:
+        self._pipeline = pipeline
+        self._gate = gate
+        self._factory = factory
+        self._camera_id = camera_id
+        self._assignments = assignments
+        #: The live worker's own `PipelineResult` — the object the pipeline counts into.
+        #: Held so `LoadCoverage` can read the counters mid-run: `CameraPipeline.run()`
+        #: creates the result internally and only returns it at end of stream, which for a
+        #: live camera is when the process is stopping. `run()` therefore drives
+        #: `iter_frames` with this one instead.
+        self._result = result
+        self._reporter = reporter
+        self._images = images
+        #: Built here and not handed in, so that there is no wiring between the frame
+        #: callback and the coverage writer for anybody to remove. A `LoadCoverage` passed
+        #: as an argument is a `LoadCoverage` that a later edit can stop passing, and this
+        #: project has already shipped a fix that could be disconnected from `run()` with
+        #: the whole suite still green.
+        self.coverage = LoadCoverage(factory, camera_id=camera_id, calibration=pipeline.calibration)
+        #: The session already open for this area when the worker started, if any. Its
+        #: baseline has to be taken before the first frame: `run()` adopts it directly
+        #: rather than through an assignment, so the transition below never happens for it.
+        #: The note it eventually gets then covers the frames THIS worker watched, which is
+        #: the only span it can honestly report — the frames before the restart were
+        #: counted by a process that is gone.
+        self.coverage.follow(opening, result)
+
+    def __call__(self, observation, image) -> None:  # noqa: ANN001
+        assigned = self._assignments.poll()
+        if assigned is not None:
+            previous = self._pipeline.session_id
+            self._pipeline.session_id = assigned
+            if self._gate is not None:
+                self._gate.session_id = assigned
+            # SAC-75. The load that just closed gets its coverage note here, from the
+            # frames counted since it opened. This is the only moment the worker knows a
+            # load has ended: the lifecycle is decided in another process, and a load is
+            # finalised there and then published to this one as an assignment change.
+            self.coverage.follow(assigned, self._result)
+            if assigned != NO_SESSION and assigned != previous:
+                _adopt_preexisting(self._pipeline, self._factory, observation, assigned)
+            if self._images is not None and assigned != previous:
+                # The transition IS the trigger. A session that closes writes its
+                # stills now, because the frames they are cut from are in memory and
+                # will not be a moment later.
+                if previous != NO_SESSION:
+                    self._images.session_closed(observation.ts)
+                if assigned != NO_SESSION:
+                    self._images.session_opened(assigned, observation.ts)
+            log.info("session_assigned", camera_id=self._camera_id, session_id=assigned)
+        if self._images is not None:
+            self._images.offer(observation.ts, image, observation.vehicles)
+        if self._reporter is not None:
+            self._reporter.on_frame(observation, image)
+
+
 def _stop_on_sigterm() -> None:  # pragma: no cover - signal wiring, see run()
     """Make SIGTERM run this process's shutdown path instead of skipping it.
 
@@ -827,29 +1132,27 @@ def run(camera_id: int) -> None:  # pragma: no cover - the loop is a process ent
             except Exception as exc:  # noqa: BLE001 - a flag failing must not stop counting
                 log.error("uncertainty_alert_failed", code=code, session_id=session, error=str(exc))
 
-        def on_frame(observation, image) -> None:  # noqa: ANN001
-            assigned = assignments.poll()
-            if assigned is not None:
-                previous = pipeline.session_id
-                pipeline.session_id = assigned
-                if gate is not None:
-                    gate.session_id = assigned
-                if assigned != NO_SESSION and assigned != previous:
-                    _adopt_preexisting(pipeline, factory, observation, assigned)
-                if images is not None and assigned != previous:
-                    # The transition IS the trigger. A session that closes writes its
-                    # stills now, because the frames they are cut from are in memory and
-                    # will not be a moment later.
-                    if previous != NO_SESSION:
-                        images.session_closed(observation.ts)
-                    if assigned != NO_SESSION:
-                        images.session_opened(assigned, observation.ts)
-                log.info("session_assigned", camera_id=camera_id, session_id=assigned)
-            if images is not None:
-                images.offer(observation.ts, image, observation.vehicles)
-            reporter.on_frame(observation, image)
+        # SAC-75. This worker's own result, and the reason it exists rather than being
+        # left to `pipeline.run()`: the region counters are ON the result, and a live
+        # camera's `run()` only hands it back at end of stream — which is the moment the
+        # process is stopping, long after every load it was meant to report on has closed.
+        # Imported in-function for the reason everything in `build_pipeline` is:
+        # `app.vision.pipeline` pulls in numpy, cv2 and the detector stack, and the
+        # supervisor imports this module to read `SERVICE` alone.
+        from app.vision.pipeline import PipelineResult
 
-        pipeline.on_frame = on_frame
+        result = PipelineResult(retain=pipeline.retain)
+        pipeline.on_frame = FrameHandler(
+            pipeline=pipeline,
+            gate=gate,
+            factory=factory,
+            camera_id=camera_id,
+            assignments=assignments,
+            result=result,
+            opening=opening,
+            reporter=reporter,
+            images=images,
+        )
         pipeline.persist_last_frame_ts = reporter.persist_last_frame_ts
         pipeline.last_frame_ts_interval_s = LAST_FRAME_INTERVAL_S
         pipeline.on_alert = reporter.on_alert
@@ -869,7 +1172,11 @@ def run(camera_id: int) -> None:  # pragma: no cover - the loop is a process ent
 
         log.info("camera_worker_started", camera_id=camera_id, primary=camera.is_primary)
         reporter.set_status("OK")
-        pipeline.run()
+        # `iter_frames(result)`, not `run()`, so the counters the coverage notes are taken
+        # from are on an object this function holds. Identical otherwise: `run()` is this
+        # loop over a result it makes itself, and `uploads.py` drives it the same way.
+        for _ in pipeline.iter_frames(result):
+            pass
     except KeyboardInterrupt:
         # SIGTERM, or Ctrl-C in a terminal. Not a fault: it is somebody stopping this
         # camera, and the `finally` below is the whole point of catching it here. Caught
