@@ -6,10 +6,23 @@
  *
  * Two things it must not do:
  *
- * * **It must not show a still frame that looks live.** The relay ends the response when
- *   the worker stops publishing, which fires `onerror` — and that is reported in words
- *   instead of leaving the last decoded frame on screen. A frozen picture of an empty bay
+ * * **It must not show a still frame that looks live.** A frozen picture of an empty bay
  *   is indistinguishable from a quiet one.
+ *
+ *   **`onError` is not what achieves that, and used to be described here as if it were.**
+ *   Measured in Chromium against the live relay: an `<img>` carrying
+ *   `multipart/x-mixed-replace` fires `load` once, for the first frame, and when the
+ *   relay ends the response — five seconds after the worker stops publishing — no
+ *   `error` follows, because a frame was already decoded and that makes the load a
+ *   success. So the handler below never runs for a camera that stops sending, and the
+ *   tile kept its last frame under a green "Live" dot indefinitely. What actually takes
+ *   the picture down is the CAMERA'S STATUS going stale-free: `useCameras` re-reads it on
+ *   the worker's own `camera` message and on a timer sized against the heartbeat TTL, and
+ *   every caller here renders `NoPicture` instead once `isConnected` is false.
+ *
+ *   `onError` is kept because it still fires for a request that fails outright — a 404
+ *   for a deleted camera, a refused connection, a proxy error — and that is worth
+ *   reporting in words too. It is a second line, not the mechanism.
  * * **It must not give up for good after a blip.** A camera that reconnects gets its
  *   picture back without a page reload, so the src is re-armed on a timer while the
  *   camera is otherwise reported as connected.

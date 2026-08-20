@@ -43,10 +43,19 @@ router = APIRouter(tags=["live"])
 EVENT_CHANNELS = ("ws:events", "ws:sessions", "ws:alerts", "ws:cameras", "ws:uploads")
 BOUNDARY = "sackcountframe"
 #: No new frame for this long and the relay ends the response. The worker refreshes
-#: the frame key every tick with a 10 s TTL, so an empty read means it has stopped —
-#: and ending the stream is what makes the browser's `onerror` fire, which is what
-#: puts the tile into its frozen-frame state. Holding the connection open would show
-#: a still picture that looks live instead.
+#: the frame key every tick with a 10 s TTL, so an empty read means it has stopped, and
+#: a response held open forever would keep a socket per dead camera per viewer.
+#:
+#: **It does NOT make the browser report the fault, and this comment used to say it
+#: did.** Measured in Chromium (1194) against this relay: an `<img>` carrying
+#: `multipart/x-mixed-replace` fires `load` once, for the first frame, and ending the
+#: response after that fires NO `error` event — a frame was already decoded, so the
+#: image load is a success and the last frame simply stays on screen. The frontend's
+#: `onError` handler therefore cannot be what takes a dead camera's picture down; the
+#: camera's own status, re-read from `/api/cameras` on the worker's `camera` message and
+#: on a timer, is (see `frontend/src/hooks/useCameras.ts`). Ending the response is still
+#: right — it releases the connection and stops a client waiting on a stream that has
+#: nothing behind it — but it is housekeeping, not the signal.
 FRAME_TIMEOUT_S = 5.0
 #: How long the WebSocket pump waits for a bus message before sending a ping. Also
 #: the unit of its hang detector (2x this) — the client's watchdog is sized against

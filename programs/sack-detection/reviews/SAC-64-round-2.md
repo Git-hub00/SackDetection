@@ -115,3 +115,37 @@ the gate reports **100.00%** on 484 statements and 162 branches across 143 tests
 comment above the step says that a red gate is not to be fixed by lowering fail-under,
 because the next person to meet this will meet it as a number three tenths of a percent
 short of a round one, which is exactly the shape of a threshold that gets nudged.
+
+### The re-run, driven by the workflow file
+
+The hand-made list is replaced by a runner that parses `ci.yml` and executes **every**
+`run:` step it finds, honouring each job's `env` and `working-directory`, and reporting
+steps skipped by an `if:` *separately* from steps that passed — a skipped step counted as
+passing is the same error with a different cause.
+
+It found two things the hand-made list could not have. The `frontend` job's real work —
+install, test, build, audit — was being **skipped**, because its guard reads
+`steps.detect.outputs.present` and the detecting step writes to `$GITHUB_OUTPUT`, which
+does not exist off a runner; the job had been recorded as passing on the strength of a step
+that never ran. And `pytest`/`mypy` on `PATH` resolve to **uv-managed tool environments**
+without the project's dependencies, which is why bare `mypy` reports five errors that
+`python3 -m mypy` does not and `pytest --cov` fails on "unrecognized arguments". Neither
+shim alters a command; that distinction is the point.
+
+**Result: 26 `run:` steps, 26 pass.** 23 in place, including `Tests` (154 s), the coverage
+gate, `nginx -t` under Docker, and the frontend job's install/test/build/audit (50 s).
+
+Three needed a clean Python environment and pass in one:
+
+| Step | In place | In a fresh venv |
+| --- | --- | --- |
+| `backend :: Install backend` | fails — cannot uninstall Debian's `pip 24.0`, "RECORD file not found" | **rc 0** |
+| `security :: Install backend` | fails — same, on Debian's `wheel` | **rc 0** |
+| `security :: pip-audit` (full environment) | 19 findings, every one a Debian system package outside the project's closure | **"No known vulnerabilities found"** |
+
+That is what `actions/setup-python` gives a runner, so the three are environment
+differences rather than defects. Worth stating precisely rather than as "all pass": the
+shipped-closure audit — the one that gates what actually deploys — passes **in place**, and
+it is the audit that matters. The full-environment audit's 19 findings are `pip`, `wheel`,
+`pyjwt`, `httplib2`, `idna` and `cryptography` as Debian ships them on this box. None is
+imported by anything in `backend/app`.

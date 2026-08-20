@@ -21,6 +21,7 @@ import { LoadActionDialogs, finishedWords, useLoadActions } from '../components/
 import { Btn, Card, CardBody, CardHead, EmptyBecause, Pill, Stat } from '../components/ui'
 import { useToast } from '../components/Toast'
 import { isoDayShort, figure, hhmm, loadCount, nfmt, plural } from '../format'
+import { useCameras } from '../hooks/useCameras'
 import { useFetch, useInterval } from '../hooks/useFetch'
 import { REFETCH_THROTTLE_MS, useRunningLoads } from '../hooks/useLoads'
 import { useLive, useLiveMessages } from '../ws/LiveContext'
@@ -37,7 +38,7 @@ export function Dashboard() {
 
   const today = useFetch(() => api.dashboardToday(), [resyncKey])
   const areas = useFetch(() => api.areas(), [resyncKey])
-  const cameras = useFetch(() => api.cameras(), [resyncKey])
+  const cameras = useCameras()
   const recent = useFetch(
     () => api.sessions({ type: 'LIVE', status: 'COMPLETED', per_page: 5 }),
     [resyncKey],

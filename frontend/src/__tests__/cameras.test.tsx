@@ -15,6 +15,7 @@ import { CameraTile } from '../components/CameraTile'
 import { PerCameraPane } from '../components/PerCamera'
 import { CameraDetail } from '../pages/CameraDetail'
 import { Cameras } from '../pages/Cameras'
+import { CAMERA_POLL_MS } from '../hooks/useCameras'
 import {
   area,
   areaToday,
@@ -749,5 +750,62 @@ describe('what a camera screen never says', () => {
     const words = view.container.textContent ?? ''
     for (const banned of ['model', 'accuracy', 'precision', 'recall', 'calibrat', 'bring-up', 'frames/second'])
       expect(words.toLowerCase()).not.toContain(banned)
+  })
+})
+
+/**
+ * SAC-68 · AC6. A camera that has stopped sending must stop looking live.
+ *
+ * Measured in Chromium against the real relay, and it is the reason these two tests
+ * exist: an `<img>` carrying `multipart/x-mixed-replace` fires `load` once, for the
+ * first frame, and when the relay ends the response — five seconds after the worker
+ * stops publishing — it fires NO `error`, because a frame was already decoded and that
+ * makes the load a success. So `CameraPicture`'s `onError` never runs for a camera that
+ * stops sending, and the tile kept its last frame under a green "Live" dot: the API said
+ * OFFLINE 20 s after the worker was killed and the screen still said Live 65 s later.
+ *
+ * What takes the picture down is the camera's STATUS being re-read. Both paths are
+ * pinned because they cover different deaths: a worker that stops (or a camera that goes
+ * quiet under a live worker) announces itself on the socket, and a worker that is killed
+ * outright announces nothing at all and is known only by its missing heartbeat.
+ */
+describe('a camera that stops sending stops looking live', () => {
+  it('re-reads the cameras when a worker announces its status changed', async () => {
+    let cameras = [camera({ status: 'OK' })]
+    api = fakeApi({ '/api/cameras': () => cameras, '/api/sessions': sessionsRoute([]) })
+    const { socket, view } = mount(<Cameras />)
+    await screen.findByText('Main gate — loading side')
+    expect(view.container.querySelector('img')).toHaveAttribute('src', '/api/live/stream/1.mjpeg')
+
+    // The message every camera worker already publishes on `ws:cameras`, which nothing
+    // in this application consumed.
+    cameras = [camera({ status: 'OFFLINE' })]
+    await act(async () => {
+      socket.emit({ t: 'camera', camera_id: 1, status: 'OFFLINE' })
+    })
+    await waitFor(() => expect(screen.getByText('No picture')).toBeInTheDocument())
+    expect(view.container.querySelector('img')).toBeNull()
+  })
+
+  it('re-reads them on a timer too, because a killed worker announces nothing', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    try {
+      let cameras = [camera({ status: 'OK' })]
+      api = fakeApi({ '/api/cameras': () => cameras, '/api/sessions': sessionsRoute([]) })
+      const { view } = mount(<Cameras />)
+      await screen.findByText('Main gate — loading side')
+      expect(view.container.querySelector('img')).not.toBeNull()
+
+      // No message: the process is gone. The API is the only one that knows, because the
+      // heartbeat stopped.
+      cameras = [camera({ status: 'OFFLINE' })]
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(CAMERA_POLL_MS + 1000)
+      })
+      await waitFor(() => expect(screen.getByText('No picture')).toBeInTheDocument())
+      expect(view.container.querySelector('img')).toBeNull()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })
