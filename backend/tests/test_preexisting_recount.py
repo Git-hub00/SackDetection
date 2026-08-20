@@ -45,6 +45,7 @@ product does not run. Anything quoted as a count now comes from the pipeline.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any
 
 import pytest
@@ -292,6 +293,29 @@ class TestAdoptPreexistingTiming:
         assert adopted == [[1, 2]]
         assert pipeline.fsm.tracks[1].is_ghost and pipeline.fsm.tracks[2].is_ghost
 
+    def test_a_first_frame_whose_sacks_are_all_off_the_bed_does_not_end_it(self) -> None:
+        """Measured on the owner's tailgate footage, and the reason the window is now
+        re-tried every frame rather than latched on the first sack-bearing one.
+
+        Frame one there holds exactly one `sack` box — the folded tarpaulin at the top
+        of the picture, centred *above* the traced bed. The old rule spent adoption on
+        that frame because it had *a* sack, found nothing on the bed, and never looked
+        again; the standing pile in plain view from frame one was never ghosted and
+        `preexisting_sacks` read false on a truck that arrived part-loaded.
+
+        "A sack is in the picture" and "a sack is on the bed" are different tests and
+        only the second one is FS-404's.
+        """
+        adopted: list[list[int]] = []
+        pipeline = self._pipeline(on_preexisting=adopted.append)
+        zones = {"bed": VehicleZone("bed", BED)}
+        off_bed = self._observation(0.0, [1])
+        off_bed = replace(off_bed, sacks=[replace(off_bed.sacks[0], zones={"bed": False})])
+        pipeline._maybe_adopt_preexisting(off_bed, zones)  # noqa: SLF001
+        assert adopted == []
+        pipeline._maybe_adopt_preexisting(self._observation(0.2, [1, 2]), zones)  # noqa: SLF001
+        assert adopted == [[1, 2]]
+
     def test_an_empty_first_frame_does_not_consume_the_chance(self) -> None:
         """A detector that misses the bed for one frame must not cost the whole
         standing load its ghost status."""
@@ -314,13 +338,46 @@ class TestAdoptPreexistingTiming:
         assert adopted == []
         assert 1 not in pipeline.fsm.tracks
 
-    def test_it_happens_at_most_once(self) -> None:
+    def test_each_sack_is_adopted_at_most_once(self) -> None:
+        """The invariant is per SACK, not per run of the rule.
+
+        This test used to assert that adoption happened at most once in total, which
+        made "a sack that appears on the bed on frame two" impossible to adopt — the
+        defect above. What must not happen is a sack being adopted twice, because the
+        second adoption would build a fresh `_Track` and drop the FS-304 dedup history
+        the first one carried.
+        """
         adopted: list[list[int]] = []
         pipeline = self._pipeline(on_preexisting=adopted.append)
         zones = {"bed": VehicleZone("bed", BED)}
         pipeline._maybe_adopt_preexisting(self._observation(0.0, [1]), zones)  # noqa: SLF001
-        pipeline._maybe_adopt_preexisting(self._observation(0.1, [2]), zones)  # noqa: SLF001
-        assert adopted == [[1]]
+        pipeline._maybe_adopt_preexisting(self._observation(0.1, [1, 2]), zones)  # noqa: SLF001
+        pipeline._maybe_adopt_preexisting(self._observation(0.2, [1, 2]), zones)  # noqa: SLF001
+        assert adopted == [[1], [2]]
+
+    def test_a_sack_that_crossed_in_during_the_window_is_still_not_adopted(self) -> None:
+        """The window is now re-tried every frame, so the guard that stops it
+        swallowing a real arrival has to be the one FS-404 always named: was this
+        sack ever seen OUTSIDE a zone. Nothing here relies on the timing.
+        """
+        adopted: list[list[int]] = []
+        pipeline = self._pipeline(on_preexisting=adopted.append)
+        zones = {"bed": VehicleZone("bed", BED)}
+        # Frame one: the sack is beside the truck, so the FSM records it as seen
+        # outside — exactly what `_step_track` does on the live path. A narrower bed
+        # than the module-level one, because "outside" has to exist to be observed.
+        narrow = Box(x1=100.0, y1=100.0, x2=300.0, y2=250.0)
+        pipeline.fsm.step(
+            FrameInput(
+                ts=0.0,
+                sacks=[SackObservation(1, (10.0, 10.0, 50.0, 50.0), 0.9)],
+                vehicles=[VehicleZone("bed", narrow)],
+            )
+        )
+        assert pipeline.fsm.tracks[1].seen_outside
+        pipeline._maybe_adopt_preexisting(self._observation(0.1, [1]), zones)  # noqa: SLF001
+        assert adopted == []
+        assert not pipeline.fsm.tracks[1].is_ghost
 
     def test_it_does_nothing_when_off(self) -> None:
         adopted: list[list[int]] = []
