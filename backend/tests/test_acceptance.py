@@ -128,6 +128,33 @@ class TestPerformance:
         """
         camera_id, session_id = a_session(factory)
         committer = EventCommitter(factory, Spy())
+
+        # Warm up before the measured window, and discard these.
+        #
+        # The first few commits against a cold PostgreSQL pay one-time costs the product
+        # never pays in production: page-cache misses, plan preparation, connection setup.
+        # Including them measures the age of the cluster rather than the latency of the
+        # commit, and it makes this test fail intermittently — it fired twice, once in
+        # review and once here, both times seconds after a cluster restart, while passing
+        # in isolation and passing the suite either side.
+        #
+        # This is deliberately NOT a widening of the 250 ms budget, which stays exactly as
+        # it was. A latency figure is only meaningful once the thing being measured is in
+        # the state it will actually run in, and in production this process has been up for
+        # hours before the first sack crosses a bed.
+        for warmup in range(5):
+            committer.commit(
+                EventDraft(
+                    session_id=session_id,
+                    camera_id=camera_id,
+                    track_id=900 + warmup,
+                    vehicle_label="Vehicle 1",
+                    type="LOAD",
+                    ts=datetime.now(UTC),
+                    confidence=0.9,
+                )
+            )
+
         timings: list[float] = []
         for track in range(20):
             draft = EventDraft(
