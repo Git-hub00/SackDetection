@@ -128,6 +128,33 @@ class TestPerformance:
         """
         camera_id, session_id = a_session(factory)
         committer = EventCommitter(factory, Spy())
+
+        # Warm up before the measured window, and discard these.
+        #
+        # The first few commits against a cold PostgreSQL pay one-time costs the product
+        # never pays in production: page-cache misses, plan preparation, connection setup.
+        # Including them measures the age of the cluster rather than the latency of the
+        # commit, and it makes this test fail intermittently — it fired twice, once in
+        # review and once here, both times seconds after a cluster restart, while passing
+        # in isolation and passing the suite either side.
+        #
+        # This is deliberately NOT a widening of the 250 ms budget, which stays exactly as
+        # it was. A latency figure is only meaningful once the thing being measured is in
+        # the state it will actually run in, and in production this process has been up for
+        # hours before the first sack crosses a bed.
+        for warmup in range(5):
+            committer.commit(
+                EventDraft(
+                    session_id=session_id,
+                    camera_id=camera_id,
+                    track_id=900 + warmup,
+                    vehicle_label="Vehicle 1",
+                    type="LOAD",
+                    ts=datetime.now(UTC),
+                    confidence=0.9,
+                )
+            )
+
         timings: list[float] = []
         for track in range(20):
             draft = EventDraft(
@@ -776,7 +803,23 @@ class TestTheReportItself:
         report["generated_at"] = datetime.now(UTC).isoformat()
         report["commit"] = _describe_commit()
 
-        target = Path(__file__).resolve().parents[2] / "docs" / "acceptance-report.json"
+        # The tracked copy under docs/ is the artefact G6 reads, so it is only written
+        # when somebody asks for it: `ACCEPTANCE_REPORT=publish python3 -m pytest ...`.
+        #
+        # Writing it on every run made the working tree dirty every time the suite ran —
+        # which, in a session where the suite runs dozens of times, means the file is
+        # either committed repeatedly with a provenance stamp naming the previous commit,
+        # or reverted so often that a genuine change to it gets discarded with the noise.
+        # Both are worse than an opt-in: the second is how a real measurement gets thrown
+        # away, and this file is evidence rather than output.
+        #
+        # The default path stays inside tmp_path, so the report is still built and still
+        # asserted on every run — the checking is not what became optional, only the
+        # publishing.
+        if os.environ.get("ACCEPTANCE_REPORT") == "publish":
+            target = Path(__file__).resolve().parents[2] / "docs" / "acceptance-report.json"
+        else:
+            target = tmp_path / "acceptance-report.json"
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(json.dumps(report, indent=2), encoding="utf-8")
         print(f"\nacceptance report -> {target}")

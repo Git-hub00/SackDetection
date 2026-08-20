@@ -13,5 +13,13 @@ export default defineConfig({
       '/ws': { target: 'ws://localhost:8080', ws: true },
     },
   },
-  test: { environment: 'jsdom', globals: true, setupFiles: ['./src/test-setup.ts'] },
+  test: {
+    environment: 'jsdom',
+    globals: true,
+    setupFiles: ['./src/test-setup.ts'],
+    // The stylesheet is part of what the tests assert on: the theme is eight palettes of
+    // CSS custom properties, and a token test with no stylesheet loaded can only check that
+    // an attribute was written. With this on, `index.css?raw` is the real file.
+    css: true,
+  },
 })

@@ -9,8 +9,9 @@
  * The contract for consumers:
  *
  * * `state` is what the feed is actually doing, which is NOT the same as what the
- *   socket object says. A screen that shows a number while `state !== 'open'` must
- *   show `StaleBadge` next to it.
+ *   socket object says. A screen that shows a live count while `state !== 'open'` must say so
+ *   next to the figure — `CountingPill` is what does that, and it is the only consumer that
+ *   needs to: it stops labelling the count as current and states when the last one arrived.
  *
  *   The distinction is the whole reason the watchdog below exists. `readyState` was
  *   the only staleness signal, and an open socket that has stopped delivering looks

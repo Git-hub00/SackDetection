@@ -14,7 +14,13 @@ dist/
 build/
 
 # Node / frontend
-node_modules/
+# No trailing slash, deliberately. `node_modules/` matches a DIRECTORY only, and a
+# symlink named node_modules is a file as far as git is concerned — so an agent that
+# symlinked frontend/node_modules at another tree's install had it committed by
+# `git add -A`, and once merged back into that same tree the link pointed at itself.
+# A self-referential symlink is not an obvious failure: `ls` reports one entry, and
+# vitest exits 216 with no output at all.
+node_modules
 frontend/dist/
 *.tsbuildinfo
 

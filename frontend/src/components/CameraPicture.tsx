@@ -1,0 +1,61 @@
+/**
+ * The camera's picture: an MJPEG stream in an `<img>`.
+ *
+ * `<img src>` carries multipart/x-mixed-replace natively, so there is no player to
+ * maintain and no canvas loop competing with the browser's own decoder.
+ *
+ * Two things it must not do:
+ *
+ * * **It must not show a still frame that looks live.** The relay ends the response when
+ *   the worker stops publishing, which fires `onerror` — and that is reported in words
+ *   instead of leaving the last decoded frame on screen. A frozen picture of an empty bay
+ *   is indistinguishable from a quiet one.
+ * * **It must not give up for good after a blip.** A camera that reconnects gets its
+ *   picture back without a page reload, so the src is re-armed on a timer while the
+ *   camera is otherwise reported as connected.
+ */
+
+import { useEffect, useState, type ReactNode } from 'react'
+import { liveStreamUrl, type Camera, type CameraStatus } from '../api/client'
+
+const REACHABLE: CameraStatus[] = ['OK', 'POOR_VIEW']
+
+/** Whether this camera is sending at all. `POOR_VIEW` still sends a picture — it is a
+ *  view worth improving, not a camera that is down. */
+export const isConnected = (camera: Camera | undefined): boolean =>
+  camera !== undefined && REACHABLE.includes(camera.status)
+
+/** How long before a dropped stream is tried again. */
+export const RETRY_MS = 10_000
+
+export function CameraPicture({ camera, alt }: { camera: Camera; alt?: string }) {
+  const [attempt, setAttempt] = useState(0)
+  const [dropped, setDropped] = useState(false)
+
+  useEffect(() => {
+    if (!dropped) return
+    const timer = window.setTimeout(() => {
+      setDropped(false)
+      setAttempt((n) => n + 1)
+    }, RETRY_MS)
+    return () => window.clearTimeout(timer)
+  }, [dropped])
+
+  if (dropped) return <NoPicture>The camera stopped sending — trying again</NoPicture>
+
+  return (
+    <img
+      // The attempt number is part of the URL so a retry is a new request rather than a
+      // cached response the browser answers instantly with the same dead stream.
+      src={attempt === 0 ? liveStreamUrl(camera.id) : `${liveStreamUrl(camera.id)}?try=${attempt}`}
+      alt={alt ?? `Live picture from ${camera.name}`}
+      onError={() => setDropped(true)}
+    />
+  )
+}
+
+/** The words in place of a picture. Never an empty black box: "no picture" and "nothing
+ *  is happening" look the same, and only one of them needs somebody to go and look. */
+export function NoPicture({ children }: { children: ReactNode }) {
+  return <span className="none">{children}</span>
+}
