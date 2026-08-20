@@ -38,8 +38,16 @@ export function countSheet(load: SessionDetail, pointName: string): string {
     // of both. A sheet somebody checks against a gate register cannot print 77 for a truck the
     // screen said took 40.
     `counted,${countedByCameras(load)}`,
-    `put on,${putOnTakenOff(load).loaded}`,
-    `taken off,${putOnTakenOff(load).removed}`,
+    // Withheld rather than printed as the session's own pair, which on a cross-checked load
+    // is both cameras added together: the very "77 for a truck that took 40" this header
+    // exists to avoid. `null` would render as the word null in a CSV somebody reads beside a
+    // gate register, so the absence is spelled out.
+    ...(putOnTakenOff(load).loaded === null
+      ? ['put on,not recorded', 'taken off,not recorded']
+      : [
+          `put on,${putOnTakenOff(load).loaded}`,
+          `taken off,${putOnTakenOff(load).removed}`,
+        ]),
     ...(correction
       ? [
           `corrected to,${correction.corrected_net}`,

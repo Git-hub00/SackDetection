@@ -131,16 +131,25 @@ export function countedByCameras(load: SessionSummary | SessionDetail): number {
  * The session columns are left exactly as they are; they mean what they mean.
  */
 export function putOnTakenOff(load: SessionSummary | SessionDetail): {
-  loaded: number
-  removed: number
+  /** Null when no pair can be stated that reconciles with the load's count. */
+  loaded: number | null
+  removed: number | null
   /** The camera the pair belongs to, or null when it is the session's own. */
   camera: string | null
 } {
   const highest = countingCamera(load)
-  // The `undefined` guard is for a payload from before these two fields existed: falling back
-  // to the session pair is what this screen did then, and it is right for one camera.
   if (highest && highest.loaded_count !== undefined && highest.removed_count !== undefined)
     return { loaded: highest.loaded_count, removed: highest.removed_count, camera: highest.camera_name }
+  // A cross-checked load whose winning camera carries no pair — a payload from before those
+  // two fields existed — has NO pair that reconciles with the figure above it. It used to
+  // fall back to the session's own columns, which on a cross-checked load are the sum of
+  // every camera: exactly the "77 put on for a truck that took 40" this function's docstring
+  // was written to prevent, produced by its own guard.
+  //
+  // So it withholds instead. Nulls rather than a third number, because every caller renders
+  // this beside the count and a silent zero would read as "nothing was taken off" — a claim,
+  // where absence is the truth.
+  if (highest) return { loaded: null, removed: null, camera: highest.camera_name }
   return { loaded: load.loaded_count, removed: load.removed_count, camera: null }
 }
 

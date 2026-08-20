@@ -71,11 +71,15 @@ export function LiveLoadCard({
             <div>
               {/* This truck's pair, not the sum of every camera's events — the same rule as the
                   load's own page, so the two never disagree about one truck. */}
-              <b className="num">{nfmt(pair.loaded)}</b>
+              {/* An em dash, not a zero, when no pair reconciles with the count — the same
+                  character the finish time uses when it is not known. A zero here would say
+                  nothing was taken off, which is a claim; this slot has room for neither a
+                  sentence nor a lie. */}
+              <b className="num">{pair.loaded === null ? '—' : nfmt(pair.loaded)}</b>
               <span>Put on</span>
             </div>
             <div>
-              <b className="num">{nfmt(pair.removed)}</b>
+              <b className="num">{pair.removed === null ? '—' : nfmt(pair.removed)}</b>
               <span>Taken off</span>
             </div>
             <div>

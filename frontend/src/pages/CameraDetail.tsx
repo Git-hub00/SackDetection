@@ -264,10 +264,23 @@ export function CameraDetail() {
                       // This truck's pair. On a cross-checked load the session columns are the
                       // sum of both cameras' events, and this card sits directly above the
                       // per-camera breakdown that would contradict them.
-                      ['Put on', <span className="num" key="p">{nfmt(putOnTakenOff(load).loaded)}</span>],
+                      // Null where no pair reconciles with the count (a load recorded before
+                      // per-camera tallies existed): said, not zeroed.
+                      [
+                        'Put on',
+                        <span className="num" key="p">
+                          {putOnTakenOff(load).loaded === null
+                            ? '—'
+                            : nfmt(putOnTakenOff(load).loaded as number)}
+                        </span>,
+                      ],
                       [
                         'Taken off',
-                        <span className="num" key="o">{nfmt(putOnTakenOff(load).removed)}</span>,
+                        <span className="num" key="o">
+                          {putOnTakenOff(load).removed === null
+                            ? '—'
+                            : nfmt(putOnTakenOff(load).removed as number)}
+                        </span>,
                       ],
                       ['Started by', startedBy(load.mode)],
                       ['Counting', watchingWordsFor(load.detect_categories, camera.detect_categories)],

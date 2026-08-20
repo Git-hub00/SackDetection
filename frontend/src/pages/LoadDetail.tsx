@@ -315,9 +315,12 @@ export function LoadDetail() {
                 // rather than the sum of every camera's events. It reconciles with the figure
                 // above it: put on minus taken off is that camera's net, and that net is the
                 // load's count.
-                <span className="stat-note">
-                  {nfmt(pair.loaded)} put on, {nfmt(pair.removed)} taken off again
-                </span>
+                pair.loaded !== null &&
+                pair.removed !== null && (
+                  <span className="stat-note">
+                    {nfmt(pair.loaded)} put on, {nfmt(pair.removed)} taken off again
+                  </span>
+                )
               )}
               {/* What this count covers, where that is not the whole load. */}
               <LoadCaveats load={detail} />
@@ -417,8 +420,24 @@ export function LoadDetail() {
                   'How long',
                   <span className="num" key="d">{minutes === null ? 'not recorded' : dur(minutes)}</span>,
                 ],
-                ['Sacks put on', <span className="num" key="p">{nfmt(pair.loaded)}</span>],
-                ['Sacks taken off', <span className="num" key="o">{nfmt(pair.removed)}</span>],
+                // "not recorded" rather than a dash here, matching the How long row directly
+                // above, which says exactly that for the same reason.
+                [
+                  'Sacks put on',
+                  pair.loaded === null ? (
+                    <span className="sub" key="p">not recorded</span>
+                  ) : (
+                    <span className="num" key="p">{nfmt(pair.loaded)}</span>
+                  ),
+                ],
+                [
+                  'Sacks taken off',
+                  pair.removed === null ? (
+                    <span className="sub" key="o">not recorded</span>
+                  ) : (
+                    <span className="num" key="o">{nfmt(pair.removed)}</span>
+                  ),
+                ],
                 // What the cameras counted, before any correction. On a cross-checked load this
                 // is the winning camera's net, so this row and "Final count" below no longer
                 // read as though 37 sacks came off a truck nothing came off.

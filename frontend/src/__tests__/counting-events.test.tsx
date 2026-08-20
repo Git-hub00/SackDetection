@@ -27,7 +27,7 @@
 
 import { describe, expect, it } from 'vitest'
 import type { CountEvent, SessionDetail } from '../api/client'
-import { countingEvents, countingEventsWithheld } from '../format'
+import { countingEvents, countingEventsWithheld, putOnTakenOff } from '../format'
 import { countSheet } from '../countSheet'
 import { paceAbsence, paceBars } from '../pages/LoadDetail'
 import { at, detail, tally } from './harness'
@@ -314,5 +314,72 @@ describe('a load one camera counted', () => {
     expect(sheet.numbered).toHaveLength(0)
     expect(sheet.rows).toEqual([NOT_KEPT])
     expect(sheet.rows).not.toContain(WITHHELD)
+  })
+})
+
+/**
+ * The pair beside the count, on a load whose winning camera has no pair to give.
+ *
+ * `putOnTakenOff`'s own docstring was written to prevent "77 put on for a truck that took
+ * 40 — which under a headline of 40 asserts that 37 sacks came back off a truck nothing
+ * came off". Its `undefined` guard then did exactly that: a cross-checked load whose
+ * per-camera rows predate `loaded_count`/`removed_count` fell back to the SESSION columns,
+ * which on a cross-checked load are every camera added together.
+ *
+ * It now withholds. The fixtures below keep 79 (both cameras), 42 (the winner's put-on) and
+ * 40 (the truck) as three different numbers, so a wrong answer can never coincide with the
+ * right one — the mistake that let the original defect through with a green suite.
+ */
+describe('the put-on / taken-off pair', () => {
+  /** The winner's row stripped of the two fields, as a pre-SAC-65 payload arrives. */
+  const preFields = (): SessionDetail => {
+    const load = crossChecked([event(1, 1, at('06:13'))])
+    load.per_camera = load.per_camera.map((row) =>
+      row.is_highest
+        ? ({
+            camera_id: row.camera_id,
+            camera_name: row.camera_name,
+            net_count: row.net_count,
+            is_highest: true,
+            last_count_at: null,
+          } as unknown as (typeof load.per_camera)[number])
+        : row,
+    )
+    return load
+  }
+
+  it('is the winning camera’s own pair when it has one', () => {
+    const pair = putOnTakenOff(crossChecked([event(1, 1, at('06:13'))]))
+    expect([pair.loaded, pair.removed]).toEqual([42, 2])
+    expect(pair.camera).toBe('Main gate — loading side')
+    // 42 - 2 = 40, the load's count. The pair reconciles with the figure above it.
+    expect((pair.loaded as number) - (pair.removed as number)).toBe(40)
+  })
+
+  it('is withheld, not the session’s own, when the winner has no pair', () => {
+    const pair = putOnTakenOff(preFields())
+    expect([pair.loaded, pair.removed]).toEqual([null, null])
+    // The specific wrong answers this replaces, named so a regression cannot look like a
+    // different bug: 79 is both cameras, 2 is both cameras' removals.
+    expect(pair.loaded).not.toBe(79)
+    expect(pair.removed).not.toBe(2)
+    // The camera is still named — it is the pair that is unknown, not the winner.
+    expect(pair.camera).toBe('Main gate — loading side')
+  })
+
+  it('is still the session’s own pair on a load only one camera counted', () => {
+    const single = detail({ loaded_count: 5, removed_count: 1, net_count: 4, per_camera: [] })
+    const pair = putOnTakenOff(single)
+    expect([pair.loaded, pair.removed, pair.camera]).toEqual([5, 1, null])
+  })
+
+  it('prints the absence in the count sheet rather than 79 or the word null', () => {
+    const sheet = countSheet(preFields(), 'Main gate')
+    expect(sheet).toContain('put on,not recorded')
+    expect(sheet).toContain('taken off,not recorded')
+    expect(sheet).not.toContain('put on,79')
+    expect(sheet).not.toContain('null')
+    // The header the rows sit under is unaffected: the count is still resolved.
+    expect(sheet).toContain('counted,40')
   })
 })
