@@ -463,3 +463,55 @@ def _factory_returning(row: Any):  # noqa: ANN202
             return None
 
     return Db
+
+
+class TestStoppingSaysSo:
+    """SAC-68 · AC6. A worker that is stopped must write OFFLINE on its way out.
+
+    `run()`'s `finally` is the only place `Camera.status` is set to OFFLINE when a worker
+    ends — "a stale OK is what this module exists to prevent" — and under SIGTERM it did
+    not run at all. Python's default action for SIGTERM is to end the process there and
+    then, and SIGTERM is what every stop this product has sends: `docker stop`,
+    `compose down`, systemd, and the supervisor's own `terminate()` for a removed camera.
+
+    Measured before the fix: SIGTERM to a live worker produced no `camera_worker_stopped`
+    line and left the row on OK, so the dashboard's dot stayed green until the heartbeat
+    TTL (20 s) expired — and, because an `<img>` on a multipart stream fires no `error`
+    when the relay ends the response, the picture stayed on screen with it.
+    """
+
+    def test_sigterm_becomes_an_exception_the_shutdown_path_can_run_on(self) -> None:
+        import signal
+
+        from app.vision.camera_worker import _stop_on_sigterm
+
+        previous = signal.getsignal(signal.SIGTERM)
+        try:
+            _stop_on_sigterm()
+            handler = signal.getsignal(signal.SIGTERM)
+            assert callable(handler), "SIGTERM was left on its default action"
+            with pytest.raises(KeyboardInterrupt):
+                handler(signal.SIGTERM, None)  # type: ignore[operator]
+        finally:
+            signal.signal(signal.SIGTERM, previous)
+
+    def test_what_it_raises_cannot_be_swallowed_by_a_broad_except(self) -> None:
+        """The pipeline and its sinks catch `Exception` broadly on purpose, so one bad
+        frame cannot kill a camera. A stop those handlers can absorb is not a stop."""
+        import signal
+
+        from app.vision.camera_worker import _stop_on_sigterm
+
+        previous = signal.getsignal(signal.SIGTERM)
+        try:
+            _stop_on_sigterm()
+            handler = signal.getsignal(signal.SIGTERM)
+            raised: BaseException | None = None
+            try:
+                handler(signal.SIGTERM, None)  # type: ignore[operator]
+            except BaseException as exc:  # noqa: BLE001 - the point is what class it is
+                raised = exc
+            assert raised is not None
+            assert not isinstance(raised, Exception)
+        finally:
+            signal.signal(signal.SIGTERM, previous)

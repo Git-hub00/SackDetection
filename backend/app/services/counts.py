@@ -1,4 +1,8 @@
-"""What a load's count IS — the one rule, in one place (SAC-67, FS-503).
+"""What a load's count IS — the one rule, in one place (SAC-67, FS-506, FS-503).
+
+FS-506 is this module's ranking and its two renderings. FS-505 is the per-camera tally rank 2
+reads and `record_camera_count` writes, further down. FS-503 stays cited because the single
+figure this resolves to is what makes its rule true across several cameras.
 
 A load has three possible sources for its figure and they are ranked, not merged:
 
@@ -331,6 +335,11 @@ def record_camera_count(
     db: Session, *, session_id: int, camera_id: int, event_type: str, ts: datetime
 ) -> bool:
     """Add this camera's +1 to its own tally for this load. Returns whether it applied.
+
+    FS-505's write, and the three clauses of it this function is shaped by: the same
+    transaction as the count event and the session counter, an upsert onto the table's own
+    UNIQUE rather than a read-then-insert, and nothing written at all for an event that is
+    not a sack movement or for a draft with no camera.
 
     **Called inside the caller's transaction and it commits nothing.** That is the whole
     design: the per-camera tally, the session counter and the `count_events` row land

@@ -10,7 +10,7 @@ import { screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { SessionDetail } from '../api/client'
-import { LoadDetail, paceBars } from '../pages/LoadDetail'
+import { LoadDetail, PACE_CHART_HEIGHT, paceAbsence, paceBars } from '../pages/LoadDetail'
 import { Loads } from '../pages/Loads'
 import { countSheet } from '../countSheet'
 import {
@@ -54,6 +54,31 @@ afterEach(() => {
 })
 
 describe('the loads table', () => {
+  /**
+   * The columns, asserted as a list, so a change to them is a decision and not a drift.
+   *
+   * People was removed at the product owner's request after they looked at the real table:
+   * on their data it read 0 in every row, and it was occupying a column of a table meant to
+   * be read across a room. The figure is not deleted — `human_count` is still counted,
+   * still stored, and still on the load's own page as "People seen".
+   *
+   * Asserted on the full ordered list rather than `queryByText('People')` being null,
+   * because that weaker form passes just as happily if the whole table failed to render.
+   */
+  it('shows these columns and no others — no People', async () => {
+    api = fakeApi({ '/api/sessions': sessionsRoute([], [load({ id: 1042 })]) })
+    mount(<Loads />)
+    await screen.findByText('L-1042')
+    const headers = [...document.querySelectorAll('table.tbl thead th')].map((th) =>
+      (th.textContent || '').trim(),
+    )
+    // Six, not seven: the trailing unlabelled column carries the Finished/Counting pill.
+    expect(headers).toEqual(['Load', 'Loading point', 'When', 'How long', 'Sacks', ''])
+    // The body must match the head, or the pill lands under the wrong heading.
+    const cells = document.querySelectorAll('table.tbl tbody tr:first-child td')
+    expect(cells).toHaveLength(headers.length)
+  })
+
   it('lists the loads with the figure a mill would quote', async () => {
     api = fakeApi({
       '/api/areas': [area(), area({ id: 2, name: 'Godown 2 dock' })],
@@ -618,6 +643,81 @@ describe('put on and taken off, on a load two cameras counted', () => {
     expect(sheet).not.toContain('put on,79')
   })
 
+  /**
+   * The two surfaces that ENUMERATE the log rather than reading a total.
+   *
+   * Every assertion above reads an aggregate the server resolved. These two walk
+   * `events` themselves, and both cameras commit into that one log — so a realistic
+   * event log is what makes the difference visible. The fixtures above carry a single
+   * event, which is why both surfaces stated 79 next to a headline of 40 for a build
+   * and no test noticed: with one event in the log, right and wrong were the same number.
+   *
+   * 42 (the winning camera's own `put on`) and 79 (every camera's LOAD rows) are
+   * different numbers, so these cannot pass by coincidence.
+   */
+  const realLog = () =>
+    twoCameras({
+      // Camera 1 is the winning one: 42 on, 2 off. Camera 2 saw 37 on. 81 rows, 79 of them LOAD.
+      events: [
+        ...Array.from({ length: 42 }, (_, i) => ({ ...event(i + 1, at('06:13')), camera_id: 1 })),
+        ...Array.from({ length: 2 }, (_, i) => ({
+          ...event(100 + i, at('06:20'), 'REMOVE' as const),
+          camera_id: 1,
+        })),
+        ...Array.from({ length: 37 }, (_, i) => ({ ...event(200 + i, at('06:25')), camera_id: 2 })),
+      ],
+      started_at: at('06:12'),
+      ended_at: at('06:37'),
+    })
+
+  it("draws the pace chart from the winning camera's events, so it sums to what was put on", async () => {
+    api = fakeApi({ '/api/sessions/1042': realLog() })
+    mount(<LoadDetail />, { route: '/loads/1042', path: '/loads/:id' })
+    const chart = (await screen.findByText('How the count built up')).closest(
+      '.card-body',
+    ) as HTMLElement
+    const printed = [...chart.querySelectorAll('.bar-n')].map((n) => Number(n.textContent))
+    // 42 — the figure printed as "put on" two rows above it. NOT 79, which is what both
+    // cameras' LOAD rows come to and is not a number about this truck.
+    expect(printed.reduce((total, n) => total + n, 0)).toBe(42)
+    expect(printed.reduce((total, n) => total + n, 0)).not.toBe(79)
+    expect(screen.getByText('42 put on, 2 taken off again')).toBeInTheDocument()
+  })
+
+  it('numbers the count sheet up to what was put on, not up to both cameras combined', () => {
+    const sheet = countSheet(realLog(), 'Main gate')
+    const putOn = (sheet.match(/,put on$/gm) ?? []).length
+    const takenOff = (sheet.match(/,taken off$/gm) ?? []).length
+    // A sheet whose header says `put on,42` and then numbers sacks 1 to 79 is a sheet that
+    // disagrees with itself, and with the gate register it exists to be checked against.
+    expect(putOn).toBe(42)
+    expect(takenOff).toBe(2)
+    expect(sheet).toContain('put on,42')
+    expect(sheet).toContain('\n42,')
+    expect(sheet).not.toContain('\n43,')
+    expect(sheet).not.toContain('\n79,')
+  })
+
+  it('still walks the whole log when one camera counted, where the log IS the truck', () => {
+    // The guard against fixing the two-camera case by breaking the ordinary one.
+    const sheet = countSheet(
+      detail({
+        loaded_count: 3,
+        removed_count: 1,
+        net_count: 2,
+        events: [
+          event(1, at('06:13')),
+          event(2, at('06:14')),
+          event(3, at('06:15')),
+          event(4, at('06:16'), 'REMOVE'),
+        ],
+      }),
+      'Main gate',
+    )
+    expect((sheet.match(/,put on$/gm) ?? []).length).toBe(3)
+    expect((sheet.match(/,taken off$/gm) ?? []).length).toBe(1)
+  })
+
   it('leaves a one-camera load on the session figures, which are its own', async () => {
     api = fakeApi({
       '/api/sessions/1042': detail({
@@ -797,12 +897,277 @@ describe('how the count built up', () => {
     expect(legend.textContent).not.toContain('each bar')
   })
 
-  it('draws no chart at all when there are no events to draw', async () => {
+  /**
+   * The states with no bars to draw, one test each.
+   *
+   * Suppressing the whole block was the previous behaviour, on the reasoning that a shape
+   * drawn from nothing looks like an answer. That half stands. But it collapsed the left
+   * card to 191px against a 386px Details card beside it — a 196px hole between two
+   * side-by-side cards, which is the exact fault the product owner rejected once already
+   * in this exact place, reintroduced by the fix for it. So the block stays and says which
+   * state it is in.
+   *
+   * Every fixture below is built so that the WRONG answer is one of the OTHER sentences
+   * rather than nothing at all: each test names the sentence its state must produce and
+   * denies the neighbours it must not. A bare "no bars were drawn" assertion would pass in
+   * all of them and prove none of them.
+   */
+  it('draws no bars when no per-sack times came with the count, and says so', async () => {
+    // 412 counted, no rows: the total stands and only its breakdown is absent. Nothing here
+    // may cast doubt on the 412, and nothing may blame a cause — retention deletes media
+    // assets and never count events, so "the times were not kept" named a cause this build
+    // cannot produce.
     api = fakeApi({ '/api/sessions/1042': detail({ events: [] }) })
     mount(<LoadDetail />, { route: '/loads/1042', path: '/loads/:id' })
     await screen.findByText('Sacks loaded on this truck')
-    // A shape drawn from nothing looks like an answer.
-    expect(screen.queryByText('How the count built up')).toBeNull()
+    // The heading stays, so the card keeps its height and the columns still end level.
+    const chart = (await screen.findByText('How the count built up')).closest(
+      '.card-body',
+    ) as HTMLElement
+    // Nothing is drawn. This is the half of the old behaviour that was right.
+    expect(chart.querySelectorAll('.bar-n')).toHaveLength(0)
+    expect(chart.querySelector('.spark')).toBeNull()
+    expect(
+      screen.getByText(
+        'No per-sack times are available for this count, so only the total can be shown.',
+      ),
+    ).toBeInTheDocument()
+    expect(screen.queryByText(/counted nothing/)).toBeNull()
+    expect(screen.queryByText(/not counted anything yet/)).toBeNull()
+  })
+
+  /**
+   * A load the cameras counted, corrected to zero — two sentences on one card.
+   *
+   * `corrected_net` is validated `ge=0` in `schemas/api.py`, so zero is a legal correction.
+   * The note under the figure reads "Counted 40 · corrected to 0 by …", and three lines
+   * below it this block used to read "Nothing was counted in this load", because it asked
+   * `loadCount`, which is the corrected figure. The cameras counted 40; what this branch
+   * asks about is the cameras.
+   */
+  it('does not say the cameras counted nothing on a load corrected to zero', async () => {
+    api = fakeApi({
+      '/api/sessions/1042': detail({
+        events: [],
+        loaded_count: 40,
+        removed_count: 0,
+        net_count: 40,
+        corrected_net: 0,
+        corrections: [
+          {
+            id: 1,
+            original_net: 40,
+            corrected_net: 0,
+            reason: 'Wrong truck — nothing left the mill on this one',
+            evidence_ref: null,
+            actor: 'supervisor',
+            created_at: at('07:00'),
+          },
+        ],
+      }),
+    })
+    mount(<LoadDetail />, { route: '/loads/1042', path: '/loads/:id' })
+    await screen.findByText('How the count built up')
+    // The statement this block has to agree with, on the same card, three lines up.
+    const note = document.querySelector('.stat-note') as HTMLElement
+    expect(note.textContent).toContain('Counted 40')
+    expect(note.textContent).toContain('corrected to 0')
+    expect(
+      screen.getByText(
+        'No per-sack times are available for this count, so only the total can be shown.',
+      ),
+    ).toBeInTheDocument()
+    expect(screen.queryByText(/counted nothing/)).toBeNull()
+  })
+
+  /**
+   * The per-sack times are in the payload, and the count sheet prints them.
+   *
+   * `paceBars` keeps only LOAD rows, so a load whose rows are all REMOVE has no bars — and
+   * the old sentence blamed retention for an emptiness the filter caused, on a payload that
+   * still had its times. Two surfaces, one payload: whatever this card says about the
+   * times, it cannot say they are gone.
+   */
+  it('does not claim the times are gone while the count sheet prints them', async () => {
+    const payload = detail({
+      loaded_count: 7,
+      removed_count: 2,
+      net_count: 5,
+      events: [event(1, at('06:13'), 'REMOVE'), event(2, at('06:14'), 'REMOVE')],
+    })
+    api = fakeApi({ '/api/sessions/1042': payload })
+    mount(<LoadDetail />, { route: '/loads/1042', path: '/loads/:id' })
+    await screen.findByText('How the count built up')
+    expect(
+      screen.getByText(
+        'No per-sack times are available for this count, so only the total can be shown.',
+      ),
+    ).toBeInTheDocument()
+    expect(screen.queryByText(/were not kept/)).toBeNull()
+    expect(screen.queryByText(/counted nothing/)).toBeNull()
+    // The same payload through the count sheet, which is what caught the old wording out:
+    // both times print, at the times they happened.
+    const sheet = countSheet(payload, 'Main gate')
+    expect(sheet).toContain('-,06:13,taken off')
+    expect(sheet).toContain('-,06:14,taken off')
+  })
+
+  it('says the cameras counted nothing rather than blaming missing times', async () => {
+    api = fakeApi({
+      '/api/sessions/1042': detail({ events: [], net_count: 0, loaded_count: 0, removed_count: 0 }),
+    })
+    mount(<LoadDetail />, { route: '/loads/1042', path: '/loads/:id' })
+    await screen.findByText('How the count built up')
+    expect(
+      screen.getByText('The cameras counted nothing in this load, so there is no build-up to show.'),
+    ).toBeInTheDocument()
+    // The neighbours must not also appear — the states are mutually exclusive.
+    expect(screen.queryByText(/per-sack times/)).toBeNull()
+    expect(screen.queryByText(/no start time stored/)).toBeNull()
+    expect(screen.queryByText(/not counted anything yet/)).toBeNull()
+  })
+
+  it('says nothing has been counted YET while the load is still counting', () => {
+    // On the function rather than the screen: this page's head pill is hard-coded
+    // "Finished", so rendering an open load would put a defect of its own inside the
+    // assertion. The tense is this function's decision and nothing else's.
+    const open = { status: 'ACTIVE' as const, ended_at: null, duration_s: null, finalized_at: null }
+    const nothingCounted = { events: [], net_count: 0, loaded_count: 0, removed_count: 0 }
+    expect(paceAbsence(detail({ ...nothingCounted, ...open }))).toBe(
+      'The cameras have not counted anything yet, so there is no build-up to show.',
+    )
+    // An upload part-way through its analysis is not a load that counted nothing either —
+    // its events are still landing.
+    expect(paceAbsence(detail({ ...nothingCounted, ...open, status: 'PROCESSING' }))).toBe(
+      'The cameras have not counted anything yet, so there is no build-up to show.',
+    )
+    // The same emptiness on a finished load, which is the sentence the tense is measured
+    // against: nothing but the status differs between these fixtures.
+    expect(paceAbsence(detail(nothingCounted))).toBe(
+      'The cameras counted nothing in this load, so there is no build-up to show.',
+    )
+  })
+
+  it('still says the cameras counted nothing when a correction raised the figure', () => {
+    // Finding 3 the other way round: cameras 0, corrected to 40. `loadCount` is 40, so
+    // asking for BOTH figures to be zero would answer this state with the per-sack-times
+    // sentence — missing times for a count no camera ever made. The sentence says "the
+    // cameras", which stays true under a headline of 40.
+    expect(
+      paceAbsence(
+        detail({ events: [], net_count: 0, loaded_count: 0, removed_count: 0, corrected_net: 40 }),
+      ),
+    ).toBe('The cameras counted nothing in this load, so there is no build-up to show.')
+  })
+
+  it('gives the same answer however the bars went missing', () => {
+    // A cross-checked load whose winning camera has rows, none of them put-on: `events` is
+    // not empty and there is still nothing to plot. `paceAbsence` reads `paceBars`, never
+    // the log, so how many rows came back is not a question it asks — and this is the same
+    // state as a load with no rows at all.
+    expect(
+      paceAbsence(
+        detail({
+          consolidated: { count: 40, gap: 3, agree: false, note: 'One camera saw 3 fewer.' },
+          per_camera: [
+            tally({ camera_id: 2, camera_name: 'Godown side', net_count: 40, is_highest: true }),
+            tally({ camera_id: 1, net_count: 37 }),
+          ],
+          events: [{ ...event(1, at('06:13'), 'REMOVE'), camera_id: 2 }],
+        }),
+      ),
+    ).toBe('No per-sack times are available for this count, so only the total can be shown.')
+  })
+
+  it('reports a load with no start time as the record fault it is', () => {
+    // Asserted on the function rather than the screen: `started_at` is non-null in the
+    // rendered type, and the guard exists for rows that predate it. A screen test would
+    // have to lie about the type to reach this branch.
+    //
+    // The fixture counted 412 with no rows, so every other state here answers with a
+    // different sentence.
+    expect(paceAbsence(detail({ events: [], started_at: null as unknown as string }))).toBe(
+      'This load has no start time stored, so the build-up cannot be shown.',
+    )
+    // No start time AND nothing counted is the one fixture where the ORDER of the branches
+    // is the answer rather than the words: both sentences are true of it, and the one that
+    // reports a fault in the load's own record wins over the one that says the load is fine.
+    // Without this line the two branches can be swapped and the suite stays green.
+    expect(
+      paceAbsence(
+        detail({
+          events: [],
+          net_count: 0,
+          loaded_count: 0,
+          removed_count: 0,
+          started_at: null as unknown as string,
+        }),
+      ),
+    ).toBe('This load has no start time stored, so the build-up cannot be shown.')
+  })
+
+  it('says nothing when there is a chart to draw', () => {
+    // The negative case, so a reason cannot leak onto a load that has one. The fixture's
+    // default carries no events, which is why this passes its own.
+    expect(paceAbsence(detail({ events: [event(1, at('06:13'))] }))).toBeNull()
+  })
+
+  /**
+   * The legend row lives OUTSIDE the chart branch, and this is what says so.
+   *
+   * The comment beside it in `LoadDetail.tsx` calls moving it back inside "how this fault
+   * returns" — and it was moved back, by a reviewer, against a green suite: 216 of 216
+   * passed with the row in the wrong place. The two times are the load's own start and
+   * finish, true whether or not there are per-sack times between them, and keeping the row
+   * in both branches is what makes the block one height.
+   */
+  it('keeps the two times under the block when there is no chart', async () => {
+    api = fakeApi({ '/api/sessions/1042': detail({ events: [] }) })
+    mount(<LoadDetail />, { route: '/loads/1042', path: '/loads/:id' })
+    const chart = (await screen.findByText('How the count built up')).closest(
+      '.card-body',
+    ) as HTMLElement
+    // The state: a sentence where the chart would be, and no chart. Which sentence is the
+    // business of the tests above; this one fails only if the row moves.
+    expect(chart.querySelector('.spark')).toBeNull()
+    expect(chart.querySelector('.sub')?.textContent).toBeTruthy()
+    const legend = chart.querySelector('.legend')
+    expect(legend).not.toBeNull()
+    expect(legend as HTMLElement).toHaveTextContent('06:12')
+    expect(legend as HTMLElement).toHaveTextContent('06:50')
+  })
+
+  /**
+   * Both boxes are declared at the same height, from one constant.
+   *
+   * What this does NOT cover: that either box renders at that height, or that the two
+   * columns end level. jsdom does no layout — `offsetHeight` is 0 for both — so the
+   * levelness the comments in `LoadDetail.tsx` are about was measured in a browser and
+   * cannot be measured here. What is covered is the part that rots quietly: the placeholder
+   * carried a hand-copied `104px`, equal to `.spark{height:104px}` in `index.css` by nothing
+   * but coincidence, and a change to either number would have shown up as a step between
+   * two cards long before it showed up in a test.
+   */
+  it('gives the placeholder the chart’s own declared height', async () => {
+    api = fakeApi({
+      '/api/sessions/1042': detail({
+        events: [event(1, at('06:13')), event(2, at('06:20'))],
+        loaded_count: 2,
+        removed_count: 0,
+        net_count: 2,
+      }),
+    })
+    const withChart = mount(<LoadDetail />, { route: '/loads/1042', path: '/loads/:id' })
+    await screen.findByText('How the count built up')
+    const spark = withChart.view.container.querySelector('.spark') as HTMLElement
+    expect(spark.style.height).toBe(`${PACE_CHART_HEIGHT}px`)
+    withChart.view.unmount()
+
+    api = fakeApi({ '/api/sessions/1042': detail({ events: [] }) })
+    const noChart = mount(<LoadDetail />, { route: '/loads/1042', path: '/loads/:id' })
+    await screen.findByText('How the count built up')
+    const placeholder = noChart.view.container.querySelector('.sub')?.parentElement as HTMLElement
+    expect(placeholder.style.height).toBe(spark.style.height)
   })
 
   it('puts every event in a bucket, first and last included', () => {

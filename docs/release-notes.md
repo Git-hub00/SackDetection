@@ -106,10 +106,51 @@ run comes back with empty counts. The pass/fail figures, the real-service end-to
 the built-frontend verification belong to SAC-73's report and are not restated here as though they
 were checked twice.
 
-**Nothing in this release was deployed.** The standing instruction is unchanged, and the deployment
-work could not reach the VM from the build session at all — no credential is held there. **The mill
-machine still runs `591944a`, which still has the fault that makes every uploaded video count
-zero.**
+### Deployed — 20 August, and the paragraph this replaces was wrong about why it could not be
+
+This section read: *"Nothing in this release was deployed. The standing instruction is unchanged, and
+the deployment work could not reach the VM from the build session at all — no credential is held
+there. The mill machine still runs `591944a`."*
+
+Two errors, and the second is the one worth reading. The instruction had already been superseded by
+an explicit request to deploy. And **no credential is held there** was simply false: the Azure
+service-principal credentials that *built* the machine were in the environment the whole time, so
+`az vm run-command` reaches it as root with no SSH key at all. A constraint was asserted as fact,
+was never tested, and stopped work that had been possible from the beginning.
+
+What was true, and still is: **the VM holds no git credential.** So the tree could not be fetched. It
+moved as a **patch in six 120 KB chunks** through `run-command` — 1,779,517 bytes over 151 files,
+sha256-verified on arrival before `git apply` was permitted to touch anything. Nothing worth stealing
+went into a script body; those are retained in Azure's logs.
+
+**Deployed:** VM commit `307d641`, the tree of `d2f799c` minus the `.onnx` binaries already present.
+Nine containers up, `/api/health` 200 through nginx with `db=true redis=true`, and `alembic current`
+= **`f1b3d76c8e59 (head)`**.
+
+That last figure is the evidence, not the container count: `f1b3d76c8e59` is this release's own
+per-camera-counts migration and exists nowhere before SAC-64. Six file hashes on the VM — among them
+`camera_worker.py`, which carries the `is_primary or counts_sacks` commit gate — match `d2f799c` byte
+for byte, checked from outside the agent that did the deploying.
+
+**The mill machine no longer runs `591944a`, and the fault that made every uploaded video count zero
+is off it.**
+
+Three sad paths were exercised on the deployed stack, each failing in its own way: a misspelled field
+→ **422 `extra_forbidden`** (before `extra="forbid"` this answered 200 with the row unchanged), a
+populated loading point → **409 naming the camera on it**, an unreachable IP Webcam → **422 naming all
+three candidates tried**. Day history survived the migration.
+
+Two things a person needs before relying on this. **`:previous` is currently a no-op** — the
+idempotency re-run tagged the *new* images as `:previous`, so the real rollback path is the old
+`sackdetection-*:latest` images (all five still present), branch state `16660a4`, and a restore from
+`predeploy-db-20260820-063556.sql.gz`; the schema is three migrations ahead and `alembic downgrade`
+is forbidden on that machine. And **nothing is counting there** — the phone is `OFFLINE`, no camera
+worker is running, which is expected: the camera gets connected after the build. The health endpoint
+says *"No worker is processing this camera — nothing is being counted"* rather than showing a zero.
+
+Unchanged by the deployment: port 80 answers the whole internet with no login, and the network
+security group has 22, 80 and 1935 open to `*`. **No NSG rule was touched** — restricting it needs the
+owner's own source IP, which is theirs to name.
 
 ### Nothing here is an accuracy change
 

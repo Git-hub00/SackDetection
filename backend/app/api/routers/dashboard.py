@@ -1,4 +1,8 @@
-"""Today's figures, for the whole mill and for one loading point (SAC-66, contract §3).
+"""Today's figures, for the whole mill and for one loading point (SAC-66, FS-708, §3).
+
+FS-708 is this module: which figures the dashboard states, and the arithmetic underneath each
+one. Its first clause is the paragraph immediately below — recomputed on read — and it is a
+specification rather than a performance preference.
 
 **Every number here is recomputed on read.** Nothing is cached, nothing is stamped onto a
 row at finalisation and read back later. That is the requirement and not a preference: a

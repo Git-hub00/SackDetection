@@ -66,7 +66,11 @@ export function LoadTable({
             <th>When</th>
             <th>How long</th>
             <th className="r">Sacks</th>
-            <th className="r">People</th>
+            {/* No People column. Removed at the product owner's request: on real data it was
+                0 in every row, so it spent a column of a table people read at a distance
+                saying nothing. The figure itself is not deleted — `human_count` is still
+                counted, still stored, and still shown on the load's own screen, where a
+                reader has come looking for detail rather than scanning. */}
             <th />
           </tr>
         </thead>
@@ -110,7 +114,6 @@ export function LoadTable({
                       to one that does. */}
                   <LoadCaveatPills load={load} />
                 </td>
-                <td className="r num">{nfmt(load.human_count)}</td>
                 <td className="r">
                   <Pill tone={ended.tone}>{ended.words}</Pill>
                 </td>

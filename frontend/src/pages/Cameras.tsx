@@ -13,6 +13,7 @@ import { CameraTile } from '../components/CameraTile'
 import { AddCameraDialog, type CameraDraft } from '../components/SetupDialogs'
 import { useToast } from '../components/Toast'
 import { Btn, Card, CardBody, EmptyBecause } from '../components/ui'
+import { useCameras } from '../hooks/useCameras'
 import { useFetch } from '../hooks/useFetch'
 import { useRunningLoads } from '../hooks/useLoads'
 import { useLive } from '../ws/LiveContext'
@@ -23,7 +24,7 @@ export function Cameras() {
   const navigate = useNavigate()
   const toast = useToast()
   const areas = useFetch(() => api.areas(), [resyncKey])
-  const cameras = useFetch(() => api.cameras(), [resyncKey])
+  const cameras = useCameras()
   const running = useRunningLoads()
   const [adding, setAdding] = useState(false)
   const [busy, setBusy] = useState(false)

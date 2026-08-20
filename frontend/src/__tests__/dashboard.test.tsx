@@ -481,7 +481,7 @@ describe('a load two cameras counted', () => {
 })
 
 /**
- * A count that has stopped arriving must stop being labelled as current.
+ * FS-709 — a count that has stopped arriving must stop being labelled as current.
  *
  * This is the property the old suite covered with a stale badge, ported into the design the
  * product owner approved: the pill that says `Counting now` is the one place on the card that

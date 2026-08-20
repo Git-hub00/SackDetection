@@ -34,6 +34,7 @@ import {
   putOnTakenOff,
   startedBy,
 } from '../format'
+import { useCameras } from '../hooks/useCameras'
 import { useFetch } from '../hooks/useFetch'
 import { useNow } from '../hooks/useNow'
 import { useRunningLoads } from '../hooks/useLoads'
@@ -54,7 +55,7 @@ export function CameraDetail() {
   const now = useNow()
 
   const areas = useFetch(() => api.areas(), [resyncKey])
-  const cameras = useFetch(() => api.cameras(), [resyncKey])
+  const cameras = useCameras()
   const running = useRunningLoads()
   const [saving, setSaving] = useState(false)
   const [removing, setRemoving] = useState(false)

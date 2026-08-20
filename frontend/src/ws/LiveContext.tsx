@@ -13,13 +13,17 @@
  *   next to the figure — `CountingPill` is what does that, and it is the only consumer that
  *   needs to: it stops labelling the count as current and states when the last one arrived.
  *
- *   The distinction is the whole reason the watchdog below exists. `readyState` was
- *   the only staleness signal, and an open socket that has stopped delivering looks
- *   identical to a healthy one: when the message bus restarted, thirteen counts were
- *   published, none arrived, and every dashboard went on rendering its last number as
- *   current with no badge. The server now pings every 10 s whether or not anything is
- *   happening, so silence is a measurable fault rather than an ambiguity — and this
- *   provider reports `stale` once the pings stop.
+ *   The distinction is the whole reason the watchdog below exists, and the watchdog is
+ *   FS-709's mechanism: the keep-alive is what makes silence a measurable fact rather than
+ *   an inference. What this provider owes that id is the `silent` state and nothing more —
+ *   the wording, and the refusal to judge the count, belong to `CountingPill`.
+ *
+ *   `readyState` was the only staleness signal, and an open socket that has stopped
+ *   delivering looks identical to a healthy one: when the message bus restarted, thirteen
+ *   counts were published, none arrived, and every dashboard went on rendering its last
+ *   number as current with no badge. The server now pings every 10 s whether or not
+ *   anything is happening, so silence is a measurable fault rather than an ambiguity — and
+ *   this provider reports `silent` once the pings stop.
  * * `resyncKey` increments on every (re)connect. Refetch from REST when it
  *   changes; do not assume the messages that arrived while the socket was down can
  *   be inferred (FS-707).

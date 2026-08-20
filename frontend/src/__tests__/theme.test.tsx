@@ -13,14 +13,16 @@
  * the assertion is on the shipped stylesheet text instead, and says so.
  */
 
-import { screen } from '@testing-library/react'
+import { screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import css from '../index.css?raw'
+import { App } from '../App'
+import { LoadTable } from '../components/LoadTable'
 import { ThemeControl } from '../components/ThemeControl'
 import { THEME_STORAGE_KEY } from '../theme/ThemeProvider'
 import { shadeOf, THEMES, type Mode } from '../theme/themes'
-import { fakeApi, mount } from './harness'
+import { area, fakeApi, load, mount } from './harness'
 
 /** Read a token exactly as the browser would, with these attributes on the root. */
 function token(name: string, mode: Mode, skin: string): string {
@@ -220,5 +222,45 @@ describe('Glass', () => {
     // white text on a picture, which is unreadable exactly when it matters.
     expect(css).toMatch(/[;{]\s*backdrop-filter:blur\(14px\) saturate\(130%\)/)
     expect(css).toMatch(/-webkit-backdrop-filter:blur\(14px\) saturate\(130%\)/)
+  })
+})
+
+/**
+ * Two rules that exist only to undo a browser default the prototype never met.
+ *
+ * The prototype is a document of `<button>`s and `<span>`s; React renders the same things as
+ * `<a>` (`NavLink`, `Link`), and an `<a>` brings two defaults with it that the approved
+ * design does not have. Both were measured regressions, and both are one deleted declaration
+ * away from returning:
+ *
+ * * a rail item inherits `line-height:1.5` from `body` instead of the `normal` a `<button>`
+ *   gets, so a 27px item became 32px and the error accumulated down the rail — by Settings
+ *   the item sat 14px below the approved design;
+ * * and `a.linklike` was left out of the no-underline rule, so all 28 rows of the Loads
+ *   table, the Recent loads list and "Last loads at …" were underlined.
+ *
+ * Asserted on RENDERED ELEMENTS through `getComputedStyle`, not on the stylesheet text.
+ * jsdom resolves both of these properties, so the assertion is on the value that would lay
+ * the element out, which is the thing that regressed. (`backdrop-filter` above is on the
+ * text because jsdom does not resolve it at all — that is a compromise where there is no
+ * choice, not a pattern to reach for where there is.)
+ */
+describe('the stylesheet undoes what an <a> brings with it', () => {
+  it("keeps a rail item on the line height the design was drawn on", async () => {
+    mount(<App />)
+    const rail = document.querySelector('.rail') as HTMLElement
+    await waitFor(() => expect(rail.querySelectorAll('.nav-count')).toHaveLength(2))
+    const items = [...rail.querySelectorAll<HTMLElement>('a.nav-item')]
+    // Every item, not the first: the offset accumulates, so the one that showed the fault
+    // worst is the last one.
+    expect(items).toHaveLength(4)
+    for (const item of items) expect(getComputedStyle(item).lineHeight).toBe('normal')
+  })
+
+  it('leaves a load reference unlined, though React renders it as a link', () => {
+    mount(<LoadTable rows={[load()]} areas={[area()]} onOpen={() => {}} />)
+    const reference = document.querySelector<HTMLElement>('a.linklike')
+    expect(reference?.tagName).toBe('A')
+    expect(getComputedStyle(reference as HTMLElement).textDecoration).toBe('none')
   })
 })

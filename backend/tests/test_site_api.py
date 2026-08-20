@@ -59,6 +59,10 @@ def _area(client: Any, note: str | None = None) -> dict[str, Any]:
 
 
 class TestSiteSettings:
+    """FS-710 — the site's settings: the one row, what a partial write leaves alone, and the
+    503 that names the migration when the row is gone rather than inventing defaults.
+    """
+
     def test_the_defaults_are_the_databases_own(self, client: Any, factory: Any) -> None:
         """The row is created by the migration, so the defaults live in one place. FS-904's
         window defaults to 90 and not the 30 the Settings mock showed: a site that never
@@ -137,6 +141,15 @@ class TestSiteSettings:
 
 
 class TestStartingALoadByHand:
+    """FS-406 — starting a load by hand at a loading point, and its three refusals.
+
+    `test_this_route_and_sessions_start_open_the_same_kind_of_load` is the one holding
+    FS-406's load-bearing clause: that this route and `POST /api/sessions/start` open the
+    same kind of load, because they are one implementation addressed two ways. It asserts on
+    the two stored rows and not on the two payloads, which have different shapes by design —
+    a pair of routes that agreed only in their responses is exactly the fault SAC-62 was.
+    """
+
     def test_it_opens_a_load_at_this_point_and_the_row_says_so(
         self, client: Any, factory: Any
     ) -> None:
@@ -434,7 +447,7 @@ class TestWhichCamerasCount:
 
 
 class TestProbingACameraNow:
-    """SAC-68's resolver, driven through the endpoint.
+    """SAC-68 · FS-106's resolver, driven through the endpoint.
 
     The probe itself belongs to `app/vision/sources.py` and is tested there; what is under
     test here is that the endpoint uses it, reports its words intact, and **stores what it

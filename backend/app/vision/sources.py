@@ -39,6 +39,16 @@ cannot make it: `cv2.VideoCapture` returns the same "could not open" for a refus
 connection, a 401 and an HTML page. So the endpoint is inspected at the protocol level
 first (HTTP status and content type, or an RTSP `DESCRIBE`), and only something that
 claims to be video is then handed to the decoder to prove it really is (FS-101).
+
+**FS-106 is the id for all of the above** — the two kinds, the fixed candidate order, the
+six distinguished failures, and the decision made at the protocol level before a decoder is
+involved. The references to FS-101 stay because they are true and narrower: FS-101 enumerates
+"stream URL (RTSP) or capture-device ID", which an MJPEG endpoint served by a phone over HTTP
+is neither of, and it is the sentence the probe-failure wording was written against. What
+FS-106 adds, and what this module is built on, is that the kind is **stored** rather than
+inferred from the URL scheme — a phone legitimately sits on an `rtsp://` URL when the app's
+RTSP option is on, and a kind read back off the scheme would re-probe it as one fixed URL and
+report a phone that had merely been handed a new address as a dead camera.
 """
 
 from __future__ import annotations

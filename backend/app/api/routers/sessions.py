@@ -54,7 +54,12 @@ from app.schemas.api import (
     SessionStartIn,
     SessionSummary,
 )
-from app.services.counts import LoadCount, final_count_sql, resolve_loads
+from app.services.counts import (
+    SACK_EVENT_COLUMN,
+    LoadCount,
+    final_count_sql,
+    resolve_loads,
+)
 
 # The OPEN-LIVE-LOAD set, and deliberately not `COUNTABLE_SESSION_STATUSES` beside it:
 # the question here is "is a load already in progress at this loading point", which
@@ -308,10 +313,29 @@ def _session_detail(db: Session, row: SessionRow) -> SessionDetail:
     )
     total, unreviewed = _alert_counts(db, [session_id]).get(session_id, (0, 0))
     detail.alert_count, detail.unreviewed_alert_count = total, unreviewed
+    # LOAD and REMOVE only, and the filter is load-bearing rather than tidy.
+    #
+    # `count_events` also holds HUMAN, VEHICLE and ANIMAL rows — one per individual, written
+    # by the same committer (SAC-41). `CountEventOut.type` is `Literal["LOAD", "REMOVE"]`,
+    # so `model_validate` raises on one of those rows and the whole load page answers 500.
+    # Measured before this line existed: a session with two LOAD events returned 200 with
+    # two events; inserting a single HUMAN row turned the same request into a 500. Any load
+    # where a person walked past had an unopenable detail page, on a site that had people
+    # counting switched on — which is a shipped, operator-selectable feature.
+    #
+    # Filtering rather than widening the type, because this list is the per-sack list
+    # (FS-805, FS-806's jump-to-event). Presence events are one-per-individual and are
+    # reported as the four counts, never enumerated beside the sacks; putting a person in
+    # the sack list would make the sack list wrong in a subtler way than a 500 does.
     detail.events = [
         _event_out(event)
         for event in db.execute(
-            select(CountEvent).where(CountEvent.session_id == session_id).order_by(CountEvent.ts)
+            select(CountEvent)
+            .where(
+                CountEvent.session_id == session_id,
+                CountEvent.type.in_(tuple(SACK_EVENT_COLUMN)),
+            )
+            .order_by(CountEvent.ts)
         ).scalars()
     ]
     detail.corrections = [
@@ -604,7 +628,15 @@ def start_load_at_area(
     db: Session = DbSession,
     settings: Settings = AppSettings,
 ) -> SessionDetail:
-    """SAC-66 · contract §3. Start a load by hand at this loading point.
+    """SAC-66 · FS-406 · contract §3. Start a load by hand at this loading point.
+
+    FS-406's first clause is the one this function is arranged to satisfy rather than merely
+    to pass: the identical state transition through the identical code. `_open_load` is what
+    both this route and `POST /api/sessions/start` call, so they are two ways of addressing
+    one action and not two implementations of it — two paths to one state is how this project
+    produced SAC-62. The three refusals are FS-406's three: the 409 that names the load
+    already open here, the 404 below, and `_open_load`'s 422 for an explicitly empty category
+    selection, which is not the same as omitting one.
 
     The same state transition as `POST /api/sessions/start` — literally the same function
     — addressed the way the screens address a loading point. 409 when a load is already

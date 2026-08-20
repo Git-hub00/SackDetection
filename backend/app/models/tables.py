@@ -259,7 +259,16 @@ class SessionRow(Base):
 
 
 class SessionCameraCount(Base):
-    """SAC-65 · FS-503 — one camera's own tally within one load.
+    """SAC-65 · FS-505 — one camera's own tally within one load, and FS-503's one figure.
+
+    FS-505 is this table: one tally per (load, camera), a net figure the database derives, and
+    the time this camera last counted. FS-503 stays cited because it is what the table exists
+    to keep true once more than one camera commits — one count per load whichever camera you
+    are looking at. The **ranking** that produces that single figure is deliberately not
+    here — it is one function in `services/counts.py`, which is the id for it, and the reason
+    it cannot live in this table is given three paragraphs down. Its id is deliberately not
+    cited here either: the traceability matrix greps whole files, so naming it in this
+    docstring would report this table as implementing a rule it explicitly does not.
 
     Two cameras watching the same vehicle bed do not agree, and until now there was
     nowhere to say so: `sessions.loaded_count`/`net_count` hold ONE number per load, so
@@ -532,7 +541,12 @@ class SystemState(Base):
 
 
 class SiteSettings(Base):
-    """SAC-65 — this installation's own settings, in exactly one row.
+    """SAC-65 · FS-710 — this installation's own settings, in exactly one row.
+
+    FS-710 names the three settings — the site's own name, whether loads may start by
+    themselves, and the clip retention window — and puts the one-row rule in the database
+    rather than in the care of whoever writes it. `CHECK (id = 1)` below is that rule; the
+    argument for why it has to be a constraint and not a convention follows.
 
     One row is enforced by the database, not by the code that writes it. A settings table
     that CAN hold two rows eventually does — an UPDATE that lost its WHERE, a restored

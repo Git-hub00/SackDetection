@@ -15,6 +15,7 @@ import { CameraTile } from '../components/CameraTile'
 import { PerCameraPane } from '../components/PerCamera'
 import { CameraDetail } from '../pages/CameraDetail'
 import { Cameras } from '../pages/Cameras'
+import { CAMERA_POLL_MS, CAMERA_REFETCH_THROTTLE_MS } from '../hooks/useCameras'
 import {
   area,
   areaToday,
@@ -749,5 +750,173 @@ describe('what a camera screen never says', () => {
     const words = view.container.textContent ?? ''
     for (const banned of ['model', 'accuracy', 'precision', 'recall', 'calibrat', 'bring-up', 'frames/second'])
       expect(words.toLowerCase()).not.toContain(banned)
+  })
+})
+
+/**
+ * SAC-68 · AC6. A camera that has stopped sending must stop looking live.
+ *
+ * Measured in Chromium against the real relay, and it is the reason these two tests
+ * exist: an `<img>` carrying `multipart/x-mixed-replace` fires `load` once, for the
+ * first frame, and when the relay ends the response — five seconds after the worker
+ * stops publishing — it fires NO `error`, because a frame was already decoded and that
+ * makes the load a success. So `CameraPicture`'s `onError` never runs for a camera that
+ * stops sending, and the tile kept its last frame under a green "Live" dot: the API said
+ * OFFLINE 20 s after the worker was killed and the screen still said Live 65 s later.
+ *
+ * What takes the picture down is the camera's STATUS being re-read. Both paths are
+ * pinned because they cover different deaths: a worker that stops (or a camera that goes
+ * quiet under a live worker) announces itself on the socket, and a worker that is killed
+ * outright announces nothing at all and is known only by its missing heartbeat.
+ */
+describe('a camera that stops sending stops looking live', () => {
+  it('re-reads the cameras when a worker announces its status changed', async () => {
+    let cameras = [camera({ status: 'OK' })]
+    api = fakeApi({ '/api/cameras': () => cameras, '/api/sessions': sessionsRoute([]) })
+    const { socket, view } = mount(<Cameras />)
+    await screen.findByText('Main gate — loading side')
+    expect(view.container.querySelector('img')).toHaveAttribute('src', '/api/live/stream/1.mjpeg')
+
+    // The message every camera worker already publishes on `ws:cameras`, which nothing
+    // in this application consumed.
+    cameras = [camera({ status: 'OFFLINE' })]
+    await act(async () => {
+      socket.emit({ t: 'camera', camera_id: 1, status: 'OFFLINE' })
+    })
+    await waitFor(() => expect(screen.getByText('No picture')).toBeInTheDocument())
+    expect(view.container.querySelector('img')).toBeNull()
+  })
+
+  it('re-reads them on a timer too, because a killed worker announces nothing', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    try {
+      let cameras = [camera({ status: 'OK' })]
+      api = fakeApi({ '/api/cameras': () => cameras, '/api/sessions': sessionsRoute([]) })
+      const { view } = mount(<Cameras />)
+      await screen.findByText('Main gate — loading side')
+      expect(view.container.querySelector('img')).not.toBeNull()
+
+      // No message: the process is gone. The API is the only one that knows, because the
+      // heartbeat stopped.
+      cameras = [camera({ status: 'OFFLINE' })]
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(CAMERA_POLL_MS + 1000)
+      })
+      await waitFor(() => expect(screen.getByText('No picture')).toBeInTheDocument())
+      expect(view.container.querySelector('img')).toBeNull()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+})
+
+/**
+ * What keeping that list fresh costs, and how the two mechanisms above are sized.
+ *
+ * `camera` is not only a status message. `LiveReporter._write_rate` publishes one every
+ * time a worker's measured analysis rate moves by 0.25 fps — per camera, continuously,
+ * while nothing about the camera has changed — and `useCameras` is mounted on the
+ * dashboard, on the camera list and on every camera's own screen. Re-reading the whole
+ * list on each of them is a request every few seconds per running camera, which is the
+ * cost `useLoads` already refuses for counts.
+ *
+ * The test above emits one message, so it cannot see this: one message is exactly the case
+ * a throttle serves immediately. This one emits a burst.
+ */
+describe('keeping the camera list fresh does not become a request storm', () => {
+  const camerasRead = () =>
+    api.calls.filter((call) => call.method === 'GET' && call.path === '/api/cameras').length
+
+  it('re-reads once for a burst of rate messages, not once per message', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    try {
+      api = fakeApi({ '/api/cameras': () => [camera()], '/api/sessions': sessionsRoute([]) })
+      const { socket } = mount(<Cameras />)
+      await screen.findByText('Main gate — loading side')
+      const onMount = camerasRead()
+
+      // Twelve rate reports inside one throttle window, which is what a running worker
+      // sounds like: the status never changes, only the measured fps.
+      for (let i = 0; i < 12; i += 1) {
+        await act(async () => {
+          socket.emit({ t: 'camera', camera_id: 1, status: 'OK', analysis_fps: 11 + i * 0.3 })
+          await vi.advanceTimersByTimeAsync(100)
+        })
+      }
+      // One, for the first message. Not twelve, and not one per message thereafter.
+      expect(camerasRead() - onMount).toBe(1)
+
+      // The rest of the burst is owed one re-read, at the end of the window — deferred, not
+      // dropped, because a status change hidden among rate reports would otherwise wait for
+      // the poll.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(CAMERA_REFETCH_THROTTLE_MS)
+      })
+      expect(camerasRead() - onMount).toBe(2)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('still answers the next message at once, once the window has passed', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    try {
+      let cameras = [camera({ status: 'OK' })]
+      api = fakeApi({ '/api/cameras': () => cameras, '/api/sessions': sessionsRoute([]) })
+      const { socket, view } = mount(<Cameras />)
+      await screen.findByText('Main gate — loading side')
+
+      // A rate report opens the window and closes again well inside it.
+      await act(async () => {
+        socket.emit({ t: 'camera', camera_id: 1, status: 'OK', analysis_fps: 11.4 })
+        await vi.advanceTimersByTimeAsync(CAMERA_REFETCH_THROTTLE_MS + 1)
+      })
+      const before = camerasRead()
+
+      // The throttle must not have made the fast path slow: this is the case the whole
+      // message path exists for, and it is served on the message, not on the poll.
+      cameras = [camera({ status: 'OFFLINE' })]
+      await act(async () => {
+        socket.emit({ t: 'camera', camera_id: 1, status: 'OFFLINE' })
+      })
+      expect(camerasRead() - before).toBe(1)
+      await waitFor(() => expect(screen.getByText('No picture')).toBeInTheDocument())
+      expect(view.container.querySelector('img')).toBeNull()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  /**
+   * The poll's interval is sized against a constant in another language, and this is as much
+   * of that as the frontend can honestly check.
+   *
+   * ASSERTED: that `CAMERA_POLL_MS` sits inside its stated bounds. The upper bound is the
+   * point of the constant — a poll longer than the heartbeat TTL makes the screen the slow
+   * half of the pair, so the worst case stops being "one TTL plus one interval". The lower
+   * bound is the throttle: a poll shorter than the message window would itself be the storm
+   * the throttle above exists to prevent, and would make it decoration.
+   *
+   * STILL ONLY A COMMENT: that 20 s is what `BEAT_TTL_S` actually is. It is a literal below,
+   * hand-copied from `backend/app/core/heartbeat.py`, so RAISING BEAT_TTL_S ON THE BACKEND
+   * STILL BREAKS THIS INVARIANT SILENTLY — only a change on this side can fail this test.
+   * Two measured reasons it is not read from the file instead, neither of them fixable from
+   * inside the files this change owns:
+   *
+   * * `import ttl from '../../../backend/app/core/heartbeat.py?raw'` is refused by Vite —
+   *   `Error: Denied ID /…/backend/app/core/heartbeat.py`. The frontend has its own
+   *   `package-lock.json`, so Vite's workspace root is `frontend/` and everything above it
+   *   is outside `server.fs.allow`. Widening that is a change to `vite.config.ts`.
+   * * `readFileSync` from `node:fs` runs, but fails `npm run lint`:
+   *   `error TS2307: Cannot find module 'node:fs' or its corresponding type declarations` —
+   *   there is no `@types/node` in this project. Adding it is a change to `package.json`.
+   *
+   * Either would turn this half into a real assertion. Copying the number and pretending
+   * otherwise would not, so it is stated instead.
+   */
+  it('polls inside the bounds the constant is documented to sit in', () => {
+    const BEAT_TTL_MS = 20_000
+    expect(CAMERA_POLL_MS).toBeLessThan(BEAT_TTL_MS)
+    expect(CAMERA_POLL_MS).toBeGreaterThan(CAMERA_REFETCH_THROTTLE_MS)
   })
 })

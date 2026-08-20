@@ -23,6 +23,7 @@ import { countSheet, saveBlob } from '../countSheet'
 import {
   addMins,
   countedByCameras,
+  countingEvents,
   dayIndex,
   dayLabel,
   dayShort,
@@ -37,7 +38,7 @@ import {
 } from '../format'
 import { useFetch } from '../hooks/useFetch'
 import { useLive } from '../ws/LiveContext'
-import { countingCams, pointName } from '../yard'
+import { countingCams, isOpen, pointName } from '../yard'
 
 /** Which stored files are a watchable clip of this load. An archive in the object store is
  *  not one of them — it is a zip, served by a different endpoint. */
@@ -47,16 +48,37 @@ const CLIP_KINDS = ['ANNOTATED', 'CLIP', 'FULL_VIDEO']
 const PACE_BARS = 12
 
 /**
+ * How tall this block is, chart or no chart.
+ *
+ * Both boxes take it from here — `BarChart` as a prop, the sentence that stands in for the
+ * chart as a style — so the two cannot drift. The placeholder used to carry a hand-copied
+ * `104px`, numerically equal to `.spark{height:104px}` in `index.css` and tied to it by
+ * nothing at all: a change to either one would have gone unnoticed until somebody saw the
+ * step between two side-by-side cards.
+ *
+ * What a test can pin is that both boxes are declared from this number. jsdom does no
+ * layout, so neither box can be measured here; that the two columns end level at this
+ * height was measured in a browser and is not covered by the suite.
+ */
+export const PACE_CHART_HEIGHT = 104
+
+/**
  * How the count built up, from the load's own count events.
  *
  * Real timestamps, bucketed. The bars are sacks that were put on, so they add up to the
  * "put on" figure stated elsewhere on this page — not to the final count, which is that
  * figure minus what came back off and after any correction. A chart whose bars were
  * scaled to match the headline would be a chart drawn to agree rather than measured.
+ *
+ * `countingEvents` and not `load.events`, so that invariant holds on a CROSS-CHECKED load
+ * too. Both cameras commit into one log, so a truck that took 40 watched by cameras that
+ * saw 40 and 37 has 77 LOAD rows — and this chart drew bars summing to 77 directly beneath
+ * "40 put on". Measured, still: they are the winning camera's own observations at their own
+ * timestamps, which is the same set of rows the figure beside them is the total of.
  */
 export function paceBars(load: SessionDetail): number[] {
   const start = load.started_at ? new Date(load.started_at).getTime() : null
-  const loads = load.events.filter((event) => event.type === 'LOAD')
+  const loads = countingEvents(load).filter((event) => event.type === 'LOAD')
   if (start === null || loads.length === 0) return []
   const last = new Date(loads[loads.length - 1].ts).getTime()
   // The span has to cover every event, so the last event's own time is a floor on it. A
@@ -72,6 +94,89 @@ export function paceBars(load: SessionDetail): number[] {
     slices[index] += 1
   }
   return slices
+}
+
+/**
+ * Counting on this load may not be over, so a sentence about it belongs in the present
+ * tense.
+ *
+ * `isOpen` is the yard's one definition of a load still counting, reused rather than
+ * restated. PROCESSING is added to it because an upload part-way through analysis is also a
+ * count that is not final — its events are still landing — and "the cameras counted
+ * nothing" is a verdict where "nothing yet" is a progress report. Nothing but the tense
+ * turns on this.
+ */
+const stillCounting = (load: SessionDetail): boolean =>
+  isOpen(load) || load.status === 'PROCESSING'
+
+/**
+ * Why there is no pace chart, in the operator's words. `null` when there is one.
+ *
+ * `paceBars` returning empty had been rendering nothing at all, with this reasoning: "a
+ * shape drawn from nothing looks like an answer." That half is right and is kept — no
+ * invented bars. But suppressing the block collapsed the left card to 191px while Details
+ * beside it stayed 386px, putting a 196px hole between two side-by-side cards. That is the
+ * exact fault the product owner rejected once already, in this exact place, and it came
+ * back through the fix for a different fault.
+ *
+ * So the block keeps its height and says what is missing instead — and every sentence has
+ * to be true in its own state and in no other. These states call for different responses,
+ * which is why there is not one "no data" sentence; and a state answered with another
+ * state's sentence is worse than either, because it is a page contradicting itself.
+ *
+ * `paceBars` comes back empty in exactly two ways: no `started_at`, or no LOAD row out of
+ * `countingEvents`. Crossed with what the cameras counted, that is every state reachable
+ * here:
+ *
+ *   1. no start time stored — the load's own record is incomplete, a fault to report. Asked
+ *      first, because with no start there is no axis whatever else is true.
+ *   2. the cameras counted nothing and may yet count — open, or an upload still being
+ *      analysed. Nothing is wrong and nothing has happened yet; the tense is the whole
+ *      difference between this state and the next.
+ *   3. the cameras counted nothing and it is over. The answer is zero, and there is nothing
+ *      to investigate.
+ *   4. the cameras counted something and no per-sack times came with it. The figure stands
+ *      and only the breakdown is missing — the state that matters most to word carefully,
+ *      because a sentence implying the count itself is doubtful sends somebody looking for
+ *      a problem that is not there.
+ *
+ * State 4 is one sentence over several causes on purpose. It is reached when `events` is
+ * empty, when the rows that came back are all REMOVE, and when `countingEvents` declines to
+ * enumerate a winning camera's rows because they disagree with its own tally — and nothing
+ * here can tell those apart. So the sentence states what is true of all of them (no
+ * per-sack times are available for this count) and names no cause. It used to name one:
+ * "what retention pruning leaves behind". `backend/app/services/retention.py` deletes media
+ * assets and never `count_events`, so that cause cannot occur in this build, and a comment
+ * justifying a branch with an impossible cause is worse than no comment. "Available" rather
+ * than "not kept" for a second reason: a load whose only rows are REMOVE has per-sack times
+ * and the count sheet prints them from the same payload, so a card saying they were not kept
+ * would contradict a file the mill downloads.
+ *
+ * The count sheet has a whole line to spend where this has a 104px slot, and it does tell two
+ * of those causes apart, through `countingEventsWithheld`. This sentence deliberately does
+ * not. It is true of all of them, which is the bar it has to clear; splitting it is a
+ * one-line change on the day somebody decides the card should be as specific as the file.
+ *
+ * `countedByCameras` decides states 2-4 — not `loadCount`, and not the two in conjunction.
+ * The question is what the CAMERAS counted, and a correction is not an answer to it:
+ *
+ *   - counted 40, corrected to 0. `loadCount` is 0, so this function used to answer
+ *     "nothing was counted in this load" three lines under "Counted 40 · corrected to 0
+ *     by …" on the same card. `corrected_net` is validated `ge=0`, so that correction is
+ *     legal and the contradiction was live rather than hypothetical.
+ *   - counted 0, corrected to 40. `countedByCameras` is 0 while `loadCount` is 40, so
+ *     requiring both to be zero would drop this state into 4 and claim per-sack times were
+ *     missing for a count no camera ever made. `countedByCameras` alone, then — and the
+ *     sentence says "the cameras", so that it stays true under a headline of 40.
+ */
+export function paceAbsence(load: SessionDetail): string | null {
+  if (paceBars(load).length > 0) return null
+  if (!load.started_at) return 'This load has no start time stored, so the build-up cannot be shown.'
+  if (countedByCameras(load) === 0)
+    return stillCounting(load)
+      ? 'The cameras have not counted anything yet, so there is no build-up to show.'
+      : 'The cameras counted nothing in this load, so there is no build-up to show.'
+  return 'No per-sack times are available for this count, so only the total can be shown.'
 }
 
 export function LoadDetail() {
@@ -133,6 +238,7 @@ export function LoadDetail() {
     (asset) => CLIP_KINDS.includes(asset.kind) && !asset.path.startsWith('s3://'),
   )
   const pace = paceBars(detail)
+  const absence = paceAbsence(detail)
 
   return (
     <div className="page">
@@ -246,28 +352,54 @@ export function LoadDetail() {
              *  of each other. A page that ends above the fold is not a gap; dead space
              *  between two side-by-side cards is.
              *
-             *  No events, no chart: a shape drawn from nothing looks like an answer. */}
-            {pace.length > 0 && (
-              <div
-                style={{
-                  marginTop: 'var(--s5)',
-                  borderTop: '1px solid var(--border)',
-                  paddingTop: 'var(--s4)',
-                }}
-              >
-                <span className="stat-label">How the count built up</span>
+             *  No bars to draw, no chart: a shape drawn from nothing looks like an answer.
+             *  The block still renders, at the same height, saying which state the load is
+             *  in — see `paceAbsence`, which enumerates them. Removing it instead reopened
+             *  the hole this comment exists to warn about. */}
+            <div
+              style={{
+                marginTop: 'var(--s5)',
+                borderTop: '1px solid var(--border)',
+                paddingTop: 'var(--s4)',
+              }}
+            >
+              <span className="stat-label">How the count built up</span>
+              {absence === null ? (
+                /* Height stated rather than left to `.spark`'s CSS, so it comes from the
+                   same number the placeholder below uses. */
                 <div style={{ marginTop: 'var(--s3)' }}>
-                  <BarChart bars={pace.map((value) => ({ value }))} />
+                  <BarChart bars={pace.map((value) => ({ value }))} height={PACE_CHART_HEIGHT} />
                 </div>
+              ) : (
+                /* The chart's own height, so the two columns still end level. Centred text
+                   rather than a stretched empty frame: an outlined box with nothing in it
+                   reads as a chart that failed to load. */
                 <div
-                  className="legend"
-                  style={{ marginTop: 'var(--s2)', justifyContent: 'space-between' }}
+                  style={{
+                    marginTop: 'var(--s3)',
+                    height: `${PACE_CHART_HEIGHT}px`,
+                    display: 'flex',
+                    alignItems: 'center',
+                  }}
                 >
-                  <span>{hhmm(detail.started_at)}</span>
-                  <span>{ended}</span>
+                  <span className="sub">{absence}</span>
                 </div>
+              )}
+              {/* Outside the branch on purpose. These two times are the load's own start and
+                  finish, true whether or not there are per-sack times to plot between them,
+                  and keeping the row in both cases is what makes the block one height. With
+                  it inside the chart branch the card came out 22.5px short of Details beside
+                  it — a smaller version of the same hole, which is how this fault returns.
+                  Pinned by "keeps the two times under the block when there is no chart" in
+                  `loads.test.tsx`: moving this row back inside the branch fails it. */}
+              <div
+                className="legend"
+                style={{ marginTop: 'var(--s2)', justifyContent: 'space-between' }}
+              >
+                <span>{hhmm(detail.started_at)}</span>
+                <span>{ended}</span>
               </div>
-            )}
+            </div>
           </CardBody>
         </Card>
 

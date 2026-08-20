@@ -13,7 +13,17 @@
  */
 
 import type { SessionDetail } from './api/client'
-import { countedByCameras, dayShort, dayIndex, hhmm, loadCount, loadRef, putOnTakenOff } from './format'
+import {
+  countedByCameras,
+  countingEvents,
+  countingEventsWithheld,
+  dayShort,
+  dayIndex,
+  hhmm,
+  loadCount,
+  loadRef,
+  putOnTakenOff,
+} from './format'
 
 const csvQuote = (value: string): string => `"${value.replace(/"/g, '""')}"`
 
@@ -48,7 +58,14 @@ export function countSheet(load: SessionDetail, pointName: string): string {
   ]
 
   let number = 0
-  const rows = load.events.filter((event) => event.type === 'LOAD' || event.type === 'REMOVE')
+  // The winning camera's events on a cross-checked load, not every camera's — and none at
+  // all where that camera's rows cannot be squared with its own tally, see `countingEvents`.
+  // The header above says `put on,42`; numbering sacks 1 to 79 below it would hand somebody
+  // a sheet that disagrees with its own header and with the gate register it exists to be
+  // checked against.
+  const rows = countingEvents(load).filter(
+    (event) => event.type === 'LOAD' || event.type === 'REMOVE',
+  )
   for (const event of rows) {
     if (event.type === 'LOAD') {
       number += 1
@@ -57,9 +74,19 @@ export function countSheet(load: SessionDetail, pointName: string): string {
       lines.push(`-,${hhmm(event.ts)},taken off`)
     }
   }
-  // Said rather than left blank: an empty section reads as a broken export, and "the
-  // per-sack rows were not kept" is a fact about this load worth carrying in the file.
-  if (rows.length === 0) lines.push('-,-,no per-sack rows were kept for this load')
+  // Said rather than left blank: an empty section reads as a broken export, and WHICH of
+  // these two happened is a fact about this load worth carrying in the file.
+  //
+  // They are different facts. The second is not "the rows were lost": they are in the log,
+  // there are simply more or fewer of them under the counting camera's name than that camera
+  // says it counted, so nothing here can be shown to be this truck's. A numbered list that
+  // might be another camera's — in the file whose purpose is to be checked against a paper
+  // register — is the one thing this section must not contain, so it contains none.
+  if (countingEventsWithheld(load))
+    lines.push(
+      '-,-,the per-sack rows kept for this load do not match the totals above and are not listed',
+    )
+  else if (rows.length === 0) lines.push('-,-,no per-sack rows were kept for this load')
 
   return `${lines.join('\n')}\n`
 }
