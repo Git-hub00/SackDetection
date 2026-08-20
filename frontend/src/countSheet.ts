@@ -13,7 +13,7 @@
  */
 
 import type { SessionDetail } from './api/client'
-import { countedByCameras, dayShort, dayIndex, hhmm, loadCount, loadRef, putOnTakenOff } from './format'
+import { countedByCameras, countingEvents, dayShort, dayIndex, hhmm, loadCount, loadRef, putOnTakenOff } from './format'
 
 const csvQuote = (value: string): string => `"${value.replace(/"/g, '""')}"`
 
@@ -48,7 +48,13 @@ export function countSheet(load: SessionDetail, pointName: string): string {
   ]
 
   let number = 0
-  const rows = load.events.filter((event) => event.type === 'LOAD' || event.type === 'REMOVE')
+  // The winning camera's events on a cross-checked load, not every camera's — see
+  // `countingEvents`. The header above says `put on,40`; numbering sacks 1 to 77 below it
+  // would hand somebody a sheet that disagrees with its own header and with the gate
+  // register it exists to be checked against.
+  const rows = countingEvents(load).filter(
+    (event) => event.type === 'LOAD' || event.type === 'REMOVE',
+  )
   for (const event of rows) {
     if (event.type === 'LOAD') {
       number += 1

@@ -618,6 +618,81 @@ describe('put on and taken off, on a load two cameras counted', () => {
     expect(sheet).not.toContain('put on,79')
   })
 
+  /**
+   * The two surfaces that ENUMERATE the log rather than reading a total.
+   *
+   * Every assertion above reads an aggregate the server resolved. These two walk
+   * `events` themselves, and both cameras commit into that one log — so a realistic
+   * event log is what makes the difference visible. The fixtures above carry a single
+   * event, which is why both surfaces stated 79 next to a headline of 40 for a build
+   * and no test noticed: with one event in the log, right and wrong were the same number.
+   *
+   * 42 (the winning camera's own `put on`) and 79 (every camera's LOAD rows) are
+   * different numbers, so these cannot pass by coincidence.
+   */
+  const realLog = () =>
+    twoCameras({
+      // Camera 1 is the winning one: 42 on, 2 off. Camera 2 saw 37 on. 81 rows, 79 of them LOAD.
+      events: [
+        ...Array.from({ length: 42 }, (_, i) => ({ ...event(i + 1, at('06:13')), camera_id: 1 })),
+        ...Array.from({ length: 2 }, (_, i) => ({
+          ...event(100 + i, at('06:20'), 'REMOVE' as const),
+          camera_id: 1,
+        })),
+        ...Array.from({ length: 37 }, (_, i) => ({ ...event(200 + i, at('06:25')), camera_id: 2 })),
+      ],
+      started_at: at('06:12'),
+      ended_at: at('06:37'),
+    })
+
+  it("draws the pace chart from the winning camera's events, so it sums to what was put on", async () => {
+    api = fakeApi({ '/api/sessions/1042': realLog() })
+    mount(<LoadDetail />, { route: '/loads/1042', path: '/loads/:id' })
+    const chart = (await screen.findByText('How the count built up')).closest(
+      '.card-body',
+    ) as HTMLElement
+    const printed = [...chart.querySelectorAll('.bar-n')].map((n) => Number(n.textContent))
+    // 42 — the figure printed as "put on" two rows above it. NOT 79, which is what both
+    // cameras' LOAD rows come to and is not a number about this truck.
+    expect(printed.reduce((total, n) => total + n, 0)).toBe(42)
+    expect(printed.reduce((total, n) => total + n, 0)).not.toBe(79)
+    expect(screen.getByText('42 put on, 2 taken off again')).toBeInTheDocument()
+  })
+
+  it('numbers the count sheet up to what was put on, not up to both cameras combined', () => {
+    const sheet = countSheet(realLog(), 'Main gate')
+    const putOn = (sheet.match(/,put on$/gm) ?? []).length
+    const takenOff = (sheet.match(/,taken off$/gm) ?? []).length
+    // A sheet whose header says `put on,42` and then numbers sacks 1 to 79 is a sheet that
+    // disagrees with itself, and with the gate register it exists to be checked against.
+    expect(putOn).toBe(42)
+    expect(takenOff).toBe(2)
+    expect(sheet).toContain('put on,42')
+    expect(sheet).toContain('\n42,')
+    expect(sheet).not.toContain('\n43,')
+    expect(sheet).not.toContain('\n79,')
+  })
+
+  it('still walks the whole log when one camera counted, where the log IS the truck', () => {
+    // The guard against fixing the two-camera case by breaking the ordinary one.
+    const sheet = countSheet(
+      detail({
+        loaded_count: 3,
+        removed_count: 1,
+        net_count: 2,
+        events: [
+          event(1, at('06:13')),
+          event(2, at('06:14')),
+          event(3, at('06:15')),
+          event(4, at('06:16'), 'REMOVE'),
+        ],
+      }),
+      'Main gate',
+    )
+    expect((sheet.match(/,put on$/gm) ?? []).length).toBe(3)
+    expect((sheet.match(/,taken off$/gm) ?? []).length).toBe(1)
+  })
+
   it('leaves a one-camera load on the session figures, which are its own', async () => {
     api = fakeApi({
       '/api/sessions/1042': detail({

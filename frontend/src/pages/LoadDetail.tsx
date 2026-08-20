@@ -23,6 +23,7 @@ import { countSheet, saveBlob } from '../countSheet'
 import {
   addMins,
   countedByCameras,
+  countingEvents,
   dayIndex,
   dayLabel,
   dayShort,
@@ -53,10 +54,16 @@ const PACE_BARS = 12
  * "put on" figure stated elsewhere on this page — not to the final count, which is that
  * figure minus what came back off and after any correction. A chart whose bars were
  * scaled to match the headline would be a chart drawn to agree rather than measured.
+ *
+ * `countingEvents` and not `load.events`, so that invariant holds on a CROSS-CHECKED load
+ * too. Both cameras commit into one log, so a truck that took 40 watched by cameras that
+ * saw 40 and 37 has 77 LOAD rows — and this chart drew bars summing to 77 directly beneath
+ * "40 put on". Measured, still: they are the winning camera's own observations at their own
+ * timestamps, which is the same set of rows the figure beside them is the total of.
  */
 export function paceBars(load: SessionDetail): number[] {
   const start = load.started_at ? new Date(load.started_at).getTime() : null
-  const loads = load.events.filter((event) => event.type === 'LOAD')
+  const loads = countingEvents(load).filter((event) => event.type === 'LOAD')
   if (start === null || loads.length === 0) return []
   const last = new Date(loads[loads.length - 1].ts).getTime()
   // The span has to cover every event, so the last event's own time is a floor on it. A

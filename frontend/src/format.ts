@@ -9,7 +9,7 @@
  * names for one thing.
  */
 
-import type { SessionDetail, SessionSummary } from './api/client'
+import type { CountEvent, PerCameraCount, SessionDetail, SessionSummary } from './api/client'
 
 /** Indian digit grouping, as the prototype. */
 export const nfmt = (n: number): string => n.toLocaleString('en-IN')
@@ -136,13 +136,54 @@ export function putOnTakenOff(load: SessionSummary | SessionDetail): {
   /** The camera the pair belongs to, or null when it is the session's own. */
   camera: string | null
 } {
-  const detail = load as SessionDetail
-  const highest = detail.consolidated ? detail.per_camera?.find((row) => row.is_highest) : undefined
+  const highest = countingCamera(load)
   // The `undefined` guard is for a payload from before these two fields existed: falling back
   // to the session pair is what this screen did then, and it is right for one camera.
   if (highest && highest.loaded_count !== undefined && highest.removed_count !== undefined)
     return { loaded: highest.loaded_count, removed: highest.removed_count, camera: highest.camera_name }
   return { loaded: load.loaded_count, removed: load.removed_count, camera: null }
+}
+
+/**
+ * The one camera whose observations ARE this truck's count, or null when the load has no
+ * cross-check and the session's own rows are the answer.
+ *
+ * Extracted so the pair above, the pace chart and the count sheet cannot pick different
+ * winners. Where two cameras tie, the first is used — the same choice `putOnTakenOff`
+ * has always made, and by definition of a tie the net is the same either way.
+ */
+export function countingCamera(load: SessionSummary | SessionDetail): PerCameraCount | null {
+  const detail = load as SessionDetail
+  if (!detail.consolidated) return null
+  return detail.per_camera?.find((row) => row.is_highest) ?? null
+}
+
+/**
+ * The count events that ARE this truck's count, in the order they were stored.
+ *
+ * On a load one camera counted, every event — which is what it has always been. On a
+ * CROSS-CHECKED load, only the winning camera's, because both cameras commit into the
+ * same log: a truck that took 40, watched by cameras that saw 40 and 37, has 77 rows in
+ * `events` and 77 is not a number about that truck.
+ *
+ * This exists because two surfaces enumerate the log rather than reading a total, and both
+ * were stating 77 next to a headline of 40 — the pace chart's bars summed to 77 under
+ * "40 put on", and the count sheet numbered sacks 1 to 77 under a header saying `put on,40`.
+ * A sheet somebody checks against a gate register cannot list 37 sacks that were never
+ * carried, and a chart drawn from a different set of rows than the figure beside it is two
+ * answers to one question, which is the fault this module exists to prevent.
+ *
+ * Falls back to every event when the winning camera has no events attributed to it, which
+ * is a payload that predates per-event `camera_id`: an empty chart and a sheet with no
+ * per-sack rows would both read as "nothing was counted", and that is a worse claim than
+ * the log as stored.
+ */
+export function countingEvents(load: SessionDetail): CountEvent[] {
+  const events = load.events ?? []
+  const camera = countingCamera(load)
+  if (!camera) return events
+  const mine = events.filter((event) => event.camera_id === camera.camera_id)
+  return mine.length > 0 ? mine : events
 }
 
 /** How the load came to exist, in the prototype's words. */
