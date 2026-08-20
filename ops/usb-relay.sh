@@ -129,7 +129,11 @@ printf '     Leave this running. Press Ctrl+C to stop.\n\n'
 
 while :; do
     started=$(date +%s)
-    # shellcheck disable=SC2086 — CHOSEN_EXTRA is a deliberate two-word option pair.
+    # CHOSEN_EXTRA is a deliberate two-word option pair, so it must stay unquoted.
+    # (The directive below has to be a line of its own: shellcheck reads everything
+    # after `disable=` as key=value pairs, so prose on the same line makes it discard
+    # the directive entirely and the suppression silently stops working.)
+    # shellcheck disable=SC2086
     ffmpeg -nostdin -loglevel warning $CHOSEN_EXTRA -i "$CHOSEN_URL" "${ENCODE[@]}" -an -f flv "$TARGET"
     [ -n "$ONCE" ] && break
     # A dropped stream is normal: the cable gets nudged, the phone's screen sleeps.

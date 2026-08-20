@@ -3,7 +3,10 @@
 Two implementations behind one protocol:
 - ``RtspSource``: live camera, FFmpeg/OpenCV over TCP, reconnect with
   exponential backoff 2→60 s, OFFLINE signalled after ``offline_after_s``
-  without a decodable frame (FS-104 input).
+  without a decodable frame (FS-104 input). Also carries an Android phone
+  running IP Webcam, whose picture arrives as HTTP MJPEG rather than RTSP —
+  see ``is_mjpeg_url`` for why that is a widened allow-list and not an open one,
+  and ``app.vision.sources`` for how the endpoint is chosen (FS-101).
 - ``FileSource``: recorded file at max decode speed for uploads and catch-up.
 
 Both sample to ``pipeline_fps`` and never let a backlog grow unbounded: when
@@ -308,6 +311,40 @@ ALLOWED_STREAM_SCHEMES = frozenset({"rtsp", "rtsps"})
 RTSP_TRANSPORTS = frozenset({"tcp", "udp", "auto"})
 DEFAULT_RTSP_TRANSPORT = "tcp"
 
+#: The IP Webcam endpoints (SAC-68, FS-101). The app serves several endpoints on one
+#: port and **they differ between builds**, so which one exists is probed by
+#: `app.vision.sources` rather than guessed — a hard-coded guess fails as a blank
+#: screen (`ops/usb-to-cloud.md`). `/video` is the MJPEG stream every build serves;
+#: `/videofeed` is what older builds call it.
+IPWEBCAM_MJPEG_PATHS = ("/video", "/videofeed")
+#: Served only when RTSP is switched on in the app, which is why it is the last resort.
+IPWEBCAM_RTSP_PATH = "/h264_ulaw.sdp"
+ALLOWED_MJPEG_SCHEMES = frozenset({"http", "https"})
+
+#: Where the reachability probe connects when the URL carries no port. An IP Webcam URL
+#: always carries one, so this is correctness rather than a code path anything relies on
+#: — but a wrong default here would report a phone as OFFLINE (FS-104) for a reason that
+#: is not true, which is the mistake SAC-48 exists to prevent.
+_DEFAULT_PORTS = {"rtsp": 554, "rtsps": 322, "http": 80, "https": 443}
+
+
+def is_mjpeg_url(url: str) -> bool:
+    """Is this one of IP Webcam's MJPEG endpoints, and nothing else?
+
+    The live source's scheme allow-list is defence in depth for threat-model surface 4:
+    the operator-supplied URL is the one untrusted string that reaches a decoder, and it
+    is what keeps a `file://` or a cloud metadata address out of FFmpeg. A phone's
+    picture arrives over HTTP, so that list has to widen — but it widens by **exactly
+    two paths on two schemes**, not by a scheme. `http://169.254.169.254/latest/meta-data/`
+    stays refused, and so does every other http URL that is not the shape this product
+    puts in the box: the resolver in `app.vision.sources` can only ever produce these
+    two, so matching them is not a coincidence to be kept in step by hand.
+    """
+    parsed = urlsplit(url)
+    if parsed.scheme.lower() not in ALLOWED_MJPEG_SCHEMES:
+        return False
+    return parsed.path.rstrip("/").lower() in IPWEBCAM_MJPEG_PATHS
+
 
 def open_capture(
     target: str, *, timeout_s: float | None = None, transport: str | None = None
@@ -330,10 +367,22 @@ def open_capture(
     **Non-RTSP targets are opened exactly as before** — a local file needs none of
     this, and routing the whole upload path through a changed constructor to fix a
     live-stream problem would be trading a known bug for an unknown one.
+
+    **HTTP MJPEG** (an IP Webcam phone) gets the timeout when one is asked for and
+    nothing else: `rtsp_transport` means nothing over HTTP, and the environment variable
+    that carries it is process-global. Measured against a local server, FFmpeg does
+    honour `CAP_PROP_OPEN_TIMEOUT_MSEC` here — a listener that accepts the connection
+    and then never answers is abandoned after the timeout instead of holding the caller
+    (see `tests/test_camera_sources.py`), which is what stops a sleeping phone hanging a
+    worker. Without a timeout the call is byte-for-byte the one that was made before.
     """
     import cv2
 
     scheme = urlsplit(target).scheme.lower()
+    if scheme in ALLOWED_MJPEG_SCHEMES:
+        if timeout_s is None:
+            return cv2.VideoCapture(target)
+        return _timed_capture(target, timeout_s)
     if scheme not in ALLOWED_STREAM_SCHEMES:
         return cv2.VideoCapture(target)
 
@@ -348,6 +397,15 @@ def open_capture(
 
     if timeout_s is None:
         return cv2.VideoCapture(target, cv2.CAP_FFMPEG)
+    return _timed_capture(target, timeout_s)
+
+
+def _timed_capture(target: str, timeout_s: float) -> Any:
+    """An FFmpeg capture with both timeouts set, for RTSP and HTTP alike."""
+    import cv2
+
+    # int(0.0005 * 1000) is 0, and 0 means "no timeout" to FFmpeg — the opposite of
+    # what the caller asked for.
     milliseconds = max(1, int(timeout_s * 1000))
     return cv2.VideoCapture(
         target,
@@ -488,6 +546,13 @@ class RtspSource(_CaptureBase):
     camera registration (FS-101) validates operator input, and this refuses
     anything but rtsp/rtsps even if a bad URL reaches the worker — so a
     ``file://`` or metadata-IP target can never be opened by a decoder.
+
+    **And one HTTP shape.** An Android phone running IP Webcam serves its picture as
+    HTTP MJPEG, so ``http(s)`` on one of IP Webcam's two MJPEG endpoints is accepted as
+    well (``is_mjpeg_url``). The name of the class is left alone deliberately: the
+    reconnect backoff, the offline detector and the SAC-47/48 waiting-for-a-publisher
+    split are the same for a phone as for a camera, and one live source that handles
+    both is why the camera worker needs no change to run a phone.
     """
 
     def __init__(
@@ -511,9 +576,11 @@ class RtspSource(_CaptureBase):
     ) -> None:
         super().__init__(sampler=sampler, clock=clock, capture_factory=capture_factory)
         scheme = urlsplit(url).scheme.lower()
-        if scheme not in ALLOWED_STREAM_SCHEMES:
+        if scheme not in ALLOWED_STREAM_SCHEMES and not is_mjpeg_url(url):
             raise ValueError(
-                f"unsupported stream scheme {scheme!r}: allowed {sorted(ALLOWED_STREAM_SCHEMES)}"
+                f"unsupported stream scheme {scheme!r}: allowed {sorted(ALLOWED_STREAM_SCHEMES)}, "
+                f"or http(s) on one of IP Webcam's MJPEG endpoints "
+                f"{list(IPWEBCAM_MJPEG_PATHS)}"
             )
         self.url = url
         self.offline_after_s = offline_after_s
@@ -621,7 +688,7 @@ class RtspSource(_CaptureBase):
         host = parsed.hostname
         if not host:
             return False
-        port = parsed.port or (322 if parsed.scheme == "rtsps" else 554)
+        port = parsed.port or _DEFAULT_PORTS.get(parsed.scheme.lower(), 554)
         try:
             with socket.create_connection((host, port), timeout=self.probe_timeout_s):
                 return True
@@ -753,10 +820,6 @@ def probe_stream(url: str, *, timeout_s: float = 8.0, transport: str | None = No
     quality floor is evaluated here too, so FS-102's badge is set from the moment
     the camera exists instead of after the first session.
     """
-    import cv2
-
-    from app.vision.health import below_quality_floor
-
     scheme = urlsplit(url).scheme.lower()
     if scheme and scheme not in ALLOWED_STREAM_SCHEMES and scheme != "file":
         # Same allow-list the live source enforces: an operator-supplied URL is the
@@ -774,6 +837,38 @@ def probe_stream(url: str, *, timeout_s: float = 8.0, transport: str | None = No
         timeout_s=timeout_s,
         transport=transport,
     )
+    return _report_capture(capture, fps_is_real=True)
+
+
+def probe_mjpeg(url: str, *, timeout_s: float = 8.0) -> dict:
+    """Open one of IP Webcam's MJPEG endpoints once and report what came out (FS-101).
+
+    Separate from `probe_stream` because that function's scheme allow-list is a security
+    control and must go on refusing every bare `http://` URL; this one accepts exactly
+    the two endpoints `is_mjpeg_url` names.
+
+    **The frame rate is reported as unknown, not as 25.** FFmpeg's MJPEG demuxer has no
+    timestamps to read, so `CAP_PROP_FPS` on a multipart stream is its default guess:
+    measured against a local server sending as fast as it could, it said 25.0. Passing
+    that on would put an invented number on a screen. Unknown is the truth, and FS-102
+    already treats a rate that cannot be established as below the quality floor.
+    """
+    if not is_mjpeg_url(url):
+        return {
+            "ok": False,
+            "reason": "not one of IP Webcam's MJPEG endpoints",
+            "allowed": list(IPWEBCAM_MJPEG_PATHS),
+        }
+    capture = open_capture(url, timeout_s=timeout_s)
+    return _report_capture(capture, fps_is_real=False)
+
+
+def _report_capture(capture: Any, *, fps_is_real: bool) -> dict:  # noqa: ANN401
+    """Read one frame off an already-opened capture and describe it (FS-101/FS-102)."""
+    import cv2
+
+    from app.vision.health import below_quality_floor
+
     try:
         if not capture.isOpened():
             return {"ok": False, "reason": "the stream could not be opened"}
@@ -781,7 +876,7 @@ def probe_stream(url: str, *, timeout_s: float = 8.0, transport: str | None = No
         if not ok or frame is None:
             return {"ok": False, "reason": "opened but produced no decodable frame"}
         height, width = frame.shape[:2]
-        fps = float(capture.get(cv2.CAP_PROP_FPS) or 0.0)
+        fps = float(capture.get(cv2.CAP_PROP_FPS) or 0.0) if fps_is_real else 0.0
         probe = {
             "ok": True,
             "width": int(width),

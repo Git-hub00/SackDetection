@@ -43,10 +43,32 @@ SelectionList = Annotated[list[str] | None, BeforeValidator(_selection_list)]
 Severity = Literal["red", "orange"]
 SessionStatus = Literal["ACTIVE", "DEPARTING", "COMPLETED", "PROCESSING", "FAILED"]
 CameraStatusName = Literal["OK", "OFFLINE", "POOR_VIEW", "UNREACHABLE"]
+#: SAC-65/SAC-68. Which kind of source a camera is, and therefore what shape its
+#: `stream_url` has: RTSP CCTV, or the IP Webcam app on an Android phone. A `Literal`
+#: rather than a plain `str` so a typo in a PUT is a 422 naming both values instead of
+#: a stored kind no probe knows how to build candidates for.
+CameraKindName = Literal["RTSP", "IPWEBCAM"]
 
 
 class Model(BaseModel):
-    model_config = ConfigDict(from_attributes=True, populate_by_name=True)
+    """Base for every request and response body.
+
+    `extra="forbid"` is the load-bearing part. Without it, a request body carrying a
+    field this schema does not declare was **silently dropped and the call answered
+    200** — so `PUT /api/site {"site_nane": "…"}` reported that a write had happened,
+    returned the row unchanged, and left the operator to work out from the screen that
+    their new site name had gone nowhere. A 2xx on a PUT is a claim the write landed.
+
+    That is this project's defining failure shape at the API boundary: an operation
+    reports success for something it did not do, and nothing surfaces the fact. A 422
+    naming the field it does not recognise is the whole fix, and it is one line.
+
+    Safe on responses too, which share this base: they are built from declared fields
+    (`from_attributes` reads only those), so forbidding extras there catches a typo in
+    an outgoing model rather than shipping a key no client expects.
+    """
+
+    model_config = ConfigDict(from_attributes=True, populate_by_name=True, extra="forbid")
 
 
 # ── Areas & cameras ────────────────────────────────────────────────────────
@@ -54,11 +76,27 @@ class Model(BaseModel):
 
 class AreaIn(Model):
     name: Annotated[str, Field(min_length=1, max_length=120)]
+    #: SAC-65. The yard's own words for where this loading point is — "Front weighbridge
+    #: side". Optional, and NOT in contract §3, which only adds `note` to the response;
+    #: it is here because a column nobody can write is a column that stays NULL for ever,
+    #: and the Settings screen's "+ Add" offers the field.
+    #:
+    #: On a rename, a request that does not mention `note` leaves the stored note alone —
+    #: see `rename_area`, which checks `model_fields_set` rather than the value. Treating
+    #: an absent field as `null` would let renaming a loading point silently delete the
+    #: note somebody wrote about it, and neither the client nor the operator would see it
+    #: happen.
+    note: Annotated[str, Field(max_length=2000)] | None = None
 
 
 class AreaOut(Model):
     id: int
     name: str
+    #: SAC-65 · contract §3. The yard's own words for this place, or `None` when nobody
+    #: has written any. `None` and `""` are kept apart deliberately: a loading point with
+    #: no note renders without one, where an empty string would render a blank line under
+    #: the name that reads as a note that was lost.
+    note: str | None = None
     #: Whether BR-11 auto-start can work in this area at all.
     #:
     #: A session opens when a sack is seen inside a *detected vehicle*, so an area
@@ -81,6 +119,19 @@ class CameraIn(Model):
     area_id: int
     stream_url: Annotated[str, Field(min_length=1, max_length=2000)]
     is_primary: bool = False
+    #: SAC-65/SAC-68. What kind of source this is. `RTSP` — the default and what every
+    #: existing caller means — takes `stream_url` exactly as typed; `IPWEBCAM` treats it
+    #: as a phone's *address* and discovers which of the app's endpoints answers, storing
+    #: the one that did.
+    kind: CameraKindName = "RTSP"
+    #: SAC-65. Whether this camera's own sack tally counts towards the loads it watches.
+    #: Several cameras in one area may have it, and that is the cross-check rather than a
+    #: mistake — see `CameraOut.counts_sacks`.
+    counts_sacks: bool = False
+    #: SAC-42. What this camera should detect, chosen while adding it. Omitted leaves the
+    #: column NULL, which resolves to "everything" and follows the global setting if it
+    #: changes — a different and better default than freezing today's list onto the row.
+    detect_categories: list[str] | None = None
 
 
 class CameraPatch(Model):
@@ -100,6 +151,17 @@ class CameraPatch(Model):
     #: camera can be wrong for it later — a re-mount, a new lens — and an operator needs a
     #: way back to the default without knowing what the default is called.
     detect_model: str | None = None
+    #: SAC-65/SAC-68. Change what kind of source this camera is. `None` means "not part of
+    #: this request", like every other field here. Changing the kind does NOT re-probe on
+    #: its own — `POST /api/cameras/{id}/test` is the call that probes and stores what
+    #: answered, and keeping the two apart means an operator can correct a mis-typed kind
+    #: on a phone that is currently switched off.
+    kind: CameraKindName | None = None
+    #: SAC-65. Whether this camera contributes a sack count. Written from the camera screen
+    #: and from Settings' "where the count is cross-checked". Not in contract §3, which
+    #: adds it to the response only; a flag no client can set would leave the cross-check
+    #: permanently off.
+    counts_sacks: bool | None = None
 
 
 class BedBand(Model):
@@ -153,6 +215,16 @@ class CameraOut(Model):
     name: str
     area_id: int
     stream_url: str
+    #: SAC-65 · contract §3. RTSP CCTV, or the IP Webcam app on a phone.
+    kind: CameraKindName = "RTSP"
+    #: SAC-65 · contract §3. This camera contributes a sack count at its loading point.
+    #:
+    #: More than one camera per area may have it set, and that is the point rather than a
+    #: state to guard against: two tallies over one bed are the cross-check, and the gap
+    #: between them is what tells a mill a camera needs moving. Deliberately NOT
+    #: `is_primary`, which answers a different question — whose picture is this area's
+    #: main view — and can only ever be true for one camera.
+    counts_sacks: bool = False
     is_primary: bool
     status: CameraStatusName
     below_floor: bool
@@ -315,11 +387,89 @@ class SessionSummary(Model):
     #: flag has to travel with the LIST payload — an operator scanning a day of loads
     #: will not open each row to find out.
     has_unverified_gap: bool = False
+    #: SAC-67 · FS-503. **The load's count** — the one figure to display, resolved by
+    #: `services.counts.resolve_load_count`: a correction if one was made, otherwise the
+    #: highest per-camera tally, otherwise `net_count`.
+    #:
+    #: On the LIST payload and not only on the detail one, because the Loads table shows a
+    #: count per row. Without it every client would have to re-derive the ranking from
+    #: `corrected_net` and `net_count`, could not see the per-camera tallies from a list
+    #: response at all, and would therefore show a two-camera load's total — the sum of
+    #: both cameras' events — where its page shows the higher of the two. Two numbers for
+    #: one load on two screens is the fault this field exists to prevent.
+    #:
+    #: It is also what the FS-706 `count`/`count_min`/`count_max` filters match, so the
+    #: figure a row is found by is the figure the row displays.
+    #:
+    #: **Required, with no default.** It had `= 0`, and two of the three handlers that
+    #: build a summary did not set it — so `POST /api/sessions/{id}/end` answered
+    #: `final_count: 0` for a load that had just counted 12, while `GET` on the same load
+    #: answered 12. Zero is the one default that reads as a real count rather than as a
+    #: missing one, which is contract non-negotiable #1 exactly. With the default gone, a
+    #: handler that forgets it raises a validation error on the way out instead of
+    #: reporting that a truck was loaded with nothing.
+    final_count: int
+
+
+class PerCameraOut(Model):
+    """One camera's own tally on one load (SAC-67 · FS-503).
+
+    **Every count here is THIS CAMERA's, not a session total.** That distinction is the
+    whole reason the three fields are on the wire. On a cross-checked load the session
+    columns hold the sum of both cameras' events — `loaded_count` 77 for a truck that took
+    40 — so a screen that printed those beside the load's headline said "77 put on, 0 taken
+    off" under a count of 40, and its detail line read "Counted 77 / Final count 40". Both
+    sentences are true about the columns and both assert that 37 sacks came back off a truck
+    nothing came off. The figures that make the sentence true are the WINNING camera's own,
+    which is what `is_highest` identifies.
+    """
+
+    camera_id: int
+    camera_name: str
+    net_count: int
+    #: This camera's own +1s: sacks it saw settle on the bed. Never a session total.
+    loaded_count: int
+    #: This camera's own -1s: sacks it saw come back off. Never a session total — and on a
+    #: load where nothing came off this is 0 on every camera, which is the point.
+    removed_count: int
+    #: True for EVERY camera holding the highest tally, so a tie reads as a tie. Crowning
+    #: one of two cameras that agreed would tell an operator the comparison came out
+    #: one-sided when it did not.
+    is_highest: bool
+    #: When this camera's most recent count landed, or `None` if it has not counted since
+    #: the tally was rebuilt. A load whose two cameras are 30 apart is a different problem
+    #: depending on whether the low one stopped an hour ago or is still counting.
+    last_count_at: datetime | None = None
+
+
+class ConsolidatedOut(Model):
+    """What the cameras on one truck agree and disagree about (SAC-67 · FS-503).
+
+    Only present when TWO OR MORE cameras counted. `null` otherwise, and that is not a
+    missing value to be filled in with an agreement: one camera is not a cross-check, and
+    a panel reporting "0 apart, they agree" about a single tally would read as
+    corroboration that never happened.
+    """
+
+    #: The load's count — the highest tally.
+    count: int
+    #: Highest minus lowest. A gap that widens over days is how a mill learns a camera
+    #: needs moving, so it is reported rather than resolved away.
+    gap: int
+    agree: bool
+    #: The server's sentence about the gap, shown verbatim so the load's page, the live
+    #: card and the count sheet cannot word one disagreement three ways.
+    note: str
 
 
 class SessionDetail(SessionSummary):
     """The FS-705 payload. `notes` is what tells a reader why a count is odd."""
 
+    #: SAC-67 · contract §3. Every camera that counted on this load, highest first. `[]`
+    #: for every load taken before per-camera tallies existed — which is an absence of
+    #: evidence, and is why `final_count` falls back to `net_count` rather than to zero.
+    per_camera: list[PerCameraOut] = Field(default_factory=list)
+    consolidated: ConsolidatedOut | None = None
     notes: list[dict] = Field(default_factory=list)
     events: list[CountEventOut] = Field(default_factory=list)
     corrections: list[CorrectionOut] = Field(default_factory=list)
@@ -509,3 +659,141 @@ class StorageOut(Model):
     by_kind: dict[str, int]
     #: Which storage threshold has been crossed, if any (FS-903).
     level: Literal["OK", "WARN", "ALERT", "STOP"]
+
+
+# ── Site settings, day figures and the camera probe (SAC-66, contract §3) ───
+
+
+class SiteSettingsOut(Model):
+    """This installation's own settings — the single `site_settings` row."""
+
+    site_name: str
+    #: FS-405's Automatic/Manual selector, site-wide. Does not rewrite `sessions.mode`,
+    #: which records how a particular load DID start and stays true about that load
+    #: however the setting is changed afterwards.
+    auto_start_loads: bool
+    #: FS-904's clip window, made settable. Defaults to 90 in the database, not the 30 the
+    #: Settings mock showed: keeping video too long costs disk, which is recoverable, and
+    #: sweeping it early destroys the only evidence behind a disputed count, which is not.
+    clip_retention_days: int
+
+
+class SiteSettingsIn(Model):
+    """Any subset of the settings. Absent means "leave it alone".
+
+    `None` is not a value any of these can take, so an omitted field and a `null` one are
+    treated the same way — unlike `CameraPatch.detect_model`, where `""` is a real
+    instruction. The handler checks `model_fields_set` so that a client sending only
+    `site_name` cannot reset the retention window to a default it never mentioned.
+    """
+
+    site_name: Annotated[str, Field(min_length=1, max_length=200)] | None = None
+    auto_start_loads: bool | None = None
+    #: Bounded rather than free: 0 would delete every clip the moment it was written, and
+    #: the retention worker deletes on this number without a second opinion.
+    clip_retention_days: Annotated[int, Field(ge=1, le=3650)] | None = None
+
+
+class LoadStartIn(Model):
+    """`POST /api/areas/{id}/loads` — start a load by hand at this loading point.
+
+    No `area_id`: it is in the path. That is the whole difference from `SessionStartIn`,
+    and both go through one function so two routes cannot open a load two ways.
+    """
+
+    #: SAC-42. What to count for THIS load. Omitted means "whatever the cameras are
+    #: already set to", which is the honest reading of a client that did not ask.
+    detect_categories: list[str] | None = None
+
+
+class DayBarOut(Model):
+    """One bar on a last-days chart: a local calendar day and its sack count.
+
+    `day` is `YYYY-MM-DD` in the plant's timezone (`TZ`), not UTC's, for the same reason
+    FS-401's vehicle labels reset on the plant's calendar day: in India a UTC day boundary
+    would move the mill's rollover to 05:30 local, and the morning's loads would be filed
+    under yesterday.
+    """
+
+    day: str
+    #: Zero is a measured fact here, not an unknown — no loads that day means no sacks
+    #: that day — so unlike an average it is reported as a number.
+    sacks: int
+
+
+class BusiestAreaOut(Model):
+    id: int
+    name: str
+    #: How many loads this point had today, running ones included: a truck being loaded
+    #: right now is a load at that point today.
+    loads: int
+
+
+class DashboardTodayOut(Model):
+    """The front page's figures, recomputed on every read (contract §3).
+
+    Never cached, and that is the requirement rather than an implementation note: a day
+    total frozen at render time sitting beside a live count that has moved past it is the
+    fault the prototype was built to expose. Every figure here is derived from the
+    durable rows at the moment of the request, through `services.counts`.
+    """
+
+    #: Today in the plant's timezone, `YYYY-MM-DD`.
+    date: str
+    #: Sacks on every load STARTED today, running loads included — the sacks are on the
+    #: truck already. Each load contributes its resolved count (a correction, else the
+    #: highest per-camera tally, else its own net), so this total and each load's own page
+    #: cannot disagree.
+    sacks_today: int
+    loads_finished: int
+    #: Loads open RIGHT NOW, whatever day they started. The one figure here that is not
+    #: about a day: it is read against the live cards on the same screen, and a load that
+    #: began at 23:50 and is still counting is still counting.
+    loads_running: int
+    #: Distinct people seen on today's loads (SAC-41). Never summed with sacks — a person
+    #: is not a unit of cargo.
+    people_today: int
+    #: `null` when nothing has been loaded today. A busiest point of "— , 0 loads" would
+    #: be a claim the mill did not make.
+    busiest_area: BusiestAreaOut | None = None
+    #: Seven entries, oldest first, today last.
+    week: list[DayBarOut] = Field(default_factory=list)
+
+
+class AreaTodayOut(Model):
+    """The same arithmetic as `DashboardTodayOut`, narrowed to one loading point."""
+
+    sacks_today: int
+    loads_finished: int
+    #: `null` when nothing has finished here today, and the screen says so in words. An
+    #: average of zero sacks a truck is a claim, and it is not the one being made.
+    avg_per_load: int | None = None
+    #: Whole minutes across the loads that FINISHED here today, from the database's own
+    #: `duration_s`. A load still running contributes nothing: the duration of something
+    #: still happening is a stopwatch reading, not a fact.
+    minutes_total: int
+    #: Six entries, oldest first, today last.
+    week: list[DayBarOut] = Field(default_factory=list)
+
+
+class CameraProbeOut(Model):
+    """SAC-68 · contract §3. What happened when the camera was probed just now.
+
+    `detail` is one sentence in an operator's words and is shown verbatim: for an IP Webcam
+    phone it names which candidate answered, or every candidate that was tried and how each
+    failed. `ops/usb-to-cloud.md` records "cannot reach the camera" with no detail as the
+    message that wasted hours, so the words travel from the prober to the screen without
+    being summarised on the way.
+    """
+
+    ok: bool
+    detail: str
+    #: The URL that answered, which is also what was stored. `None` on failure — a camera
+    #: must never be left pointing at a guess.
+    url: str | None = None
+    width: int | None = None
+    height: int | None = None
+    fps: float | None = None
+    #: Every candidate tried, with how each one failed. The whole point of the ticket: a
+    #: caller that drops this turns the response back into "cannot reach the camera".
+    attempts: list[dict] = Field(default_factory=list)

@@ -3,9 +3,9 @@
 
 | Field | Value |
 |---|---|
-| Document version | 1.3 |
-| Date | 14 August 2026 (M12 added 18 August; M13 and M14 added 19 August 2026) |
-| Status | Draft — implements BRD v1.3 |
+| Document version | 1.4 |
+| Date | 14 August 2026 (M12 added 18 August; M13 and M14 added 19 August 2026; amended 19 August 2026 for the product build — see Section 16) |
+| Status | Draft — implements BRD v1.4 |
 | Source documents | BRD v1.0; Requirements Q&A transcript (Q1–Q60) |
 | Companion document | Technical Design Document (TDD) v1.0 |
 
@@ -19,13 +19,13 @@
 
 | Module | Name | Implements (BRD) |
 |---|---|---|
-| M1 | Camera & Calibration Management | FR-101…FR-105, FR-1002, FR-1003 |
+| M1 | Camera & Calibration Management | FR-101…FR-105, FR-1002, FR-1003, FR-1803 |
 | M2 | Detection & Tracking | FR-201…FR-203, FR-301…FR-303 |
 | M3 | Counting Engine | FR-401…FR-405, BR-01…BR-07, BR-16 |
-| M4 | Vehicle & Session Management | FR-501…FR-505, FR-601…FR-605, BR-08…BR-15 |
-| M5 | Multi-Camera Coordination | FR-701…FR-704 |
+| M4 | Vehicle & Session Management | FR-501…FR-505, FR-601…FR-605, BR-08…BR-15, FR-1804 |
+| M5 | Multi-Camera Coordination | FR-701…FR-704, FR-1801, FR-1802, BR-33, BR-34 |
 | M6 | Alerts & Review | FR-1001…FR-1005, BR-17, BR-18 |
-| M7 | Web Dashboard | FR-901…FR-904 |
+| M7 | Web Dashboard | FR-901…FR-904, FR-1805, FR-1806, FR-1807 |
 | M8 | Uploaded Video Analysis | FR-801…FR-810, BR-25 |
 | M9 | Recording, Evidence & Retention | FR-1301, FR-1303…FR-1308 |
 | M10 | Corrections, Audit & History | FR-1302, FR-1401, FR-1402, BR-23, BR-24 |
@@ -52,6 +52,24 @@ Data flows: cameras (M1) feed frames to detection/tracking (M2); M2 emits per-fr
 - Recovery clears the banner automatically and stores the end timestamp.
 
 **FS-105 · Live preview (FR-903).** Any registered camera can be previewed with the annotated overlay (FS-703) regardless of Primary status.
+
+**FS-106 · Camera source kinds and candidate probing (FR-101, FR-103, FR-1803, FR-1002).** A camera carries a **kind**, and the kind decides what the operator types and what the system opens. Two kinds exist: `RTSP` — an ordinary CCTV camera, or the ingest server a phone publishes to — and `IPWEBCAM`, an Android phone running the IP Webcam app.
+
+This is a new specification rather than a widened sentence in FS-101, because FS-101 enumerates "stream URL (RTSP) or capture-device ID" and an MJPEG endpoint served by a phone over HTTP is neither of those things. Writing it into FS-101 would have made that sentence describe three things while still reading like two.
+
+- **`RTSP` is used exactly as typed.** Nothing rewrites the URL, adds a port to it, or probes anything else. Every camera registered before this specification existed is this kind by default, so the requirement on that path is that it is *unchanged*, not that it is compatible.
+- **`IPWEBCAM` is an address, and the endpoint is discovered.** The operator types a bare host, a `host:port`, or a full URL. The app serves video on several endpoints and has moved them between its own versions, so the candidates are tried in a fixed order — the MJPEG stream, the older build's MJPEG path, then the app's RTSP endpoint if that option is switched on — and **the candidate that answered is stored as the camera's stream URL**. A phone's address changes routinely (a new DHCP lease, an app update), and what a worker opens must be what was proven rather than what was typed months ago.
+- **The kind is stored, not inferred from the URL scheme.** A phone can legitimately end up on an `rtsp://` URL because the app serves one when that option is enabled. A camera whose kind was inferred from its scheme would then be re-probed as a single fixed URL, and a phone that had simply been handed a new address would read as a dead camera instead of one that moved.
+
+**The failure detail is the specified behaviour, not a nicety.** A probe that cannot open the camera reports **every candidate it tried and how each one failed**, and names the fix first. Six failures are distinguished — nothing listening, timed out, the name did not resolve, authentication demanded, something answered that is not video, and it answered as video but produced no picture — because they have *different fixes*: press Start server at the bottom of the app's screen; the phone is asleep or has moved; check the address; clear the login and password in the app, which capture cannot carry; it is answering with something that is not IP Webcam; lower the resolution in the app's video preferences. A bare "cannot reach the camera" is recorded in `ops/usb-to-cloud.md` as the message that wasted hours on this project, and reproducing it would be a regression in operability even where capture worked.
+
+The three-way distinction is made **at the protocol level before a decoder is involved**, because a decoder cannot make it: the capture layer returns the same "could not open" for a refused connection, an authentication challenge and an HTML error page. Only something that claims to be video is then handed to the decoder to prove that it is. The probe carries a timeout at both stages, so a sleeping phone cannot hold a camera worker.
+
+**A failed probe is a finding about the camera, not a failed request.** It is reported as a successful answer carrying `ok: false`, the sentence, and the candidates; a client's error handler would otherwise reduce all six diagnoses to one status code. A successful probe stores what it learned — the working URL, the frame size, and the quality-floor verdict — and **a failed one deliberately leaves the stored frame size alone**, because calibrations are scaled against it (FS-103) and overwriting it would silently invalidate the operator's zone: a camera that was merely switched off would come back needing recalibration.
+
+**An IP Webcam stream has no readable frame rate**, and that is treated as *below the quality floor* (FS-102) rather than as a number. The MJPEG demuxer carries no timestamps, so the capture layer reports a fabricated 25 fps; storing that would put an accuracy claim on a camera nobody has measured. It travels as the `BELOW_FLOOR` flag and its badge, never as a rate.
+
+**Not specified here, deliberately:** carrying credentials on an IP Webcam stream. The documented operational setting is that the app's login and password are left blank, and a phone that demands authentication is refused *with clearing it as the fix* rather than by storing a credential in the camera row.
 
 ---
 
@@ -135,17 +153,75 @@ Loading pauses of any length with the vehicle still present keep the session ACT
 
 **FS-405 · Manual controls (FR-602).** Start Loading (select area/camera; creates ACTIVE session bound to the present vehicle or "Vehicle —" if none detected), End Loading (immediate COMPLETED, skipping DEPARTING), and a mode selector Automatic / Manual per loading area. In Manual mode, auto-start (FS-402) is disabled; counting rules are otherwise identical.
 
+**FS-406 · Starting a load by hand at a loading point (FR-602, FR-1804, BR-11, BR-12).** The operator starts a load by naming the **loading point**, which is the way every screen addresses one, and the system opens the same ACTIVE session FS-405 describes. It is the identical state transition through the identical code — two ways of addressing one action, never two implementations of it, because two paths to one state is how this project produced the fault recorded on SAC-62.
+
+Three refusals, each answering the question that was actually asked:
+
+- **A load is already open at that loading point** → refused, naming the open load. FS-503 allows one session per area and a second would split one truck across two records.
+- **The loading point does not exist** → refused as *not found*, never as "a load is already open here". Answering the second about a place that is not there sends somebody looking for a truck.
+- **An explicitly empty category selection** → refused with nothing created (FS-1206). A load that counts nothing produces an empty record while the video looks like it is working.
+
+Omitting the selection is not the same as sending an empty one: omitted leaves it unrecorded, so the load follows whatever its cameras are set to *and follows them if that changes*, while a copy taken at Start would freeze the load against settings the operator may have been about to correct.
+
+The answer to a successful start is the load's **whole record, including its per-camera breakdown (FS-505)**, because the caller is a screen that is about to display the load it has just started; a summary would send it straight back for the detail it was always going to need.
+
+Whether loads may start *by themselves* at all is a site setting (FS-710). FS-405's per-loading-point Automatic / Manual selector is unchanged and is not replaced by it, and **no per-area override of the site switch is stored today** — a screen must not imply one exists.
+
 ---
 
 # 6. M5 — Multi-Camera Coordination
 
-**FS-501 · Primary-counter model (FR-702, FR-703, BR-07).** Each loading area designates exactly one **Primary** camera; only the Primary's counting engine commits count events for that area, which structurally guarantees one physical sack → one count even when several cameras see it. Secondary cameras run full detection/tracking for display, corroboration, and health, and their uncertainty conditions raise alerts against the same session.
+**FS-501 · Counting cameras, and the area's main view (FR-702, FR-703, BR-07, FR-1801, BR-33).** **Amended in 1.4, and this is a change to the counting model rather than an extension of it.** A loading area may now have **more than one counting camera**, each committing count events and each keeping its own tally (FS-505); the single figure a load shows is produced by the consolidation rule (FS-506).
+
+> **What this specification said in versions 1.0 to 1.3, and no longer says:** *"Each loading area designates exactly one **Primary** camera; only the Primary's counting engine commits count events for that area, which structurally guarantees one physical sack → one count even when several cameras see it."* That sentence is superseded, not merely refined, and it is quoted here rather than deleted because the guarantee it names was real and its replacement is a different kind of guarantee. It is recorded as a **G1 (design baseline) impact** in `GATES.md`.
+
+Two flags, answering two questions, and neither is overloaded:
+
+- **`counts_sacks`** — does *this* camera's sack tally count towards the load it is watching. Several cameras in one area may have it set, and that is the feature: two cameras over one vehicle bed produce two independent tallies, and the gap between them is the cross-check the mill asked for.
+- **Primary** — whose picture is this area's main view. Exactly one camera per area, unchanged. Overloading one flag with both would mean a site could not begin cross-checking a count without also moving the picture on the dashboard, and could not choose the picture without changing which cameras count. The two decisions are made by different people for different reasons.
+
+The commit gate is therefore **Primary *or* `counts_sacks`**, and the `or` is load-bearing: a Primary that nobody has ticked must keep counting exactly as it does today, or installing this version would stop every existing installation counting at all.
+
+**What the amendment gives up, stated plainly.** The one-camera rule was what made "one physical sack → one count" true *structurally* — by construction, with no arithmetic to get wrong. That is gone. In its place:
+
+1. **The per-camera tallies are separate rows** (FS-505), so two cameras seeing one sack produce one +1 each in their own tallies and the load's figure is the higher of the two, not their sum. FR-702's cross-camera de-duplication is now satisfied **at the resolution and not at the commit**.
+2. **`sessions.net_count` therefore means something different for a multi-camera load** than it did in 1.3: it is the count of *this session's* LOAD and REMOVE events, which for two counting cameras is the sum of both, and is **not the number of sacks on the truck.** It keeps that meaning deliberately, because it is the invariant restart recovery rebuilds from the event log (FS-1101). Anything that shows a person a number must show the resolved figure (FS-506) instead — which is why the live push carries both, and why only one of the two may be rendered.
+
+Secondary cameras that do not count still run full detection and tracking for display, corroboration and health, and their uncertainty conditions still raise alerts against the same session.
+
+**FS-502 is unchanged by this amendment.** Where the camera promoted on failover was already a counting camera, the promotion decides which picture is primary and not whether counts land; the `UNCERTAIN_HANDOVER` alert is still raised, because track identities do not carry across cameras whatever the flags say.
 
 **FS-502 · Failover.** If the Primary goes `OFFLINE` or `POOR_VIEW` for > 10 s and a healthy Secondary covers the same area, the Secondary is promoted automatically; the switchover moment is logged and an `UNCERTAIN_HANDOVER` alert is raised because track identities do not carry across cameras. If no healthy camera remains, BR-17/BR-19 behavior applies.
 
-**FS-503 · Session unity (FR-703).** All cameras assigned to a loading area contribute to the single session of that area; the dashboard shows one count per vehicle regardless of the camera being viewed.
+**FS-503 · Session unity (FR-703).** All cameras assigned to a loading area contribute to the single session of that area; the dashboard shows one count per vehicle regardless of the camera being viewed. Since 1.4 the *one count* is the resolved figure of FS-506 rather than whichever camera's events reached the session row, and the cameras' own tallies (FS-505) are shown underneath it — one figure on top, the disagreement readable below, which is what keeps this rule true once more than one camera commits.
 
 **FS-504 · Time base (FR-704).** All modules stamp events with the synchronized system clock; camera-reported timestamps are recorded but never used for ordering. A skew monitor raises a `SYSTEM` alert if any stream's embedded time drifts > 2 s from system time.
+
+**FS-505 · Per-camera tallies (FR-1801, FR-703, DR-103).** One tally per (load, camera): sacks loaded, sacks removed, a **net figure derived by the database** from those two, and the time this camera last counted. Until 1.4 a load held one set of counters, so whichever camera's events reached them was the entire record and a second camera's view of the same truck was unrepresentable.
+
+- **Derived, not written.** The net figure is a generated column for the reason `sessions.net_count` and `duration_s` are: it is what the consolidation compares across cameras, and a subtraction the application performs is a subtraction one of several writers can eventually get wrong while every screen goes on displaying it with total confidence.
+- **Written in the same transaction and the same statement sequence as the count event and the session counter.** A tally that can be rolled back while the session total stands, or that lands a moment later, is two numbers for one thing — with the cross-check contradicting the total it exists to check.
+- **One row per camera per load, guaranteed by the database**, and writers add to it as an upsert rather than reading first: two workers committing a camera's first count at the same moment would otherwise both find no row, both insert, and turn one of the two counts into a failed commit.
+- **The camera's own last-count time carries the event's timestamp, not the moment of the write** (the FS-1304 rule, one scope down). At load scope the question is *is this still counting*; at camera scope it is the sharper one the cross-check needs — *which* camera has gone quiet. A pair of cameras 30 apart is a different problem depending on whether the low one stopped an hour ago or is still counting and simply seeing less.
+- **Presence events create no tally.** A row created by a person, vehicle or animal event would be a camera that "counted" with a tally of zero, and a single counting camera would then present as a two-camera cross-check with a fabricated agreement on the screen.
+- **A load with no camera creates no tally** — an uploaded file or a catch-up replay runs over footage and no camera produced those frames. Such a load has no per-camera evidence and resolves by FS-506's fallback, which is correct rather than a gap.
+- **Rebuilt from the event log on restart recovery**, inside the same transaction that rebuilds the session counters (FS-1101), and by replacement rather than reconciliation: a row half-derived from the log and half-remembered from before the crash is a row nobody can tell which half of, and a surviving tally for a camera whose events are gone is not evidence of anything.
+
+**FS-506 · What a load's count IS (FR-1802, BR-33, BR-34, BR-23).** One ranking, in one place, used by every surface that reads a load's figure:
+
+| Rank | Source | When it applies |
+|---|---|---|
+| 1 | The operator's correction | A person counted by hand and decided (FS-1001). Nothing outranks it. |
+| 2 | The **highest** per-camera tally | Two or more cameras watched this load. |
+| 3 | The load's own counters | No per-camera evidence: every load taken before 1.4, and every load watched by one camera that predates the flag. |
+
+**Why the highest and not an average or the Primary's.** A camera undercounts when a sack passes behind a worker or leaves the frame early; a camera does not invent a sack that nobody carried. So a disagreement between two tallies is nearly always a miss by the lower one, and the higher figure is closer to the truth. **The lower one is always reported beside it with the gap named** — a gap that widens over days is how a mill learns a camera needs moving, and averaging would destroy exactly that signal while producing a number no camera saw.
+
+**Rank 3 is not a legacy nicety.** Every load that finished before this specification has no per-camera rows at all, and that absence means *no per-camera evidence* — never *this load counted nothing*. A resolution that read the per-camera tallies alone would turn a year of history into zeros.
+
+**A cross-check is only reported when there is one.** With fewer than two tallies the comparison is absent rather than rendered as agreement: a panel reading "1 camera, 0 apart, they agree" claims a corroboration that never happened, which is worse than saying nothing because it reads as confirmation. Where two or more cameras hold the same highest tally, **all of them** are marked as the load's figure — crowning one would report a one-sided comparison that did not happen.
+
+The rule has two renderings — one for callers holding the rows, one as a database expression for the history filter, which must evaluate "final count" across every load in the database and return one page — and they are pinned to each other by test rather than trusted to stay in step. Nothing else may re-derive the ordering.
 
 ---
 
@@ -206,6 +282,44 @@ burned in, linked to the session and alert.~~
 
 **FS-707 · Background independence (FR-904, BR-21).** All processing is server-side; browsers are pure viewers. Reopening the dashboard reflects current truth from the server within one refresh cycle.
 
+**FS-708 · Today, and the last seven days (FR-1805, FR-901, FR-902).** The dashboard states, for the whole site: sacks counted today, loads finished today, loads counting right now, people counted today, the busiest loading point, and a bar per day for the last seven local days. One loading point states the same for itself over six days, plus its average per load and its total loading time.
+
+**Every one of these figures is recomputed when it is read.** Nothing is cached and nothing is stamped onto a row at finalisation and read back later. This is the specification and not a performance preference: a day total frozen when the page rendered, sitting beside a live count that has since moved past it, is two answers to one question with nothing on the screen to say which is stale.
+
+Which arithmetic, and why it is this arithmetic:
+
+- **A load belongs to the local calendar day it started on**, in the plant's timezone. FS-401 already resets vehicle labels on the plant's day boundary; a UTC boundary would roll the mill's day over in the middle of the morning shift and file it under yesterday. A timezone the system cannot resolve is refused with a message naming the setting — silently falling back to UTC would put every figure on this screen on the wrong day while the screen looked perfectly healthy.
+- **A running load's sacks count towards today; the load does not count towards "loads finished".** They are on the truck already, and it has not finished. Two figures on purpose, so that an owner adding them up by hand gets the answer the screen shows.
+- **Loads counting right now is the one figure that is not about a day.** A load that started at 23:50 and is still counting is still counting.
+- **Every load contributes its resolved figure** (FS-506), so a day total, a week bar and the load's own page cannot disagree. A total that summed the session counters would, for a two-camera load, add both cameras' events where the load's page shows the higher of the two.
+- **Uploaded-video sessions are not loads** and are excluded: they have no loading point, their footage is usually of another day, and a re-analysed clip would add the same sacks twice (FS-808's separation, applied to the aggregates).
+- **A failed load is not a finished one** — it was abandoned, not signed off — but its sacks still count towards the day, because those events really happened at that loading point.
+
+**Every bar carries its own figure as text**, always. A wall display and a phone both have no pointer, and a chart that has to be interrogated is a chart nobody reads. **An unknown figure is rendered as words, never as `0`**: an installation with no cameras and one whose request failed are different situations, and a zero states the first about the second.
+
+**FS-709 · Whether the count on screen is current (FR-1807, FR-901, NFR-101).** A count is pushed within NFR-101's two seconds of commit (FS-702), and this specifies what the screen says when the push has stopped arriving.
+
+The live feed sends a keep-alive on a fixed interval whether or not anything is happening, so **silence is a measurable fact rather than an inference**. That mechanism exists because the socket's own state cannot answer the question: an open socket that has stopped delivering looks identical to a healthy one, and on this project thirteen counts were once published, none arrived, and every dashboard went on rendering its last number as current.
+
+- While counts are arriving, an open load says it is counting.
+- When they are not, **the same place states when the figure was last true** — "last count four minutes ago" — or that nothing has been counted yet, which is a different statement from a count of zero.
+- **The figure itself stays on screen.** It is the last count that really happened, and blanking it would replace a true statement about the past with no statement at all.
+
+**This is a timestamp, not a warning.** No alarm colour, no exclamation, no banner: nothing here judges the count, and the age is the age of the figure beside it because the load's last-count time moves in the same statement as its counter (FS-1304). "142 sacks, now" and "142 sacks, as of four minutes ago" are two different facts, and a screen that states the first when the second is true is the failure this whole document is written against.
+
+On reconnect the screens **refetch from the API** rather than inferring what they missed while the feed was down (FS-707).
+
+**FS-710 · Site settings (FR-1806, FR-1308, FR-602).** The installation's own settings, in **exactly one row**, with that fixed by a database constraint rather than by the care of whoever writes it. A settings table that *can* hold two rows eventually does — an update that lost its condition, a restored backup merged into a live table, two operators saving at once — and the second row is invisible, because every reader takes the first one it finds and they are not all ordered the same way. The site name would then depend on which screen you were looking at.
+
+Three settings: the **site's own name**, shown on every screen; whether **loads may start by themselves** (FS-406, FS-405); and the **clip retention window** (FS-904).
+
+- **Only the fields a request carried are written.** The Settings screen saves the name from one control and the retention window from another, and a save of the name that also reset retention to a default would delete footage nobody asked to delete.
+- **The answer is read back from the stored row**, never echoed from the request, so it reports what the database now holds rather than confirming the caller's own input to it.
+- **A missing row is refused with a message naming the migration that creates it** — never a set of invented defaults. The defaults live in one place, and a second copy of them here would show a site a retention window nobody had chosen and then sweep clips by it.
+- It is deliberately **not** kept with the restart-recovery bookkeeping: what somebody typed on a settings screen must not be reachable by a key collision from a subsystem that treats its own keys as scratch, and a settings write must not race a recovery write.
+
+**Not specified: a per-loading-point override.** Whether loads start by themselves is site-wide today. FS-405's per-area Automatic / Manual selector is unchanged and is not replaced by it, and nothing stores a per-area override of the site switch.
+
 ---
 
 # 9. M8 — Uploaded Video Analysis
@@ -238,7 +352,11 @@ burned in, linked to the session and alert.~~
 
 **FS-903 · Downloads & overlay (FR-1306, FR-1307).** All saved session videos download over the LAN with overlay burned in per FS-703.
 
-**FS-904 · Retention engine (FR-1308).** Daily job: uncertainty/warning clips and important-event clips expire after 90 days; first/final images never auto-expire; full videos expire per their chosen retention; upload media exempt (FS-808). Deletions are logged.
+**FS-904 · Retention engine (FR-1308, FR-1806).** Daily job: clip retention is **a site setting whose default is 90 days** (amended in 1.4 — it was a fixed 90 days in 1.0 to 1.3); first/final images never auto-expire; full videos expire per their chosen retention; upload media exempt (FS-808). Deletions are logged.
+
+**Why the default is 90 and not the 30 the settings mock displayed.** A site that never opens the Settings screen must get what this specification promised, not a third of it; the mock was showing a configured value, not asserting a default. The asymmetry is what decides it rather than a preference: keeping video too long costs disk, which is recoverable, while sweeping it early destroys the only evidence behind a disputed count, which is not. A default that chooses between those two chooses the direction that can be undone. Thirty days remains selectable.
+
+**What is not yet true, recorded here rather than implied.** The retention job deletes by each asset's own stamped expiry date, written when the asset is written, and **nothing yet reads the site setting when stamping it**. So the window is stored and settable, and changing it today changes nothing about what is deleted. How it should compose with a camera's own recording-retention days is an open decision. Until that is wired, a screen offering the setting is offering a control with no consumer, and the release notes carry it as a known issue.
 
 **FS-905 · Storage guard (NFR-401).** Storage meter on Settings; at 80% a STORAGE warning, at 90% a red alert; at 95% new full-session recording and upload acceptance stop with explicit messages while **counting always continues**. Expired-clip purge runs first before any stop.
 
@@ -566,6 +684,15 @@ counting.
 | A camera is set to the context model, or to a file outside `models/` | Refused (422); nothing is stored | The same message. A real model file whose first class is `person` is not a sack detector (FS-1402) |
 | An installed detector's sidecar cannot be read | The detector is listed and cannot be selected | The reason it cannot be used, on the option itself — never a silent absence from the list (FS-1401) |
 | The selected detector has no measured accuracy | Counting proceeds; the shortfall is stated | "…has no measured accuracy — counts from it are not production-valid (NFR-204)" beside the control (FS-1403) |
+| Start a load at a loading point that already has one open | Refused (409); nothing is created | A message naming the load that is already open there (FS-406) |
+| Start a load at a loading point that does not exist | Refused (404) | *Not found* — never "a load is already open here" about a place that is not there (FS-406) |
+| An IP Webcam address cannot be reached on any candidate | The camera is marked UNREACHABLE; the stored frame size is left alone | Every candidate that was tried, how each failed, and the fix named first — press Start server / wrong endpoint / clear the app's password (FS-106) |
+| An IP Webcam stream reports no usable frame rate | The camera is flagged below the quality floor | The `BELOW_FLOOR` badge, never a fabricated rate (FS-106, FS-102) |
+| Two cameras on one load disagree | The higher tally is the load's figure | Both tallies, the gap, and the sentence that the higher is used because a camera misses a sack rather than inventing one (FS-506) |
+| A load has fewer than two counting cameras | No cross-check is reported | The panel is absent, not rendered as agreement (FS-506) |
+| The site settings row is missing | Refused (503); no defaults are invented | A message naming the migration that creates the row (FS-710) |
+| The plant timezone is not a timezone the system knows | Today's figures are refused (503) rather than computed on a UTC boundary | A message naming the setting that is wrong (FS-708) |
+| The live feed stops delivering while a load is open | Counting is unaffected; the screen stops claiming the figure is current | The last count's age beside the figure, which stays on screen (FS-709) |
 
 ---
 
@@ -584,5 +711,41 @@ a reviewer reads a sentence instead of watching a clip, and the sentence says th
 happened.
 
 **Coverage lost to descoping, 17 August 2026.** Four dashboard screens — Live, Grid, History, Alerts — were deleted at the product owner's request ("i just need the uplode video and connect camera options"). FS-704's grid view, FS-702's live session view and FS-1103's history mark therefore have no user interface, and the traceability matrix now shows them backed by their API routes alone. This is recorded here rather than left to be inferred from a shrinking matrix: the requirements were not withdrawn, their user interface was, and restoring them is a build rather than a fix.
+
+**Coverage lost to descoping, second wave, 19 August 2026.** The dashboard was rebuilt to an approved prototype of four screens — Dashboard, Cameras, Loads, Settings — and the rebuild removed user interface that specifications in this document require. As above, **no requirement was withdrawn**; what went is the screen. Recorded per item because each is a different kind of loss:
+
+| Specification | What it still has | What it no longer has |
+|---|---|---|
+| FS-801…FS-808 (M8, uploaded video) | Every API route, the worker, the analysis | **No screen at all.** There is no upload page and no route to one; a file can only be submitted through the API. Module M8 is the feature reached for when somebody doubts a live count. |
+| FS-1403 (a detector offered with its measured accuracy) | The catalogue and the refusal in the API (FS-1401, FS-1402) | **No screen.** With the detector picker gone, nothing states a detector's precision, recall, or its shortfall against NFR-204 where the choice is made. FR-1702 says a detector cannot be chosen blind; the API still refuses an invalid one, and the *evidence* is no longer presented to a person. **This is a direct conflict between FR-1702 and the build instruction "never show model names, accuracy, bring-up warnings or calibration in the UI", and it is recorded as unresolved rather than settled here.** |
+| FS-103 (calibration editor) | The calibration API and the stored zones | **No editor.** Zones can only be set through the API, and FS-104's camera-movement check needs a calibrated zone to work at all. |
+| FS-1306 / NFR-206 (palette and contrast) | The declared palette, and the parity test | The module that declared the dashboard's colour roles was replaced by a theme system of eight themes in two grounds. The contrast rule is unchanged as a requirement; **the check that computed the ratios no longer covers what ships.** |
+| FS-1206 (four category counts at the same size) | The four counters in the API and on a load's record | The four-equal-figures rendering. People appear as a column and a day figure; the four-at-one-size rule the operator asked for is not what the new screens do. |
+| FS-1401's bring-up banner (NFR-204 not met) | The flag on every live message | **Nothing renders it.** The value arrives at the client and no component consumes it, so the pilot's own "not production-valid" statement is absent from the dashboard. |
+
+---
+
+# 16. Amendment record — 1.4, 19 August 2026
+
+Made while documenting the product build (SAC-64 … SAC-74) **from the merged diffs of both build branches**, not from the build plan.
+
+| Change | What moved |
+|---|---|
+| **FS-501 amended — the counting model changed** | One Primary committing counts → any number of counting cameras per area, each with its own tally, resolved to one figure. The superseded sentence is quoted in place. **G1 impact.** |
+| **FS-503 amended** | The area's one count is now the resolved figure of FS-506. |
+| **FS-904 amended** | Fixed 90-day clip retention → a setting defaulting to 90. The setting has no consumer yet, and that is stated in FS-904 rather than implied. |
+| **New: FS-106** | Camera source kinds (`RTSP`, `IPWEBCAM`) and candidate probing. FS-101's "stream URL (RTSP) or capture-device ID" does not describe an MJPEG endpoint on a phone, which is why this is a new id and not a wider sentence there. |
+| **New: FS-406** | Starting a load by hand at a loading point, and its three refusals. |
+| **New: FS-505** | Per-camera tallies: what is stored, when, and what deliberately writes nothing. |
+| **New: FS-506** | What a load's count *is* — correction, then the highest per-camera tally, then the load's own counters. |
+| **New: FS-708** | Today and the last seven days, recomputed on read. |
+| **New: FS-709** | Whether the count on screen is current — a timestamp, not a warning. |
+| **New: FS-710** | Site settings in one enforced row. |
+| Section 13 | Nine rows added for the refusals and failures the above introduce. |
+| Section 15 | The second descoping wave, per item. |
+
+**The seven new ids are not yet cited by any module or test**, so the regenerated matrix reports each of them as a `GAP` — which here means *the specification exists and the code has not been annotated to it*, not *nothing implements it*. Every one of the seven is implemented and has tests; they cite neighbouring ids (FS-101, FS-405, FS-503, FS-1101) because these ids did not exist when the code was written. Closing it is one docstring line per module, in files this document's author does not own, and it is listed as an outstanding action in `GATES.md` rather than resolved by loosening an id onto whatever is nearby.
+
+**Nothing in this amendment advances NFR-204.** No accuracy figure changed, no detector changed, and DR-102 — one clip with a person's own tally beside it — remains open. The pilot's bring-up state is exactly what it was before this build.
 
 *End of document.*

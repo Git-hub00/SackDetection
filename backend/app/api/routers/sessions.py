@@ -10,7 +10,9 @@ see" and "what did the operator decide" must both still be answerable.
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 from datetime import UTC, datetime
+from typing import Any
 
 import structlog
 from fastapi import APIRouter, HTTPException, Query, Response
@@ -25,21 +27,40 @@ from app.api.deps import (
     show_bring_up_banner,
 )
 from app.core.settings import Settings
-from app.models import Alert, Correction, CountEvent, Gap, MediaAsset, ModelVersion, SessionRow
+from app.models import (
+    Alert,
+    Correction,
+    CountEvent,
+    Gap,
+    LoadingArea,
+    MediaAsset,
+    ModelVersion,
+    SessionRow,
+)
 from app.schemas.api import (
     AlertOut,
+    ConsolidatedOut,
     CorrectionIn,
     CorrectionOut,
     CountEventOut,
     GapOut,
+    LoadStartIn,
     MediaOut,
     Page,
+    PerCameraOut,
     SessionArchiveOut,
     SessionDetail,
     SessionPage,
     SessionStartIn,
     SessionSummary,
 )
+from app.services.counts import LoadCount, final_count_sql, resolve_loads
+
+# The OPEN-LIVE-LOAD set, and deliberately not `COUNTABLE_SESSION_STATUSES` beside it:
+# the question here is "is a load already in progress at this loading point", which
+# `PROCESSING` (an upload analysis, FS-803) is not an answer to. Conflating the two sets
+# is what caused SAC-62; see the comments on both in `services/events.py`.
+from app.services.events import OPEN_SESSION_STATUSES
 from app.services.object_store import ObjectStore, ObjectStoreError
 from app.services.recovery import NOT_VERIFIED
 from app.services.session_archive import ArchiveError, archive_key, archive_session
@@ -99,7 +120,14 @@ def list_sessions(
     # AI's net otherwise. An earlier version matched the corrected figure for `count`
     # and the raw net for the range, so "final count" meant two different things in
     # one filter bar and a corrected session appeared under one and not the other.
-    final_count = func.coalesce(SessionRow.corrected_count, SessionRow.net_count)
+    #
+    # SAC-67 extends that same argument by one rank: the figure is now
+    # `final_count_sql()`, which puts the highest per-camera tally between the correction
+    # and the session's own net. Filtering on the session net alone would mean a
+    # two-camera load could not be found by the number printed on its own page — it would
+    # be found by the SUM of both cameras' events instead, which is a figure no screen
+    # shows and no operator would type.
+    final_count = final_count_sql()
     if count is not None:
         query = query.where(final_count == count)
     if count_min is not None:
@@ -130,9 +158,13 @@ def list_sessions(
     ids = [row.id for row in rows]
     counts = _alert_counts(db, ids)
     unverified = _unverified_sessions(db, ids)
+    # SAC-67. One query for the page's per-camera tallies, then the resolution in Python —
+    # the SAME function the detail endpoint calls, so a row in the table and the page it
+    # opens cannot report different counts for one load.
+    resolved = resolve_loads(db, list(rows))
     items = []
     for row in rows:
-        summary = SessionSummary.model_validate(row)
+        summary = SessionSummary.model_validate(_CountedLoad(row, resolved[int(row.id)].count))
         summary.alert_count, summary.unreviewed_alert_count = counts.get(row.id, (0, 0))
         summary.has_unverified_gap = row.id in unverified
         items.append(summary)
@@ -202,12 +234,78 @@ def _event_out(event: CountEvent) -> CountEventOut:
     return out
 
 
-@router.get("/{session_id}", response_model=SessionDetail)
-def get_session(session_id: int, db: Session = DbSession) -> SessionDetail:
-    row = db.get(SessionRow, session_id)
-    if row is None:
-        raise HTTPException(status_code=404, detail="session not found")
-    detail = SessionDetail.model_validate(row)
+@dataclass(frozen=True)
+class _CountedLoad:
+    """A session row paired with its resolved count, for one-step validation.
+
+    `SessionSummary.final_count` is required, and a session row has no such column — so
+    every payload has to carry the resolved figure INTO validation rather than assign it
+    afterwards. Doing it afterwards is what shipped the bug: two of the three handlers
+    validated the bare row and never came back for the count, and `/end` reported 0 sacks
+    for a load that had counted 12.
+
+    A wrapper rather than a dict of fields, because a hand-written field list is one more
+    place a column has to be added twice — and the one that gets forgotten is the new one.
+    Everything except `final_count` is delegated, so a field added to the schema keeps
+    reading straight off the row.
+    """
+
+    row: SessionRow
+    final_count: int
+
+    def __getattr__(self, name: str) -> Any:
+        # Reached only for names this class does not define, which is every schema field
+        # except `final_count`. An attribute the row does not have raises AttributeError,
+        # which pydantic reads as "absent" and fills from the schema default — the
+        # behaviour `alert_count` and friends already relied on.
+        return getattr(self.row, name)
+
+
+def _summary(db: Session, row: SessionRow) -> SessionSummary:
+    """One load's summary, with its count resolved. The only way a handler builds one."""
+    return SessionSummary.model_validate(_CountedLoad(row, _resolve_one(db, row).count))
+
+
+def _session_detail(db: Session, row: SessionRow) -> SessionDetail:
+    """The FS-705 payload for one load.
+
+    A function rather than the body of `get_session` because two routes now return it:
+    the load's own page, and `POST /api/areas/{id}/loads`, which answers with the load it
+    just opened. Building it twice would let the two drift, and the one that drifted would
+    be the freshly created load — the payload nobody looks at twice.
+    """
+    session_id = int(row.id)
+    # SAC-67 · FS-503. The load's count, and the cross-check under it, from the one
+    # resolution function. `final_count` is what a screen shows; `per_camera` and
+    # `consolidated` are what it shows underneath so a disagreement is readable rather
+    # than averaged away. Resolved BEFORE validation because the field is required.
+    resolved = _resolve_one(db, row)
+    detail = SessionDetail.model_validate(_CountedLoad(row, resolved.count))
+    detail.per_camera = [
+        PerCameraOut(
+            camera_id=tally.camera_id,
+            camera_name=tally.camera_name,
+            net_count=tally.net_count,
+            # This camera's own put-on and taken-off. The load page needs them to say
+            # "N put on, M taken off" without reaching for the session columns, which on a
+            # cross-checked load are the sum of every counting camera's events.
+            loaded_count=tally.loaded_count,
+            removed_count=tally.removed_count,
+            is_highest=tally.is_highest,
+            last_count_at=tally.last_count_at,
+        )
+        for tally in resolved.per_camera
+    ]
+    detail.consolidated = (
+        ConsolidatedOut(
+            count=resolved.consolidated.count,
+            gap=resolved.consolidated.gap,
+            agree=resolved.consolidated.agree,
+            note=resolved.consolidated.note,
+        )
+        if resolved.consolidated is not None
+        else None
+    )
     total, unreviewed = _alert_counts(db, [session_id]).get(session_id, (0, 0))
     detail.alert_count, detail.unreviewed_alert_count = total, unreviewed
     detail.events = [
@@ -248,6 +346,21 @@ def get_session(session_id: int, db: Session = DbSession) -> SessionDetail:
     return detail
 
 
+def _resolve_one(db: Session, row: SessionRow) -> LoadCount:
+    """This load's resolved count. Through `resolve_loads` so one load and a page of
+    loads run the identical code — a single-row special case is how the two paths would
+    come to disagree."""
+    return resolve_loads(db, [row])[int(row.id)]
+
+
+@router.get("/{session_id}", response_model=SessionDetail)
+def get_session(session_id: int, db: Session = DbSession) -> SessionDetail:
+    row = db.get(SessionRow, session_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="session not found")
+    return _session_detail(db, row)
+
+
 @router.post("/{session_id}/corrections", response_model=CorrectionOut, status_code=201)
 def add_correction(session_id: int, body: CorrectionIn, db: Session = DbSession) -> CorrectionOut:
     """FS-1001 correction flow (FR-1401/FR-1402, BR-23/BR-24).
@@ -275,7 +388,12 @@ def add_correction(session_id: int, body: CorrectionIn, db: Session = DbSession)
                 "count is still moving"
             ),
         )
-    original = int(row.net_count)
+    # The figure the operator is overriding, which is the figure they were SHOWN — so it
+    # goes through the resolution like every other reader. It was `row.net_count`, which on
+    # a load watched by two cameras is the sum of both cameras' events: correcting a load
+    # displaying 40 recorded an "original" of 77, a number no screen had ever printed, into
+    # the one row whose whole purpose is to say what was changed and from what.
+    original = _resolve_one(db, row).count
     correction = Correction(
         session_id=session_id,
         original_net=original,
@@ -337,7 +455,19 @@ def _announce_assignment(settings: Settings, area_id: int | None, session_id: in
 def end_session(
     session_id: int, db: Session = DbSession, settings: Settings = AppSettings
 ) -> SessionSummary:
-    """FS-405 End Loading — immediate finalization."""
+    """FS-405 End Loading — immediate finalization.
+
+    **This is contract §3's "finish", and no `/finish` route exists.** §3 asks for one
+    with "alias semantics of the existing /end" and says not to add a second route if
+    `/end` already does exactly this. It does, in full: it refuses a load that is already
+    COMPLETED or FAILED with a 409, stamps `status`, `ended_at` and `finalized_at` in one
+    transaction — which is what makes the database derive `duration_s` — appends the
+    MANUAL_END note, and tells the workers to stop committing to this session (SAC-50).
+    The Finish button on the prototype does precisely that and nothing else.
+
+    An alias would be a second URL for one state transition, and the next change to
+    finalisation would have to be made in both. That is the shape of SAC-62.
+    """
     row = db.get(SessionRow, session_id)
     if row is None:
         raise HTTPException(status_code=404, detail="session not found")
@@ -357,27 +487,35 @@ def end_session(
     # be told to resume by the next assignment and land counts in a session this call
     # is about to close.
     _announce_assignment(settings, row.area_id, 0)
-    return SessionSummary.model_validate(row)
+    return _summary(db, row)
 
 
 start_router = APIRouter(prefix="/api/sessions", tags=["sessions"])
+# SAC-66 · contract §3. `POST /api/areas/{id}/loads` is the same action addressed by
+# loading point instead of by body, so it lives here beside the function it shares rather
+# than in `system.py` with the other `/api/areas` routes. Two routers, one implementation:
+# `_open_load` below is the only code that opens a load, because two paths to one state is
+# how this project got SAC-62.
+area_loads_router = APIRouter(prefix="/api/areas", tags=["sessions"])
 
 
-@start_router.post("/start", response_model=SessionSummary, status_code=201)
-def start_session(
-    body: SessionStartIn, db: Session = DbSession, settings: Settings = AppSettings
-) -> SessionSummary:
-    """FS-405 Start Loading.
+def _open_load(
+    db: Session, settings: Settings, *, area_id: int, detect_categories: list[str] | None
+) -> SessionRow:
+    """Open a load BY HAND at this loading point, and return the stored row.
 
-    Refuses when the area already has an open session: FS-503 allows exactly one,
-    and a second would split one truck's load across two records.
+    The whole of FS-405 Start Loading: the one-open-load-per-area refusal, the SAC-43
+    empty-selection refusal, the notes that explain the load's own zeros afterwards, and
+    the SAC-50 assignment announcement. Called by `POST /api/sessions/start` and by
+    `POST /api/areas/{id}/loads`, which differ only in where the area comes from and what
+    they answer with.
     """
     existing = (
         db.execute(
             select(SessionRow).where(
-                SessionRow.area_id == body.area_id,
+                SessionRow.area_id == area_id,
                 SessionRow.type == "LIVE",
-                SessionRow.status.in_(("ACTIVE", "DEPARTING")),
+                SessionRow.status.in_(OPEN_SESSION_STATUSES),
             )
         )
         .scalars()
@@ -399,7 +537,7 @@ def start_session(
     # are set to *and follows them if they change*, while a copied-in list would freeze this
     # load against settings the operator may have been about to fix. Every existing caller
     # of this endpoint omits it and means exactly that.
-    selection = None if body.detect_categories is None else narrow(body.detect_categories)
+    selection = None if detect_categories is None else narrow(detect_categories)
     if selection is not None and not selection:
         # SAC-43 / FS-1206. A load must count SOMETHING. Asked for directly, and
         # right: an operator
@@ -431,7 +569,7 @@ def start_session(
         )
     row = SessionRow(
         type="LIVE",
-        area_id=body.area_id,
+        area_id=area_id,
         vehicle_label="Vehicle —",
         status="ACTIVE",
         mode="MANUAL",
@@ -443,7 +581,53 @@ def start_session(
     db.commit()
     db.refresh(row)
     _announce_assignment(settings, row.area_id, int(row.id))
-    return SessionSummary.model_validate(row)
+    return row
+
+
+@start_router.post("/start", response_model=SessionSummary, status_code=201)
+def start_session(
+    body: SessionStartIn, db: Session = DbSession, settings: Settings = AppSettings
+) -> SessionSummary:
+    """FS-405 Start Loading.
+
+    Refuses when the area already has an open session: FS-503 allows exactly one,
+    and a second would split one truck's load across two records.
+    """
+    row = _open_load(db, settings, area_id=body.area_id, detect_categories=body.detect_categories)
+    return _summary(db, row)
+
+
+@area_loads_router.post("/{area_id}/loads", response_model=SessionDetail, status_code=201)
+def start_load_at_area(
+    area_id: int,
+    body: LoadStartIn | None = None,
+    db: Session = DbSession,
+    settings: Settings = AppSettings,
+) -> SessionDetail:
+    """SAC-66 · contract §3. Start a load by hand at this loading point.
+
+    The same state transition as `POST /api/sessions/start` — literally the same function
+    — addressed the way the screens address a loading point. 409 when a load is already
+    open here.
+
+    Answers with the full `SessionDetail` rather than a summary because the caller is a
+    screen that is about to show the load it just started, including the per-camera
+    breakdown; a summary would send it straight back for the detail it was always going to
+    need. The body is optional so `POST` with no body at all means "count whatever the
+    cameras are set to", which is what pressing Start with the ticks untouched means.
+    """
+    if db.get(LoadingArea, area_id) is None:
+        # 404 rather than the 409 an open load gets: the loading point does not exist, and
+        # answering "a load is already open here" about a place that is not there would
+        # send somebody looking for a truck.
+        raise HTTPException(status_code=404, detail="area not found")
+    row = _open_load(
+        db,
+        settings,
+        area_id=area_id,
+        detect_categories=(body.detect_categories if body is not None else None),
+    )
+    return _session_detail(db, row)
 
 
 # ── Session archive (SAC-59 · FS-1301, FS-1302) ────────────────────────────

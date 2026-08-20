@@ -62,6 +62,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.models import CountEvent, MediaAsset, SessionRow
+from app.services.counts import LoadCount, load_tallies, resolve_load_count
 from app.services.object_store import ObjectStore, ObjectStoreError, StoredObject
 
 log = structlog.get_logger("session_archive")
@@ -81,9 +82,15 @@ NOTE_ARCHIVE_FAILED = "SESSION_ARCHIVE_FAILED"
 README = """Sack Detection — session archive
 ================================
 
-session.json   the session record: counts, start, end, duration, and the caveats
-events.csv     every count event, oldest first. The counts in session.json are
-               derived from these rows and can be recomputed from them.
+session.json   the session record: counts, start, end, duration, and the caveats.
+               `counts.count` is THE load's figure — the one the screen showed —
+               and `counts.count_from` says which rule produced it: a hand
+               correction, the highest of several cameras, or the session's own
+               total. `counts.per_camera` lists what each camera counted.
+events.csv     every count event, oldest first. `counts.net` is these rows added
+               up and can be recomputed from them; on a load watched by two
+               cameras that total is both cameras' events and is therefore
+               higher than the load's count, which is deliberate.
 video/         the session's video, if any was recorded.
 
 The counts and the video come from the same frames: a box drawn in the wrong place
@@ -157,6 +164,18 @@ def build_session_zip(
         ).scalars()
     )
 
+    # SAC-67. The load's count as every screen resolves it, through the one function.
+    # The manifest reported `sessions.net_count` alone, which on a load watched by two
+    # cameras is the SUM of both cameras' events — so the downloadable evidence behind a
+    # disputed count disagreed with the page it was downloaded from, and disagreed in the
+    # direction that inflates. An archive that contradicts the screen is worse than no
+    # archive: it is the artefact somebody takes into the argument.
+    resolved = resolve_load_count(
+        corrected_count=row.corrected_count,
+        session_net=int(row.net_count),
+        tallies=load_tallies(db, [session_id]).get(session_id, []),
+    )
+
     root = Path(media_root)
     prefix = f"session-{session_id:06d}"
     events_csv = _events_csv(events)
@@ -185,7 +204,7 @@ def build_session_zip(
             )
 
         # Built after the loop: it reports which files actually made it in.
-        manifest = _manifest(row, events, assets, included)
+        manifest = _manifest(row, events, assets, included, resolved)
         note = VIDEO_NOTE_PRESENT.format(count=videos) if videos else VIDEO_NOTE_ABSENT
         for name, payload in (
             (f"{prefix}/session.json", manifest),
@@ -272,7 +291,11 @@ def _resolve(root: Path, stored_path: str) -> Path | None:
 
 
 def _manifest(
-    row: SessionRow, events: list[CountEvent], assets: list[MediaAsset], included: set[int]
+    row: SessionRow,
+    events: list[CountEvent],
+    assets: list[MediaAsset],
+    included: set[int],
+    resolved: LoadCount,
 ) -> bytes:
     def when(value: datetime | None) -> str | None:
         return value.isoformat() if value is not None else None
@@ -294,13 +317,53 @@ def _manifest(
             "last_count_at": when(row.last_count_at),
         },
         "counts": {
+            # SAC-67 · FS-503. `count` FIRST because it is the load's figure — what the
+            # screen showed and what a dispute is about. `net` stays beside it, and on a
+            # two-camera load the two differ: `net` is this session's own LOAD-minus-REMOVE
+            # events across every camera that committed, which is the number `events.csv`
+            # adds up to and therefore has to remain readable against it.
+            "count": resolved.count,
+            # Which of the three rules produced `count`, so a reader does not have to infer
+            # it from whether the other fields happen to agree.
+            "count_from": resolved.source,
             "loaded": row.loaded_count,
             "removed": row.removed_count,
             "net": row.net_count,
+            "corrected": row.corrected_count,
             "human_seen": row.human_count,
             "vehicle_seen": row.vehicle_count,
             "animal_seen": row.animal_count,
             "events_in_log": len(events),
+            # Each contributing camera's own tally, and what they agree and disagree about.
+            # Empty and null respectively for a load with no per-camera evidence, which is
+            # every load taken before per-camera counting existed — an absence, not a zero.
+            "per_camera": [
+                {
+                    "camera_id": tally.camera_id,
+                    "camera_name": tally.camera_name,
+                    # This camera's own three figures. `loaded`/`removed` are here for the
+                    # same reason they are on the API: the manifest's own `counts.loaded`
+                    # is the session total, and on a cross-checked load a reader comparing
+                    # the two without these would conclude sacks came off a truck nothing
+                    # came off.
+                    "loaded": tally.loaded_count,
+                    "removed": tally.removed_count,
+                    "net": tally.net_count,
+                    "is_highest": tally.is_highest,
+                    "last_count_at": when(tally.last_count_at),
+                }
+                for tally in resolved.per_camera
+            ],
+            "consolidated": (
+                {
+                    "count": resolved.consolidated.count,
+                    "gap": resolved.consolidated.gap,
+                    "agree": resolved.consolidated.agree,
+                    "note": resolved.consolidated.note,
+                }
+                if resolved.consolidated is not None
+                else None
+            ),
         },
         # The caveats travel with the numbers. An archive that outlives the dashboard
         # must not present a count more confidently than the dashboard did.

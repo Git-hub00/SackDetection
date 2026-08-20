@@ -1,0 +1,799 @@
+"""SAC-66 — the new endpoints, each held to the row it left behind.
+
+The rule this file follows without exception: **a write is checked by reading the database,
+not by reading the response**. Every one of these endpoints returns the thing it just
+wrote, so a handler that built its answer from the request body instead of from the stored
+row would satisfy any assertion made against the payload alone — and the operator would
+see their setting "saved" until the next reload. So each write test reads the row back with
+raw SQL or through a second request, and several of them check what the write left ALONE,
+which a response echoing its input can never reveal.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+from uuid import uuid4
+
+import pytest
+import sqlalchemy as sa
+from sqlalchemy import select
+
+from app.models import Camera, LoadingArea, SessionCameraCount, SessionRow
+from app.vision.stream import IPWEBCAM_MJPEG_PATHS
+
+pytestmark = pytest.mark.postgres
+
+
+@pytest.fixture()
+def factory(client: Any) -> Any:
+    return client.factory
+
+
+def _stored_site(factory: Any) -> dict[str, Any]:
+    """The `site_settings` row, read with raw SQL rather than through the ORM or the API."""
+    with factory() as db:
+        row = db.execute(
+            sa.text(
+                "SELECT site_name, auto_start_loads, clip_retention_days, updated_at"
+                " FROM site_settings WHERE id = 1"
+            )
+        ).one()
+    return {
+        "site_name": row[0],
+        "auto_start_loads": row[1],
+        "clip_retention_days": row[2],
+        "updated_at": row[3],
+    }
+
+
+def _area(client: Any, note: str | None = None) -> dict[str, Any]:
+    body: dict[str, Any] = {"name": f"Bay {uuid4().hex[:8]}"}
+    if note is not None:
+        body["note"] = note
+    response = client.post("/api/areas", json=body)
+    assert response.status_code == 201, response.text
+    return response.json()
+
+
+# ── GET/PUT /api/site ──────────────────────────────────────────────────────
+
+
+class TestSiteSettings:
+    def test_the_defaults_are_the_databases_own(self, client: Any, factory: Any) -> None:
+        """The row is created by the migration, so the defaults live in one place. FS-904's
+        window defaults to 90 and not the 30 the Settings mock showed: a site that never
+        opens Settings must get what the specification promised, not a third of it."""
+        stored = _stored_site(factory)
+        assert stored["clip_retention_days"] == 90
+        payload = client.get("/api/site").json()
+        assert payload == {
+            "site_name": stored["site_name"],
+            "auto_start_loads": stored["auto_start_loads"],
+            "clip_retention_days": stored["clip_retention_days"],
+        }
+
+    def test_a_written_name_is_in_the_row_and_not_only_in_the_reply(
+        self, client: Any, factory: Any
+    ) -> None:
+        client.put("/api/site", json={"site_name": "Sri Lakshmi Rice Mill"})
+        assert _stored_site(factory)["site_name"] == "Sri Lakshmi Rice Mill"
+        # And a fresh request sees it, which the reply to the write cannot prove.
+        assert client.get("/api/site").json()["site_name"] == "Sri Lakshmi Rice Mill"
+
+    def test_writing_one_setting_leaves_the_others_exactly_where_they_were(
+        self, client: Any, factory: Any
+    ) -> None:
+        """The case a response echoing its own input cannot catch.
+
+        The Settings screen saves the site name from one control and the retention window
+        from another. A PUT that treated the fields it was not sent as "set to the default"
+        would delete footage nobody asked to delete, and the reply would look perfect.
+        """
+        client.put("/api/site", json={"clip_retention_days": 30, "auto_start_loads": False})
+        client.put("/api/site", json={"site_name": "Only the name"})
+
+        stored = _stored_site(factory)
+        assert stored["site_name"] == "Only the name"
+        assert stored["clip_retention_days"] == 30, "the retention window was not sent"
+        assert stored["auto_start_loads"] is False, "and neither was the auto-start switch"
+
+    def test_a_retention_window_of_zero_is_refused_and_changes_nothing(
+        self, client: Any, factory: Any
+    ) -> None:
+        """0 would delete every clip the moment it was written, and the retention worker
+        acts on this number without a second opinion."""
+        before = _stored_site(factory)
+        assert client.put("/api/site", json={"clip_retention_days": 0}).status_code == 422
+        assert _stored_site(factory)["clip_retention_days"] == before["clip_retention_days"]
+
+    def test_an_empty_put_changes_nothing_and_is_not_an_error(
+        self, client: Any, factory: Any
+    ) -> None:
+        client.put("/api/site", json={"site_name": "Before"})
+        before = _stored_site(factory)
+        assert client.put("/api/site", json={}).status_code == 200
+        assert _stored_site(factory) == before, "including updated_at — nothing was written"
+
+    def test_the_row_going_missing_is_a_503_that_names_the_fix(
+        self, client: Any, factory: Any
+    ) -> None:
+        """Never invented defaults. A site whose row went missing would otherwise show a
+        retention window nobody had chosen and start sweeping clips by it."""
+        with factory() as db:
+            db.execute(sa.text("DELETE FROM site_settings WHERE id = 1"))
+            db.commit()
+        try:
+            response = client.get("/api/site")
+            assert response.status_code == 503
+            assert "alembic upgrade head" in response.json()["detail"]
+            assert client.put("/api/site", json={"site_name": "x"}).status_code == 503
+        finally:
+            with factory() as db:
+                db.execute(sa.text("INSERT INTO site_settings (id) VALUES (1)"))
+                db.commit()
+
+
+# ── POST /api/areas/{id}/loads ─────────────────────────────────────────────
+
+
+class TestStartingALoadByHand:
+    def test_it_opens_a_load_at_this_point_and_the_row_says_so(
+        self, client: Any, factory: Any
+    ) -> None:
+        area = _area(client)
+        response = client.post(f"/api/areas/{area['id']}/loads", json={})
+        assert response.status_code == 201, response.text
+        load_id = response.json()["id"]
+
+        with factory() as db:
+            row = db.get(SessionRow, load_id)
+            assert row is not None
+            assert (row.type, row.area_id, row.status, row.mode) == (
+                "LIVE",
+                area["id"],
+                "ACTIVE",
+                "MANUAL",
+            )
+            assert row.started_at is not None
+            assert [note["kind"] for note in row.notes] == ["MANUAL_START"]
+
+    def test_it_answers_with_the_full_load_including_its_empty_cross_check(
+        self, client: Any
+    ) -> None:
+        """Contract §3 returns SessionDetail. A brand-new load has counted nothing, so its
+        cross-check is `null` rather than an agreement between no cameras."""
+        area = _area(client)
+        payload = client.post(f"/api/areas/{area['id']}/loads", json={}).json()
+        assert payload["per_camera"] == []
+        assert payload["consolidated"] is None
+        assert payload["final_count"] == 0
+        assert payload["events"] == []
+
+    def test_a_second_load_at_the_same_point_is_a_409(self, client: Any, factory: Any) -> None:
+        """FS-503 allows exactly one open load per point; a second would split one truck's
+        load across two records."""
+        area = _area(client)
+        first = client.post(f"/api/areas/{area['id']}/loads", json={}).json()
+        second = client.post(f"/api/areas/{area['id']}/loads", json={})
+        assert second.status_code == 409
+        assert "already has an open session" in second.json()["detail"]
+        with factory() as db:
+            open_here = (
+                db.execute(
+                    select(SessionRow.id).where(
+                        SessionRow.area_id == area["id"],
+                        SessionRow.status.in_(("ACTIVE", "DEPARTING")),
+                    )
+                )
+                .scalars()
+                .all()
+            )
+        assert [int(one) for one in open_here] == [first["id"]], "no second row was written"
+
+    def test_a_point_that_does_not_exist_is_a_404(self, client: Any) -> None:
+        assert client.post("/api/areas/999999/loads", json={}).status_code == 404
+
+    def test_the_categories_chosen_at_the_start_are_stored_on_the_load(
+        self, client: Any, factory: Any
+    ) -> None:
+        """SAC-42. Stored on the row so a completed load still explains its own zeros after
+        somebody changes the camera's settings."""
+        area = _area(client)
+        load_id = client.post(
+            f"/api/areas/{area['id']}/loads", json={"detect_categories": ["sack", "human"]}
+        ).json()["id"]
+        with factory() as db:
+            stored = db.get(SessionRow, load_id)
+            assert stored is not None
+            assert sorted(stored.detect_categories["selected"]) == ["human", "sack"]
+            assert "CATEGORIES_CHOSEN" in [note["kind"] for note in stored.notes]
+
+    def test_a_load_that_would_count_nothing_is_refused(self, client: Any, factory: Any) -> None:
+        """SAC-43/FS-1206, and it must hold on this route too: a load that counts nothing
+        produces an empty record while the video looks like it is working."""
+        area = _area(client)
+        response = client.post(f"/api/areas/{area['id']}/loads", json={"detect_categories": []})
+        assert response.status_code == 422
+        with factory() as db:
+            assert (
+                db.execute(
+                    select(sa.func.count(SessionRow.id)).where(SessionRow.area_id == area["id"])
+                ).scalar_one()
+                == 0
+            ), "nothing was opened"
+
+    def test_this_route_and_sessions_start_open_the_same_kind_of_load(
+        self, client: Any, factory: Any
+    ) -> None:
+        """One function behind two routes (contract §3). Compared on the stored rows rather
+        than on the two payloads, which have different shapes by design."""
+        by_path = client.post(f"/api/areas/{_area(client)['id']}/loads", json={}).json()["id"]
+        by_body = client.post("/api/sessions/start", json={"area_id": _area(client)["id"]}).json()[
+            "id"
+        ]
+        with factory() as db:
+            rows = [db.get(SessionRow, by_path), db.get(SessionRow, by_body)]
+        shapes = {
+            (row.type, row.status, row.mode, tuple(note["kind"] for note in row.notes))
+            for row in rows
+            if row is not None
+        }
+        assert len(shapes) == 1, f"two paths produced two kinds of load: {shapes}"
+
+    def test_finishing_a_load_uses_the_existing_end_route(self, client: Any, factory: Any) -> None:
+        """Contract §3 asks for `/finish` only if `/end` does not already do exactly this.
+        It does, so there is no `/finish`: one URL for one state transition.
+        """
+        assert (
+            "/api/sessions/{session_id}/finish"
+            not in client.get("/api/openapi.json").json()["paths"]
+        )
+        area = _area(client)
+        load_id = client.post(f"/api/areas/{area['id']}/loads", json={}).json()["id"]
+        assert client.post(f"/api/sessions/{load_id}/finish").status_code == 404
+
+        assert client.post(f"/api/sessions/{load_id}/end").status_code == 200
+        with factory() as db:
+            row = db.get(SessionRow, load_id)
+            assert row is not None
+            assert row.status == "COMPLETED"
+            assert row.ended_at is not None and row.finalized_at is not None
+            assert row.duration_s is not None, "the database derived the duration"
+            assert "MANUAL_END" in [note["kind"] for note in row.notes]
+        # And a load can now be started again at that point, which is what the operator
+        # does next.
+        assert client.post(f"/api/areas/{area['id']}/loads", json={}).status_code == 201
+
+
+# ── The loading point's note ───────────────────────────────────────────────
+
+
+class TestTheLoadingPointsNote:
+    def test_a_note_written_when_the_point_is_created_is_stored(
+        self, client: Any, factory: Any
+    ) -> None:
+        area = _area(client, note="Front weighbridge side")
+        with factory() as db:
+            assert db.get(LoadingArea, area["id"]).note == "Front weighbridge side"
+        assert area["note"] == "Front weighbridge side"
+
+    def test_a_point_with_no_note_reports_null_and_not_an_empty_string(
+        self, client: Any, factory: Any
+    ) -> None:
+        """ "Nobody has written a note" is not "the note is empty": the screen leaves the
+        line out for the first and would have to render a blank one for the second, which
+        reads as a note that was lost."""
+        area = _area(client)
+        with factory() as db:
+            assert db.get(LoadingArea, area["id"]).note is None
+        assert area["note"] is None
+
+    def test_renaming_a_point_does_not_delete_its_note(self, client: Any, factory: Any) -> None:
+        """The frontend's rename sends `{name}` only. Treating the absent field as null
+        would silently empty the note, and the response would report the row it had just
+        emptied — so this is checked on the stored row."""
+        area = _area(client, note="Behind the old shed")
+        renamed = client.put(f"/api/areas/{area['id']}", json={"name": "Second gate"})
+        assert renamed.status_code == 200, renamed.text
+        with factory() as db:
+            row = db.get(LoadingArea, area["id"])
+            assert (row.name, row.note) == ("Second gate", "Behind the old shed")
+        assert renamed.json()["note"] == "Behind the old shed"
+
+    def test_a_note_can_be_rewritten_and_cleared_deliberately(
+        self, client: Any, factory: Any
+    ) -> None:
+        area = _area(client, note="First words")
+        client.put(f"/api/areas/{area['id']}", json={"name": area["name"], "note": "Second words"})
+        with factory() as db:
+            assert db.get(LoadingArea, area["id"]).note == "Second words"
+        client.put(f"/api/areas/{area['id']}", json={"name": area["name"], "note": None})
+        with factory() as db:
+            assert db.get(LoadingArea, area["id"]).note is None
+
+
+# ── What a camera is, and what it counts ───────────────────────────────────
+
+
+def _allow_probe(monkeypatch: Any, **probe: Any) -> None:
+    """Let the RTSP probe succeed. No RTSP server exists here, and the endpoints under
+    test are about the columns rather than about ffmpeg — the same fake every other camera
+    test in this suite uses, patched on the module the resolver imports from."""
+    from app.vision import stream
+
+    answer = {"ok": True, "width": 1920, "height": 1080, "fps": 25.0, **probe}
+    monkeypatch.setattr(stream, "probe_stream", lambda url, **kwargs: dict(answer))
+
+
+class TestWhichCamerasCount:
+    def test_a_camera_created_as_a_counting_camera_is_stored_as_one(
+        self, client: Any, factory: Any, monkeypatch: Any
+    ) -> None:
+        _allow_probe(monkeypatch)
+        area = _area(client)
+        made = client.post(
+            "/api/cameras",
+            json={
+                "name": "Over the bed",
+                "area_id": area["id"],
+                "stream_url": "rtsp://probe-ok/one",
+                "counts_sacks": True,
+            },
+        )
+        assert made.status_code == 201, made.text
+        with factory() as db:
+            row = db.get(Camera, made.json()["id"])
+            assert (row.kind, row.counts_sacks) == ("RTSP", True)
+        assert made.json()["kind"] == "RTSP"
+        assert made.json()["counts_sacks"] is True
+
+    def test_several_cameras_at_one_point_may_all_count(
+        self, client: Any, factory: Any, monkeypatch: Any
+    ) -> None:
+        """SAC-65. Two tallies over one bed ARE the cross-check. A rule that narrowed this
+        to one counting camera would delete the feature by validation — and note that
+        `is_primary`, which really is one-per-area, is untouched by it."""
+        _allow_probe(monkeypatch)
+        area = _area(client)
+        made = [
+            client.post(
+                "/api/cameras",
+                json={
+                    "name": f"Cam {index}",
+                    "area_id": area["id"],
+                    "stream_url": f"rtsp://probe-ok/{index}",
+                    "counts_sacks": True,
+                    "is_primary": index == 0,
+                },
+            ).json()
+            for index in range(2)
+        ]
+        with factory() as db:
+            rows = db.execute(select(Camera).where(Camera.area_id == area["id"])).scalars().all()
+        assert [row.counts_sacks for row in rows] == [True, True]
+        assert sum(1 for row in rows if row.is_primary) == 1, (
+            "exactly one Primary per area, unchanged by counting"
+        )
+        assert {row["id"] for row in made} == {row.id for row in rows}
+
+    def test_the_counting_flag_can_be_turned_on_and_off_afterwards(
+        self, client: Any, factory: Any, monkeypatch: Any
+    ) -> None:
+        _allow_probe(monkeypatch)
+        area = _area(client)
+        camera_id = client.post(
+            "/api/cameras",
+            json={"name": "Side view", "area_id": area["id"], "stream_url": "rtsp://probe-ok/x"},
+        ).json()["id"]
+
+        client.put(f"/api/cameras/{camera_id}", json={"counts_sacks": True})
+        with factory() as db:
+            assert db.get(Camera, camera_id).counts_sacks is True
+        client.put(f"/api/cameras/{camera_id}", json={"counts_sacks": False})
+        with factory() as db:
+            assert db.get(Camera, camera_id).counts_sacks is False
+
+    def test_a_name_change_does_not_disturb_the_counting_flag(
+        self, client: Any, factory: Any, monkeypatch: Any
+    ) -> None:
+        """Every field on this PATCH means "not part of this request" when omitted, and a
+        camera silently stopping counting because somebody renamed it would show up only as
+        a load with one tally where it used to have two."""
+        _allow_probe(monkeypatch)
+        area = _area(client)
+        camera_id = client.post(
+            "/api/cameras",
+            json={
+                "name": "Before",
+                "area_id": area["id"],
+                "stream_url": "rtsp://probe-ok/y",
+                "counts_sacks": True,
+            },
+        ).json()["id"]
+        client.put(f"/api/cameras/{camera_id}", json={"name": "After"})
+        with factory() as db:
+            row = db.get(Camera, camera_id)
+            assert (row.name, row.counts_sacks) == ("After", True)
+
+    def test_an_unknown_kind_is_refused(self, client: Any, monkeypatch: Any) -> None:
+        _allow_probe(monkeypatch)
+        area = _area(client)
+        response = client.post(
+            "/api/cameras",
+            json={
+                "name": "Nonsense",
+                "area_id": area["id"],
+                "stream_url": "rtsp://probe-ok/z",
+                "kind": "CARRIER-PIGEON",
+            },
+        )
+        assert response.status_code == 422
+
+
+# ── POST /api/cameras/{id}/test ────────────────────────────────────────────
+
+
+class TestProbingACameraNow:
+    """SAC-68's resolver, driven through the endpoint.
+
+    The probe itself belongs to `app/vision/sources.py` and is tested there; what is under
+    test here is that the endpoint uses it, reports its words intact, and **stores what it
+    learned** — the last of which is the only part a response payload cannot show.
+    """
+
+    @staticmethod
+    def _phone(client: Any, factory: Any, area_id: int) -> int:
+        """An IPWEBCAM camera row, written directly.
+
+        Not through POST /api/cameras: that probes before it saves, and this class is about
+        what a later probe does to an existing row.
+        """
+        with factory() as db:
+            camera = Camera(
+                name="Phone on the pillar",
+                area_id=area_id,
+                stream_url="192.168.1.42:8080",
+                kind="IPWEBCAM",
+                status="UNREACHABLE",
+                counts_sacks=True,
+                probe={"width": 1280, "height": 720, "ok": True, "note": "the ruler"},
+            )
+            db.add(camera)
+            db.commit()
+            return int(camera.id)
+
+    def test_the_endpoint_stores_the_candidate_that_answered(
+        self, client: Any, factory: Any, monkeypatch: Any
+    ) -> None:
+        """The whole point of SAC-68: the app's endpoints differ between builds, so the URL
+        that answered is what gets stored and later opened — not the address that was typed
+        or the first guess in the list."""
+        from app.vision import sources, stream
+
+        first, second = IPWEBCAM_MJPEG_PATHS
+        monkeypatch.setattr(
+            sources,
+            "inspect_endpoint",
+            lambda url, **kwargs: sources.Attempt(url=url, ok=True, detail=f"{url} answered"),
+        )
+
+        def only_the_second(url: str, **kwargs: Any) -> dict[str, Any]:
+            if url.endswith(second):
+                return {"ok": True, "width": 1920, "height": 1080, "fps": None}
+            return {"ok": False, "reason": "opened but produced no decodable frame"}
+
+        monkeypatch.setattr(stream, "probe_mjpeg", only_the_second)
+
+        area = _area(client)
+        camera_id = self._phone(client, factory, area["id"])
+        response = client.post(f"/api/cameras/{camera_id}/test")
+        assert response.status_code == 200, response.text
+        payload = response.json()
+
+        with factory() as db:
+            row = db.get(Camera, camera_id)
+            assert row.stream_url == f"http://192.168.1.42:8080{second}", (
+                "the endpoint that answered is what the worker will open"
+            )
+            assert row.status == "OK"
+            assert row.probe["width"] == 1920, "the new ruler was stored"
+        assert payload["ok"] is True
+        assert payload["url"] == f"http://192.168.1.42:8080{second}"
+        # Every candidate that was tried, including the one ruled out first.
+        assert [attempt["url"] for attempt in payload["attempts"]] == [
+            f"http://192.168.1.42:8080{first}",
+            f"http://192.168.1.42:8080{second}",
+        ]
+        assert payload["fps"] is None, (
+            "an MJPEG stream has no readable frame rate; 25.0 would be an invented figure"
+        )
+
+    def test_a_camera_that_cannot_be_reached_says_which_candidates_were_tried(
+        self, client: Any, factory: Any, monkeypatch: Any
+    ) -> None:
+        """`ops/usb-to-cloud.md` records "cannot reach the camera" with no detail as the
+        message that wasted hours. A failed probe is a 200 with `ok: false`, because the
+        request was correct and this is a finding about the camera."""
+        from app.vision import sources
+
+        monkeypatch.setattr(
+            sources,
+            "inspect_endpoint",
+            lambda url, **kwargs: sources.Attempt(
+                url=url,
+                ok=False,
+                failure=sources.NO_LISTENER,
+                detail=f"nothing is listening on {url}",
+            ),
+        )
+        area = _area(client)
+        camera_id = self._phone(client, factory, area["id"])
+        before = None
+        with factory() as db:
+            before = dict(db.get(Camera, camera_id).probe)
+
+        payload = client.post(f"/api/cameras/{camera_id}/test").json()
+        assert payload["ok"] is False
+        assert payload["url"] is None, "a camera must never be left pointing at a guess"
+        assert len(payload["attempts"]) == 3, "two MJPEG endpoints and the RTSP one"
+        assert payload["detail"], "the sentence that names the fix"
+
+        with factory() as db:
+            row = db.get(Camera, camera_id)
+            assert row.status == "UNREACHABLE"
+            assert row.probe == before, (
+                "the stored frame size every calibration is scaled against was not "
+                "overwritten with a failure"
+            )
+            assert row.stream_url == "192.168.1.42:8080", "and the address was left alone"
+
+    def test_an_rtsp_camera_is_probed_exactly_as_it_always_was(
+        self, client: Any, factory: Any, monkeypatch: Any
+    ) -> None:
+        """Every camera that exists before this build is RTSP, so that path must be
+        unchanged: one probe of the URL as typed, and nothing rewrites it."""
+        seen: list[str] = []
+        from app.vision import stream
+
+        def watch(url: str, **kwargs: Any) -> dict[str, Any]:
+            seen.append(url)
+            return {"ok": True, "width": 1920, "height": 1080, "fps": 25.0}
+
+        monkeypatch.setattr(stream, "probe_stream", watch)
+        area = _area(client)
+        with factory() as db:
+            camera = Camera(
+                name="CCTV",
+                area_id=area["id"],
+                stream_url="rtsp://user:pass@cam.example:554/Streaming/101",
+                kind="RTSP",
+                status="UNREACHABLE",
+            )
+            db.add(camera)
+            db.commit()
+            camera_id = int(camera.id)
+
+        payload = client.post(f"/api/cameras/{camera_id}/test").json()
+        assert seen == ["rtsp://user:pass@cam.example:554/Streaming/101"], (
+            "the URL as typed, once, with its credentials intact"
+        )
+        assert payload["ok"] is True
+        with factory() as db:
+            row = db.get(Camera, camera_id)
+            assert row.stream_url == "rtsp://user:pass@cam.example:554/Streaming/101"
+            assert row.status == "OK"
+
+    def test_probing_a_camera_that_does_not_exist_is_a_404(self, client: Any) -> None:
+        assert client.post("/api/cameras/999999/test").status_code == 404
+
+
+# ── Deleting a camera that has counted ─────────────────────────────────────
+
+
+def test_a_camera_that_has_counted_is_refused_rather_than_500ing(
+    client: Any, factory: Any, monkeypatch: Any
+) -> None:
+    """The pre-existing fault this build found, and what it now answers instead.
+
+    `count_events.camera_id` has NO ON DELETE clause — `delete_camera`'s docstring claimed
+    `SET NULL` and the schema disagrees — so this endpoint has been returning a 500 with a
+    foreign-key violation for any camera that ever committed a count. Nothing caught it
+    because every existing delete test uses a camera that never saw a sack.
+
+    The count events are the evidence a disputed count is re-derived from, so they are not
+    deleted to make room, and nulling their camera reference would collide with the FS-304
+    dedup UNIQUE (`NULLS NOT DISTINCT`) as soon as two cameras counted the same track id on
+    one load. So: a 409 that names what holds the camera and what to do instead — and the
+    load's count, which is what actually matters, is untouched by the refusal.
+    """
+    _allow_probe(monkeypatch)
+    area = _area(client)
+    camera_id = client.post(
+        "/api/cameras",
+        json={
+            "name": "Wrong pillar",
+            "area_id": area["id"],
+            "stream_url": "rtsp://probe-ok/gone",
+            "counts_sacks": True,
+            "is_primary": True,
+        },
+    ).json()["id"]
+    load_id = client.post(f"/api/areas/{area['id']}/loads", json={}).json()["id"]
+
+    from datetime import UTC, datetime
+
+    from app.services.events import EventCommitter, EventDraft
+
+    class _Publisher:
+        def publish(self, channel: str, message: bytes | str) -> object:
+            return 1
+
+    committer = EventCommitter(factory, _Publisher())
+    for track in range(3):
+        committer.commit(
+            EventDraft(
+                session_id=load_id,
+                camera_id=camera_id,
+                track_id=track,
+                vehicle_label="Vehicle 1",
+                type="LOAD",
+                ts=datetime.now(UTC),
+                confidence=0.9,
+            )
+        )
+    with factory() as db:
+        assert (
+            db.execute(
+                select(sa.func.count(SessionCameraCount.id)).where(
+                    SessionCameraCount.camera_id == camera_id
+                )
+            ).scalar_one()
+            == 1
+        ), "the camera really did leave a tally"
+
+    response = client.delete(f"/api/cameras/{camera_id}")
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["holds"] == {"count_events": 3}
+    assert "counts_sacks" in response.json()["detail"]["instead"]
+
+    with factory() as db:
+        assert db.get(Camera, camera_id) is not None, "nothing was deleted"
+        assert int(db.get(SessionRow, load_id).net_count) == 3
+    assert client.get(f"/api/sessions/{load_id}").json()["final_count"] == 3
+
+
+def test_a_camera_that_never_counted_is_still_deletable_with_its_tally(
+    client: Any, factory: Any, monkeypatch: Any
+) -> None:
+    """SAC-43's own cases — a wrong URL, a phone that moved — must stay removable, and a
+    per-camera tally must not be what stops them.
+
+    The tally here is written directly with no matching count events, which is the only
+    shape that reaches the projection cleanup: `session_camera_counts.camera_id` is also
+    restricting, so without that cleanup this delete would be the same 500 by another
+    constraint.
+    """
+    _allow_probe(monkeypatch)
+    area = _area(client)
+    camera_id = client.post(
+        "/api/cameras",
+        json={
+            "name": "Never worked",
+            "area_id": area["id"],
+            "stream_url": "rtsp://probe-ok/never",
+            "counts_sacks": True,
+            "is_primary": True,
+        },
+    ).json()["id"]
+    load_id = client.post(f"/api/areas/{area['id']}/loads", json={}).json()["id"]
+    with factory() as db:
+        db.add(
+            SessionCameraCount(
+                session_id=load_id, camera_id=camera_id, loaded_count=4, removed_count=0
+            )
+        )
+        db.commit()
+
+    assert client.delete(f"/api/cameras/{camera_id}").status_code == 204
+    with factory() as db:
+        assert db.get(Camera, camera_id) is None
+        assert (
+            db.execute(
+                select(sa.func.count(SessionCameraCount.id)).where(
+                    SessionCameraCount.session_id == load_id
+                )
+            ).scalar_one()
+            == 0
+        )
+    # The load falls back to its own counters, which is what it reported before the tally
+    # existed — not to zero.
+    assert client.get(f"/api/sessions/{load_id}").json()["final_count"] == 0
+
+
+# ── SAC-68 AC5: the timeouts the endpoints actually use ────────────────────
+
+
+#: The worst case an operator waits for is one probe per candidate, and there are three.
+#: These ceilings are literals rather than the module's own constants: asserting
+#: `CONNECT_TIMEOUT_S == CONNECT_TIMEOUT_S` is what let a mutation to 600 s leave the whole
+#: camera suite green, because every existing hang test passes an explicit timeout and so
+#: proves the mechanism while never touching the shipped default. `create_camera`,
+#: `update_camera` and `POST /api/cameras/{id}/test` all use the default.
+MAX_CONNECT_TIMEOUT_S = 5.0
+MAX_DECODE_TIMEOUT_S = 10.0
+MAX_IPWEBCAM_CANDIDATES = 3
+
+
+def test_the_shipped_probe_timeouts_are_bounded() -> None:
+    """The defaults, not a mechanism driven by an argument no endpoint passes."""
+    from app.vision import sources
+
+    assert 0 < sources.CONNECT_TIMEOUT_S <= MAX_CONNECT_TIMEOUT_S
+    assert 0 < sources.DECODE_TIMEOUT_S <= MAX_DECODE_TIMEOUT_S
+    assert len(sources.candidate_urls(sources.KIND_IPWEBCAM, "10.0.0.1")) == (
+        MAX_IPWEBCAM_CANDIDATES
+    ), "the worst-case wait is one probe per candidate, so the count is part of the bound"
+
+
+def test_a_sleeping_phone_is_given_up_on_while_the_operator_is_still_watching(
+    client: Any, factory: Any
+) -> None:
+    """A phone asleep or switched off accepts nothing and answers nothing.
+
+    Driven through `POST /api/cameras/{id}/test` with **no timeout argument**, against a
+    real socket that completes the handshake and then never speaks — which is what a
+    sleeping phone looks like and what no existing test covers, because they all pass an
+    explicit timeout and never exercise the value that ships.
+
+    The bound is derived from the literal ceilings above, so a default raised past them
+    fails `test_the_shipped_probe_timeouts_are_bounded` first — a cheap decisive assertion
+    ahead of an expensive behavioural one, rather than a test that would sit for half an
+    hour proving the same thing.
+    """
+    import socket
+    import time
+
+    from app.vision import sources
+
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.bind(("127.0.0.1", 0))
+    # A backlog and no `accept()`: the kernel completes the handshake, so the probe gets a
+    # connected socket and then waits for bytes that never come. A closed port would test
+    # connection-refused instead, which is the fast case and already covered.
+    listener.listen(MAX_IPWEBCAM_CANDIDATES + 2)
+    port = listener.getsockname()[1]
+    try:
+        area = _area(client)
+        with factory() as db:
+            camera = Camera(
+                name="Phone asleep",
+                area_id=area["id"],
+                stream_url=f"127.0.0.1:{port}",
+                kind="IPWEBCAM",
+                status="OK",
+            )
+            db.add(camera)
+            db.commit()
+            camera_id = int(camera.id)
+
+        started = time.monotonic()
+        payload = client.post(f"/api/cameras/{camera_id}/test").json()
+        elapsed = time.monotonic() - started
+    finally:
+        listener.close()
+
+    assert payload["ok"] is False
+    assert payload["url"] is None
+    assert len(payload["attempts"]) == MAX_IPWEBCAM_CANDIDATES
+    assert all(attempt["ok"] is False for attempt in payload["attempts"])
+    assert payload["attempts"][0]["failure"] == sources.TIMED_OUT, (
+        "a socket that accepts and says nothing is a timeout, not a refusal"
+    )
+    # Both directions. The upper bound is the operator's patience; the lower one proves the
+    # default was really applied rather than a zero that would fail instantly and look like
+    # a bounded wait.
+    assert elapsed <= MAX_IPWEBCAM_CANDIDATES * MAX_CONNECT_TIMEOUT_S + 5.0
+    assert elapsed >= sources.CONNECT_TIMEOUT_S
+
+    with factory() as db:
+        assert db.get(Camera, camera_id).status == "UNREACHABLE"

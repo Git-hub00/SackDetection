@@ -2,12 +2,12 @@
 
 | Field | Value |
 |---|---|
-| Version | `1.4-pilot` (supersedes `1.3-pilot`) |
+| Version | `1.5-pilot` (supersedes `1.4-pilot`) |
 | Date | 19 August 2026 |
-| Branch | `main` (see GATES.md — the repository *default* still needs one admin click) |
+| Branch | `feature/SAC-64-product-build` and `feature/SAC-69-70-frontend` — **not yet merged to `main`** (see GATES.md; the repository *default* branch still needs one admin click) |
 | Running at | `http://20.219.133.103/cameras` — Azure VM `SackDetection`, `Standard_D16as_v5` |
 | Intended use | **Pilot installation in bring-up mode.** Not a replacement for manual tally counting. |
-| Gates | G0, G1, G3 approved. G5 conditional pass (`docs/security-verdict.md`). G6 is this document. G7 needs a person. |
+| Gates | G0 and G3 approved. **G1 approved at 1.0 only — re-approval outstanding at 1.1, 1.2, 1.3 and 1.4.** G5 conditional pass (`docs/security-verdict.md`) and still AWAITING HUMAN. G6 is this document and is also AWAITING HUMAN, so **G7 cannot be reached**. |
 
 **Version history.** `1.0-pilot` was the first build; `1.0.1-pilot` (15–16 August) was the
 first contact with real mill footage; `1.1-pilot` (17–18 August) adds the four object
@@ -17,9 +17,108 @@ and records the project's first **withdrawn** requirement; `1.3-pilot` (19 Augus
 the detector a per-camera choice, after establishing that the detector running had never
 been measured and the one that had was not running; `1.4-pilot` (19 August) fixes a Blocker
 that had every uploaded video counting zero, and carries **the first measured count error
-against a hand tally on real mill footage**. Every
+against a hand tally on real mill footage**; `1.5-pilot` (19 August) builds the approved
+prototype into the product — cross-checked counting from more than one camera, a phone as a
+camera source, loads started by hand, the day's figures, and a rebuilt dashboard — and
+**changes a counting-model rule the design baseline had guaranteed structurally**. Every
 section below is cumulative — the earlier findings are kept, not overwritten, because a
 release note that deletes last week's fault list reads as a product that never had one.
+
+---
+
+## v1.5-pilot — the prototype built into the product (SAC-64 … SAC-74)
+
+Ten tickets, six specialist agents, one written contract with per-file ownership. What follows is
+written from the merged diffs of the two build branches rather than from the contract, because a
+release note written from a plan is how a claim nobody checked reaches an operator.
+
+### What is new
+
+| Feature | What it does |
+|---|---|
+| **More than one counting camera per loading point** | Each camera keeps **its own tally** for the same load. The load shows **one** figure — the higher — with the other beside it and the gap named. |
+| **Camera kinds: CCTV and an Android phone** | An RTSP camera behaves exactly as before, used exactly as typed. For a phone running IP Webcam the operator types an *address*; the system tries the app's endpoints in order, **stores the one that answered**, and on failure names every candidate it tried with the fix for each. |
+| **Start a load by hand at a loading point** | One button, immediate counting, and a refusal that names the load already open there. |
+| **Today, and the last seven days** | Sacks today, loads finished, loads counting now, people, busiest loading point, and a bar per day with **its figure written on it**. Everything recomputed on read. |
+| **The site's own settings** | Site name, whether loads start by themselves, clip retention window — one row, enforced by the database. |
+| **A rebuilt dashboard** | Four screens (Dashboard, Cameras, Loads, Settings), eight themes in light and dark, the camera's own picture behind a running load's card. |
+| **Deployment tooling** | `ops/deploy.sh` — preflight, image tagging, `pg_dump` before migrating, build every image, migrate, health-gate through nginx reading the *payload*, and **roll back on failure**. `ops/DEPLOY.md` is the runbook. A CI workflow runs lint, types, tests against real PostgreSQL and Redis, and the counting engine's 100% branch-coverage gate. |
+| **Repository hygiene** | No model weights or scratch directories tracked at the root; `models/` keeps the four shipped detectors deliberately, so a fresh clone runs rather than starting a stack with no detector. |
+
+### The change that is not a feature: a counting rule was contradicted
+
+Until this release, one camera per loading area committed counts, and that made "one physical
+sack → one count" true **by construction**. It is now true by **arithmetic**: two cameras each
+commit their own +1 into their own tally, and the load's figure is the higher of the two.
+
+Consequences an installer and an integrator both need:
+
+- **`sessions.net_count` is no longer the number of sacks on the truck** where two cameras count
+  it. It is the count of that load's events, which is then the sum of both cameras'. It keeps
+  that meaning on purpose — it is what restart recovery rebuilds from the event log — so the
+  live feed now carries **both** the event total (`net`) and the resolved figure (`count`), and
+  **only the resolved figure may be shown to a person.** A client that prints `net` for a
+  two-camera load prints roughly double.
+- **Why the higher and not an average.** A camera undercounts when a sack passes behind a worker
+  or leaves the frame early; a camera does not invent a sack nobody carried. The lower figure is
+  kept and shown, because a gap that widens over days is how a mill learns a camera needs moving
+   — and an average of a good camera and a half-blocked one is a number no camera saw.
+- **Loads taken before this release are untouched.** They have no per-camera rows, that absence
+  means *no per-camera evidence* rather than *counted nothing*, and they report exactly what they
+  always reported.
+- **A single camera gets no cross-check panel at all**, rather than one reading "1 camera, they
+  agree". An agreement between a camera and itself is a corroboration that never happened, and it
+  reads as confirmation.
+
+This is why the FSD went to 1.4 and why **Gate 1 needs a human for the fourth consecutive
+version**.
+
+### What this release removes from the screens, and does not remove from the requirements
+
+The rebuild is four screens. Five things that used to be on a screen no longer are. **No
+requirement was withdrawn** — this is descoped *interface*, the same as the 17 August deletions:
+
+| Gone from the UI | Still there | Why it matters |
+|---|---|---|
+| **The uploads screen** | Every upload route, the queue, the worker, the analysis, annotated playback | A recorded video can now only be submitted through the API. This is the feature somebody reaches for when they doubt a live count. |
+| **The detector picker** | The catalogue, the measured figures, and the refusal of a model that cannot count sacks | Nothing on any screen now states a detector's precision, recall, or its shortfall against the 0.97 floor. |
+| **The bring-up banner** | The flag, on every live message | The server still says "no model has cleared NFR-204" on every connect. **No component consumes it**, so the pilot's own not-production-valid statement is absent from the product. |
+| **The calibration editor** | The calibration API and the stored zones | Zones can only be set through the API, and the camera-movement check needs a calibrated zone to work at all. |
+| **The four equal-size category counters** | The four counts, in the API and on a load's record | People appear as a column and a day figure; the four-at-one-size rule the operator asked for is not what the new screens do. |
+
+The second and third of those **contradict FR-1702**, approved four hours earlier, which says a
+detector cannot be chosen without its measured accuracy beside it. The instruction for this build
+was that the UI shows no model names, no accuracy and no bring-up warnings. Both cannot hold. It
+is recorded as **BRD OQ-21, unresolved**, for a person to decide — not settled by whoever noticed
+it.
+
+### What was verified for this release, and by whom
+
+This release note's author verified, directly: the configuration file parses; `ops/deploy.sh` is
+syntactically clean; `docker compose config` validates to eight services **and refuses to
+interpolate at all without an environment file**, because every secret is required rather than
+defaulted; no credential has a compose default; no weights are tracked at the repository root.
+Test **collection** counts 1,548 backend tests on the backend branch against 1,395 on `main`.
+
+**Neither suite was run by this author, deliberately**: the end-to-end fixture drops the schema of
+the database it is pointed at, and a second process running it while the test agent works is how a
+run comes back with empty counts. The pass/fail figures, the real-service end-to-end results and
+the built-frontend verification belong to SAC-73's report and are not restated here as though they
+were checked twice.
+
+**Nothing in this release was deployed.** The standing instruction is unchanged, and the deployment
+work could not reach the VM from the build session at all — no credential is held there. **The mill
+machine still runs `591944a`, which still has the fault that makes every uploaded video count
+zero.**
+
+### Nothing here is an accuracy change
+
+No detector changed, no threshold was retuned, and nothing was measured about counting accuracy in
+this release. **NFR-204's 0.97 floor is still not met**, and DR-102 — one clip with a person's own
+tally written beside it — is still the only thing that can settle it. The eight sacks on the
+supplied clip remain **a verified minimum**, counted from sampled frames rather than written down
+by somebody watching, so the 6-of-8 figure in `v1.4-pilot` stands exactly as it was stated and no
+better.
 
 ---
 
@@ -668,6 +767,17 @@ This is the first release, so there is nothing to upgrade from. For future relea
 
 | Issue | Impact | Workaround |
 |---|---|---|
+| **The uploads screen is gone. Module M8 has no user interface at all.** | A recorded video cannot be submitted from the dashboard — only through `POST /api/uploads`. The analysis, the queue, the results and the annotated playback all still work. This is the feature reached for when somebody doubts a live count. | Post the file to the API, or restore a screen — which is a build, not a fix. |
+| **Nothing on any screen says the counting model has no measured accuracy.** | The server still reports "no model has cleared NFR-204" on every live connect; no component renders it, and the detector picker that stated each model's precision and recall is gone. An operator reading this product cannot tell it is in bring-up. | Read `models/README.md` and this document. The conflict with FR-1702 is BRD **OQ-21** and needs a decision. |
+| **The clip retention window is a setting nothing reads.** | Changing it on the Settings screen changes what is displayed and not what is deleted: the retention job expires each asset by the date stamped when it was written. Default is 90 days, as specified. | Do not rely on the control. Wiring it is a build (FSD FS-904). |
+| **`sessions.net_count` is not the sack count for a load watched by two counting cameras** | It is that load's event total, i.e. the sum of both cameras' tallies. Every screen shows the resolved figure instead, and the live feed carries both. A client reading `net` prints roughly double. | Read `count` (the resolved figure) or `per_camera`. Never render `net` for a multi-camera load. |
+| **Two counting cameras double the count in the event log by design** | Cross-camera de-duplication now happens when the figure is resolved, not when the event is committed, so `count_events` holds one row per camera per sack. Any external report built by summing `count_events` will over-count. | Sum per camera and take the highest, or read the API. |
+| **The calibration editor is gone from the UI** | Loading zones and bed bands can only be set through the API, and the camera-movement check reports itself *unavailable* without a calibrated zone. | `PUT /api/cameras/{id}/calibration`. |
+| **An IP Webcam phone always reports below the quality floor** | The MJPEG stream carries no frame rate, and a rate that cannot be measured is treated as below the floor rather than assumed. Every session on such a camera carries the "accuracy not warranted" badge — which is correct and is also permanent. | Expected behaviour. Use an RTSP source where a measured rate matters. |
+| **A phone with a password set in the IP Webcam app cannot be used** | Capture cannot carry the credential, so the probe refuses the camera and says so. | Clear Login and Password in the app. This is the documented operational setting. |
+| **`POST /api/cameras` makes the server connect to any address the caller gives it, and reports precisely how each attempt failed** | On an API with no authentication (R-06) that is also a way to learn what else is listening on the subnet. The behaviour is deliberate and it is what makes a blank phone screen diagnosable. | R-06's written acceptance and the firewall are the controls. See `GATES.md` and `docs/security-verdict.md`. |
+| **Seven new FSD ids (FS-106, FS-406, FS-505, FS-506, FS-708, FS-709, FS-710) report as gaps in the traceability matrix** | Each is implemented and tested; no module has been *annotated* to it yet, because the ids did not exist when the code was written. The matrix's gap count went from 1 to 15 for this reason and **not** because 14 things are unbuilt. | Seven one-line docstring additions, listed in `GATES.md`. Regenerate the matrix afterwards. |
+| **`docs/traceability.md` is generated from the backend branch, which does not contain the frontend rebuild** | It still shows FS-1403 and NFR-206 covered by frontend files the shipped dashboard deletes. On a merged tree they are a GAP and a GAP, and FS-801 falls to UNTESTED. | Re-run `python3 tools/traceability.py --markdown` on the merged tree before the gate reads it. The merged figures are in `GATES.md`. |
 | The retry queue for failed event writes is in-process and not durable | A worker killed while the database is down loses the queued counts. The loss is reported (`retries_dropped`) and raises a SYSTEM alert — it is visible, not silent. | Keep the database available; investigate any SYSTEM alert naming dropped retries. |
 | Camera-movement detection needs a calibrated loading zone leaving ≥ 16 static grid cells | With no calibration the check reports itself *unavailable* rather than "unmoved". | Calibrate every camera before relying on movement detection. |
 | POOR_VIEW cannot distinguish a covered lens from a dark night | The period is correct; the diagnosis is ambiguous. | Read the snapshot attached to the alert. |
@@ -710,3 +820,15 @@ This is the first release, so there is nothing to upgrade from. For future relea
       Both are open to the internet as this is written, which is R-06 in the concrete.
 - [ ] Ports 8080 and 5432 confirmed unreachable from outside — this is the port-scan item
       above, and it has not been done on the deployed VM.
+- [ ] **G1 re-approved for BRD/FSD 1.1, 1.2, 1.3 and 1.4** — four unsigned baselines, one of
+      which withdrew a requirement and one of which (1.4) contradicted a design-baseline
+      counting rule.
+- [ ] **OQ-21 decided:** does FR-1702 hold (a detector is never chosen blind) or does the
+      instruction hold (the UI shows no model, accuracy or bring-up warning)? Until it is
+      answered, nothing on any screen tells an operator the counts are not production-valid.
+- [ ] Per loading point, decided deliberately which cameras have `counts_sacks` set —
+      remembering that two counting cameras change what `sessions.net_count` means and that
+      one counting camera gets no cross-check.
+- [ ] Retention window set with the knowledge that **nothing reads it yet**.
+- [ ] The traceability matrix regenerated on the merged tree, and its 15-to-17 gaps read
+      against the explanation in `GATES.md` rather than as a list of unbuilt work.

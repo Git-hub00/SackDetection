@@ -7,11 +7,11 @@ one-click on the production environment — no agent identity can deploy.
 | Gate | Approves | Status | Verdict | Date | Evidence |
 |---|---|---|---|---|---|
 | G0 | Scope + program profile (program.yaml) | **APPROVED** | "Approved" (human reply, verbatim) | 2026-08-14 | [Gate 0 package](https://sharpmindlabs.atlassian.net/wiki/spaces/SackDetect1/pages/163053569) |
-| G1 | Design baseline: FSD v1.0, TDD v1.0, UX v1.0, threat model v1.0 | **APPROVED** | "Approved" (human reply, verbatim) | 2026-08-14 | [Gate 1 package](https://sharpmindlabs.atlassian.net/wiki/spaces/SackDetect1/pages/163053569) |
+| G1 | Design baseline: FSD v1.0, TDD v1.0, UX v1.0, threat model v1.0 | **APPROVED at 1.0 · RE-APPROVAL OUTSTANDING at 1.1, 1.2, 1.3 and 1.4** | "Approved" (human reply, verbatim) — for **1.0 only**. Four later baselines are unsigned: 1.1 (four object categories), 1.2 (one requirement **withdrawn**), 1.3 (detector selection), 1.4 (**FS-501's single-committer counting model contradicted**, plus OQ-21, an unresolved conflict with FR-1702) | 2026-08-14 | [Gate 1 package](https://sharpmindlabs.atlassian.net/wiki/spaces/SackDetect1/pages/163053569); amendments 1.1–1.4 in the sections below |
 | G3 | Plan: epics, stories, sequence, real-vs-stubbed expectations | **APPROVED** | "Approved — unlock the build queue" (human reply, verbatim) | 2026-08-14 | [Gate 3 package](https://sharpmindlabs.atlassian.net/wiki/spaces/SackDetect1/pages/163151873) |
 | G5 | Security verdict — human accepts risk or blocks | **AWAITING HUMAN** | Package prepared, verdict *conditional pass*. Three items cannot be closed from the repository — see below. | 2026-08-14 | [`docs/security-verdict.md`](docs/security-verdict.md) |
 | G6 | Change advisory — deployment window | **AWAITING HUMAN** | Package prepared. | 2026-08-14 | [`docs/release-notes.md`](docs/release-notes.md), [`docs/test-exit-report.md`](docs/test-exit-report.md), [`ops/install.md`](ops/install.md) |
-| G7 | Production deploy — human one-click only | NOT REACHED | Blocked on G5 and G6. | — | — |
+| G7 | Production deploy — human one-click only | NOT REACHED | Blocked on G5 and G6, both of which are still AWAITING HUMAN. G7 is therefore unreachable, not merely unstarted. | — | — |
 
 ## Open conditions attached to G5
 
@@ -654,3 +654,151 @@ on this camera's own frames.
 | Tickets | [SAC-62](https://sharpmindlabs.atlassian.net/browse/SAC-62) · [SAC-63](https://sharpmindlabs.atlassian.net/browse/SAC-63) |
 | Independent review | **NOT PERFORMED** — standing deviation. What backs it: the Blocker was reproduced against real footage before the fix, both fixes were verified by restoring the fault, and the model comparison was scored against a tally verified frame by frame. |
 | Gate impact | **G1 unaffected** — no requirement changed. **G5/G6 unchanged.** G6's package is materially better informed: the release notes can now state a measured count error on real footage instead of "unvalidated". |
+
+## SAC-64 … SAC-74 · The approved prototype built into the product (2026-08-19)
+
+**Asked:** *"the prototype is ok first we need to create this as a full actual product"*, with
+subagents per discipline, *"dont forget the camera connecting cctv and the mobile camera by ip
+webcame"*, *"clean and organize the github repo"*, *"deploy this all in the vm"*, and — for this
+entry — *"the tickets and documents are wanna correctly wanna updated"*.
+
+Ten tickets (SAC-65 … SAC-74) under the umbrella SAC-64, built in parallel against one written
+contract with per-agent file ownership. This entry is written from the **merged diffs of both
+build branches**, not from the contract or the tickets: a document written from a plan rather
+than from a result is how a false claim enters a specification, and this ledger has caught that
+twice.
+
+### The finding that changes a baseline: FS-501 was contradicted, not extended
+
+`cameras.counts_sacks` lets **several cameras in one loading area commit count events**, each
+keeping its own tally, resolved to one figure by taking the highest. FSD FS-501 (1.0 → 1.3) said
+the opposite in as many words: *"Each loading area designates exactly one Primary camera; only
+the Primary's counting engine commits count events for that area, which structurally guarantees
+one physical sack → one count."*
+
+That guarantee is the thing that changed, and it is worth a gate's attention rather than a
+changelog line:
+
+- **It was structural** — one committer, so one sack could not become two counts by construction.
+  It is now **arithmetic**: two cameras each commit their own +1, the tallies are separate rows,
+  and the load's figure is the higher of them. FR-702's cross-camera de-duplication is satisfied
+  **at the resolution and not at the commit.**
+- **`sessions.net_count` therefore means something different for a multi-camera load.** It is the
+  count of that session's LOAD/REMOVE events, which for two counting cameras is the sum of both,
+  and is **not the number of sacks on the truck**. It keeps that meaning deliberately, because it
+  is the invariant restart recovery rebuilds from the event log — so the live push now carries
+  both `net` and the resolved `count`, and only the second may be shown to a person. A client
+  that reads `net` for a two-camera load and prints it is printing roughly double.
+- **The commit gate is `is_primary or counts_sacks`.** The `or` is what keeps every existing
+  installation counting after an upgrade, and it is also one line: with `is_primary` alone a
+  ticked secondary would have been handed a shadow sink, produced no row, and the cross-check
+  would have been *visibly present and silently empty* — the load reporting one camera's figure,
+  the comparison panel absent, and no screen anywhere saying the second camera was ignored.
+
+FSD 1.4 amends FS-501 in place with the superseded sentence quoted, and adds FS-505 (per-camera
+tallies) and FS-506 (what a load's count is). **This is a G1 design-baseline impact, not an
+implementation detail.**
+
+### A requirement and an instruction that cannot both be obeyed (OQ-21)
+
+FR-1702, approved in BRD 1.3 four hours earlier, says a detector cannot be chosen without its
+measured accuracy beside it. The build instruction for the new dashboard was *"never show model
+names, accuracy, bring-up warnings, or calibration in the UI"*, and the detector picker was
+removed with the rest of the old screens.
+
+The API still enumerates every detector with its figures and still refuses one that cannot count
+sacks (FS-1401, FS-1402 unchanged). **No screen presents any of it**, and `bring_up_model` — the
+flag that carries "no model has cleared NFR-204" to the client on every connect — arrives at the
+browser and is consumed by nothing. So the pilot's own "not production-valid" statement is not
+rendered anywhere in the product.
+
+Recorded as **BRD OQ-21, an unresolved conflict**, because it is a decision for a person: a
+requirement was contradicted by an instruction, and an agent choosing between them silently is
+the failure this ledger exists to prevent. FR-1702 is left standing and unmet in its
+user-facing half.
+
+### The second wave of coverage lost to descoping
+
+The rebuild is four screens — Dashboard, Cameras, Loads, Settings — and it removed user
+interface that specifications still require. Nothing was withdrawn; the screens went. Per item,
+in FSD §15's new table: **M8's uploads screen is gone entirely** (every route, worker and
+analysis remains, so a file can now only be submitted through the API — and M8 is the feature
+somebody reaches for when they doubt a live count); the **detector picker** (FS-1403); the
+**calibration editor** (FS-103, which FS-104's camera-movement check depends on); the palette
+module behind **FS-1306/NFR-206**, replaced by eight themes in two grounds, so the test that
+computes contrast ratios no longer covers what ships; and **FS-1206's four-equal-size counters**.
+
+### A setting with no consumer, recorded rather than wired
+
+`site_settings.clip_retention_days` exists, is settable, and defaults to **90** — the FSD's
+figure, not the 30 the Settings mock displayed, because a site that never opens Settings must get
+what the specification promised and the asymmetry decides it (too long costs disk; too short
+destroys the only evidence behind a disputed count). **Nothing reads it.** The retention job
+deletes by each asset's own stamped expiry, and nothing consults the site setting when stamping.
+FSD FS-904 says so in the specification and it is in the known issues. This is the same shape as
+the live-recording policy noted on 19 August: a stored setting with no consumer.
+
+### The traceability matrix, before and after
+
+Measured with `python3 tools/traceability.py`, and the movement separates into three causes that
+must not be confused with each other.
+
+| Family | `main` (baseline) | This branch, before the amendments | After the 1.4 amendments | After the amendments, **both branches merged** |
+|---|---|---|---|---|
+| FS | 70 · 59 covered · 11 untested · 0 gaps | 70 · 60 · 10 · 0 | **77 · 60 · 10 · 7** | 77 · 57 · 11 · **8** |
+| FR | 77 · 1 gap | 77 · 1 gap | **84 · 6 gaps** | 84 · 6 gaps |
+| BR | 32 · 0 gaps | 32 · 0 gaps | **35 · 2 gaps** | 35 · 2 gaps |
+| NFR | 21 · 0 gaps | 21 · 0 gaps | **21 · 0 gaps** | 21 · **1 gap** |
+| DR | 4 · 0 gaps | 4 · 0 gaps | 4 · 0 gaps | 4 · 0 gaps |
+| Total ids | 224 | 224 | **242** | 242 |
+| Total gaps | 1 | 1 | **15** | **17** |
+
+1. **Code-side, from the build:** one movement only — FS-701 UNTESTED → COVERED, because
+   `test_delete_area.py` now names it. Nothing else in the FS family moved on this branch.
+2. **Document-side, from these amendments:** +18 ids (7 FS, 7 FR, 3 BR, 1 OQ) and +14 gaps.
+   **Every new FS id reports `GAP`, and here that means "the specification exists and no module
+   has been annotated to it" — not "nothing implements it."** All seven are implemented and
+   tested; the code cites neighbouring ids (FS-101, FS-405, FS-503, FS-1101) because these ids
+   did not exist when it was written. FR-1801, FR-1806 and BR-33 do resolve, through FS-501 and
+   FS-904, because those two ids are what the implementing code genuinely cites.
+3. **The other branch, not merged here:** the frontend rebuild deletes the modules that carried
+   FS-1403 and FS-1306, so on a merged tree **FS-1403 becomes a GAP and NFR-206 falls from
+   COVERED-VIA to GAP** (FS-1306 drops to TEST-ONLY and can no longer carry it), and FS-801
+   falls from COVERED to UNTESTED with the uploads screen. `docs/traceability.md` as committed
+   is generated from *this* branch and therefore still shows FS-1403 and NFR-206 covered by
+   files the shipped frontend removes. **The matrix must be regenerated on the merged tree
+   before G6 reads it**; the right-hand column above is that measurement, taken out of band.
+
+Outstanding action, mechanical and owned by the build agents rather than by this one: annotate
+`vision/sources.py` + `tests/test_camera_sources.py` with **FS-106**; `api/routers/sessions.py`'s
+load-start path + `tests/test_sessions.py` with **FS-406**; `services/counts.py` /
+`models/tables.py` (`SessionCameraCount`) + `tests/test_load_counts.py` with **FS-505** and
+**FS-506**; `api/routers/dashboard.py` + `tests/test_today_api.py` with **FS-708**;
+`ws/LiveContext.tsx` / `components/CountingPill.tsx` + their tests with **FS-709**; and
+`api/routers/site.py` + `tests/test_site_api.py` with **FS-710**. Seven one-line docstring
+additions, in files this entry's author does not own — reported rather than made, and rather
+than loosening an id onto whatever module happened to be nearby.
+
+### One note for whoever reads G5
+
+`POST /api/cameras` and `POST /api/cameras/{id}/test` make the **server** open a connection to an
+address the caller supplied, on an API with no authentication (R-06), and the six distinct
+failure diagnoses are a discriminating oracle: *nothing is listening* reads differently from
+*something answered and it is not video*. The shape is not new — camera creation has always
+probed the URL it was given — but this build turns it into a general HTTP prober that accepts a
+bare `host:port` and reports per-candidate detail. It is an operability feature and it is also,
+on an unauthenticated LAN service, a way to enumerate what else is on the subnet. R-06's written
+acceptance is the control; the firewall is the boundary. Not a new service and not a new
+credential.
+
+| Field | Value |
+|---|---|
+| Branches documented | `feature/SAC-64-product-build` (`1c5c530`, `f51b407`) and `feature/SAC-69-70-frontend` (`1c5c530`, `1c264a0`). **Not merged to `main` at the time of writing**, and the two share `1c5c530` but neither contains the other. |
+| **Deployed** | **NO.** The standing instruction — *"never push that to the vm"* — is unchanged, and SAC-72 could not reach the VM from this session at all: no credential is held here. `ops/deploy.sh` and `ops/DEPLOY.md` are a deployment a person with access can run in one command; nothing claims it has been run. **The VM still runs `591944a` and still has the SAC-62 upload fault.** |
+| Documents | BRD 1.3 → **1.4** (§10.14c: FR-1801…FR-1807, BR-33…BR-35; OQ-21). FSD 1.3 → **1.4** (FS-501, FS-503 and FS-904 amended; FS-106, FS-406, FS-505, FS-506, FS-708, FS-709, FS-710 added; nine error-matrix rows; §15 second descoping wave; §16 amendment record). |
+| Matrix | **242 ids** (was 224), **15 gaps on this branch / 17 on a merged tree** (was 1), 32 implemented-but-untested. Every movement is enumerated above. |
+| Suite | **Collected, not run, by this agent: 1,548 backend tests on this branch** against 1,395 on `main` (`pytest --collect-only`), and 1,542 on the frontend branch, which lacks the SAC-66 commit. Frontend: 8 spec files, ~154 cases, counted statically. **This agent deliberately ran neither suite**: SAC-73's fixture drops the schema of the database it is pointed at, and a second process running it while the test agent works is how a run comes back with `None` counts. The measured pass/fail figures belong to SAC-73's report, not to this one. |
+| Verified here directly | `config/config.yaml` parses; `bash -n ops/deploy.sh` clean; `docker compose config` validates to 8 services with an env file supplied, and **refuses to interpolate without one** — every secret is `${VAR:?message}` and a grep for a defaulted credential (`${…PASSWORD:-}`, `…SECRET…`, `…KEY…`) finds none; no `.pt`/`.onnx` file is tracked at the repository root, and `models/` keeps the four shipped detectors deliberately so that a fresh clone runs. |
+| Confluence | Solution note per ticket, all created under the project home: [SAC-65](https://sharpmindlabs.atlassian.net/wiki/spaces/SackDetect1/pages/167051275) · [SAC-66](https://sharpmindlabs.atlassian.net/wiki/spaces/SackDetect1/pages/167182337) · [SAC-67](https://sharpmindlabs.atlassian.net/wiki/spaces/SackDetect1/pages/167215105) · [SAC-68](https://sharpmindlabs.atlassian.net/wiki/spaces/SackDetect1/pages/167247874) · [SAC-69](https://sharpmindlabs.atlassian.net/wiki/spaces/SackDetect1/pages/167051300) · [SAC-70](https://sharpmindlabs.atlassian.net/wiki/spaces/SackDetect1/pages/167280641) · [SAC-71](https://sharpmindlabs.atlassian.net/wiki/spaces/SackDetect1/pages/167313409) · [SAC-72](https://sharpmindlabs.atlassian.net/wiki/spaces/SackDetect1/pages/167280666) · [SAC-73](https://sharpmindlabs.atlassian.net/wiki/spaces/SackDetect1/pages/167346177) · [SAC-74 and Amendment 1.4](https://sharpmindlabs.atlassian.net/wiki/spaces/SackDetect1/pages/167378946). [Gate Ledger](https://sharpmindlabs.atlassian.net/wiki/spaces/SackDetect1/pages/163053569) brought current (v7) · mentor log Update 13. |
+| Independent review | **NOT PERFORMED at the time of writing.** No review record exists in `programs/sack-detection/reviews/` for SAC-64…SAC-74; reviewers are running as this is written and their verdicts are not in this entry. **This documentation change itself has had no independent reader.** What backs it instead: it is written from the diffs, the audit tool was run rather than predicted, and the three claims most likely to be flattering — that the new FS ids are covered, that the matrix did not move, and that the frontend implements what the FSD says — are each contradicted in writing above. |
+| Gate impact | **G1 is materially affected, and this is the fourth consecutive version it has been.** The BRD and the FSD both changed version *and* a design-baseline behaviour was **contradicted** (FS-501's single-committer model), which is a stronger event than the additions of 1.1 and 1.3 and closer to 1.2's withdrawal. **G1 re-approval is now outstanding at BRD/FSD 1.1, 1.2, 1.3 and 1.4 — four unsigned baselines.** G0's approved assumptions are untouched, except that OQ-21 is a new open question with **no** working assumption, deliberately. **G5 and G6 remain AWAITING HUMAN**, so **G7 cannot be reached**: G5's three open conditions are unchanged (R-06 in writing, the port scan, the DPDP review) and are joined by the note above about the camera prober; G6's package is this release-notes section, and it now has to carry a matrix whose gap count went from 1 to 15 for documentation reasons that a reader must not mistake for unbuilt work. **Nothing here advances NFR-204** — no accuracy figure changed, no detector changed, DR-102 is still open, and the count of 8 on the supplied clip remains a verified minimum rather than a measurement. |

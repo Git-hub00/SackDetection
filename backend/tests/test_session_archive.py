@@ -184,14 +184,25 @@ class TestWhatIsInTheZip:
             payload, _, _ = build_session_zip(db, session_with_counts, media_root=tmp_path)
         manifest = json.loads(_members(payload)[f"session-{session_with_counts:06d}/session.json"])
 
+        # SAC-67 added `count`, `count_from`, `corrected`, `per_camera` and `consolidated`.
+        # The exact-equality assertion is kept as an exact one — that is what makes it a pin
+        # on the payload rather than a spot check — so the new fields are stated here. This
+        # session's events carry no camera, so there is no per-camera evidence and the
+        # count falls back to the session's own net: `count` equals `net`, `count_from` is
+        # "session", and the two collection fields are empty rather than absent.
         assert manifest["counts"] == {
+            "count": 2,
+            "count_from": "session",
             "loaded": 3,
             "removed": 1,
             "net": 2,
+            "corrected": None,
             "human_seen": 0,
             "vehicle_seen": 0,
             "animal_seen": 0,
             "events_in_log": 4,
+            "per_camera": [],
+            "consolidated": None,
         }
         assert manifest["session"]["duration_s"] == 540
         assert manifest["session"]["started_at"].startswith("2026-08-19T07:00")

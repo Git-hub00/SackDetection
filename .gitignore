@@ -27,12 +27,35 @@ frontend/dist/
 *.engine
 *.pt
 *.pth
-# ...with one deliberate exception: models/ carries the bring-up detector so a
-# fresh clone RUNS. Without it `docker compose up` starts a stack whose detector
+# ...with one deliberate exception: models/ carries the shipped detectors so a
+# fresh clone RUNS. Without them `docker compose up` starts a stack whose detector
 # has no weights to load, and "counts nothing" is indistinguishable from "not set
-# up yet" — the failure this whole project is built to avoid. It is ~10 MB, it is
-# not production-valid, and models/README.md says so.
+# up yet" — the failure this whole project is built to avoid. None of them is
+# production-valid, and models/README.md says so per file.
+#
+# The cost is NOT small and should not be quoted as if it were: four .onnx files,
+# ~201 MB in the working tree (coco-context-yolov8m 99 MB, sack-detector-cuval-v1
+# 80 MB, coco-context-yolov8n 13 MB, sack-detector-north-out-v1 11 MB). An earlier
+# version of this comment said "~10 MB", which was true only of the first one
+# committed. Anyone adding a fifth should weigh that number, not the old one.
 !models/*.onnx
+
+# Ultralytics scratch downloads and exports at the REPO ROOT.
+#
+# `YOLO("yolo11n.pt")` and friends fetch weights into the current working
+# directory, and `.export(format="onnx")` writes the .onnx beside them, so running
+# training/ or tools/ from the repo root leaves these here. They are swept by the
+# blanket *.pt / *.onnx rules above; they are listed explicitly so their presence
+# at the root reads as a known side effect and not as an accident nobody noticed.
+#
+# Nothing in the repo loads them by path. The only reference is by ultralytics HUB
+# NAME — `training/finetune.py --weights` defaults to "yolo11n.pt" — which
+# re-downloads on demand, so deleting them costs a download and breaks nothing.
+# The context model the stack actually serves is the COPY under models/:
+# models/coco-context-yolov8m.onnx is byte-identical to a root yolov8m.onnx export.
+/yolo11n.pt
+/yolov8*.pt
+/yolov8*.onnx
 training/dataset/images/
 # Training run outputs: checkpoints, per-epoch CSVs and logs are large,
 # machine-generated and reproducible from the scripts. The model CARD and the

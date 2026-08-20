@@ -116,9 +116,28 @@ def build_pipeline(settings: Settings, factory, camera: Camera, session_id: int)
         ),
         fsm=CountingFsm(FsmParams.from_config(settings.fsm, settings.pipeline)),
         calibration=_calibration(camera, width, height),
-        # FS-501 enforced structurally, and gated on having a session to commit to.
+        # Which cameras are allowed to commit counts, gated on having a session to
+        # commit them to.
+        #
+        # `is_primary` alone was the rule while FS-501 held — one Primary per loading
+        # area, only the Primary commits. SAC-67 changes that: several cameras may watch
+        # one truck and each keeps its own tally, because a camera undercounts when a
+        # sack passes behind a worker and the disagreement is how a miss becomes visible.
+        #
+        # This line is the whole feature. Everything downstream was already built — the
+        # `session_camera_counts` table, the MAX resolution, the API's `per_camera` and
+        # `consolidated`, the screen that names the gap — and with `is_primary` alone a
+        # `counts_sacks` secondary was handed a `ShadowSink`, so it produced no row.
+        # The cross-check would have been visibly present and silently empty: the load
+        # would report one camera's figure, `consolidated` would stay null, and no screen
+        # anywhere would have said the second camera was being ignored. That is this
+        # project's defining failure shape aimed at its newest feature.
+        #
+        # `or` rather than replacing `is_primary`: a Primary that nobody has ticked
+        # `counts_sacks` on must keep counting exactly as it does today, or upgrading
+        # this build would stop every existing installation from counting at all.
         sink=SessionGatedSink(EventCommitter(factory, make_redis(settings.redis_url)))
-        if camera.is_primary
+        if camera.is_primary or camera.counts_sacks
         else ShadowSink(),
         health=CameraHealth(),
         # SAC-52. The live view carries boxes and zones but NOT the burned-in total or
