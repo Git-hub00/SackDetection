@@ -183,6 +183,14 @@ DISCARDED_SHARE_THAT_MEANS_DISAGREEMENT = 0.2
 #: Above zero for the same reason as its neighbour, and it is what keeps case 1's wording:
 #: a run with no truck detected has thrown none away, which is below any positive share, so
 #: the mill footage that has no `vehicle` class at all is still diagnosed as case 1.
+#:
+#: Said plainly, because it is a hole in the proof rather than a claim: **while the two hold
+#: the same value, no test can tell which of them the state below reads.** Substituting one
+#: for the other kills nothing, and that was verified by mutation rather than hoped. What is
+#: pinned is that a constant of this name exists at this value, that both boundaries sit
+#: where it puts them, and — separately and killably — which measured FIELD is compared
+#: against it. Give the two different values and the substitution becomes killable; do it
+#: because a measurement says so, never to close this gap.
 VEHICLE_SHARE_THAT_MEANS_THE_TRUCK_WAS_SHUT_OUT = 0.2
 
 

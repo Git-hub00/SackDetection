@@ -740,11 +740,11 @@ class CameraPipeline:
             raise _FatalPipelineError(f"detector failed: {exc}") from exc
         in_zone: list[Detection] = []
         # SAC-76. The rejected half of the same filter, counted instead of dropped in
-        # silence. Only the category that is counted as loading events (`COUNTS_EVENTS`,
-        # i.e. sacks) is tallied: the presence categories are counted on the WHOLE frame
-        # further down, so a person outside the watched part is not a lost count and says
-        # nothing about where the bed was drawn. Tallied here, where the fact is known,
-        # and added to the result beside `frames_processed` at the end of the frame.
+        # silence. This tally is only the category counted as loading events
+        # (`COUNTS_EVENTS`, i.e. sacks): the presence categories are counted on the WHOLE
+        # frame further down, so a person outside the watched part is not a lost count and
+        # says nothing about where the bed was drawn. Tallied here, where the fact is
+        # known, and added to the result beside `frames_processed` at the end of the frame.
         sacks_thrown_out = 0
         # SAC-78. The same filter's other loss, and the one that made the diagnosis say
         # something false: with no hand-traced bed the counting region comes from a
