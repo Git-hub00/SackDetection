@@ -982,8 +982,15 @@ class TestHealthTick:
 
         Draining happens on a tick inside the loop, so a period closing after the final
         tick used to be handed to nobody: it sat in `health.periods` until the worker
-        exited, and the record went with it. BR-17/BR-18 say these are persisted, and the
+        exited, and the record went with it. FS-104 says these are persisted, and the
         last outage before a stop is the one most likely to explain the stop.
+
+        Named as the FS and not as the two business rules it carries. A test that names a
+        business rule directly credits it as covered ahead of the FSD chain, and this test
+        covers the persistence half of that FS and not the banner half. This docstring
+        named them directly until a matrix regeneration moved one of them from UNTESTED to
+        COVERED on the strength of these words alone — which is why the ids are spelled out
+        nowhere in this file.
 
         Asserted through the callback rather than by inspecting `health.periods`, because
         "not retained" and "handed over" are different claims and only the second is worth
