@@ -232,8 +232,20 @@ is a first deploy that has not migrated.
 ### The whole picture
 
 `docker compose logs --tail=50 api session-manager camera-workers` should show startup
-lines and no tracebacks. On the dashboard, **Settings → System**: every service chip
-green. A red chip means nothing is being counted, whatever the camera dots say.
+lines and no tracebacks.
+
+> **There is no System page on the dashboard.** This paragraph used to continue: *"On
+> the dashboard, **Settings → System**: every service chip green. A red chip means
+> nothing is being counted, whatever the camera dots say."* Do not look for it — the
+> dashboard has five routes (`/`, `/cameras`, `/cameras/:id`, `/loads`, `/loads/:id`,
+> `/settings`) and Settings holds loading points, how loads start, what each camera
+> counts, recording retention and cross-checking. No System section, no service chips.
+>
+> **`/api/health` on port 80 is the check, and it is the whole check** — the field
+> table above is the green-chip list, in the only place it exists. (`GET
+> /api/system/settings`, referenced in a comment in `config/config.yaml`, is not a
+> route either; it returns `{"detail":"Not Found"}`.) Verified by loading every page in
+> a browser against a healthy stack — `docs/LOCAL-SETUP.md` §9.
 
 ---
 
