@@ -10,6 +10,7 @@
 import { useState } from 'react'
 import type { Area, Camera } from '../api/client'
 import { watching, type CategoryKey } from '../categories'
+import { useNow } from '../hooks/useNow'
 import { Btn, Field, Modal, Note } from './ui'
 import { NOTHING_TICKED, WhatToCount } from './WhatToCount'
 
@@ -18,6 +19,61 @@ export interface CameraDraft {
   area_id: number | null
   address: string
   categories: CategoryKey[]
+}
+
+/**
+ * SAC-81. What adding a camera costs before it can answer, so the screen can say so.
+ *
+ * Adding a camera is not a save, it is a probe: the server opens the stream and reads a
+ * frame out of it, and when that fails it dials the address once more to work out why.
+ * Measured on the deployed code, that took 13.4 s — and `Adding…` for thirteen seconds
+ * with nothing moving is indistinguishable from a hang. The mill owner read it as one and
+ * gave up: *"it just say adding and didnt add and didnt show any warning message"*.
+ *
+ * These two numbers are `DECODE_TIMEOUT_S` and `CONNECT_TIMEOUT_S` in
+ * `backend/app/vision/sources.py`, and `backend/tests/test_camera_sources.py` fails if the
+ * two files stop agreeing. That is the realistic drift: nobody changes a probe timeout by
+ * editing a React component, they change it on the server, and this would go on promising
+ * a wait that nobody waits.
+ */
+export const PROBE_DECODE_TIMEOUT_S = 8
+export const PROBE_CONNECT_TIMEOUT_S = 3
+/**
+ * How many addresses one camera costs. This dialog sends no `kind`, so the server takes
+ * its `RTSP` default and there is exactly one address to try. An IP Webcam phone has three
+ * and would wait three times as long — which is why the bound is a function of the count
+ * rather than a single hard-coded number.
+ */
+export const RTSP_CANDIDATES = 1
+
+/** The worst case the operator waits: one probe per candidate, both stages of each. */
+export function probeBudgetS(candidates: number): number {
+  return candidates * (PROBE_DECODE_TIMEOUT_S + PROBE_CONNECT_TIMEOUT_S)
+}
+
+/**
+ * The seconds ticking by while the server probes, and the worst case they are counting up
+ * to.
+ *
+ * A live figure rather than a spinner, because the question this answers is "has it
+ * stopped?" and only a number that moves answers it. The worst case is stated beside it so
+ * a wait that is merely long is not read as a wait that is over.
+ */
+function WhileProbing({ address }: { address: string }) {
+  // Captured on mount. The component mounts when the request starts and unmounts when it
+  // finishes, so this is the moment the operator pressed the button.
+  const [startedAt] = useState(() => Date.now())
+  const elapsed = Math.max(0, Math.floor((useNow(1000) - startedAt) / 1000))
+  return (
+    <Note>
+      Trying {/* As typed, and already on screen in the field above — this is the same
+                 value two lines up, not a second place it is published. */}
+      <b>{address.trim() || 'that address'}</b> — {elapsed}s so far. Opening a camera takes
+      up to about {probeBudgetS(RTSP_CANDIDATES)}s: {PROBE_DECODE_TIMEOUT_S}s to read a
+      picture out of it, then {PROBE_CONNECT_TIMEOUT_S}s more to work out why if none came.
+      It has not stopped.
+    </Note>
+  )
 }
 
 export function AddCameraDialog({
@@ -133,6 +189,9 @@ export function AddCameraDialog({
         </div>
       </div>
       {draft.categories.length === 0 && <Note>{NOTHING_TICKED}</Note>}
+      {/* Mounted only while the request is out, so its clock starts when the button was
+          pressed and stops existing when the answer arrives. */}
+      {busy && <WhileProbing address={draft.address} />}
       {error && <Note>{error}</Note>}
     </Modal>
   )

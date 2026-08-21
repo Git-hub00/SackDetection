@@ -35,13 +35,17 @@ a boolean.
 
 from __future__ import annotations
 
+import errno
 import http.server
+import re
 import socket
 import socketserver
 import threading
 import time
 from collections.abc import Iterator
 from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, get_args
 
 import cv2
 import numpy as np
@@ -49,19 +53,30 @@ import pytest
 
 from app.vision.sources import (
     AUTH_REQUIRED,
+    CONNECT_TIMEOUT_S,
+    DECODE_TIMEOUT_S,
+    FIXES,
     KIND_IPWEBCAM,
     KIND_RTSP,
     NO_LISTENER,
     NOT_DECODABLE,
     NOT_VIDEO,
+    PUSH_ROUTE_DOC,
+    RTSP_FIXES,
     TIMED_OUT,
+    UNREACHABLE,
+    UNRESOLVED,
     AddressError,
     Attempt,
+    Failure,
+    Resolution,
     candidate_urls,
+    connect_only,
     failure_detail,
     parse_endpoint,
     redacted,
     resolve_source,
+    without_credentials,
 )
 from app.vision.stream import RtspSource, Sampler, is_mjpeg_url, probe_mjpeg, probe_stream
 
@@ -262,6 +277,108 @@ def sleeping_phone() -> Iterator[int]:
         for connection in held:
             connection.close()
         thread.join(timeout=5)
+
+
+#: RFC 5737 documentation space. Nothing routes it, so dialling it is answered by an ICMP
+#: unreachable or by nothing at all — and those are exactly the two things the mill owner
+#: met (`No route to host` from a laptop, a silent blackhole from inside Azure). A real
+#: address rather than a monkeypatched socket, because the defect *was* a real network
+#: condition being read as a wrong password.
+BLACKHOLE = "192.0.2.99"
+
+#: Small enough to keep the suite quick, large enough that a handshake to loopback wins the
+#: race comfortably. Passed explicitly everywhere; the shipped default is bounded by
+#: `test_site_api.py::test_the_shipped_probe_timeouts_are_bounded`.
+QUICK_CONNECT_S = 0.4
+
+
+@dataclass
+class Cctv:
+    """A stand-in for a CCTV camera, recording every byte anything sends it.
+
+    Answers `RTSP/1.0 401 Unauthorized` to anything it is asked, which is the behaviour the
+    whole design is built around: an unauthenticated `DESCRIBE` to a real camera is answered
+    401, so a probe that inspected first would refuse a perfectly working camera with "clear
+    the password".
+
+    It records `heard` so "no `DESCRIBE` was sent" can be asserted against **the bytes that
+    arrived at the camera**, not against which function the code called. A test that checked
+    the call would pass against a `DESCRIBE` sent from anywhere else.
+    """
+
+    port: int
+    heard: list[bytes] = field(default_factory=list)
+
+    @property
+    def bytes_received(self) -> int:
+        return sum(len(chunk) for chunk in self.heard)
+
+
+@pytest.fixture
+def rtsp_camera() -> Iterator[Cctv]:
+    listener = socket.socket()
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(8)
+    # A timeout rather than a blocking accept, for the reason `sleeping_phone` gives: on
+    # Linux closing the listener does not reliably wake `accept()`.
+    listener.settimeout(0.1)
+    camera = Cctv(port=listener.getsockname()[1])
+    held: list[socket.socket] = []
+    stop = threading.Event()
+
+    def serve() -> None:
+        while not stop.is_set():
+            try:
+                connection, _ = listener.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                return
+            held.append(connection)
+            connection.settimeout(0.5)
+            try:
+                chunk = connection.recv(4096)
+            except OSError:
+                continue
+            if not chunk:
+                # The connection was opened and closed without a word, which is what a
+                # connect-only check looks like from the camera's side.
+                continue
+            camera.heard.append(chunk)
+            try:
+                connection.sendall(
+                    b"RTSP/1.0 401 Unauthorized\r\nCSeq: 1\r\n"
+                    b'WWW-Authenticate: Digest realm="camera", nonce="x"\r\n\r\n'
+                )
+            except OSError:
+                continue
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    try:
+        yield camera
+    finally:
+        stop.set()
+        listener.close()
+        for connection in held:
+            connection.close()
+        thread.join(timeout=5)
+
+
+def _undecodable(reason: str = "the stream could not be opened") -> Any:
+    """A decoder that fails the way the deployed one did, with the same words every time.
+
+    The same reason for every address on purpose: it is what makes the fixture able to fail.
+    If the three classes below still produced one sentence, the sentences would be equal and
+    the difference could only have come from the classification — which is the thing under
+    test and the thing that was missing.
+    """
+
+    def decode(url: str, *, timeout_s: float) -> dict[str, Any]:
+        return {"ok": False, "reason": reason}
+
+    return decode
 
 
 # ---------------------------------------------------------------------------
@@ -826,21 +943,28 @@ class TestRtspIsUnchanged:
         assert resolution.ok is True
 
     def test_a_failure_says_nothing_about_ip_webcam(self) -> None:
+        """The fix an `RTSP` camera gets is its own (SAC-81). It gained one — a CCTV camera
+        on a pole has fixes too — and not one word of the phone's, because "press Start
+        server at the bottom of its screen" is nonsense about a camera on a pole and sends
+        somebody to a screen that does not exist."""
         resolution = resolve_source(
             KIND_RTSP,
             "rtsp://cam/1",
-            decode=lambda url, *, timeout_s: {
-                "ok": False,
-                "reason": "the stream could not be opened",
-            },
+            decode=_undecodable(),
+            # Injected, so this test is about the wording and not about a name lookup.
+            classify=lambda url, *, timeout_s: Attempt(
+                url=url, ok=False, failure=NO_LISTENER, detail="cam:554 refused the connection"
+            ),
         )
         assert resolution.ok is False
         assert resolution.url is None
-        assert (
-            resolution.detail == "rtsp://cam/1 could not be opened: the stream could not be opened."
+        assert resolution.detail.startswith(
+            "rtsp://cam/1 could not be opened: cam:554 refused the connection "
+            "(the decoder said: the stream could not be opened)."
         )
         assert "IP Webcam" not in resolution.detail
         assert "Start server" not in resolution.detail
+        assert "phone" not in resolution.detail.lower()
 
     def test_probe_stream_still_refuses_a_bare_http_url(self) -> None:
         """The allow-list in `probe_stream` is a security control (threat-model
@@ -955,3 +1079,461 @@ class TestWhatTheCallerGetsBack:
             "720p or smaller with an unknown rate is below the FS-102 floor, and this "
             "phone is 320x240"
         )
+
+
+# ---------------------------------------------------------------------------
+# SAC-81 · FS-106 — the RTSP camera finally gets a diagnosis
+# ---------------------------------------------------------------------------
+
+
+class TestThreeFailuresThatUsedToBeOneSentence:
+    """An `RTSP` decode failure now says which of three things happened (FS-106).
+
+    Measured on the deployed code, twice, and identical to the operator both times:
+
+    * against an unroutable address — 13.4 s, `not_decodable`, *"the stream could not be
+      opened"*, with `Connection to tcp://192.0.2.99:554 failed: No route to host`
+      underneath;
+    * from inside the api container against the owner's real camera on a private LAN —
+      8.0 s, `not_decodable`, *"the stream could not be opened"*, with `Stream timeout
+      triggered after 8012.8 ms` underneath.
+
+    Two completely different situations, needing two different actions, arriving as one
+    sentence — and that sentence is also what a wrong password, a wrong stream path and an
+    unsupported codec produce.
+
+    **Why this fixture can fail.** Every case below decodes identically: the same injected
+    decoder returning the same `"the stream could not be opened"` the real one returned. So
+    the difference between the sentences cannot have come from the decoder, and a build that
+    still produced one sentence for all three would make them equal. A fixture where the
+    right and wrong answers are the same value is the recurring hole in this project's
+    tests, and this is the shape of it that mattered here.
+    """
+
+    def _resolved(self, url: str) -> Resolution:
+        return resolve_source(
+            KIND_RTSP, url, connect_timeout_s=QUICK_CONNECT_S, decode=_undecodable()
+        )
+
+    def test_the_three_classes_say_three_different_things(
+        self, dead_port: int, rtsp_camera: Cctv
+    ) -> None:
+        nothing_answered = self._resolved(f"rtsp://{BLACKHOLE}:554/ch1")
+        refused = self._resolved(f"rtsp://127.0.0.1:{dead_port}/ch1")
+        listening = self._resolved(f"rtsp://127.0.0.1:{rtsp_camera.port}/ch1")
+
+        assert [r.attempts[0].failure for r in (nothing_answered, refused, listening)] == [
+            UNREACHABLE,
+            NO_LISTENER,
+            NOT_DECODABLE,
+        ]
+        sentences = [r.detail for r in (nothing_answered, refused, listening)]
+        assert len(set(sentences)) == 3, f"three failures, {len(set(sentences))} sentences"
+        # Each one still carries the decoder's own words, which are the SAME words in all
+        # three: the diagnosis is what differs, and it is what was missing.
+        for sentence in sentences:
+            assert "the stream could not be opened" in sentence
+
+    def test_nothing_answering_names_the_situation_and_points_at_the_push_route(self) -> None:
+        """The owner's actual case, and the single most likely pilot failure.
+
+        The counting stack runs on a VM in Azure and the camera is on the mill's own cable.
+        The address is *correct*; there is simply no route to it from where the server
+        stands, and no amount of checking the password will change that. `ops/first-camera.md`
+        §0b is the way out and nothing pointed at it.
+        """
+        detail = self._resolved(f"rtsp://{BLACKHOLE}:554/ch1").detail
+
+        assert "cannot reach that address" in detail
+        assert PUSH_ROUTE_DOC in detail, "the fix is a runbook section, so it must be named"
+        assert "pushed to the server" in detail
+        # And it must not send them looking at the credential, which is the misdirection the
+        # old sentence caused.
+        assert "password" not in detail.lower()
+
+    def test_an_icmp_unreachable_is_the_same_class_as_a_silent_blackhole(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """`No route to host` — the errno in the owner's ffmpeg log — pinned exactly.
+
+        The blackhole case above reaches `unreachable` through a connect timeout. This one
+        reaches it through `EHOSTUNREACH`, which is what a router that answers with an ICMP
+        unreachable produces. The two must land on the same class because they have the same
+        fix, and monkeypatched because an errno cannot be conjured out of loopback.
+        """
+
+        def refuse_to_route(address: tuple[str, int], timeout: float = 0.0) -> object:
+            raise OSError(errno.EHOSTUNREACH, "No route to host")
+
+        monkeypatch.setattr(socket, "create_connection", refuse_to_route)
+        attempt = connect_only(f"rtsp://{BLACKHOLE}:554/ch1", timeout_s=QUICK_CONNECT_S)
+
+        assert attempt.ok is False
+        assert attempt.failure == UNREACHABLE
+        assert "No route to host" in attempt.detail, "the OS's own words survive"
+        detail = failure_detail(KIND_RTSP, f"rtsp://{BLACKHOLE}:554/ch1", (attempt,))
+        assert PUSH_ROUTE_DOC in detail
+
+    def test_a_refusal_is_reported_as_a_port_and_not_as_a_dead_network(
+        self, dead_port: int
+    ) -> None:
+        """A refusal is *evidence the host is there*. Reporting it as unreachable would send
+        somebody to change the network for a camera whose RTSP port is simply off."""
+        detail = self._resolved(f"rtsp://127.0.0.1:{dead_port}/ch1").detail
+
+        assert "refused the connection" in detail
+        assert "IS reachable" in detail
+        assert "RTSP is switched on in the camera" in detail
+        assert PUSH_ROUTE_DOC not in detail, "nothing about this needs the push route"
+
+    def test_something_listening_sends_them_to_the_credentials_and_the_path(
+        self, rtsp_camera: Cctv
+    ) -> None:
+        """The one case where "check the password" IS the right advice — and the only one
+        where it is now given."""
+        detail = self._resolved(f"rtsp://127.0.0.1:{rtsp_camera.port}/ch1").detail
+
+        assert "accepted a connection" in detail
+        assert "Something IS listening there" in detail
+        assert "username and password" in detail
+        assert "stream path" in detail
+        assert PUSH_ROUTE_DOC not in detail
+
+    def test_a_name_that_cannot_be_looked_up_is_its_own_class(self) -> None:
+        """`.invalid` is reserved by RFC 2606 and must never resolve."""
+        resolution = self._resolved("rtsp://camera.invalid:554/ch1")
+
+        assert resolution.attempts[0].failure == UNRESOLVED
+        assert "could not be looked up" in resolution.detail
+        assert "Check the address as typed" in resolution.detail
+        assert PUSH_ROUTE_DOC not in resolution.detail
+
+    def test_a_malformed_address_is_a_finding_rather_than_an_exception(self) -> None:
+        """An `RTSP` address is used exactly as typed and nothing parses it before this, so
+        the classifier is the first code to look inside it. A `ValueError` out of a probe
+        would be a 500 where the old code gave a 422."""
+        resolution = self._resolved("rtsp://127.0.0.1:notaport/ch1")
+
+        assert resolution.ok is False
+        assert resolution.attempts[0].failure == UNRESOLVED
+        assert "no usable port" in resolution.detail
+
+    def test_an_address_with_no_host_is_not_dialled_as_localhost(self) -> None:
+        """`socket.create_connection(("", 554))` connects to **this machine**. Left
+        unguarded, a `file://` URL would be classified against whatever is listening on the
+        server's own port 554 and could report `not_decodable` — "something is listening,
+        check your password" — about a camera that was never contacted."""
+        resolution = self._resolved("file:///etc/hostname")
+
+        assert resolution.attempts[0].failure == UNRESOLVED
+        assert "no host in it to dial" in resolution.detail
+        assert "accepted a connection" not in resolution.detail
+
+    def test_every_failure_the_classifier_can_reach_has_a_fix_to_offer(self) -> None:
+        """`FIXES[leading]` is a subscript, so a failure with no entry is a KeyError in the
+        middle of building a refusal message — the worst possible place for one."""
+        assert set(get_args(Failure)) == set(FIXES), (
+            "every failure a phone can produce needs its own fix, or the message that "
+            "explains the failure raises instead"
+        )
+        assert set(RTSP_FIXES) == {UNREACHABLE, NO_LISTENER, UNRESOLVED, NOT_DECODABLE}, (
+            "exactly the verdicts a connect-only check can reach, and no more"
+        )
+        assert len(set(RTSP_FIXES.values())) == len(RTSP_FIXES), "four fixes, four sentences"
+
+
+class TestTheCheckRunsOnlyAfterTheDecodeHasFailed:
+    """The ordering is the safety property, not an implementation detail (SAC-81).
+
+    `resolve_source`'s docstring is right that an `RTSP` camera must not be inspected first:
+    a CCTV URL carries its credentials, an unauthenticated `DESCRIBE` is answered 401, and a
+    working camera would be refused with "clear the password". Classifying **after** the
+    decoder has already failed keeps all of that true — a camera that decodes never reaches
+    the check, so the check cannot refuse one — while giving up nothing.
+
+    Move the check ahead of the decode and both of these must fail.
+    """
+
+    def test_the_decoder_is_asked_first_and_the_check_second(self) -> None:
+        order: list[str] = []
+
+        def decode(url: str, *, timeout_s: float) -> dict[str, Any]:
+            order.append("decode")
+            return {"ok": False, "reason": "the stream could not be opened"}
+
+        def classify(url: str, *, timeout_s: float) -> Attempt:
+            order.append("classify")
+            return Attempt(url=url, ok=True, detail="something is there")
+
+        resolve_source(
+            KIND_RTSP,
+            "rtsp://admin:s3cret@10.0.0.5:554/ch1",
+            decode=decode,
+            classify=classify,
+        )
+        assert order == ["decode", "classify"]
+
+    def test_a_camera_that_decodes_is_never_subjected_to_the_check(self) -> None:
+        """The whole reason the order is safe. A working camera is never dialled a second
+        time, so nothing the check could decide can take a working camera away."""
+
+        def explode(url: str, *, timeout_s: float) -> Attempt:
+            raise AssertionError(f"a working camera must not be classified: {url}")
+
+        resolution = resolve_source(
+            KIND_RTSP,
+            "rtsp://admin:s3cret@10.0.0.5:554/ch1",
+            decode=lambda url, *, timeout_s: {"ok": True, "width": 1920, "height": 1080},
+            classify=explode,
+        )
+        assert resolution.ok is True
+        assert resolution.url == "rtsp://admin:s3cret@10.0.0.5:554/ch1"
+
+    def test_a_phone_is_not_classified_afterwards_because_it_was_inspected_before(
+        self, silent_phone: Phone
+    ) -> None:
+        """An IP Webcam candidate arrives at the decoder already carrying a protocol-level
+        verdict, so a second round trip would buy an answer already in hand — and would
+        overwrite the *more specific* one with a less specific one."""
+
+        def explode(url: str, *, timeout_s: float) -> Attempt:
+            raise AssertionError(f"an inspected candidate must not be classified again: {url}")
+
+        resolution = resolve_source(
+            KIND_IPWEBCAM,
+            silent_phone.address,
+            connect_timeout_s=2.0,
+            decode_timeout_s=0.5,
+            classify=explode,
+        )
+        assert resolution.ok is False
+        assert resolution.attempts[0].failure == NOT_DECODABLE
+        # The wording a phone had before this ticket, unchanged.
+        assert "multipart/x-mixed-replace" in resolution.attempts[0].detail
+        assert "no frame could be decoded" in resolution.attempts[0].detail
+
+    def test_the_classification_costs_at_most_one_connect_timeout(self, rtsp_camera: Cctv) -> None:
+        """`len(candidates) × (connect + decode)` is the bound the screen promises, and the
+        check has to fit inside it rather than extend it."""
+        started = time.monotonic()
+        resolve_source(
+            KIND_RTSP,
+            f"rtsp://{BLACKHOLE}:554/ch1",
+            connect_timeout_s=QUICK_CONNECT_S,
+            decode=_undecodable(),
+        )
+        elapsed = time.monotonic() - started
+        assert elapsed < QUICK_CONNECT_S + 2.0, f"the check must be bounded; took {elapsed:.2f}s"
+
+
+class TestNoUnauthenticatedDescribeIsEverSent:
+    """Criterion 4, and the fault this design exists to avoid (SAC-81, FS-106).
+
+    A camera whose URL carries `user:pass@` answers an unauthenticated `DESCRIBE` with 401.
+    If that 401 could become a refusal reason, the fix would refuse exactly the cameras the
+    product is built to accept — and it would say "clear the password" about a password the
+    camera needs.
+    """
+
+    def test_not_one_byte_reaches_the_camera(self, rtsp_camera: Cctv) -> None:
+        """Asserted on the wire, not on which function was called: the camera itself counts
+        what it was sent. A `DESCRIBE` from anywhere at all fails this."""
+        resolution = resolve_source(
+            KIND_RTSP,
+            f"rtsp://admin:s3cret@127.0.0.1:{rtsp_camera.port}/ch1",
+            connect_timeout_s=QUICK_CONNECT_S,
+            decode=_undecodable(),
+        )
+
+        assert rtsp_camera.bytes_received == 0, (
+            f"the camera was sent {rtsp_camera.heard!r}; a connect-only check sends nothing"
+        )
+        assert resolution.attempts[0].failure == NOT_DECODABLE
+        assert resolution.attempts[0].status is None, (
+            "a status can only come from a protocol conversation, and there was none"
+        )
+
+    def test_a_camera_that_401s_everything_is_not_refused_for_its_password(
+        self, rtsp_camera: Cctv
+    ) -> None:
+        """This camera answers 401 to anything it hears. It must still be reported as
+        "something is listening and would not give up a picture" — never as an auth failure,
+        because nobody asked it for authentication."""
+        resolution = resolve_source(
+            KIND_RTSP,
+            f"rtsp://admin:s3cret@127.0.0.1:{rtsp_camera.port}/ch1",
+            connect_timeout_s=QUICK_CONNECT_S,
+            decode=_undecodable(),
+        )
+
+        assert AUTH_REQUIRED not in [attempt.failure for attempt in resolution.attempts]
+        assert "401" not in resolution.detail
+        assert "Unauthorized" not in resolution.detail
+        # The exact misdirection the docstring's reasoning was written to prevent.
+        assert "clear" not in resolution.detail.lower()
+
+    def test_a_401_has_no_rtsp_fix_to_be_selected_by(self) -> None:
+        """Belt to the byte count's braces: even if an `auth_required` verdict were somehow
+        produced for an `RTSP` camera, there is no sentence for it to print."""
+        assert AUTH_REQUIRED not in RTSP_FIXES
+        assert NOT_VIDEO not in RTSP_FIXES
+        for sentence in RTSP_FIXES.values():
+            assert "clear" not in sentence.lower()
+
+
+class TestTheNewSentencesCarryNoCredential:
+    """Three leak sites were closed once already, and every sentence here is new.
+
+    `redacted()` rebuilds from the parse rather than editing the string, and everything that
+    quotes an address goes through it — including the decoder's own reason, which comes from
+    FFmpeg and which FFmpeg quotes the URL into.
+    """
+
+    URL = "rtsp://admin:p$s@w:rd@10.0.0.5:554/Streaming/101"
+
+    def test_every_class_of_failure_redacts_the_url(
+        self, dead_port: int, rtsp_camera: Cctv
+    ) -> None:
+        for host, port in (
+            (BLACKHOLE, 554),
+            ("127.0.0.1", dead_port),
+            ("127.0.0.1", rtsp_camera.port),
+        ):
+            url = f"rtsp://admin:p$s@w:rd@{host}:{port}/Streaming/101"
+            resolution = resolve_source(
+                KIND_RTSP, url, connect_timeout_s=QUICK_CONNECT_S, decode=_undecodable()
+            )
+            whole = f"{resolution.detail} {resolution.as_dict()}"
+            for fragment in ("p$s", "w:rd", "admin"):
+                assert fragment not in whole, f"{fragment!r} survived for {host}:{port}"
+            # And the diagnostic value survives: which address failed is still readable.
+            assert f"{host}:{port}" in resolution.detail
+
+    def test_a_decoder_that_quotes_the_url_back_is_cleaned(self) -> None:
+        """FFmpeg's own log line, verbatim in shape: it prints the address it was handed,
+        credentials included. The reason string is reported to the operator, so it is not
+        trusted to be clean merely because the strings this module writes are."""
+        resolution = resolve_source(
+            KIND_RTSP,
+            self.URL,
+            connect_timeout_s=QUICK_CONNECT_S,
+            decode=_undecodable(f"[tcp] Connection to {self.URL} failed: No route to host"),
+            classify=lambda url, *, timeout_s: Attempt(
+                url=url, ok=False, failure=UNREACHABLE, detail="nothing at 10.0.0.5:554 answered"
+            ),
+        )
+
+        whole = f"{resolution.detail} {resolution.as_dict()}"
+        for fragment in ("p$s", "w:rd", "admin"):
+            assert fragment not in whole, f"{fragment!r} survived the decoder's reason"
+        # The useful half of the decoder's words is kept, redacted rather than dropped.
+        assert "No route to host" in resolution.detail
+        assert "…@10.0.0.5:554/Streaming/101" in resolution.detail
+
+    def test_a_reason_holding_only_the_password_is_withheld_rather_than_printed(self) -> None:
+        """The case a whole-URL substitution cannot fix, because the URL is not there — only
+        the password is. Withholding the wording loses a little and leaks nothing; the
+        classification and the fix, which are what an operator acts on, are unaffected."""
+        resolution = resolve_source(
+            KIND_RTSP,
+            self.URL,
+            connect_timeout_s=QUICK_CONNECT_S,
+            decode=_undecodable("authentication failed for user admin"),
+            classify=lambda url, *, timeout_s: Attempt(url=url, ok=True, detail="accepted"),
+        )
+
+        assert "admin" not in resolution.detail
+        assert "withheld" in resolution.detail
+        assert resolution.attempts[0].failure == NOT_DECODABLE
+
+    def test_a_reason_that_holds_no_credential_is_passed_through_word_for_word(self) -> None:
+        """No second code path deciding whether to clean, so the clean case must be a
+        no-op — otherwise the guard would quietly eat the diagnosis it exists to protect."""
+        measured = "Stream timeout triggered after 8012.8 ms"
+        assert without_credentials(measured, self.URL) == measured
+        assert without_credentials(measured, "rtsp://10.0.0.5:554/ch1") == measured
+
+    def test_an_unreadable_address_costs_the_reason_rather_than_leaking_it(self) -> None:
+        """An address `urlsplit` refuses tells nothing about which part of it was secret,
+        so the decoder's wording goes rather than being printed on a guess."""
+        broken = "rtsp://admin:s3cret@[::1"
+        cleaned = without_credentials(f"failed to open {broken}", broken)
+
+        assert "s3cret" not in cleaned
+        assert "withheld" in cleaned
+
+    def test_the_runbook_section_the_fix_points_at_exists(self) -> None:
+        """A fix naming a document is only a fix if the document says it.
+
+        `PUSH_ROUTE_DOC` is the one sentence an operator with an unreachable camera is sent
+        to act on, and a heading that has been renamed or removed turns it into a dead end
+        that reads like an answer. Asserted against the runbook rather than against another
+        copy of the string.
+        """
+        runbook, _, section = PUSH_ROUTE_DOC.partition(" §")
+        path = Path(__file__).resolve().parents[2] / runbook
+        assert path.is_file(), f"{PUSH_ROUTE_DOC} names a file that does not exist"
+        headings = re.findall(r"^#+\s*(\S+)\.", path.read_text(encoding="utf-8"), re.M)
+        assert section in headings, (
+            f"{runbook} has no section {section}; the fix would send an operator nowhere. "
+            f"Found: {headings}"
+        )
+
+
+class TestTheScreenPromisesTheWaitTheProbeSpends:
+    """Criterion 6 · FS-106. `Adding…` for 13 s with nothing moving reads as a hang.
+
+    The dialog now states the worst case and counts up to it, which means it holds two
+    numbers that belong to `sources.py`. This asserts the two files **agree about the
+    numbers**, following `test_palette_parity.py`, and it is deliberately the weaker claim:
+    it cannot assert a rendered second. What is rendered — the figure, the bound, and that
+    the figure moves — is asserted in `frontend/src/__tests__/cameras.test.tsx`, which
+    renders it.
+
+    That is still the drift worth catching. Nobody changes a probe timeout by editing a
+    React component; they change it here, and the screen goes on promising the old number.
+    """
+
+    DIALOGS = (
+        Path(__file__).resolve().parents[2] / "frontend" / "src" / "components" / "SetupDialogs.tsx"
+    )
+
+    def _declared(self) -> dict[str, float]:
+        """Every `export const NAME_S = <number>` in the dialog file.
+
+        A regex rather than a JS parser, for the reason `test_palette_parity.py` gives: the
+        alternative is running node inside the backend suite to evaluate two constants. The
+        test below fails loudly if the shape changes enough to find nothing, rather than
+        letting the parity assertions pass against an empty dict.
+        """
+        text = self.DIALOGS.read_text(encoding="utf-8")
+        pattern = r"^export const ([A-Z][A-Z0-9_]*) = (\d+(?:\.\d+)?)$"
+        return {name: float(value) for name, value in re.findall(pattern, text, re.M)}
+
+    def test_the_constants_were_actually_found(self) -> None:
+        declared = self._declared()
+        assert {"PROBE_CONNECT_TIMEOUT_S", "PROBE_DECODE_TIMEOUT_S", "RTSP_CANDIDATES"} <= set(
+            declared
+        ), f"nothing recognisable in {self.DIALOGS.name}: found {sorted(declared)}"
+
+    def test_the_screen_and_the_probe_agree_about_both_timeouts(self) -> None:
+        declared = self._declared()
+        assert declared["PROBE_CONNECT_TIMEOUT_S"] == CONNECT_TIMEOUT_S
+        assert declared["PROBE_DECODE_TIMEOUT_S"] == DECODE_TIMEOUT_S
+
+    def test_the_screen_and_the_probe_agree_about_the_number_of_addresses(self) -> None:
+        """The bound is `len(candidates) × (connect + decode)`, so the count is half of it.
+        An `RTSP` camera has exactly one address and that is the kind this dialog creates —
+        it sends no `kind`, so the server takes its `RTSP` default."""
+        declared = self._declared()
+        assert declared["RTSP_CANDIDATES"] == len(candidate_urls(KIND_RTSP, "rtsp://cam/1"))
+
+    def test_the_bound_the_screen_states_is_the_one_the_probe_can_spend(self) -> None:
+        declared = self._declared()
+        promised = declared["RTSP_CANDIDATES"] * (
+            declared["PROBE_DECODE_TIMEOUT_S"] + declared["PROBE_CONNECT_TIMEOUT_S"]
+        )
+        spendable = len(candidate_urls(KIND_RTSP, "rtsp://cam/1")) * (
+            DECODE_TIMEOUT_S + CONNECT_TIMEOUT_S
+        )
+        assert promised == spendable

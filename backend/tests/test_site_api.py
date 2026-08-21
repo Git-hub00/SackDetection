@@ -883,3 +883,79 @@ class TestNoCredentialReachesAnHttpResponse:
         )
         assert response.status_code == 422
         assert "rtsp://10.0.0.5:554/ch1" in response.text
+
+
+class TestTheDiagnosisReachesTheResponseBody:
+    """SAC-81 · FS-106. The classification is worth nothing if the route drops it.
+
+    `create_camera` answers a refused camera with a headline in `detail.error` — "the stream
+    could not be opened", true of every failure — and the sentence that says *which* failure
+    it was in `detail.detail`. This asserts the second one is really there and really says
+    which, because the whole ticket is the difference between the two.
+
+    The decoder is stubbed and the classifier is not: what is under test is the seam between
+    the route, the resolver and a real socket, and the socket is the half that was being
+    thrown away. `192.0.2.99` is RFC 5737 documentation space, so nothing routes it — which
+    is the mill owner's own case, a correct address with no route to it from this server.
+    """
+
+    def test_an_unreachable_camera_is_told_it_is_unreachable_and_where_to_read_about_it(
+        self, client: Any, monkeypatch: Any
+    ) -> None:
+        from app.vision import sources
+
+        # Fails the way the deployed decoder failed, and instantly: the 8 s it really spends
+        # proves nothing this test is about and the classifier's own 3 s is the part that is
+        # new. Patched on the module, which is where `resolve_source` looks it up.
+        monkeypatch.setattr(
+            sources,
+            "decode_endpoint",
+            lambda url, **_: {"ok": False, "reason": "the stream could not be opened"},
+        )
+        area_id = client.post("/api/areas", json={"name": f"C {uuid4().hex[:6]}"}).json()["id"]
+        response = client.post(
+            "/api/cameras",
+            json={
+                "name": "Gate CCTV",
+                "area_id": area_id,
+                "kind": "RTSP",
+                "stream_url": "rtsp://admin:s3cret@192.0.2.99:554/ch1",
+            },
+        )
+
+        assert response.status_code == 422
+        detail = response.json()["detail"]
+        # The headline stays — clients read that key — and the sentence beside it is the one
+        # that is worth reading.
+        assert detail["error"] == "the stream could not be opened"
+        assert "cannot reach that address" in detail["detail"]
+        assert sources.PUSH_ROUTE_DOC in detail["detail"]
+        assert detail["attempts"][0]["failure"] == sources.UNREACHABLE
+        # Still nothing about the password, on the whole body rather than one field of it.
+        assert "s3cret" not in response.text
+        assert "192.0.2.99:554" in detail["detail"]
+
+    def test_a_camera_row_is_not_created_for_an_unreachable_address(
+        self, client: Any, monkeypatch: Any
+    ) -> None:
+        """The diagnosis is a better refusal, not a weaker one: a camera that cannot be
+        opened must still not become a row that silently never produces frames."""
+        from app.vision import sources
+
+        monkeypatch.setattr(
+            sources,
+            "decode_endpoint",
+            lambda url, **_: {"ok": False, "reason": "the stream could not be opened"},
+        )
+        area_id = client.post("/api/areas", json={"name": f"C {uuid4().hex[:6]}"}).json()["id"]
+        before = len(client.get("/api/cameras").json())
+        client.post(
+            "/api/cameras",
+            json={
+                "name": "Gate CCTV",
+                "area_id": area_id,
+                "kind": "RTSP",
+                "stream_url": "rtsp://192.0.2.99:554/ch1",
+            },
+        )
+        assert len(client.get("/api/cameras").json()) == before
