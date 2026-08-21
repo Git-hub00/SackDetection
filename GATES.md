@@ -655,6 +655,117 @@ on this camera's own frames.
 | Independent review | **NOT PERFORMED** — standing deviation. What backs it: the Blocker was reproduced against real footage before the fix, both fixes were verified by restoring the fault, and the model comparison was scored against a tally verified frame by frame. |
 | Gate impact | **G1 unaffected** — no requirement changed. **G5/G6 unchanged.** G6's package is materially better informed: the release notes can now state a measured count error on real footage instead of "unvalidated". |
 
+## Four ways a zero gets explained, and a runbook for the first camera (2026-08-20, late)
+
+Three tickets raised from the previous round's findings, closed by three sessions working
+the same tree under strict file ownership. No new capability — every item is something the
+product was already doing wrong and not saying.
+
+**SAC-75 · a LIVE load that counted zero said nothing.** The previous round fixed the
+*upload* path. A load opened on a bed-mounted camera whose bed had never been traced closed
+at 0 with green dots and silence — the state a mill meets first, because the upload path is
+the diagnostic tool and the live path is the product.
+
+Structural, not an oversight: a live worker keeps one `PipelineResult` for its whole
+lifetime and swaps `session_id` in and out, so its counters are worker-lifetime figures.
+Reporting them against one load would state a proportion measured over a different span —
+a number that looks like evidence and is not. Fixed by windowing per load: the reproduction
+worker analysed **60** frames while the load was attached for **48**, and the note says 48.
+
+**SAC-76 · a fourth silent zero, where the system's own check agreed there was nothing to
+explain.** A bed traced but drawn outside the part of the picture the camera watches: the
+region is present on every frame, so the diagnosis correctly took "a region existed and
+nothing crossed it" and stayed quiet — while the zone filter had discarded every detection
+first. Same clip, same everything, only the drawing changed:
+
+| | bed outside the watched part | watched part over the bed |
+| --- | --- | --- |
+| frames with a region | 48 | 48 |
+| frames with sacks | **0** | 48 |
+| net count | **0** | **1** |
+| notes | **none — silent** | none (correct) |
+
+The wording carries a decision worth recording: the loading zone has **no operator-facing
+name in this product at all** — the screens that named it were deleted — so it is described
+("the part of the picture this camera watches") rather than named. And it says *"Check
+that…"* not *"Redraw…"*, because what was measured is that every sack fell outside the
+watched part; the bed sitting outside it is the explanation the operator confirms on their
+own picture.
+
+**SAC-77 · CI has never run**, and it is now tracked rather than mentioned. Run 182: five
+jobs, `billable.UBUNTU.total_ms` **zero**, logs 404, no steps array, `started_at` equal to
+`created_at`. 183 runs, none ever started. Private repo, Organization owner, so Actions
+minutes are metered — the signature of no available minutes. The agent path cannot read the
+setting either (`GET /repos/.../actions/permissions` → *"not permitted through this
+proxy"*), so this is one click by an organisation owner and nothing else.
+
+### Mutation found six vacuous tests, three of them written in this round
+
+The pattern held again, and this time it was caught inside the work rather than after it:
+
+* SAC-76's ordering test used footage yielding no per-track notes, so first and last were
+  the same position — right and wrong were the same value.
+* SAC-76's kind assertions compared against the constant that produced them, so mutating
+  the constant mutated the expectation.
+* SAC-76's `> 0` guard beside a share test could never change an answer **and was hiding a
+  second mutation** from the empty-yard fixture; removing it took that mutation from 2 kills
+  to 3.
+* SAC-76's "region throughout" clause was protected only by case ordering, so deleting it
+  changed no note — **0 kills to 2** once pinned directly.
+* SAC-75's state-precedence mutation passed 59 of 59 because its fixture also counted 412,
+  making the reorder behaviour-preserving.
+* A `main` test asserted "adoption runs at most once" as a **proxy** for the real invariant;
+  three tests now assert each *sack* is adopted at most once.
+
+39 mutations across the two tickets, 38 killed. The one survivor is by design and was
+verified rather than assumed: trying SAC-76's fourth state first changes nothing, because
+its predicate refuses the other cases on its own.
+
+### Two credential leaks, the second one mine
+
+A camera password was echoed back in its own refusal — into an HTTP body **and** structlog,
+on a stack with no authentication of its own whose port 80 answers the internet. Fixed. Then
+the fix was found incomplete **by the agent verifying the deployment**: `redacted()` reached
+`failure_detail()` and the log line but not `Attempt.as_dict()`, so `attempts[].url` in the
+same 422 body still carried `cctv:s3cret` two keys after the cleaned sentence. Three sites
+closed on the second pass.
+
+The old test is the instructive half. It read
+`assert "secret" not in message.replace("admin:secret@192.168.1.42:8080", "")` — it deleted
+the echoed address and searched what was left, so it passed while the password sat inside
+the string it had just removed. The unit was tested; the endpoint was not. The replacement
+asserts on the **whole serialised body** through the real endpoint.
+
+### A runbook, because the instructions existed only in a chat message
+
+`ops/first-camera.md`. Ordered by what decides the outcome rather than by what happens
+first: tracing the truck bed is fifth in time and first in importance. Three traps found by
+checking the state a camera would actually be added into, none of them a code defect:
+
+1. **The VM cannot reach a camera on the mill LAN.** The stack is in Azure;
+   `rtsp://192.168.x.x` means "on the network of whoever is asking". The probe refuses it and
+   is right to. Also: `ops/mediamtx.yml` defines exactly one path, so a second camera needs
+   a new one generated before it resolves.
+2. **`counts_sacks` defaults to `false`** — a camera can stream, look healthy, show a live
+   tile and contribute nothing to any count. The camera already on the VM is in that state.
+3. **That camera's `fixed_bed_zone` is the entire frame**, byte-identical to its watched
+   region — a placeholder somebody stored to get past the form. It is worse than empty: it
+   **silences both diagnostics above** (a bed *is* traced; bed and watched region are the
+   same shape), so a zero there is still a silent zero. It also disables auto-start, because
+   any zone of ≥3 points makes the system treat the camera as bed-pointed.
+
+| Field | Value |
+|---|---|
+| Commits | `e7b5eb0` (SAC-76), `8e38dbc` (SAC-75), `1b9776b`, `70925ca`, `f4a7eb7`, `7c30db0` on `main` |
+| **Deployed** | **YES.** VM tree of `1b9776b`, verified by `git ls-tree -r` minus binaries hashing identically on both sides over **9,093 entries**. `alembic` unmoved at `f1b3d76c8e59` — no migration in the delta, verified two ways. `LiveLoadReport` and `LoadCoverage` confirmed **inside the running container**, not merely in the checkout. Rollback tags genuine: `camera-workers:previous` has zero `LiveLoadReport` against `:latest`'s one. |
+| Independent review | **PERFORMED on the accuracy work** (`feature/SAC-nfr204-counting-rules`), verdict **land with changes**, three blockers, rework in progress. SAC-75 and SAC-76 carry mutation evidence in their Jira comments in place of a separate reviewer. |
+| Suite | **1,665 backend passed / 5 skipped**; **247 frontend**; ruff, ruff format, `python3 -m mypy app` (66 files), `tsc --noEmit` clean |
+| CI | **Never ran — SAC-77.** Every figure above is a labelled local reproduction, driven by parsing `ci.yml` rather than a transcription of it. |
+| Gate impact | **G5/G6 unchanged, still AWAITING HUMAN; G7 unreachable.** G1 outstanding at four document versions. **OQ-21 open** — nothing on any screen says the counts are not production-valid. |
+| Open, ticketed | **SAC-77** CI. **SAC-78** the diagnosis says no truck was in shot when one was, outside the watched part — the only one of the four that is confidently *wrong* rather than silent or accurate. **SAC-79** every FSM alert on the upload path is discarded, so clip 1's phantom −1 goes unmarked on the surface used to settle disputes. |
+
+---
+
 ## The verification round, and a real video that counted zero (2026-08-20)
 
 The round after the build. Its value is what it found, so the findings come first.

@@ -26,6 +26,94 @@ release note that deletes last week's fault list reads as a product that never h
 
 ---
 
+## v1.7-pilot — four ways a zero gets explained (SAC-75 … SAC-79)
+
+Nothing new was built. Every item is something the product was already doing wrong and not
+saying, and the deployed machine now has all of it.
+
+### A live load that counts zero says why
+
+v1.6 fixed uploaded video. A load opened on a real camera whose truck bed had never been
+traced still closed at **0** with green dots and nothing said — and that is the state a mill
+meets first, because uploads are the diagnostic tool and the live camera is the product.
+
+Fixed, and the number is measured over **that load** rather than the worker's whole life:
+the reproduction worker analysed 60 frames while the load was attached for 48, and the note
+says 48. Getting that wrong would have printed a proportion measured over a different span —
+a figure that looks like evidence and is not.
+
+### A fourth silent zero, where the system agreed there was nothing to explain
+
+A bed traced but drawn **outside the part of the picture the camera watches**. The region is
+present on every frame, so the check correctly said "a region existed and nothing crossed
+it" and stayed quiet — while the filter had thrown every detection away first.
+
+Same clip, same everything, only the drawing changed:
+
+```
+bed outside the watched part  ->  net 0, no explanation
+watched part over the bed     ->  net 1
+```
+
+It now names the disagreement between the two shapes you drew. It says **"Check that the
+part of the picture being watched takes in the whole truck bed"** rather than "redraw it",
+because what was measured is that every sack fell outside the watched part — the bed sitting
+outside it is the explanation you confirm on your own picture.
+
+### A password stopped being read back
+
+A camera refusal quoted the address you typed, so an RTSP or IP Webcam password went into an
+HTTP response body **and** the server log — on a stack with no login of its own whose port
+80 answers the internet. Fixed, then found incomplete by the agent verifying the deployment:
+the sentence was clean while the same response's `attempts[].url` still carried the
+credential two keys later. Three places closed.
+
+### For whoever plugs in the first camera
+
+**`ops/first-camera.md`** — written for somebody standing in front of a mill with a camera
+in one hand. Ordered by what decides the outcome, not by what happens first.
+
+Three things in it are worth knowing before you buy anything:
+
+* **A camera on your mill network is not reachable from the cloud VM.** `192.168.x.x` means
+  "on the network of whoever is asking", and the VM asks from a data centre. Three ways
+  round it, tabled, with the one the VM is already wired for marked.
+* **A camera saved without ticking what it counts contributes nothing**, while streaming a
+  picture and looking healthy. The camera already on the pilot machine is in that state.
+* **A "traced bed" covering the whole frame is worse than none** — it silences both
+  explanations above, and disables automatic load start.
+
+And the measurement that matters most: on footage where the bed was traced tightly, the
+carries that went **uncounted** spent **0–3 frames** inside it; the ones that **counted**
+spent **14–45**. Re-tracing one clip's bed 4% higher moved recall from 0.42 to 0.50 with no
+code change. **Trace it generously.**
+
+### Accuracy: unchanged, and honestly stated
+
+**NFR-204 is not met.** One clip counts 9 of 9. The other reports 6 where 12 sacks were
+carried. The weak half is sacks **found**, and it is a bed-tracing problem more than a
+detector problem — with the tarpaulin out of shot the detector gives a clean 28–46 frame
+track at 0.90–0.94 confidence for every carry.
+
+A set of counting rules aimed at the false counts is on a branch, **not** in this release: an
+independent review returned *land with changes* on three blockers, including that one rule's
+audit trail does not exist on the live path and another can **add** a false count despite a
+comment claiming it cannot. It ships when those are closed, not before.
+
+### Known issues
+
+| | |
+|---|---|
+| **CI has never run** — 183 runs, 0 billable milliseconds | SAC-77, one click by an org owner |
+| The diagnosis says no truck was in shot when one **was**, outside the watched part | SAC-78 — the only one of the four that is confidently wrong rather than silent |
+| Every FSM alert on an **upload** is discarded, so a known-wrong event goes unmarked on the surface used to settle disputes | SAC-79 |
+| Accuracy not certified — 9 of 9 on one clip, 6 of 12 on the other | NFR-204 unmet, DR-102 open |
+| No real camera has ever been connected | both kinds proven against faithful local servers |
+| No login on the dashboard; port 80 answers the internet | R-06 — restricting it needs your own source IP |
+| Nothing on screen says the counts are not production-valid | OQ-21, awaiting a decision |
+
+---
+
 ## v1.6-pilot — the round that went and checked (SAC-64 … SAC-77)
 
 Nothing new was built here. Everything below is something the product was already doing
