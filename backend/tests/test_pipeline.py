@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from uuid import uuid4
 
@@ -1398,3 +1399,81 @@ class TestFixedBedZone:
             fixed_bed_zone=[(10.0, 10.0), (20.0, 20.0)],
         )
         assert two_points.uses_fixed_bed is False
+
+    def test_only_the_drawn_bed_is_marked_as_traced(self) -> None:
+        """The flag `max_sack_bed_width_frac` is gated on, carried on the zone itself.
+
+        `VehicleZone.bed_traced` is what restricts the one rule in this product that
+        removes a sack from an operator's count to a bed somebody actually measured. It
+        defaults to False and exactly one line in the pipeline sets it, so flipping that
+        line silently disables the rule everywhere — the same shape of defect as a config
+        key read through `getattr(..., default)`. Asserted on both modes, because "the
+        traced zone is traced" is only half the claim.
+        """
+        from app.vision.pipeline import FIXED_BED_KEY
+
+        def zones_for(calibration: Calibration) -> dict:
+            pipeline = CameraPipeline(
+                camera_id=None,
+                session_id=1,
+                vehicle_label="Vehicle 1",
+                source=FileSource(__file__, sampler=Sampler(pipeline_fps=FPS), nominal_fps=FPS),
+                detector=scenarios.CLEAN_LOAD.detector(),
+                tracker=TrackerBundle(),
+                fsm=CountingFsm(FsmParams()),
+                calibration=calibration,
+                sink=ShadowSink(),
+            )
+            vehicle = SimpleNamespace(track_id=1, bbox=scenarios.VEHICLE_BBOX)
+            return pipeline._derive_zones([vehicle])  # noqa: SLF001
+
+        drawn = zones_for(self._bed_calibration())
+        assert drawn[FIXED_BED_KEY].bed_traced is True
+
+        derived = zones_for(
+            Calibration(loading_zone=LOADING_ZONE, bed_band=BED_BAND, bed_inset=0.05)
+        )
+        assert list(derived) == ["vehicle-1"]
+        assert derived["vehicle-1"].bed_traced is False, (
+            "0.9 x a detected truck box is not a measurement of a bed"
+        )
+
+    def test_a_pile_wide_box_is_declined_only_against_a_drawn_bed(
+        self, tmp_path: Path, factory: Any
+    ) -> None:
+        """End to end, both modes, one box: the restriction as a count and not a flag.
+
+        The bed drawn here is 140 px wide and the sack is 120 px — 0.857 of it, past the
+        0.80 bound, which is what the whole standing pile looks like on the owner's clip
+        2. Counted against the drawn bed it is refused and the refusal is on the record;
+        counted against the FS-306 zone derived from the truck it is waved through,
+        because in that mode there is no measurement of the bed to be a fraction of.
+        """
+        from tests.fixtures.scenarios import Track
+
+        pile = Scenario(
+            name="pile_wide_box",
+            frames=36,
+            tracks=[
+                Track(
+                    track_id=1,
+                    waypoints=[(0, scenarios.OUTSIDE), (2, scenarios.INSIDE)],
+                    size=120.0,
+                )
+            ],
+            vehicle=True,
+            expected_loads=0,
+        )
+        drawn, drawn_session, _ = _build(
+            pile, tmp_path, factory, calibration=self._bed_calibration()
+        )
+        result = drawn.run()
+        assert _durable_counts(factory, drawn_session) == (0, 0)
+        assert [n.kind for n in result.notes] == ["TOO_WIDE_FOR_ONE_SACK"]
+        assert [a.code for a in result.alerts] == ["UNCERTAIN_CROSSING"]
+
+        derived, derived_session, _ = _build(pile, tmp_path, factory)
+        derived.run()
+        assert _durable_counts(factory, derived_session) == (1, 0), (
+            "the rule must not reach the vehicle-derived zone"
+        )

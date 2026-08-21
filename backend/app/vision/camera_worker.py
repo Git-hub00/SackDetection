@@ -594,6 +594,11 @@ class AssignmentListener:
 #: generated from the code so an operator reads a sentence, not an enum.
 UNCERTAINTY_MESSAGES = {
     "UNCERTAIN_CROSSING": "A sack crossing could not be judged with confidence",
+    # UNCERTAIN_EXIT was missing, and the gap was invisible because the fallback below is
+    # a sentence: every removal the engine doubted reached the operator described as a
+    # doubtful CROSSING. A -1 and a +1 are opposite events and an operator sent to the
+    # wrong one looks for a sack that was never counted.
+    "UNCERTAIN_EXIT": "A sack leaving the bed could not be judged with confidence",
     "UNCERTAIN_ASSIGNMENT": "A sack could not be assigned to one vehicle with confidence",
     "UNCERTAIN_HANDOVER": "Counting moved to another camera; track identities do not carry across",
     "OCCLUSION": "The loading area was blocked for long enough to lose sight of a sack",

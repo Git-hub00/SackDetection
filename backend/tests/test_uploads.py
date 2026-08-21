@@ -77,12 +77,17 @@ def make_upload(
 class FakePipeline:
     """Stands in for CameraPipeline: yields N frames, optionally raising."""
 
-    def __init__(self, frames: int = 60, *, boom: str | None = None) -> None:
+    def __init__(
+        self, frames: int = 60, *, boom: str | None = None, notes: list[Any] | None = None
+    ) -> None:
         self.frames = frames
         self.boom = boom
         self.retain: int | None = 512
+        #: FSM notes to put on the result, the way a real pipeline's `_process` does.
+        self._notes = notes or []
 
     def iter_frames(self, result: Any) -> Any:
+        result.notes.extend(self._notes)
         for index in range(self.frames):
             if self.boom and index == self.frames // 2:
                 raise RuntimeError(self.boom)
@@ -157,6 +162,24 @@ class TestIsolation:
             assert row.vehicle_label == "Vehicle 1"
             kinds = {note["kind"] for note in (row.notes or [])}
             assert "UPLOAD_SOURCE" in kinds, "the session says which file it came from"
+
+    def test_a_refused_count_is_on_the_session_record(self, factory: Any, tmp_path: Path) -> None:
+        """The upload half of `max_sack_bed_width_frac`'s visibility guarantee.
+
+        This is the ONE reader of `result.notes` in the tree, so it is the only thing
+        that keeps a declined +1 on an upload's record. The message has to be readable by
+        somebody asking why the number is lower than the tally in their hand — the kind
+        alone says nothing — so it is asserted as prose and not just as a kind.
+        """
+        from app.vision.counting_fsm import FsmNote
+
+        note = FsmNote(kind="TOO_WIDE_FOR_ONE_SACK", track_id=7, ts=41.358, vehicle_key="Fixed bed")
+        session_id = runner(factory, FakePipeline(notes=[note])).run(make_upload(factory, tmp_path))
+        with factory() as db:
+            notes = db.get(SessionRow, session_id).notes or []
+        written = [n for n in notes if n["kind"] == "TOO_WIDE_FOR_ONE_SACK"]
+        assert len(written) == 1, "a refused count that leaves no record is the whole risk"
+        assert written[0]["message"] == ("too wide for one sack on track 7 at 41.4s into the video")
 
     def test_the_source_file_is_found_by_the_recorded_link(
         self, factory: Any, tmp_path: Path

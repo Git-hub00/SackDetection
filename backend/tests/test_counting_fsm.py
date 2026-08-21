@@ -53,12 +53,19 @@ def sack_bbox(track_id: int, bbox: tuple[float, float, float, float], conf: floa
 class Harness:
     """Drives the FSM with a scripted clock and collects outputs."""
 
-    def __init__(self, params: FsmParams | None = None) -> None:
+    def __init__(
+        self, params: FsmParams | None = None, *, vehicles: list[VehicleZone] | None = None
+    ) -> None:
         self.fsm = CountingFsm(params or FsmParams())
         self.t = 0.0
         self.events: list = []
         self.alerts: list = []
         self.notes: list = []
+        #: The zones a step uses when it does not name its own. Defaults to the
+        #: vehicle-DERIVED zone, because that is the product's default mode: a test that
+        #: needs a bed the operator traced has to say so, which is the whole restriction
+        #: on `max_sack_bed_width_frac` made visible in every test that relies on it.
+        self.vehicles = vehicles
 
     def step(
         self,
@@ -68,7 +75,7 @@ class Harness:
     ) -> StepResult:
         self.t += dt
         if vehicles is None:
-            vehicles = [va()]
+            vehicles = self.vehicles if self.vehicles is not None else [va()]
         result = self.fsm.step(FrameInput(ts=self.t, sacks=sacks, vehicles=vehicles))
         self.events.extend(result.events)
         self.alerts.extend(result.alerts)
@@ -1554,93 +1561,227 @@ def test_the_config_default_enables_the_flag() -> None:
     assert load_settings().fsm.exit_continuity_iou > 0.0
 
 
-# ── A box too wide to be one sack ──────────────────────────────────────────
+# ── A box too wide to be one sack, on a bed somebody measured ──────────────
 #
-# Measured on the owner's two cameras: the boxes that counted CORRECTLY span 0.23-0.39
-# (clip 1) and 0.47-0.65 (clip 2) of the operator's traced bed, while the whole standing
-# pile spans 0.85 and 1.00 and the folded tarpaulin over it spans 1.06 on nearly every
-# frame of clip 2. Two of clip 2's wrong counts were the pile boxed as one sack.
+# Measured on the owner's two cameras: the boxes that counted CORRECTLY span 0.23-0.36
+# (clip 1) and 0.47-0.65 (clip 2) of the operator's traced bed at the frame they commit
+# on, while the standing pile spans 0.85-1.00 and the widest tracked box ever seen inside
+# clip 2's bed spans 1.043. Two of clip 2's wrong counts were the pile boxed as one sack.
 #
-# ZONE_A is 100 px wide here, so a box's width in pixels IS its percentage of the bed.
+# The rule applies to a TRACED bed and to nothing else, so every test here has to say so
+# — `traced_a()` rather than `va()`. That is the point: the default FS-306 zone is 0.9 x
+# a detected truck box, and a rule that declines counts is not allowed a denominator the
+# detector chose.
+#
+# TRACED_A is 100 px wide, so a box's width in pixels IS its percentage of the bed.
+
+
+def traced_a(occl: float = 0.0) -> VehicleZone:
+    """ZONE_A as a bed the operator drew (FS-103), not one derived from a detection."""
+    return VehicleZone(vehicle_key="Traced bed", zone=ZONE_A, occlusion_frac=occl, bed_traced=True)
+
+
+def traced_b() -> VehicleZone:
+    """ZONE_B, 120 px wide against ZONE_A's 100, also traced."""
+    return VehicleZone(vehicle_key="Traced bed B", zone=ZONE_B, bed_traced=True)
+
+
+#: 0.85 of TRACED_A: the standing pile. Centre (150,150), inside.
+WIDE = (107.5, 140.0, 192.5, 160.0)
+#: 0.30 of TRACED_A: one sack. Same centre, so it is the same approach.
+NARROW = (135.0, 140.0, 165.0, 160.0)
+#: Somewhere in no zone, to break an attempt off.
+AWAY = (40.0, 40.0, 60.0, 60.0)
+
+
+def approach(h: Harness, bbox, *, frames: int, conf: float = 0.9, vehicles=None) -> None:
+    """One frame outside, then `frames` frames on this box inside the bed."""
+    h.step([sack_bbox(1, AWAY)], vehicles)
+    for _ in range(frames):
+        h.step([sack_bbox(1, bbox, conf=conf)], vehicles)
 
 
 def test_a_box_spanning_most_of_the_bed_is_not_counted() -> None:
-    h = Harness()
-    wide = (110.0, 140.0, 190.0, 160.0)  # 80 of ZONE_A's 100, centre inside
-    h.step([sack_bbox(1, (40.0, 40.0, 60.0, 60.0))])
-    for _ in range(20):
-        h.step([sack_bbox(1, wide)])
+    h = Harness(vehicles=[traced_a()])
+    approach(h, WIDE, frames=20)
     assert h.loads() == []
 
 
-def test_the_decline_is_recorded_not_silent() -> None:
-    """It fails towards an undercount, which is the invisible direction. A bed traced
-    narrower than the sacks in view has to be diagnosable from the record."""
-    h = Harness()
-    wide = (110.0, 140.0, 190.0, 160.0)
-    h.step([sack_bbox(1, (40.0, 40.0, 60.0, 60.0))])
-    for _ in range(20):
-        h.step([sack_bbox(1, wide)])
-    assert [(n.kind, n.track_id) for n in h.notes] == [("TOO_WIDE_FOR_ONE_SACK", 1)]
+def test_the_decline_is_recorded_on_the_session_record() -> None:
+    """The note is what an upload keeps: `services/uploads.py` is the only reader of
+    `result.notes` in the tree. It names the bed the refusal was measured against,
+    because a record that cannot say which truck it is about is not a record."""
+    h = Harness(vehicles=[traced_a()])
+    approach(h, WIDE, frames=20)
+    assert [(n.kind, n.track_id, n.vehicle_key) for n in h.notes] == [
+        ("TOO_WIDE_FOR_ONE_SACK", 1, "Traced bed")
+    ]
 
 
-def test_the_note_is_once_per_attempt_not_once_per_frame() -> None:
-    h = Harness()
-    wide = (110.0, 140.0, 190.0, 160.0)
-    h.step([sack_bbox(1, (40.0, 40.0, 60.0, 60.0))])
-    for _ in range(60):
-        h.step([sack_bbox(1, wide)])
+def test_the_decline_is_also_raised_as_an_alert() -> None:
+    """The alert is what a LIVE camera keeps, and nothing else on that path does.
+
+    `camera_worker.py` wires `on_uncertainty` to the alert service and reads
+    `result.notes` nowhere; `PipelineResult._trim` then discards them. So a note alone
+    would mean a refused +1 on a real camera produced no note, no alert and no log line
+    — a rule that removes a sack from an operator's count in silence, on the one path
+    that is not a test. The detail names the measurement so a reviewer can tell it from
+    the confidence gate's alert, which shares the code.
+    """
+    h = Harness(vehicles=[traced_a()])
+    approach(h, WIDE, frames=20)
+    assert [a.code for a in h.alerts] == ["UNCERTAIN_CROSSING"]
+    assert h.alerts[0].vehicle_key == "Traced bed"
+    assert "0.85 of the traced bed" in h.alerts[0].detail
+    assert "confidence" not in h.alerts[0].detail
+
+
+def test_the_record_is_once_per_attempt_not_once_per_frame() -> None:
+    """The pile sits in the bed for minutes. One record per attempt, like the
+    confidence gate, or the review queue fills with the same box."""
+    h = Harness(vehicles=[traced_a()])
+    approach(h, WIDE, frames=60)
     assert len(h.notes) == 1
+    assert len(h.alerts) == 1
+
+
+def test_a_second_attempt_leaves_a_second_record() -> None:
+    """The latch is per ATTEMPT, and it was never cleared when one ended.
+
+    Two approaches, broken apart by the box leaving the bed. A pile refused on the first
+    and a real sack refused on the second are two refusals about two different objects,
+    and a record that mentioned only the first would hide the one that cost a count.
+    """
+    h = Harness(vehicles=[traced_a()])
+    approach(h, WIDE, frames=20)
+    assert len(h.notes) == 1
+    for _ in range(3):
+        h.step([sack_bbox(1, AWAY)])  # out of the bed: the attempt is abandoned
+    for _ in range(20):
+        h.step([sack_bbox(1, WIDE)])
+    assert len(h.notes) == 2
+    assert len(h.alerts) == 2
 
 
 def test_a_box_at_exactly_the_bound_still_counts() -> None:
-    """Inclusive at the bound: 75 px of a 100 px bed is 0.75, which is allowed."""
-    h = Harness()
-    at_bound = (110.0, 140.0, 185.0, 160.0)
+    """Inclusive at the bound: 80 px of a 100 px bed is 0.80, which is allowed."""
+    h = Harness(vehicles=[traced_a()])
+    at_bound = (110.0, 140.0, 190.0, 160.0)
     from app.vision.geometry import width_fraction
 
-    assert width_fraction(at_bound, ZONE_A) == pytest.approx(0.75)
-    h.step([sack_bbox(1, (40.0, 40.0, 60.0, 60.0))])
-    for _ in range(20):
-        h.step([sack_bbox(1, at_bound)])
+    assert width_fraction(at_bound, ZONE_A) == pytest.approx(0.80)
+    approach(h, at_bound, frames=20)
     assert len(h.loads()) == 1
     assert h.notes == []
+    assert h.alerts == []
 
 
 def test_a_box_that_resolves_into_one_sack_is_counted_after_all() -> None:
     """Declining, not deleting. The pile box sometimes shrinks onto a single sack, and
-    that sack has not been counted — refusing it forever would be a lost load."""
-    h = Harness()
-    wide = (110.0, 140.0, 190.0, 160.0)
-    narrow = (140.0, 140.0, 170.0, 160.0)
-    h.step([sack_bbox(1, (40.0, 40.0, 60.0, 60.0))])
-    for _ in range(20):
-        h.step([sack_bbox(1, wide)])
+    that sack has not been counted — refusing it forever would be a lost load. The box
+    stays in tracking throughout, which is why the same track can carry a refusal and a
+    count minutes apart; clip 2's track 15 does exactly that."""
+    h = Harness(vehicles=[traced_a()])
+    approach(h, WIDE, frames=20)
     assert h.loads() == []
     for _ in range(20):
-        h.step([sack_bbox(1, narrow)])
+        h.step([sack_bbox(1, NARROW)])
     assert len(h.loads()) == 1
 
 
-def test_a_wide_box_is_judged_against_the_zone_it_is_in() -> None:
-    """ZONE_B is 120 px wide against ZONE_A's 100, so the same box is a different
-    fraction of each. A rule that used the frame, or the first zone in the list,
-    would give the same answer for both."""
-    h = Harness()
-    box = (185.0, 140.0, 275.0, 160.0)  # 90 px: 0.75 of ZONE_B, centre in B only
-    h.step([sack_bbox(1, (40.0, 40.0, 60.0, 60.0))], vehicles=[vb()])
-    for _ in range(20):
-        h.step([sack_bbox(1, box)], vehicles=[vb()])
+def test_the_retry_has_to_earn_a_fresh_dwell() -> None:
+    """A refusal resets the dwell, and the difference is a whole rule.
+
+    Without the reset the dwell stays parked past `t_confirm_in_s`, so the first narrow
+    frame after a refusal commits instantly — turning "one sack was in the bed for 1.5 s"
+    into "a pile was there for 1.5 s and then a sack appeared". The pile shrinking onto
+    one sack for a single frame would count it.
+    """
+    h = Harness(vehicles=[traced_a()])
+    # Exactly to the decision, so the refusal lands on the last frame of the approach and
+    # the dwell that follows is the one under test rather than whatever was left over.
+    approach(h, WIDE, frames=16)
+    assert [n.kind for n in h.notes] == ["TOO_WIDE_FOR_ONE_SACK"], "the refusal just fired"
+    for _ in range(14):
+        h.step([sack_bbox(1, NARROW)])
+    assert h.loads() == [], "1.4 s on a narrow box is not yet 1.5 s of presence"
+    h.step([sack_bbox(1, NARROW)])
+    assert len(h.loads()) == 1, "the dwell was re-earned from zero, and then it counts"
+
+
+def test_the_box_judged_is_the_one_this_frame_not_the_one_before() -> None:
+    """Which frame's box is on trial, pinned.
+
+    `_step_track` updates `track.last_bbox` at the END of the step, so during the
+    decision it still holds the PREVIOUS frame's box. A rule reading that would decide
+    about one box and count another: here the dwell is earned on a narrow box and the
+    frame the decision lands on is the pile, which is precisely the sequence a sack being
+    set down on top of the pile produces.
+    """
+    h = Harness(vehicles=[traced_a()])
+    h.step([sack_bbox(1, AWAY)])
+    for _ in range(15):
+        h.step([sack_bbox(1, NARROW)])
+    assert h.loads() == [], "not yet at the dwell — the decision has not been made"
+    h.step([sack_bbox(1, WIDE)])
+    assert h.loads() == [], "the decision frame's box is the pile, so nothing counts"
+    assert [n.kind for n in h.notes] == ["TOO_WIDE_FOR_ONE_SACK"]
+
+
+def test_the_rule_is_judged_against_the_traced_bed_not_the_first_zone() -> None:
+    """Selected by provenance, never by position in the list.
+
+    The box is inside both zones. It is 0.90 of ZONE_A and 0.75 of the wider ZONE_B, so
+    the two answers differ: against A it is refused, against B it counts. Only B is
+    traced, and A is first — so "the first zone containing the box" and "the bed somebody
+    measured" give opposite verdicts here, and the code has to mean the second.
+    """
+    from app.vision.geometry import width_fraction
+
+    box = (145.0, 140.0, 235.0, 160.0)  # 90 px, centre (190,150): in ZONE_A and ZONE_B
+    assert width_fraction(box, ZONE_A) == pytest.approx(0.90)
+    assert width_fraction(box, ZONE_B) == pytest.approx(0.75)
+    h = Harness(vehicles=[va(), traced_b()])
+    approach(h, box, frames=20, vehicles=[va(), traced_b()])
     assert len(h.loads()) == 1
+    assert h.notes == []
+
+
+def test_a_derived_vehicle_zone_is_never_judged() -> None:
+    """The restriction, measured rather than promised.
+
+    Same box, same width, same bound — and no refusal, because this zone is
+    `interior_zone(truck_bbox, ...)` and not a bed anybody drew. In that mode the bound
+    would mean 0.8 x 0.9 = 0.72 of whatever box the detector put round the truck this
+    frame, on footage where nothing was measured. Both config files claimed the rule was
+    restricted this way before anything enforced it.
+    """
+    h = Harness(vehicles=[va()])
+    approach(h, WIDE, frames=20)
+    assert len(h.loads()) == 1
+    assert h.notes == []
+    assert h.alerts == []
+
+
+def test_the_width_check_comes_before_the_confidence_gate() -> None:
+    """A box that is both the whole pile and badly detected is reported as the pile.
+
+    They are different objections with different fixes — one is "your bed is traced
+    wrong or that is not a sack", the other is "the model is unsure" — and a reviewer
+    sent to the second for a case of the first looks at the wrong thing.
+    """
+    h = Harness(vehicles=[traced_a()])
+    approach(h, WIDE, frames=20, conf=0.5)
+    assert h.loads() == []
+    assert [n.kind for n in h.notes] == ["TOO_WIDE_FOR_ONE_SACK"]
+    assert "of the traced bed" in h.alerts[0].detail
 
 
 def test_zero_disables_the_width_bound() -> None:
-    h = Harness(FsmParams(max_sack_bed_width_frac=0.0))
-    wide = (110.0, 140.0, 190.0, 160.0)
-    h.step([sack_bbox(1, (40.0, 40.0, 60.0, 60.0))])
-    for _ in range(20):
-        h.step([sack_bbox(1, wide)])
+    h = Harness(FsmParams(max_sack_bed_width_frac=0.0), vehicles=[traced_a()])
+    approach(h, WIDE, frames=20)
     assert len(h.loads()) == 1
+    assert h.notes == []
 
 
 def test_a_degenerate_zone_never_declines_a_count() -> None:

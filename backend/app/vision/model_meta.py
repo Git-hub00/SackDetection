@@ -211,11 +211,4 @@ def build_counting_detector(settings, factory=None, *, model=None):  # noqa: ANN
             )
         except Exception as exc:  # noqa: BLE001 - context is decoration, counting is not
             log.warning("context_model_unavailable", path=configured, error=str(exc))
-    return CompositeDetector(
-        primary,
-        context,
-        # The one way the context model reaches the count: a `sack` box that IS a person
-        # the context model found is dropped before any tracker sees it. Measured on the
-        # owner's tailgate footage, where a worker's torso was counted as a sack.
-        human_veto_iou=getattr(settings.model, "human_veto_iou", 0.0),
-    )
+    return CompositeDetector(primary, context)

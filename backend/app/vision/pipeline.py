@@ -1209,6 +1209,11 @@ class CameraPipeline:
                 FIXED_BED_KEY: VehicleZone(
                     vehicle_key=FIXED_BED_KEY,
                     zone=bounding_box(self.calibration.fixed_bed_zone or []),
+                    # The one place this is true. `FsmParams.max_sack_bed_width_frac`
+                    # declines a count on a box too wide to be one sack, and it is
+                    # allowed to do that only against a bed somebody measured — not
+                    # against 0.9 of whatever box the detector drew round a truck.
+                    bed_traced=True,
                 )
             }
         zones: dict[str, VehicleZone] = {}
