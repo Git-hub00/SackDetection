@@ -1,0 +1,101 @@
+# Template for the ingest server's config. Rendered to ops/mediamtx.yml, which is
+# gitignored, by ops/make-ingest-config.ps1 (or .sh). See ops/phone-over-internet.md.
+#
+# WHY A TEMPLATE AND NOT ENVIRONMENT VARIABLES.
+#
+# The first version of this file wrote `publishUser: ${MTX_PUBLISH_USER}` and relied
+# on two things that are both false:
+#
+#   1. `publishUser`/`publishPass` do not exist in MediaMTX 1.9.x. Per-path
+#      credentials were replaced by the `authInternalUsers` list below.
+#   2. MediaMTX does not expand `${VAR}` inside its YAML. The literal string
+#      `${MTX_PUBLISH_PASS}` would have been the password — published in git.
+#
+# MediaMTX can be configured by environment variable, but the documented form covers
+# scalars and maps (`MTX_PATHS_TEST_SOURCE`) and does not state how to address an item
+# inside a list. Guessing the naming for the one setting that keeps strangers out of a
+# public port is not a trade worth making, so the secret is substituted here, where it
+# can be checked, instead of at a layer that cannot be tested without running the
+# image.
+#
+# The rendered file is gitignored. The secret lives in .env and nowhere else in git.
+
+logLevel: info
+
+# Only RTMP in and RTSP out. Every other listener would be another public port
+# serving a playback path nothing here uses.
+rtmp: yes
+rtmpAddress: :1935
+rtsp: yes
+rtspAddress: :8554
+hls: no
+webrtc: no
+srt: no
+
+# No API, metrics, profiler or playback endpoints: this process relays one stream, and
+# everything else it could serve is attack surface on a public address.
+api: no
+metrics: no
+pprof: no
+playback: no
+
+authMethod: internal
+authInternalUsers:
+  # The phone. Publish only, and only to the one declared path — a stolen credential
+  # cannot then be used to read the footage back or to invent new streams.
+  #
+  # `make-ingest-config -Open` replaces these two lines with `user: any` / empty pass,
+  # for the case where a client cannot authenticate at all. MediaMTX accepts RTMP
+  # credentials ONLY as ?user=&pass= query parameters — it has no challenge-response
+  # handshake for RTMP the way it does for RTSP — so some publishers simply cannot
+  # send them. When that happens the control has to move to the network: restrict the
+  # ingest port to the publisher's address instead. `-Open` prints that instruction
+  # and refuses to be silent about it.
+  - user: phone
+    pass: aVeryLongRandomPass
+    ips: []
+    permissions:
+      - action: publish
+        path: phone/live
+
+  # The camera worker. Anonymous, because the alternative is a second password
+  # embedded in the camera's stream URL, which is stored in the database in clear and
+  # shown in the dashboard.
+  #
+  # Safe only because port 8554 is NOT published in docker-compose.yml: this is
+  # reachable from other containers on the compose network and from nowhere else.
+  # If you ever publish 8554, give this a password first.
+  - user: any
+    pass:
+    ips: []
+    permissions:
+      - action: read
+        path: phone/live
+
+pathDefaults:
+  # Streams arrive from a publisher; nothing is pulled from elsewhere.
+  source: publisher
+
+paths:
+  # TWO SEGMENTS, AND BOTH OF THEM MATTER — observed on a real server, twice.
+  #
+  # MediaMTX builds the stream path from the RTMP handshake as
+  # `"/" + app + "/" + stream` (createURL, internal/protocols/rtmp/conn.go) with a
+  # trailing slash trimmed. So `rtmp://host:1935/phone/live` arrives as the path
+  # `phone/live`, not `phone`:
+  #
+  #     [RTMP] closed: path 'phone/live' is not configured
+  #
+  # An earlier version of this file declared `phone` on the belief that the FIRST
+  # segment was the path. It is not, and the belief cost an operator a full round
+  # of debugging on a stack where the firewall and the credentials were both
+  # already correct. Larix Broadcaster refuses a single-segment URL outright
+  # ("Can't find rtmp app and stream"), so two segments is not optional and the
+  # declared path has to be the pair.
+  #
+  # Declared explicitly rather than by wildcard: with only this path defined, a
+  # publisher cannot create a stream of its own by pushing to a name nobody
+  # configured.
+  #
+  # The camera reads it back at rtsp://mediamtx:8554/phone/live — same path.
+  phone/live:

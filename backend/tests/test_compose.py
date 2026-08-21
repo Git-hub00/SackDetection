@@ -6,6 +6,8 @@ from pathlib import Path
 
 import yaml
 
+from tests.ingestutil import GOOD_PASS, Render, default_render, live_env, render
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 #: SAC-42 removed `catchup-worker` and `retention-worker`. Their whole job was the
@@ -412,16 +414,22 @@ class TestPhoneOverInternetIngest:
         guide = (REPO_ROOT / "ops" / "phone-over-internet.md").read_text(encoding="utf-8")
         assert "rtsp://mediamtx:8554/phone" in guide
 
-    def test_the_ingest_config_refuses_undeclared_paths(self) -> None:
-        """One declared path and `source: publisher`, so a publisher cannot create a
-        stream of its own by pushing to a name nobody configured."""
+    def test_the_ingest_config_refuses_undeclared_paths(self, tmp_path: Path) -> None:
+        """Explicitly declared paths and `source: publisher`, so a publisher cannot
+        create a stream of its own by pushing to a name nobody configured.
+
+        SAC-82 made the path list data (`MTX_INGEST_PATHS`), so the template now carries
+        `__PUBLISH_PATH__` and the declared names only exist in the RENDER. This asserts
+        the render an unedited pilot .env produces — which is the file MediaMTX reads,
+        and the stronger of the two things to check.
+        """
         import yaml
 
-        config = yaml.safe_load(
+        template = yaml.safe_load(
             (REPO_ROOT / "ops" / "mediamtx.template.yml").read_text(encoding="utf-8")
         )
-        assert config["pathDefaults"]["source"] == "publisher"
-        assert list(config["paths"]) == ["phone/live"], (
+        assert template["pathDefaults"]["source"] == "publisher"
+        assert default_render(tmp_path).declared == ["phone/live"], (
             "MediaMTX joins the RTMP app and stream segments, so the declared path "
             "must be the pair — `phone` alone gets `path 'phone/live' is not configured`"
         )
@@ -506,12 +514,15 @@ class TestTheDocumentedRtmpUrl:
         return [u for u in found if not any(s.isupper() for s in cls._segments(u))]
 
     @staticmethod
-    def _template() -> dict:
-        import yaml
+    def _rendered(tmp_path: Path) -> Render:
+        """The config an unedited pilot .env produces, not the template.
 
-        return yaml.safe_load(
-            (REPO_ROOT / "ops" / "mediamtx.template.yml").read_text(encoding="utf-8")
-        )
+        SAC-82 moved the path list into `MTX_INGEST_PATHS`, so the template's `paths`
+        key is `__PUBLISH_PATH__` and the real names only appear once it is rendered.
+        That is the better thing to compare the guide against anyway: the guide's URLs
+        have to match the file MediaMTX loads, and the template is not that file.
+        """
+        return default_render(tmp_path)
 
     def test_the_publish_url_has_an_app_and_a_stream_segment(self) -> None:
         """Larix refuses a single-segment URL — "Can't find rtmp app and stream".
@@ -526,7 +537,7 @@ class TestTheDocumentedRtmpUrl:
                 f"{url} has one path segment; Larix will not save it"
             )
 
-    def test_the_whole_url_path_is_the_declared_mediamtx_path(self) -> None:
+    def test_the_whole_url_path_is_the_declared_mediamtx_path(self, tmp_path: Path) -> None:
         """The assertion that the last two corrections both got wrong.
 
         MediaMTX joins the app and the stream and matches the RESULT against
@@ -540,7 +551,7 @@ class TestTheDocumentedRtmpUrl:
         and the credentials both already correct, which is the hardest possible
         state to debug from.
         """
-        declared = set(self._template()["paths"])
+        declared = set(self._rendered(tmp_path).declared)
         for url in self._real_urls():
             path = self._path(url)
             assert path in declared, (
@@ -548,13 +559,13 @@ class TestTheDocumentedRtmpUrl:
                 "MediaMTX joins both segments and will refuse it as unconfigured"
             )
 
-    def test_the_publish_permission_covers_that_path(self) -> None:
+    def test_the_publish_permission_covers_that_path(self, tmp_path: Path) -> None:
         """A permission scoped to `phone` does not cover `phone/live`. If the two
         drift apart the symptom is `authentication failed`, which points at the
         password — the one thing that would not be wrong."""
-        users = self._template()["authInternalUsers"]
-        publisher = next(u for u in users if u["user"] == "__PUBLISH_USER__")
-        allowed = {p["path"] for p in publisher["permissions"] if p["action"] == "publish"}
+        rendered = self._rendered(tmp_path)
+        publishers = rendered.entries_allowing("publish")
+        allowed = {path for u in publishers for path in rendered.paths_allowed(u, "publish")}
         for url in self._real_urls():
             path = self._path(url)
             assert path in allowed, f"{url} targets {path!r}; publish allows {allowed}"
@@ -576,11 +587,11 @@ class TestTheDocumentedRtmpUrl:
                 f"{url} publishes to a path the guide never reads back from {rtsp}"
             )
 
-    def test_the_read_permission_covers_the_readback_path(self) -> None:
+    def test_the_read_permission_covers_the_readback_path(self, tmp_path: Path) -> None:
         """The camera worker is the anonymous reader. Scoping its permission to a
         path nobody publishes to gives an OFFLINE camera and a clean log."""
-        users = self._template()["authInternalUsers"]
-        allowed = {p["path"] for u in users for p in u["permissions"] if p["action"] == "read"}
+        rendered = self._rendered(tmp_path)
+        allowed = {path for u in rendered.users for path in rendered.paths_allowed(u, "read")}
         for url in self._real_urls():
             assert self._path(url) in allowed, f"{self._path(url)!r} not readable: {allowed}"
 
@@ -603,44 +614,23 @@ class TestTheIngestConfigGeneratorRuns:
     than the one being made deliberately.
     """
 
-    GOOD_PASS = "aVeryLongRandomPass"
-
-    @staticmethod
-    def _tree(tmp_path: Path, env_lines: str) -> Path:
-        """A throwaway copy of ops/, because the script writes ops/mediamtx.yml
-        beside itself and must not touch the working tree."""
-        import shutil
-
-        (tmp_path / "ops").mkdir(parents=True)
-        for name in ("mediamtx.template.yml", "make-ingest-config.sh"):
-            shutil.copy(REPO_ROOT / "ops" / name, tmp_path / "ops" / name)
-        (tmp_path / ".env").write_text(env_lines, encoding="utf-8")
-        return tmp_path / "ops" / "make-ingest-config.sh"
-
     @classmethod
     def _run(
         cls, tmp_path: Path, *args: str, env_lines: str | None = None
     ) -> tuple[int, str, Path]:
-        import subprocess
-
+        """SAC-82 moved the render into `tests/ingestutil.py`: two copies of a helper
+        that has to stay in step with the generator are two copies that will not."""
         if env_lines is None:
-            env_lines = f"MTX_PUBLISH_USER=phone\nMTX_PUBLISH_PASS={cls.GOOD_PASS}\n"
-        script = cls._tree(tmp_path, env_lines)
-        done = subprocess.run(  # noqa: S603
-            ["bash", str(script), *args],
-            capture_output=True,
-            text=True,
-            timeout=60,
-            check=False,
-        )
-        return done.returncode, done.stdout + done.stderr, tmp_path / "ops" / "mediamtx.yml"
+            env_lines = live_env()
+        result = render(tmp_path, env_lines, *args)
+        return result.returncode, result.output, result.path
 
     def test_password_mode_renders_the_configured_credentials(self, tmp_path: Path) -> None:
         code, output, rendered = self._run(tmp_path)
         assert code == 0, output
         config = yaml.safe_load(rendered.read_text(encoding="utf-8"))
         publisher = config["authInternalUsers"][0]
-        assert (publisher["user"], publisher["pass"]) == ("phone", self.GOOD_PASS)
+        assert (publisher["user"], publisher["pass"]) == ("phone", GOOD_PASS)
 
     def test_no_placeholder_survives_either_mode(self, tmp_path: Path) -> None:
         """A leftover `__PUBLISH_PASS__` would BE the password, on a public port."""
@@ -660,7 +650,7 @@ class TestTheIngestConfigGeneratorRuns:
         """Someone who switches to `-Open` because the password never worked should
         not still be shipping it in a file they now think is credential-free."""
         _, _, rendered = self._run(tmp_path, "--open")
-        assert self.GOOD_PASS not in rendered.read_text(encoding="utf-8")
+        assert GOOD_PASS not in rendered.read_text(encoding="utf-8")
 
     def test_open_mode_keeps_the_publish_scope(self, tmp_path: Path) -> None:
         """Anonymous *publish to one path* is the deliberate trade. Anonymous read,
@@ -713,26 +703,31 @@ class TestTheIngestConfigGeneratorRuns:
         _, _, rendered = self._run(tmp_path)
         assert rendered.is_file()
 
-    def test_the_powershell_twin_rewrites_a_block_that_exists(self) -> None:
+    def test_the_powershell_twin_substitutes_what_the_template_contains(self) -> None:
         """The operator this was built for is on Windows, and PowerShell cannot run
-        here. `-Open` works by replacing an exact two-line block; if the template is
-        ever reformatted, the .sh guard catches it and the .ps1 silently would not —
-        so check the literal it looks for against the template now."""
+        here.
+
+        `-Open` used to work by replacing an exact two-line block, and this test checked
+        that literal against the template. SAC-82 made the credentials per camera, so
+        both scripts now substitute placeholder TOKENS instead — the same failure is
+        still possible (a renamed token in the template would have the .ps1 write a
+        config with a placeholder in it), so the token names are what gets checked.
+        Rule-by-rule parity between the two scripts lives in
+        `tests/test_ingest_paths.py::TestTheTwoGeneratorsStayTwins`.
+        """
         template = (REPO_ROOT / "ops" / "mediamtx.template.yml").read_text(encoding="utf-8")
         script = (REPO_ROOT / "ops" / "make-ingest-config.ps1").read_text(encoding="utf-8")
 
         import re
 
-        literals = [
-            lit.replace("`r`n", "\n").replace("`n", "\n")
-            for lit in re.findall(r'"([^"]*__PUBLISH_[^"]*)"', script)
-        ]
+        literals = set(re.findall(r'"(__PUBLISH_[A-Z]+__)"', script))
         assert literals, "the .ps1 no longer names the placeholders it substitutes"
-        assert any(lit in template for lit in literals), (
-            "no string the .ps1 replaces appears in the template; -Open would "
-            f"silently leave the placeholders in place. Tried: {literals}"
-        )
-        assert "-Open" in script and "user: any" in script
+        for literal in literals:
+            assert literal in template, (
+                f"the .ps1 substitutes {literal}, which the template does not contain — "
+                "-Open would silently leave a placeholder in the rendered file"
+            )
+        assert "-Open" in script and '"any"' in script
 
 
 class TestTheIngestSelfCheck:
