@@ -1,0 +1,39 @@
+# Line endings, so a clone on Windows produces scripts that run.
+#
+# WHY THIS FILE EXISTS
+# Git for Windows sets core.autocrlf=true by default, which rewrites LF to CRLF on
+# checkout. Two things in this repository break silently when that happens, and neither
+# error message mentions line endings:
+#
+#   1. Shell scripts. A `#!/usr/bin/env bash` line ending in CRLF makes the kernel look
+#      for an interpreter called "bash\r", and the shell reports
+#          bash: ./ops/deploy.sh: /usr/bin/env: bad interpreter: No such file or directory
+#      or, further in, `$'\r': command not found`. This matters on Windows because the
+#      supported way to run this stack there is Docker Desktop on WSL2, and WSL2 is Linux.
+#
+#   2. The `.env` file. Docker Compose reads it literally, so `POSTGRES_PASSWORD=secret`
+#      with a CRLF ending becomes a password with a carriage return on the end of it.
+#      PostgreSQL is then created with one password and every service connects with
+#      another, and the failure reads as "password authentication failed" with a password
+#      that looks correct on screen. `.env` is gitignored, but `.env.example` is not, and
+#      it is copied to make it.
+#
+# Every file in this repository is stored with LF today, so this file changes nothing
+# about what is committed. It stops a future checkout from changing it.
+
+* text=auto eol=lf
+
+# PowerShell is deliberately NOT forced to CRLF. It reads LF scripts without complaint,
+# and pinning it would make the working tree differ from the index on every platform for
+# no gain.
+
+# Binaries git must never inspect or rewrite. `text=auto` already detects most of these,
+# but the detector works by sniffing for NUL bytes in the first 8000 of them, and a model
+# file that happens not to have one in its header is a corrupted model file.
+*.onnx binary
+*.pt binary
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.mp4 binary
+*.ico binary

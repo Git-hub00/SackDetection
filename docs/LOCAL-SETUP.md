@@ -4,11 +4,51 @@ For somebody who has just cloned the repository and wants it working. Two ways a
 described: the whole stack in Docker, and the backend and frontend run directly for
 development. Both were executed end to end before this was written.
 
+**macOS, Windows and Linux are all covered.** Where the three differ, each gets its own
+command rather than one command and a note saying "adjust as appropriate". Which of them
+a step was actually *run* on is stated every time — see §0.
+
 **Everything below is a transcript.** Every command was run against a *pristine*
 `git clone` of `main` — not a working tree that already had a `.env`, a built image or
 an installed dependency in it — and every error message is the text that really
 appeared. Where something could not be executed here, it says so and says why, rather
 than describing what would probably happen.
+
+---
+
+## Read this first: where you run the stack decides whether your camera works
+
+**This is the most useful paragraph in the document.** It is worth a day of anybody's
+time, because it already cost one.
+
+> **A stack running on your own machine can reach a camera on the same network.
+> The Azure VM cannot.**
+
+| Asking from | The camera's address | What happens |
+|---|---|---|
+| **the deployed Azure VM**, in a data centre | `rtsp://192.168.137.50/…` | **fails.** Measured from inside the deployed api container: 8.0 s, then `ok=False`, `failure=not_decodable`, `Stream timeout triggered after 8012.8 ms` |
+| **a laptop or mill PC on the same LAN** as the camera | `rtsp://192.168.137.50/…` — the same URL | **connects.** *Add a camera* → paste the link → save |
+
+`192.168.x.x` means "on the network of whoever is asking". Nothing was wrong with the
+camera in the first row. The packets had nowhere to go.
+
+So when you run this locally, on a machine that is on the camera's network:
+
+- **You do not need the relay.** No `ffmpeg` bridging, no `ops/push-camera.sh`, no
+  `ops/push-camera.ps1`, no RTMP ingest, no `MTX_PUBLISH_USER` / `MTX_PUBLISH_PASS`, no
+  `--profile ingest`.
+- You add the camera in the dashboard, paste
+  `rtsp://user:pass@<camera-ip>:554/<path>`, and it opens a real connection before it
+  saves anything.
+
+**The relay exists for one case only: the stack cannot reach the camera.** In practice
+that means the Azure VM with the camera on a mill LAN. If you have read
+`ops/push-camera.ps1`, `ops/push-camera.sh` or `ops/first-camera.md` §0b and concluded
+that relaying is always part of connecting a camera — it is not, and this section exists
+to stop that conclusion.
+
+**[§9a](#9a-cameras-on-a-local-stack--the-direct-path) is the local camera path, start to
+finish.**
 
 ---
 
@@ -30,6 +70,32 @@ Commit verified: `053cac2`.
 
 A GPU is needed for on-site throughput. It is **not** needed to bring the stack up, run
 the tests, or see the dashboard.
+
+### Which platform each instruction was actually run on
+
+Read this before trusting a command in this document, and treat it as the document's own
+statement about its limits. It is here because a guide that silently presents an
+unverified step as a tested one is the exact failure this project keeps correcting.
+
+| | Linux | macOS | Windows |
+|---|---|---|---|
+| Where the transcripts came from | **executed**, on the host in the table above | **not executed** | **not executed** |
+| Prerequisite install commands (§1a) | `apt` lines executed | **Homebrew lines NOT executed** — taken from each formula's own name on `formulae.brew.sh` | **winget lines NOT executed** — taken from each package's own id in the winget manifest repository |
+| Docker Compose path (§4) | executed | not executed. Docker Desktop is the supported route and the compose files contain nothing platform-specific — no `platform:` pin, no host paths, no `network_mode: host` | not executed. Docker Desktop on the WSL2 backend |
+| Backend/frontend directly (§5) | executed | not executed | not executed |
+| Tests (§6) | executed | not executed | not executed. **The `python3` spelling in §6 is wrong on Windows** — see §1a |
+| `ops/find-camera.sh`, `ops/push-camera.sh` | **partly.** Executed: argument handling, `--help`, IPv4 and MAC validation, URL-encoding, credential masking, the ARP-table parser against captured real output of `ip neigh` / `arp -an` / `arp -a`, the `ffprobe` call, `bash -n`, `shellcheck`. **Not** executed: the network sweep and the relay — this host has no `ping`, `arp`, `ip` or `ifconfig` installed, and no camera | not executed. macOS branches inside the scripts are marked `# UNVERIFIED (macOS)` at each line | n/a — Windows uses the `.ps1` twins |
+| `backend/requirements.txt` | resolved and dry-run-installed here | **not installed on macOS** | **not installed on Windows** |
+
+**Nothing in this document was run on a Mac or on Windows.** The macOS and Windows
+commands are transcribed from each tool's own published documentation, and every one of
+them is marked. Where a platform difference is a real trap rather than a spelling change
+— `python3` on Windows, `-W` on macOS `ping`, the `chown` in §4.1 — it gets its own
+warning at the point of use.
+
+**If you are the first person to run this on a Mac or on Windows: correct this file as
+you go.** A command that turned out to be wrong is worth more written down than
+remembered.
 
 ---
 
@@ -76,6 +142,208 @@ $ cd backend && python3 -m pytest -q tests/test_counting_fsm.py
 `Unknown config option: asyncio_mode` warning is the tell — it means `pyproject.toml`
 was read by a pytest that has no `pytest-asyncio`, so the async tests were never
 configured.
+
+> **On Windows that command is spelled differently, and the wrong spelling fails in a
+> confusing way.** See §1a — Windows. Everywhere else in this document, `python3` means
+> `py -3` on Windows.
+
+---
+
+## 1a. Prerequisites per platform, with the commands
+
+Same four things everywhere — Docker, Python 3.11+, Node 20+, ffmpeg — installed three
+different ways. Pick your platform and run the block.
+
+**None of the macOS or Windows commands in this section were executed.** They are the
+package names and ids published by Homebrew and winget respectively. The Linux block was
+executed. This is restated at each block rather than only in §0 because this is the
+section people copy from.
+
+### macOS — Homebrew
+
+*NOT EXECUTED HERE.* Formula names read from `formulae.brew.sh`; the machine this was
+written on is Linux.
+
+Homebrew first, if you do not have it — from <https://brew.sh>:
+
+```bash
+/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
+```
+
+Then:
+
+```bash
+brew install python@3.11 node ffmpeg git shellcheck
+brew install --cask docker            # Docker Desktop, which provides `docker compose`
+```
+
+> **The Docker cask has been renamed.** Older instructions say `--cask docker`; newer
+> Homebrew calls it `--cask docker-desktop`. If the first is rejected, try the second.
+> Not verified here — check with `brew info --cask docker` before assuming either.
+
+Then **start Docker Desktop from Applications once**, and wait for the whale in the menu
+bar to stop animating. `docker --version` answers from the client binary alone and will
+happily report a version while the engine is not running — §10 has the error that
+produces.
+
+Check what you got:
+
+```bash
+docker compose version      # must answer; `docker-compose` is not what this repo uses
+python3 --version           # must be 3.11 or newer
+node --version              # must be 20 or newer
+ffmpeg -version | head -1
+```
+
+> **`python3` on a Mac may not be the Python you just installed.** macOS ships its own
+> `python3` (3.9 with the Xcode command line tools), and Homebrew's `python@3.11` is
+> keg-only on some setups, meaning it is installed but not linked onto `PATH`. If
+> `python3 --version` says 3.9, use the versioned binary explicitly —
+> `python3.11 -m pytest`, `python3.11 -m venv .venv` — or put Homebrew's bin directory
+> ahead of `/usr/bin` on `PATH`. `brew --prefix python@3.11` prints where it went.
+> `backend/pyproject.toml` requires `>=3.11`, so 3.9 fails at install time, not later.
+
+**Apple Silicon.** **Nothing in this repository pins an image architecture** — this part is
+verified, by reading the files rather than by building: `backend/Dockerfile` is
+`FROM python:3.11-slim`, and `grep platform docker-compose.yml docker-compose.gpu.yml`
+returns nothing. So Docker resolves each image for the host architecture, and an M-series
+Mac should get `arm64` images natively rather than emulated ones.
+
+**Whether every image and wheel has an `arm64` build was NOT checked** — that needs a
+registry it cannot reach from here, and a build. The four third-party images are all
+widely-published multi-arch ones (`postgres:16`, `redis:7`, `minio/minio`,
+`bluenviron/mediamtx`), so the likelier failure is a Python wheel inside the backend
+image. The two candidates worth naming are `onnxruntime` and `opencv-python-headless`. **If
+the image build fails on an M-series Mac, that is the interesting result — record which
+package it was.**
+
+**The GPU overlay is not usable on a Mac at all.** `docker-compose.gpu.yml` reserves an
+nvidia device; Apple GPUs are not exposed to Linux containers by any Docker Desktop
+version. Use the CPU path. That is not a limitation of this repository.
+
+### Windows — winget
+
+*NOT EXECUTED HERE.* Package ids read from the winget manifests; the machine this was
+written on is Linux. The `Gyan.FFmpeg` id is the one this repository already uses in
+`ops/push-camera.ps1`, so it is at least internally consistent.
+
+In an **Administrator** PowerShell:
+
+```powershell
+winget install --id Git.Git -e
+winget install --id Python.Python.3.11 -e
+winget install --id OpenJS.NodeJS.LTS -e
+winget install --id Gyan.FFmpeg -e
+winget install --id Docker.DockerDesktop -e
+```
+
+Then **close and reopen the terminal** so `PATH` is picked up. A freshly installed tool
+not being found is almost always this and not a failed install.
+
+> ### ⚠ `python3` does not work on Windows, and it fails in a way that looks like Python is broken
+>
+> Windows ships an *App Execution Alias* named `python3.exe` that opens the Microsoft
+> Store instead of running anything. So a command copied from this document verbatim can
+> open a shop page, or print
+>
+> ```
+> Python was not found; run without arguments to install from the Microsoft Store...
+> ```
+>
+> even with Python correctly installed and on `PATH`.
+>
+> **Use the Python launcher instead. Everywhere this document says `python3`, type `py -3`:**
+>
+> ```powershell
+> py -3 -m pytest
+> py -3 -m mypy app
+> py -3 -m ruff check .
+> py -3 -m alembic upgrade head
+> py -3 -m uvicorn app.api.main:app --host 127.0.0.1 --port 8080
+> ```
+>
+> `py -3` is installed by the python.org and winget packages and resolves to the real
+> interpreter. The `-m` part matters for exactly the same reason as on Linux — §1's
+> `pytest`/`mypy` trap is not platform-specific.
+>
+> You can also turn the aliases off: *Settings → Apps → Advanced app settings → App
+> execution aliases*, and switch off both `python.exe` and `python3.exe` entries that
+> point at the App Installer. Not verified here.
+
+**Docker Desktop needs the WSL2 backend.** Enable it during install, or afterwards in
+*Docker Desktop → Settings → General → Use the WSL 2 based engine*. `wsl --install` from
+an Administrator prompt installs WSL2 itself if it is not there. A reboot is normally
+required and Docker Desktop says so.
+
+> ### Put the clone inside WSL2, not on `C:\`
+>
+> Two reasons, and the second one is the one that wastes an afternoon:
+>
+> 1. **Speed.** A bind mount from `C:\Users\...` into a Linux container crosses a
+>    filesystem translation layer. The 1.1 GB clone and the media root are both on it.
+> 2. **Ownership.** §4.1 needs `data/` owned by uid 10001. There is no `chown` on
+>    `C:\`, and the containers run as a non-root user that must be able to write clips
+>    and archives. Inside WSL2 the ordinary Linux command works.
+>
+> So: open **Ubuntu** (or your WSL distribution), and work there:
+>
+> ```bash
+> # inside WSL2 — this is a Linux shell, so every Linux command in this document applies
+> cd ~
+> git clone https://github.com/sharpmindlabs/SackDetection
+> cd SackDetection
+> ```
+>
+> Docker Desktop with the WSL2 engine shares the daemon into the distribution, so
+> `docker compose` works from that shell with nothing further to configure — enable your
+> distribution under *Settings → Resources → WSL integration* if it is not already.
+>
+> **Working inside WSL2 makes the Linux instructions in this document correct for you**,
+> including `python3` rather than `py -3`, and including the two `.sh` camera scripts.
+> That is the shortest path to a working install on Windows. Not verified here.
+
+**PowerShell script execution.** `ops/*.ps1` may be blocked by execution policy on first
+run — `cannot be loaded because running scripts is disabled on this system`. For the
+current session only:
+
+```powershell
+Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
+```
+
+Scoped to the process on purpose: it lapses when the window closes, rather than changing
+a machine-wide security setting to run one script.
+
+### Linux — apt
+
+*EXECUTED.* This is the platform §0's table describes, and the rest of this document is
+its transcript.
+
+```bash
+sudo apt update
+sudo apt install -y python3 python3-pip python3-venv nodejs npm ffmpeg git shellcheck
+```
+
+Docker from the distribution's packages is often too old to have `docker compose` as a
+plugin. Use Docker's own repository — <https://docs.docker.com/engine/install/> — and
+check with:
+
+```bash
+docker compose version      # must answer, not `docker-compose`
+```
+
+`sudo systemctl start docker` if the daemon is not running; §10 has the error it gives if
+you forget.
+
+### What you need, whichever platform
+
+| | Needed for | Minimum |
+|---|---|---|
+| Docker + Compose v2 | path A (§4) | `docker compose version` must answer |
+| Python | path B (§5), tests (§6) | **3.11** — `backend/pyproject.toml` requires `>=3.11` |
+| Node | path B (§5), frontend tests | **20** |
+| ffmpeg / ffprobe | path B, some tests, the relay scripts | any recent build; 6.1.1 here |
+| shellcheck | only if you edit `ops/*.sh` | any |
+| Free disk | path A | **~4 GB** — see §1 |
 
 ---
 
@@ -207,9 +475,31 @@ Containers run as uid 10001 and are not root. If Docker auto-creates the bind mo
 is root-owned, and every service silently loses the ability to write clips, archives
 and logs.
 
+**Linux** — *executed*:
+
 ```bash
 mkdir -p data && sudo chown 10001:10001 data
 ```
+
+**macOS** — *not executed*:
+
+```bash
+mkdir -p data
+```
+
+> **Do not run the `chown` on a Mac, and do not need to.** Docker Desktop for macOS runs
+> the containers inside its own Linux VM and maps bind-mounted files through VirtioFS,
+> which presents them to the container as owned by the accessing user. There is no uid
+> 10001 on macOS to chown to, and `sudo chown 10001:10001 data` would leave a directory
+> owned by a numeric uid that no account holds — confusing later, for no benefit.
+>
+> **Not verified.** If the api logs permission errors writing under `/data`, this
+> assumption is the first thing to test: `docker compose run --rm --no-deps -T api touch
+> /data/write-test` either works or names the reason.
+
+**Windows** — *not executed*. Work inside WSL2 and use the Linux commands above; see
+§1a. A `data/` directory on `C:\` has no `chown`, which is the second of the two reasons
+that section gives for keeping the clone inside the WSL2 filesystem.
 
 ### 4.2 Build
 
@@ -353,6 +643,58 @@ pip install -e './backend[dev]'
 
 Add `[dev,onnx]` if you want the inference runtime. ONNX Runtime is optional on
 purpose: the counting path stays provable with no inference runtime installed at all.
+
+On Windows, from a PowerShell prompt, that is:
+
+```powershell
+py -3 -m pip install -e ".\backend[dev]"
+```
+
+> **Use a virtual environment if this is not a throwaway machine.** Nothing in the
+> repository requires one, and the transcripts in this document were taken without one,
+> but `pip install -e` writes into whichever Python is on `PATH`:
+>
+> ```bash
+> python3 -m venv .venv && source .venv/bin/activate     # macOS / Linux
+> ```
+> ```powershell
+> py -3 -m venv .venv ; .\.venv\Scripts\Activate.ps1     # Windows
+> ```
+
+#### `pyproject.toml` or `requirements.txt`? — `pyproject.toml`, and here is why both exist
+
+There are two dependency files and they are not alternatives:
+
+| File | What it is | Who reads it |
+|---|---|---|
+| [`backend/pyproject.toml`](../backend/pyproject.toml) | **AUTHORITATIVE.** The declared dependencies, as version *floors*, with the reasons written beside them | the build backend, `backend/Dockerfile`, CI, and the `pip install -e` above |
+| [`backend/requirements.txt`](../backend/requirements.txt) | **GENERATED.** One *resolution* of those floors, pinned exactly | nothing automatically — it is for reproducing and auditing an install |
+
+**Install with `pip install -e './backend[dev]'`, not from `requirements.txt`.** The
+requirements file holds the *runtime* closure only — the 60 packages that go into the
+images — so an install from it has no `pytest`, no `ruff` and no `mypy`, and the gates in
+§6 will not run.
+
+`requirements.txt` is there for when you want the exact versions rather than the newest
+ones that satisfy the floors:
+
+```bash
+pip install -r backend/requirements.txt      # exact runtime versions, no dev tooling
+```
+
+It was generated from a real resolution, not written by hand — its own header carries the
+command that produced it, so it can be regenerated and diffed. **A raised pin in
+`requirements.txt` does nothing**: `backend/Dockerfile` runs `pip install ".[onnx]"`,
+which reads `pyproject.toml`. Version floors belong there.
+
+> **It is not a cross-platform lockfile, and it says so.** It is one resolution made on
+> the Linux host in §0. Two entries carry environment markers because the package is
+> genuinely absent elsewhere — `uvloop` has no Windows wheels at all, and SQLAlchemy does
+> not require `greenlet` on Apple Silicon. Installing from it on another platform also
+> resolves each pinned package's own dependencies, so you may additionally get something
+> not listed (`colorama` on Windows, via `click`). That is expected.
+>
+> **It was dry-run installed on Linux only.** Not on macOS, not on Windows.
 
 ### 5.2 PostgreSQL and Redis
 
@@ -528,6 +870,22 @@ python3 -m mypy app              # "Success: no issues found in 67 source files"
 1751 passed, 8 skipped, 479 warnings in 92.25s (0:01:32)
 ```
 
+Measured again later, at commit `cf1ebe3`, on the same Linux host with a **private**
+database (`DATABASE_URL` pointed at a database of its own, and `REDIS_URL` at its own
+Redis db — see the warning above):
+
+```
+1779 passed, 8 skipped, 483 warnings in 147.38s (0:02:27)
+```
+
+**The totals moved because tests were added, not because tests broke.** The useful figures
+to compare are *failures* (zero, both times) and the *skip* count (8, both times, and
+those eight are statements about the machine — see the table below). Elsewhere a figure of
+**1782 passed / 5 skipped** is quoted for a fully-equipped host: same 1787 total, three
+tests passing there that skip here. **Expect the passed/skipped split to differ by
+machine and the sum not to.** If you see a *failure*, that is a different thing, and the
+first suspect is database contention rather than the code.
+
 Frontend:
 
 ```
@@ -680,8 +1038,8 @@ camera** button. `/settings` shows Loading points (empty), "How loads start" wit
 *Start a load on its own* enabled, recording retention at **90 days**, and "What each
 camera counts" (empty).
 
-If that is what you see, the install is correct and the next step is a camera —
-[`ops/first-camera.md`](../ops/first-camera.md).
+If that is what you see, the install is correct and the next step is a camera — §9a
+below, then [`ops/first-camera.md`](../ops/first-camera.md).
 
 > **The dashboard does not show a bring-up banner, and that is current and
 > intentional.** `config/config.yaml` still has `model.banner: true`, but the shell
@@ -691,6 +1049,193 @@ If that is what you see, the install is correct and the next step is a camera �
 > nor Settings mentions the model. The absence of a banner is **not** a sign of a
 > broken install; `"bring_up_model": true` in `/api/health` is where that fact lives
 > now. Do not go looking for the banner as a health check.
+
+---
+
+## 9a. Cameras on a local stack — the direct path
+
+This is the section the top of the document points at, and the reason running locally is
+worth doing.
+
+**Your stack is on the camera's network, so it can open the camera itself.** Add a
+camera, paste the RTSP link, save. No relay, no `ffmpeg`, no ingest credentials, no
+`--profile ingest`. Everything in this section assumes only that the machine running the
+stack and the camera are on the same LAN.
+
+Six steps, in the order that wastes the least time. §9a.7 is the fallback for when the
+stack cannot reach the camera at all, and most readers will not need it.
+
+### 9a.1 Find the camera
+
+A camera on DHCP **moves**. One CP Plus unit was observed on four addresses in a single
+afternoon — `.3`, `.196`, `.126`, `.50` — because every DHCP server resets its lease
+table when it restarts or the cable is unplugged, and both happen repeatedly while a
+camera is being mounted. So find it by MAC, which does not change.
+
+| Platform | Command |
+|---|---|
+| **macOS / Linux** | `./ops/find-camera.sh --mac f8:20:97:6a:16:8f --subnet 192.168.1` |
+| **Windows** | `.\ops\find-camera.ps1 -Mac f8-20-97-6a-16-8f -Subnet 192.168.1` |
+
+The two are twins and print the same thing. The split exists because macOS has no `ip`
+command, Windows `arp -a` prints MAC addresses with dashes where macOS and Linux use
+colons, and macOS `ping -W` counts **milliseconds** where Linux `ping -W` counts
+**seconds** — the same flag letter, three orders of magnitude apart. The `.sh` script
+handles all three; each macOS-specific line in it is marked `# UNVERIFIED (macOS)`
+because it was written from the man pages, not from a Mac.
+
+**Then stop it moving.** In the camera: *Setting → Network → TCP/IP → Mode Static*. After
+that, neither script is needed again.
+
+### 9a.2 Read the stream path off the camera's own page — do not guess it
+
+**This is the single biggest time-saver in this document.**
+
+The documented Dahua path for CP Plus is
+`/cam/realmonitor?channel=1&subtype=1`. On the first real camera it returned **404**. So
+did eleven other documented candidates — twelve paths tried, twelve 404s.
+
+The path that worked was:
+
+```
+/video/live?channel=1&subtype=1
+```
+
+**The camera prints its own correct format.** It is on the camera's web page under
+**Setting → Network → Port**, beside the RTSP port. Open `http://<camera-ip>`, log in,
+read it off that page, and use it. Sweeping candidate paths is an hour that page saves.
+
+Use **`subtype=1`**, the sub-stream, not `subtype=0`. Analysis is the bottleneck, not
+bandwidth; a 1080p main stream buys nothing and costs frame rate you will notice.
+
+### 9a.3 Two camera settings that make a correct URL fail
+
+Both were hit on the first real camera. Both produce errors that point nowhere near the
+cause.
+
+**`RTSP over TLS` — *Setting → System → Safety → System Service*.** **Factory-enabled on
+at least some CP Plus firmware.** With it on, the camera accepts the TCP connection on
+554 and then **resets it the instant a plaintext RTSP request arrives** — no `401`, no
+`404`, no response line at all.
+
+**Untick it.** This is not a workaround: `ffmpeg`, `mediamtx` and the OpenCV reader in the
+counting workers all speak plain RTSP, and **`rtsps://` is not a supported transport
+anywhere in this product.**
+
+> The tell that distinguishes it from a wrong password: a wrong password gets you a
+> `401`. **No reply at all** means the conversation never started.
+
+**H.265 on the sub-stream — *Setting → Camera → Video*.** **H.265 is a common factory
+default, and it cannot be stream-copied into FLV.** Set the sub-stream to **H.264**.
+
+This one matters less on a local stack than on the relay — the FLV container is the
+relay's problem — but a mixed H.265/H.264 camera is worth normalising while you are in
+the settings anyway, and `ops/push-camera.sh` refuses to relay H.265 without
+`--reencode` for exactly this reason.
+
+### 9a.4 Prove the URL before touching the dashboard
+
+This separates a camera fault from a stack fault, and one of them is not ours.
+
+```bash
+# macOS / Linux — a password containing @ must be written %40 here
+ffprobe -v error -rtsp_transport tcp -timeout 8000000 \
+  -select_streams v:0 -show_entries stream=codec_name,width,height -of default=nw=1 \
+  "rtsp://admin:PASSWORD@192.168.1.108:554/video/live?channel=1&subtype=1"
+```
+
+```powershell
+# Windows — same command; PowerShell needs no change beyond the quoting
+ffprobe -v error -rtsp_transport tcp -timeout 8000000 `
+  -select_streams v:0 -show_entries stream=codec_name,width,height -of default=nw=1 `
+  "rtsp://admin:PASSWORD@192.168.1.108:554/video/live?channel=1&subtype=1"
+```
+
+*The flags above were executed here* against an unreachable address, which confirms this
+ffmpeg build accepts them and exits non-zero rather than hanging:
+
+```
+$ ffprobe ... "rtsp://admin:Pass%4012345@192.0.2.1:554/video/live?channel=1&subtype=1"
+[tcp @ 0x…] Connection to tcp://192.0.2.1:554?timeout=3000000 failed: Connection refused
+rtsp://admin:Pass%4012345@192.0.2.1:554/video/live?channel=1&subtype=1: Connection refused
+$ echo $?
+1
+```
+
+Note what that output also shows: **ffprobe echoes the URL, password included, into its
+own error text.** Do not paste that line into a chat or a ticket without deleting the
+credential. `ops/push-camera.sh` masks it before printing; a command you type yourself
+does not.
+
+VLC does the same job with no terminal — *Media → Open Network Stream*, paste the URL. If
+VLC shows a picture, the URL is right and any later failure belongs to this system.
+
+> ### ⚠ A `@` in the password splits the URL at the wrong place
+>
+> `@` is the separator between credentials and host, so
+> `rtsp://admin:Pass@12345@10.0.0.5:554/…` parses with a host of `12345@10.0.0.5`. The
+> stream then fails **in a way that looks exactly like a wrong password, and is not one.**
+>
+> Percent-encode it: `@` → `%40`, so `Pass@12345` → `Pass%4012345`. The full set that
+> needs encoding inside a URL is `: / ? # @ %` — the same table `.env.example` gives for
+> `DATABASE_URL`, for the same reason.
+>
+> `ops/push-camera.sh` and `ops/push-camera.ps1` do this for you. Verified here:
+> `Pass@12345` → `Pass%4012345`, round-tripped through a URL parser back to host
+> `192.168.137.50`, username `admin`, password `Pass@12345`.
+
+### 9a.5 Read the errors in the order they arrive
+
+Each line is **progress** over the one above it. Nothing in the messages says so, which is
+why staring at one feels like getting nowhere.
+
+| What you see | What it means | What to do |
+|---|---|---|
+| connection reset, **no RTSP reply at all** (`Failed reading RTSP data`, `-10054` on Windows) | RTSP is not serving plaintext | untick **RTSP over TLS** — §9a.3 |
+| **`401 Unauthorized`** | RTSP works, the password did not | check it. A `@` must be `%40` |
+| **`404 Not Found`** | RTSP works, the password worked, the **path** is wrong | read the path off *Setting → Network → Port* — §9a.2. Do not sweep |
+| a moving **`frame=`** counter, or ffprobe printing `codec_name`/`width`/`height` | **it works** | go to §9a.6 |
+
+### 9a.6 Add it in the dashboard
+
+*Settings → Loading points → + Add* (a camera must belong to one), then *Cameras → + Add
+a camera*, choose **CCTV (RTSP)**, paste the URL, pick the loading point, save.
+
+**Saving is a probe, not a save.** The server opens the stream and waits up to 8 s for a
+picture; if none comes it dials the address once more to work out why. The box counts the
+seconds and states the worst case, so a long wait is not a hang. On a local stack the
+refusal *this server cannot reach that address at all* should not appear — that message is
+the data-centre case from the top of this document.
+
+**Two things will then make it count zero with a perfect picture**, and they are the two
+biggest defects this product has had:
+
+1. **`counts_sacks` defaults to `false`.** Tick **Sacks** on the camera. Until you do, it
+   streams a healthy tile and contributes nothing to any count.
+2. **A truck bed that was never traced counts zero** — and a bed traced as the *whole
+   frame* is worse than none, because it silences the diagnostic that would have told you.
+
+Both are [`ops/first-camera.md`](../ops/first-camera.md) §4 and §5, which is where the
+measurements live. Do not skip §5; it is worth more than every threshold in the system.
+
+### 9a.7 When the stack genuinely cannot reach the camera
+
+Only then. The stack is on the Azure VM, or on a different network segment with no route
+to the camera. A machine that *is* on both networks bridges them in the application —
+`ffmpeg` reads from one and pushes to the other. No router change, no port forwarding.
+
+| Platform | Script |
+|---|---|
+| **macOS / Linux** | [`ops/push-camera.sh`](../ops/push-camera.sh) |
+| **Windows** | [`ops/push-camera.ps1`](../ops/push-camera.ps1) |
+
+Both prompt for credentials rather than taking them as arguments — a password in `argv`
+is readable by every process on the machine and lands in shell history. Both URL-encode
+what you type, prove the camera with `ffprobe` before starting the relay so a camera fault
+and a relay fault cannot be confused, and restart the relay if it drops.
+
+`ops/first-camera.md` §0b is the full runbook for that path, including the ingest
+credentials and the one open port it needs.
 
 ---
 
@@ -798,6 +1343,53 @@ Fix: `docker compose build && docker compose up -d`. Build everything, not one s
 
 You are running the wrong `pytest`. §1.
 
+### `Python was not found; run without arguments to install from the Microsoft Store`
+
+**Windows only.** `python3` is an App Execution Alias that opens the Store. Use `py -3`
+instead — §1a. Python is installed; the command name is wrong.
+
+### `bad interpreter: /usr/bin/env: No such file or directory`, or `$'\r': command not found`
+
+**A shell script checked out with CRLF line endings**, almost always a clone on Windows
+with Git's default `core.autocrlf=true`, then run under WSL2. The `\r` becomes part of the
+interpreter name.
+
+`.gitattributes` at the repository root pins every file to LF precisely to prevent this,
+so a fresh clone should not hit it. A clone made **before** that file existed still can.
+Fix it by re-normalising:
+
+```bash
+git rm --cached -r . && git reset --hard
+```
+
+The same fault silently corrupts `.env`: `POSTGRES_PASSWORD=secret` with a CRLF ending is
+a password with a carriage return on the end. PostgreSQL is then created with one password
+and every service connects with another, and it reads as *password authentication failed*
+with a password that looks correct on screen.
+
+### `docker: command not found` on macOS, or the whale in the menu bar keeps animating
+
+Docker Desktop is installed but the engine is not up. `docker --version` answers from the
+client binary alone, so it can report a version while nothing is running — the same trap
+as the Linux daemon entry above. Open Docker Desktop from Applications and wait for it to
+settle, then check `docker info` prints a **Server** section and not only a Client one.
+
+### `ping: invalid argument` or a sweep that finds nothing, on a Mac
+
+`ping -W` is **milliseconds** on macOS and **seconds** on Linux. `ops/find-camera.sh`
+branches on `uname -s` to handle it, so this should not happen from the script — but it is
+what happens if you copy a Linux `ping -c 1 -W 1` by hand: on macOS that waits one
+millisecond and nothing has time to answer.
+
+### `zsh: permission denied: ./ops/find-camera.sh`
+
+The executable bit. The two scripts are committed with it set, but a file copied rather
+than cloned loses it:
+
+```bash
+chmod +x ops/find-camera.sh ops/push-camera.sh
+```
+
 ### `mypy` reports 144 errors
 
 ```
@@ -835,7 +1427,23 @@ Stated so nothing in this document is mistaken for something it is not:
 - **The RTSP-publisher test was not run.** It needs `ops/get-mediamtx.sh`.
 - **No camera was connected.** Everything about counting — calibration, the bed
   outline, live overlay — is [`ops/first-camera.md`](../ops/first-camera.md), and
-  nothing in this document has exercised it.
+  nothing in this document has exercised it. §9a's camera *settings* and *error ladder*
+  are measured on a real CP Plus camera; §9a.6, adding it in the dashboard, is not.
+- **Nothing was run on macOS or on Windows.** The whole of §1a for those two platforms,
+  the `chown` advice in §4.1, the WSL2 route, and every macOS branch inside
+  `ops/find-camera.sh` and `ops/push-camera.sh` are written from published documentation
+  and marked as such at each point. §0 has the per-platform table. **This is the largest
+  gap in this document** and the first thing to fix by running it.
+- **The camera-discovery sweep was not run on any platform.** The host has no `ping`,
+  `arp`, `ip` or `ifconfig` installed, so no address was ever swept from it. What *was*
+  executed in the two `.sh` scripts: argument parsing, IPv4 and MAC validation, the
+  URL-encoder, credential masking against real `ffprobe` output, `--help`, `bash -n` and
+  `shellcheck`.
+- **The relay itself was not run.** No camera, and no ingest to publish to. The `ffprobe`
+  flags it uses were executed against an unreachable address, which proves the flags are
+  accepted and that it fails rather than hangs; it proves nothing about a stream.
+- **`backend/requirements.txt` was resolved and dry-run installed on Linux only.** Not
+  installed anywhere, and not on macOS or Windows at all.
 
 ---
 
@@ -843,10 +1451,14 @@ Stated so nothing in this document is mistaken for something it is not:
 
 | For | Read |
 |---|---|
+| **A camera on the same network as your local stack** | **§9a above** — the direct path, no relay |
 | Connecting a camera and actually getting a count | [`ops/first-camera.md`](../ops/first-camera.md) |
+| Finding a camera whose address keeps moving | [`ops/find-camera.sh`](../ops/find-camera.sh) (macOS/Linux), [`ops/find-camera.ps1`](../ops/find-camera.ps1) (Windows) |
 | Host prep on a new machine, firewall, backups | [`ops/install.md`](../ops/install.md) |
 | Deploying to a server, verification, rollback | [`ops/DEPLOY.md`](../ops/DEPLOY.md) |
-| A camera the Docker host cannot reach | [`ops/phone-over-internet.md`](../ops/phone-over-internet.md), [`ops/usb-camera.md`](../ops/usb-camera.md) |
+| A camera the stack cannot reach | [`ops/push-camera.sh`](../ops/push-camera.sh) (macOS/Linux), [`ops/push-camera.ps1`](../ops/push-camera.ps1) (Windows), [`ops/first-camera.md`](../ops/first-camera.md) §0b |
+| A phone or USB camera instead | [`ops/phone-over-internet.md`](../ops/phone-over-internet.md), [`ops/usb-camera.md`](../ops/usb-camera.md) |
+| Exact pinned dependency versions | [`backend/requirements.txt`](../backend/requirements.txt) — generated; [`backend/pyproject.toml`](../backend/pyproject.toml) is authoritative |
 | What the detectors are and are not | [`models/README.md`](../models/README.md) |
 | What the system is specified to do | [`docs/fsd.md`](fsd.md), [`docs/tdd.md`](tdd.md) |
 
@@ -854,3 +1466,12 @@ Stated so nothing in this document is mistaken for something it is not:
 `backend/pyproject.toml`, `frontend/package.json`, the migrations or the test baselines,
 change this file in the same pull request — and run the step you changed before you
 write down what it does.
+
+**And keep the two halves of each script pair in step.** `ops/find-camera.sh` /
+`ops/find-camera.ps1` and `ops/push-camera.sh` / `ops/push-camera.ps1` do the same job on
+different platforms. A change to one that is not made to the other leaves half the team
+with a different tool. Each file says so at the top.
+
+**If you run this on macOS or on Windows, correct the parts marked unverified.** §0 lists
+them and §11 says what is missing. Replacing "written from the documentation" with
+"executed, and here is the output" is the most valuable edit this document can receive.

@@ -9,6 +9,19 @@ same pipeline runs over operator-uploaded recordings (up to 2 GB) and plays them
 back annotated. When the model is not confident it does not guess: it flags the
 moment, saves the evidence, and routes it to operator review.
 
+> ### ➜ Setting it up: [`docs/LOCAL-SETUP.md`](docs/LOCAL-SETUP.md)
+>
+> **macOS, Windows and Linux**, with the install commands for each — Homebrew, winget,
+> apt — a fresh-clone transcript, both run paths, the tests and their real baselines, and
+> a troubleshooting list of errors somebody actually hit. It states per command which
+> platform it was run on.
+>
+> **The one thing to know before you start:** a stack running on your own machine can
+> open a camera on the same network — *Add a camera*, paste the RTSP link, done. The Azure
+> VM cannot, because `192.168.x.x` means "on the network of whoever is asking". That
+> single difference decides whether you need a relay, and it is the first section of the
+> guide. Cameras on a local stack: §9a.
+
 ## Status: pilot, not production
 
 Read this before quoting anything about accuracy.
@@ -86,7 +99,9 @@ rather than quietly accepted.
 > real baselines, and a troubleshooting list of errors somebody actually met.
 
 Requires Docker with Compose v2. A GPU is needed for on-site throughput but not to
-bring the stack up.
+bring the stack up. **Per-platform prerequisites with install commands — Homebrew for
+macOS, winget for Windows, apt for Linux — are [`docs/LOCAL-SETUP.md`](docs/LOCAL-SETUP.md)
+§1a.** On Windows, work inside WSL2; that section says why.
 
 ```bash
 cp .env.example .env
@@ -186,6 +201,13 @@ npm run dev         # vite dev server
 which is not clean and is not checked: it reports 144 errors in 31 files. This line
 used to say `python3 -m mypy .`.
 
+**On Windows, `python3` is spelled `py -3`** — `python3.exe` there is an App Execution
+Alias that opens the Microsoft Store instead of running Python. The `-m` prefix matters on
+every platform: a bare `pytest` or `mypy` resolves to a standalone tool environment
+without this project's dependencies, and *partially* passes rather than failing cleanly.
+[`docs/LOCAL-SETUP.md`](docs/LOCAL-SETUP.md) §1 and §1a have both traps with their real
+error text.
+
 On a fresh clone the suites give **1751 passed / 8 skipped** (backend) and **252
 passed** (frontend). Eight skips, not five: five need a reachable MinIO, one needs a
 real RTSP publisher (`ops/get-mediamtx.sh`), and two need site footage that is
@@ -243,7 +265,8 @@ See [`.gitignore`](.gitignore), which explains each rule.
 | Requirement traceability | [`docs/traceability.md`](docs/traceability.md) |
 | Release notes | [`docs/release-notes.md`](docs/release-notes.md) |
 | Acceptance verdicts (generated) | [`docs/acceptance-report.json`](docs/acceptance-report.json) |
-| Local setup, from a fresh clone | [`docs/LOCAL-SETUP.md`](docs/LOCAL-SETUP.md) |
+| Local setup on macOS, Windows or Linux, from a fresh clone | [`docs/LOCAL-SETUP.md`](docs/LOCAL-SETUP.md) |
+| Pinned dependency versions (generated; `pyproject.toml` is authoritative) | [`backend/requirements.txt`](backend/requirements.txt) |
 | Host prep and bring-up | [`ops/install.md`](ops/install.md) |
 | Model provenance and measurements | [`models/README.md`](models/README.md) |
 | Site fine-tuning records | [`training/sites/README.md`](training/sites/README.md) |
