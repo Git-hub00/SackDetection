@@ -196,6 +196,8 @@ concerns.
    a constant of that name exists at 0.2, that both boundaries (199 and 200 of 1,000) sit
    where that value puts them, and — separately and killably — which **field** the state
    reads. Making this killable would mean changing a product threshold to satisfy a test.
+   Stated in the code beside the constant as well as here, so a later reader meets the hole
+   where the value is rather than only in this file.
 
 **One mutation initially survived and was a real gap**, now closed: "a discarded sack also
 counts as a discarded truck" passed 123 tests until two fixtures were added — a pipeline
