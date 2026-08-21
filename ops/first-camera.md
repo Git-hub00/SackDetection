@@ -41,6 +41,86 @@ The phone route in step 1 sidesteps all of this, which is the other reason to st
 
 ---
 
+## 0b. The actual command, if the camera is on the mill LAN
+
+Step 0 said a camera on your LAN is not reachable from Azure and gave three options. This is
+option 1 — **push** — written out, because it is the only one that needs no router change and
+it is what the VM is already set up for. Everything below was **measured on the pilot VM**, not
+assumed.
+
+```
+  CP Plus camera            laptop on the same LAN              Azure VM
+  192.168.x.x  ──RTSP──►    ffmpeg (pulls, then pushes) ──RTMP──►  :1935
+                                                                     │
+                                                        the stack reads it back
+                                                        internally at
+                                                        rtsp://mediamtx:8554/phone/live
+```
+
+**What is already in place on the VM** — checked, so you are not setting it up:
+
+| | |
+| --- | --- |
+| RTMP ingest running | `mediamtx` container **up**, port **1935 published** on all interfaces |
+| Firewall | the network security group **allows inbound 1935** |
+| Ingest path | **`phone/live`**, with one publish account and one read account |
+| Camera record | camera **`id 2`** already points at `rtsp://mediamtx:8554/phone/live` |
+
+So you do not need to add a camera in the dashboard at all for a first test. Publish to the
+path and camera 2 becomes live.
+
+### The command to run on the laptop
+
+Replace only the camera's own address and password. The publish user and password are **not
+written here on purpose** — read them from `.env` on the VM (`MTX_PUBLISH_USER`,
+`MTX_PUBLISH_PASS`), or from `/opt/sackcount/SackDetection/ops/mediamtx.yml`.
+
+```bash
+ffmpeg -rtsp_transport tcp \
+  -i "rtsp://admin:CAMERA_PASS@192.168.1.108:554/cam/realmonitor?channel=1&subtype=1" \
+  -an -c:v copy \
+  -f flv "rtmp://20.219.133.103:1935/phone/live?user=PUBLISH_USER&pass=PUBLISH_PASS"
+```
+
+* `-rtsp_transport tcp` — UDP loses packets over Wi-Fi and you get a smeared picture that
+  looks like a detector fault and is not one.
+* `-an` — drop audio. Nothing here uses it, and several camera audio codecs cannot go into FLV
+  at all, which makes ffmpeg fail for a reason that has nothing to do with video.
+* `-c:v copy` — no re-encoding, so an ordinary laptop can do this.
+
+**If it exits complaining about the codec, your camera is sending H.265.** FLV cannot carry it.
+Either switch the camera to H.264 in its own web page (Setup → Encode), which is better, or
+re-encode on the laptop, which costs CPU:
+
+```bash
+  -an -c:v libx264 -preset veryfast -tune zerolatency -b:v 1500k
+```
+
+Leave the command running. Closing that terminal stops the stream, and the tile goes Offline
+within seconds — which is the system telling the truth, not a fault.
+
+### Then two things, or it will count nothing
+
+Both are the traps from §4 and §5, and camera 2 is currently in both:
+
+1. **`counts_sacks` is `false`** on camera 2. Tick **Sacks** on the camera before starting a
+   load, or it streams a perfect picture and contributes nothing to any count.
+2. **Its truck bed is a whole-frame placeholder.** Clear it (`fixed_bed_zone: null`) or trace a
+   real one. A whole-frame bed is worse than none — see §5 — and it also silently disables
+   one of the accuracy rules, because that rule measures a sack against the width of the
+   traced bed.
+
+### One thing to know about port 1935
+
+It is open to **the whole internet**, not just to your mill. It is password-protected, so
+publishing needs the credential — but anyone may try. Restricting it to your own outbound IP is
+a one-line firewall change and it needs an address only you know; the same is true of port 80,
+which has no login at all. See `ops/DEPLOY.md` §7. This is recorded rather than changed,
+because narrowing a firewall rule on a machine somebody is about to test from is a good way to
+lock them out of it.
+
+---
+
 ## 1. What to buy
 
 For a **network (IP) camera** such as the CP Plus CP-UNC-TA41L3C-LQ:
