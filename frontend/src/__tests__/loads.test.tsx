@@ -992,6 +992,98 @@ describe('a count that could not be attempted', () => {
   })
 })
 
+describe('a count with a flagged event in it — SAC-79', () => {
+  /**
+   * The server's own sentence, from `app/services/upload_alerts.py`.
+   *
+   * A different kind of fact from the four above: not "this count could not be attempted"
+   * but "this count has a named event in it worth checking". Clip 1 of the owner's own
+   * footage books a phantom −1 at 42.8s for a sack that never left the bed, reports net 8
+   * against 9 real carries, and used to carry nothing at all saying so — because the
+   * upload path computed the flag and threw it away.
+   */
+  const FLAGGED =
+    '2 counts in this analysis were flagged as doubtful: a sack going onto the truck ' +
+    'could not be judged with confidence on track 5 at 35.3s into the video; a sack ' +
+    'coming off the truck could not be judged with confidence on track 12 at 42.8s into ' +
+    'the video. There is no video to watch back for these: an uploaded file is analysed ' +
+    'without anything recording it.'
+
+  /** The same upload as above, but the FSM flagged two of the crossings it counted. */
+  const flagged = (over: Partial<SessionDetail> = {}) =>
+    detail({
+      id: 1042,
+      type: 'UPLOAD',
+      loaded_count: 9,
+      removed_count: 1,
+      net_count: 8,
+      alert_count: 2,
+      unreviewed_alert_count: 2,
+      notes: [
+        { kind: 'UPLOAD_SOURCE', message: 'Uploaded video analysis of mill.mp4', at: at('06:12') },
+        { kind: 'COUNTS_FLAGGED_AS_DOUBTFUL', message: FLAGGED, at: at('06:14') },
+      ],
+      ...over,
+    })
+
+  it('shows which counts the system flagged, and that there is nothing to watch back', async () => {
+    api = fakeApi({ '/api/sessions/1042': flagged() })
+    mount(<LoadDetail />, { route: '/loads/1042', path: '/loads/:id' })
+    expect(await screen.findByText(FLAGGED)).toBeInTheDocument()
+    // The figure is not softened or hidden: the count stays the count, and the flag sits
+    // beside it. Same furniture and same voice as every other fact about what was watched.
+    expect(document.querySelector('.stat-value')).toHaveTextContent('8')
+    expect(screen.getByText(FLAGGED)).toHaveClass('stat-note')
+  })
+
+  it('leaves an unflagged count completely unmarked', async () => {
+    // The same load with the same number and no flag note — which is what the server sends
+    // for an upload the FSM was confident about all the way through. A page that marked
+    // every load would be as much use as one that marked none, which is where this started.
+    api = fakeApi({
+      '/api/sessions/1042': flagged({
+        alert_count: 0,
+        unreviewed_alert_count: 0,
+        notes: [
+          {
+            kind: 'UPLOAD_SOURCE',
+            message: 'Uploaded video analysis of mill.mp4',
+            at: at('06:12'),
+          },
+        ],
+      }),
+    })
+    const { view } = mount(<LoadDetail />, { route: '/loads/1042', path: '/loads/:id' })
+    await screen.findByText('Sacks loaded on this truck')
+    expect(document.querySelector('.stat-value')).toHaveTextContent('8')
+    expect(view.container.textContent).not.toContain('flagged as doubtful')
+    expect(view.container.textContent).not.toContain('no video to watch back')
+  })
+
+  it('keeps the coverage sentence and the flag sentence as two separate facts', async () => {
+    // Both on one load: the count could not be attempted AND an event inside it is
+    // doubtful. Rendered as two sentences, because collapsing them into one voice is what
+    // SAC-75 and SAC-76 were about — and one list holding both kinds is how that happens.
+    const partial =
+      'The truck was only in shot for part of this video — 412 of the 1,775 frames looked ' +
+      'at — so this is a count of that part and not of the whole file.'
+    api = fakeApi({
+      '/api/sessions/1042': flagged({
+        notes: [
+          { kind: 'TRUCK_SEEN_PART_OF_THE_TIME', message: partial, at: at('06:13') },
+          { kind: 'COUNTS_FLAGGED_AS_DOUBTFUL', message: FLAGGED, at: at('06:14') },
+        ],
+      }),
+    })
+    mount(<LoadDetail />, { route: '/loads/1042', path: '/loads/:id' })
+    expect(await screen.findByText(partial)).toBeInTheDocument()
+    expect(screen.getByText(FLAGGED)).toBeInTheDocument()
+    // The one that can mean the figure was never a measurement is read first.
+    const text = document.body.textContent ?? ''
+    expect(text.indexOf(partial)).toBeLessThan(text.indexOf(FLAGGED))
+  })
+})
+
 describe('a load that cannot be read', () => {
   it('quotes the server and keeps a way back', async () => {
     api = fakeApi({ '/api/sessions/1042': new Refuse(500, 'the query timed out') })

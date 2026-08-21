@@ -32,6 +32,14 @@ worse than an honest "unknown".
 that had nowhere to happen are different answers and used to be reported in identical
 words. `app/services/counting_region.py` decides which of the three states a run ended in
 and puts it on `sessions.notes`; `_region_note` below is the wiring.
+
+**And a finished analysis says which of its counts it was not sure about.** The FSM's
+uncertainties were computed on this path, carried on `PipelineResult.alerts` and dropped
+when the run ended — six per clip on the product owner's own footage, against session
+records reading `alert_count: 0`. An upload is what somebody runs to settle a disputed
+live count, so this was the one surface where a wrong number came back with nothing
+marking it. `app/services/upload_alerts.py` decides what that flag *is* when there is no
+ring buffer to cut a clip from; `_flag_uncertainties` below is the wiring.
 """
 
 from __future__ import annotations
@@ -131,6 +139,7 @@ class UploadRunner:
         live_demand: LiveDemand | None = None,
         media_root: Path | None = None,
         progress_every: int = 25,
+        alerts: Any = None,  # noqa: ANN401 - an AlertService, or a double in the tests
     ) -> None:
         self._factory = session_factory
         self._make_pipeline = pipeline_factory
@@ -138,6 +147,14 @@ class UploadRunner:
         self._live = live_demand
         self._media_root = media_root
         self._progress_every = max(1, progress_every)
+        # SAC-79. Built here rather than passed by every caller, because a runner
+        # constructed without one would silently go back to discarding the FSM's
+        # uncertainties — which is the fault, not a degraded mode of it. Injectable so a
+        # test can watch the calls, and given the same publisher so an upload's flag
+        # reaches the browser on the same channel a live one does.
+        from app.services.alerts import AlertService
+
+        self._alerts = alerts if alerts is not None else AlertService(session_factory, publisher)
 
     # ── Public API ─────────────────────────────────────────────────────────
 
@@ -436,6 +453,18 @@ class UploadRunner:
             }
             for note in result.notes
         ]
+        # SAC-79. The FSM's uncertainties, which this path computed and threw away.
+        #
+        # Read off `result.alerts` rather than through `pipeline.on_uncertainty` — the
+        # seam the live path uses — for one reason: the callback is handed `frame.ts`, the
+        # WALL CLOCK, because a live consumer indexes a ring buffer by the real world.
+        # There is no wall-clock moment in a replay anybody can go and look at, and the
+        # position in the FILE is the only locator an upload has. That number is on
+        # `FsmAlert.ts` and nowhere in the callback's arguments. `retain=None` above is
+        # what makes reading the list safe here: nothing has been trimmed off it.
+        flagged = self._flag_uncertainties(session_id, result)
+        if flagged is not None:
+            added.append(flagged)
         # Whether this count could be attempted at all, and it goes FIRST: it is the
         # sentence that decides whether the number above it means anything, so a reader
         # scanning the record must not have to get past a list of per-track notes to
@@ -450,6 +479,50 @@ class UploadRunner:
                     row.notes = [*(row.notes or []), *added]
                     db.commit()
         return AnalysisTally(analysed=done, read=self._read_so_far(pipeline, done))
+
+    def _flag_uncertainties(self, session_id: int, result: Any) -> dict[str, Any] | None:  # noqa: ANN401
+        """Write this run's FSM uncertainties down, and return the note that says so.
+
+        SAC-79, and the split is the decision the ticket asked for. The row is the durable
+        machine record — same catalogue code as a live flag, same review queue, and it is
+        what makes `alert_count` stop reading 0. The note is what a person opening the load
+        sees, because the rows are not rendered on that page and a record nobody reads is
+        the fault this closes, one layer out.
+
+        **No uncertainty, no row and no note.** An upload the FSM was confident about all
+        the way through gains nothing from this: a mark on every completed analysis is a
+        mark that means nothing, and then the one that matters is invisible again for a new
+        reason.
+
+        A failed row must not fail the analysis — same rule as the live path. The count is
+        the answer somebody is waiting for; losing it to a flag write would be a worse
+        outcome than the flag that could not be written.
+        """
+        from app.services.upload_alerts import NO_CLIP_EVIDENCE, alert_message, flagged_note
+
+        events = list(getattr(result, "alerts", None) or [])
+        for event in events:
+            try:
+                self._alerts.raise_uncertainty(
+                    event.code,
+                    session_id=session_id,
+                    # NULL, like every other upload write: no camera produced these
+                    # frames, and 0 is a foreign key to a real camera row.
+                    camera_id=None,
+                    message=alert_message(event),
+                    # The reason there is no clip HERE, plus where in the file to look.
+                    # Merged over `AlertService.NO_EVIDENCE`, so a row can never come out
+                    # of this with no evidence statement on it at all.
+                    extra={**NO_CLIP_EVIDENCE, "video_ts": round(float(event.ts), 3)},
+                )
+            except Exception as exc:  # noqa: BLE001 - a flag failing must not lose the count
+                log.error(
+                    "upload_uncertainty_alert_failed",
+                    session_id=session_id,
+                    code=getattr(event, "code", None),
+                    error=str(exc),
+                )
+        return flagged_note(events)
 
     @staticmethod
     def _read_so_far(pipeline: Any, analysed: int) -> int:  # noqa: ANN401

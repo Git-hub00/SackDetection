@@ -69,9 +69,39 @@ export const COUNT_NOTE_KINDS = [
   'TRUCK_BED_NOT_WATCHED',
 ]
 
+/**
+ * The fourth fact, and a different kind of fact from the three above it — SAC-79.
+ *
+ * Those say whether this count could be **attempted**. This says a specific event
+ * **within** a count is doubtful: the system counted, and flagged one of the crossings it
+ * counted. On the live path that has always written an alert row; on the upload path the
+ * flag was computed and thrown away, so a count the system itself judged doubtful reached
+ * the operator looking as sound as any other — on the surface people reach for precisely
+ * to settle a disputed number.
+ *
+ * **A separate list, not an addition to the one above**, and the separation is the point.
+ * A coverage note can mean the figure was never a measurement; this means the figure has a
+ * named event in it worth checking. Collapsing them into one list would render both in one
+ * voice and lose the distinction SAC-75 and SAC-76 were about — and it would also quietly
+ * widen `COUNT_NOTE_KINDS`, whose parity test asserts an exact set against the module that
+ * writes coverage notes.
+ *
+ * Kept as bare strings for the same reason as the list above:
+ * `backend/tests/test_upload_alerts.py` reads this declaration out of this file to prove
+ * the page renders every kind the server writes.
+ */
+export const FLAGGED_EVENT_NOTE_KINDS = [
+  'COUNTS_FLAGGED_AS_DOUBTFUL',
+]
+
 export const countNotes = (load: SessionDetail): SessionNote[] =>
   (load.notes ?? []).filter(
     (note) => COUNT_NOTE_KINDS.includes(note.kind) && note.message.trim() !== '',
+  )
+
+export const flaggedCountNotes = (load: SessionDetail): SessionNote[] =>
+  (load.notes ?? []).filter(
+    (note) => FLAGGED_EVENT_NOTE_KINDS.includes(note.kind) && note.message.trim() !== '',
   )
 
 /** Full sentences, for a load's own page. */
@@ -95,6 +125,34 @@ export function LoadCaveats({ load }: { load: SessionSummary }) {
  */
 export function CountNotes({ load }: { load: SessionDetail }) {
   const notes = countNotes(load)
+  if (notes.length === 0) return null
+  return (
+    <>
+      {notes.map((note, index) => (
+        <span className="stat-note" key={`${note.kind}-${note.at ?? index}`}>
+          {note.message}
+        </span>
+      ))}
+    </>
+  )
+}
+
+/**
+ * Which counts in this load the system flagged as doubtful — SAC-79.
+ *
+ * Rendered after the coverage note and before the other caveats: it does not change
+ * whether the number is a measurement, it says which part of the measurement to look at.
+ * Same `stat-note` furniture and no red, because this is a fact about what was watched in
+ * the same voice as the rest — and because the product owner banned the accuracy badge,
+ * not the plain statement that an event was flagged.
+ *
+ * The server's sentence, verbatim, including its statement that there is no video behind
+ * an upload's flag. Re-wording it here would give the mill two versions of one fact; and
+ * dropping the missing-video half would leave a flag that reads exactly like a live one
+ * with something to open, which is a second false impression in place of the first.
+ */
+export function FlaggedCountNotes({ load }: { load: SessionDetail }) {
+  const notes = flaggedCountNotes(load)
   if (notes.length === 0) return null
   return (
     <>

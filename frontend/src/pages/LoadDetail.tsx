@@ -14,7 +14,7 @@ import { useState, type ReactNode } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
 import { api, mediaUrl, type SessionDetail } from '../api/client'
 import { BarChart } from '../components/BarChart'
-import { CountNotes, LoadCaveats } from '../components/Caveats'
+import { CountNotes, FlaggedCountNotes, LoadCaveats } from '../components/Caveats'
 import { CorrectCountDialog } from '../components/LoadDialogs'
 import { PerCameraCard } from '../components/PerCamera'
 import { useToast } from '../components/Toast'
@@ -327,6 +327,12 @@ export function LoadDetail() {
                   zero here reading exactly like a measured zero is this project's
                   defining failure; the sentence is the server's own words. */}
               <CountNotes load={detail} />
+              {/* Which counts INSIDE this one the system flagged as doubtful (SAC-79). A
+                  different question from the line above: that one asks whether the figure
+                  is a measurement, this one names the parts of it worth checking. On the
+                  upload path the flag used to be computed and discarded, so a disputed
+                  count came back looking settled. */}
+              <FlaggedCountNotes load={detail} />
               {/* What this count covers, where that is not the whole load. */}
               <LoadCaveats load={detail} />
             </div>

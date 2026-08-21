@@ -42,7 +42,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Literal, Protocol
+from typing import Any, Literal, Protocol
 
 import structlog
 from sqlalchemy import select
@@ -259,6 +259,7 @@ class AlertService:
         camera_id: int | None,
         message: str,
         at: datetime | None = None,
+        extra: dict[str, Any] | None = None,
     ) -> Alert:
         """A point-in-time uncertainty: opened and closed at once, with no video.
 
@@ -268,6 +269,14 @@ class AlertService:
 
         `trigger_ts` used to be required here to cut the clip window. It is gone with
         the clip (SAC-57); the moment is already on the row as `started_at`.
+
+        `extra` is MERGED OVER `NO_EVIDENCE`, never substituted for it (SAC-79). The
+        upload path has its own reason there is no footage — a replayed file had nothing
+        recording it, which is not the same fact as the product owner withdrawing clips —
+        and it carries the position in that file. Merging is what makes it impossible for
+        a caller with something to add to leave a row with no evidence statement on it at
+        all: a blank evidence field cannot tell a decision from a failed write, and that
+        was the whole argument for writing the decision down.
         """
         row = self.open_alert(
             code,
@@ -275,7 +284,7 @@ class AlertService:
             session_id=session_id,
             camera_id=camera_id,
             at=at,
-            extra=dict(self.NO_EVIDENCE),
+            extra={**self.NO_EVIDENCE, **(extra or {})},
         )
         self.close_alert(code, session_id=session_id, camera_id=camera_id, at=at)
         return row
