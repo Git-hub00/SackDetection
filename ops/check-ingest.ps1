@@ -57,15 +57,27 @@ if (-not (Test-Path $config)) {
     $declared = $null
 } else {
     $lines = Get-Content $config
-    # The declared path: the first indented `name:` after the top-level `paths:`.
-    $declared = $null
+    # The declared paths: the two-space-indented `name:` keys after the top-level
+    # `paths:`. ALL of them, not the first — there is one per camera now (see
+    # MTX_INGEST_PATHS in .env.example), and the phone steps below can only walk one
+    # path at a time. Reporting one path out of two would make this script a confident
+    # verdict on a camera it never looked at.
+    $declaredPaths = @()
     $inPaths = $false
     foreach ($line in $lines) {
         if ($line -match '^paths:') { $inPaths = $true; continue }
         if ($inPaths -and $line -match '^\s+#') { continue }
-        if ($inPaths -and $line -match '^\s+(\S+):\s*$') { $declared = $Matches[1]; break }
+        if ($inPaths -and $line -match '^  (\S+):\s*$') { $declaredPaths += $Matches[1] }
     }
-    if ($declared) { Ok "declared path: $declared" }
+    $declared = $null
+    if ($declaredPaths.Count -gt 0) { $declared = $declaredPaths[0] }
+    if ($declared) {
+        Ok "declared path: $declared"
+        if ($declaredPaths.Count -gt 1) {
+            Note ("ops\mediamtx.yml declares " + $declaredPaths.Count + " paths: " + ($declaredPaths -join ", "))
+            Note "Step 6 below checks the FIRST one only. For another camera, put its path first in MTX_INGEST_PATHS, re-render, and run this again."
+        }
+    }
     else { Bad "no path is declared in ops\mediamtx.yml" ".\ops\make-ingest-config.ps1 -Open" }
 
     $publisher = ($lines | Select-String -Pattern '^\s+- user:' | Select-Object -First 1).Line

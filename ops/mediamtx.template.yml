@@ -19,6 +19,31 @@
 # image.
 #
 # The rendered file is gitignored. The secret lives in .env and nowhere else in git.
+#@
+#@ HOW THIS FILE IS RENDERED — the `#@` convention.
+#@
+#@ A line whose first non-space characters are `#@` is a TEMPLATE DIRECTIVE and never
+#@ reaches ops/mediamtx.yml. Two of them are commands:
+#@
+#@     #@repeat   start of a block rendered once per ingest path
+#@     #@end      end of that block
+#@
+#@ Inside a repeated block __PUBLISH_PATH__ becomes that path and __PUBLISH_USER__ /
+#@ __PUBLISH_PASS__ become its own credentials. Every other `#@` line is a note to
+#@ whoever edits this template.
+#@
+#@ The paths come from MTX_INGEST_PATHS in .env — comma-separated, `app/stream` each:
+#@
+#@     MTX_INGEST_PATHS=phone/live,cam2/live
+#@
+#@ Unset means `phone/live` alone with the unsuffixed MTX_PUBLISH_USER /
+#@ MTX_PUBLISH_PASS, which is what the pilot VM is running now; the Nth path takes
+#@ MTX_PUBLISH_USER_N / MTX_PUBLISH_PASS_N. A THIRD camera is one more entry in that
+#@ list and one more credential pair — not an edit to this file, and not a code change.
+#@
+#@ Every camera gets its own path on purpose. Two publishers on one path is a wrong
+#@ count that nothing in this stack reports: MediaMTX accepts the second publisher,
+#@ the camera worker reads whichever frames arrive, and both cameras look healthy.
 
 logLevel: info
 
@@ -41,6 +66,16 @@ playback: no
 
 authMethod: internal
 authInternalUsers:
+  #@ ONE PUBLISHER ENTRY PER INGEST PATH.
+  #@
+  #@ The block between `#@repeat` and `#@end` below is rendered once for every path in
+  #@ MTX_INGEST_PATHS, carrying that path's own credential pair. `#@` lines are dropped,
+  #@ so a one-path render is byte-for-byte what this file produced before the list
+  #@ existed — the pilot's live `phone/live` stream is untouched by this mechanism.
+  #@
+  #@ The comment below was written when there was exactly one publisher and is kept
+  #@ verbatim: what it records — how -Open works, and that MediaMTX takes RTMP
+  #@ credentials only as query parameters — is true of every entry, not just the first.
   # The phone. Publish only, and only to the one declared path — a stolen credential
   # cannot then be used to read the footage back or to invent new streams.
   #
@@ -51,12 +86,14 @@ authInternalUsers:
   # send them. When that happens the control has to move to the network: restrict the
   # ingest port to the publisher's address instead. `-Open` prints that instruction
   # and refuses to be silent about it.
+  #@repeat
   - user: __PUBLISH_USER__
     pass: __PUBLISH_PASS__
     ips: []
     permissions:
       - action: publish
-        path: phone/live
+        path: __PUBLISH_PATH__
+  #@end
 
   # The camera worker. Anonymous, because the alternative is a second password
   # embedded in the camera's stream URL, which is stored in the database in clear and
@@ -69,8 +106,10 @@ authInternalUsers:
     pass:
     ips: []
     permissions:
+      #@repeat
       - action: read
-        path: phone/live
+        path: __PUBLISH_PATH__
+      #@end
 
 pathDefaults:
   # Streams arrive from a publisher; nothing is pulled from elsewhere.
@@ -98,4 +137,8 @@ paths:
   # configured.
   #
   # The camera reads it back at rtsp://mediamtx:8554/phone/live — same path.
-  phone/live:
+  #@ One key per declared path, rendered from MTX_INGEST_PATHS. Still explicit and
+  #@ still no wildcard, for the reason above: N declared paths, and nothing else.
+  #@repeat
+  __PUBLISH_PATH__:
+  #@end
