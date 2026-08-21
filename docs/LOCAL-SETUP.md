@@ -360,6 +360,17 @@ The stack's own PostgreSQL and Redis publish **no host ports** — they are reac
 only on the compose network — so path B cannot borrow them. Run your own. Containers
 are the least invasive way:
 
+> **Every credential in this section is a throwaway and must never leave your machine.**
+> `sackcount`, `devminio`, `devminiosecret` are chosen to be memorable, not strong, and the
+> containers below bind to `127.0.0.1` so nothing off this machine can reach them anyway.
+>
+> Spelling that out because this repository goes out of its way to stop a weak secret
+> arriving by inertia: `docker-compose.yml` gives **no secret a default** and refuses to
+> interpolate without an env file, deliberately, because the stack has no authentication of
+> its own (risk R-06). A setup guide that shows `PASSWORD=sackcount` with no caveat is
+> exactly the inertia that design exists to prevent — someone copies the block that worked.
+> Values for anything reachable by anyone else are generated, not typed from memory.
+
 ```bash
 docker run -d --name sc-dev-db  -p 127.0.0.1:5432:5432 \
   -e POSTGRES_USER=sackcount -e POSTGRES_PASSWORD=sackcount \
