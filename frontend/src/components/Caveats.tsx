@@ -59,7 +59,16 @@ export const hasCaveats = (load: SessionSummary): boolean =>
  * was the part of the picture the camera watches, and the two do not meet — so every sack was
  * thrown away before it could be counted onto the bed, and the zero above it was never a
  * measurement. It earns its place here by the test above: without it the figure looks like an
- * answer. The list is kept as bare strings, one a line and no comments between them, because
+ * answer.
+ *
+ * `TRUCK_OUTSIDE_WATCHED_PART` is the fourth, added for SAC-78, and it is the only one of them
+ * that replaces a sentence rather than a silence. With no truck bed marked out the system has
+ * to work out where the bed is from a truck it can see, so a watched part drawn to exclude the
+ * truck leaves it with nothing to work from — and the page used to show `NO_TRUCK_BED`, which
+ * tells the operator no truck was ever in shot about footage in which one was. It earns its
+ * place here because without it that wrong sentence is what the page keeps showing.
+ *
+ * The list is kept as bare strings, one a line and no comments between them, because
  * `backend/tests/test_unexplained_zero.py` reads this declaration out of this file to prove
  * the page renders every kind the server writes.
  */
@@ -67,6 +76,7 @@ export const COUNT_NOTE_KINDS = [
   'NO_TRUCK_BED',
   'TRUCK_SEEN_PART_OF_THE_TIME',
   'TRUCK_BED_NOT_WATCHED',
+  'TRUCK_OUTSIDE_WATCHED_PART',
 ]
 
 /**
