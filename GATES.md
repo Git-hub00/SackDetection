@@ -738,9 +738,30 @@ now tracks the half that prose alone cannot enforce.
    Reconciling the blobs needs a transfer route that carries weights.
 2. **No suite was run in-container** for the 2,669 added lines. Verification was confined to
    the deployed artifact deliberately; the suite figures above are from the build host.
-3. **SAC-79's path was verified by import and config load, not end to end on the VM.** The
-   owner's video was not re-uploaded there. `alerts` stood at **195** before deploy, which is
-   the baseline for a delta after the first real upload.
+3. ~~**SAC-79's path was verified by import and config load, not end to end on the VM.**~~
+   **CLOSED the same night, and the original wording is kept above rather than deleted.** A
+   45 s cut of the mill footage was transferred to the VM in eight chunks — `sha256`
+   **`43feb816…e5fc`, identical on both sides**, and the check earned its place: an earlier
+   assembly was silently truncated because one chunk had never arrived, and the hash is what
+   caught it. Posted to the VM's own `POST /api/uploads` with `camera_id=2`, 1,125 frames,
+   completed to session **20**. Measured on the record:
+
+   | | before this release | session 20 |
+   |---|---|---|
+   | `alert_count` | structurally always **0** | **1** |
+   | alert rows | none reachable | 1 |
+   | `COUNTS_FLAGGED_AS_DOUBTFUL` note | none | present |
+
+   And **rendered in real Chromium against the deployed VM**, not merely returned by the API —
+   `http://20.219.133.103/loads/20` shows: *"1 count in this analysis was flagged as doubtful:
+   a sack going onto the truck could not be judged with confidence on track 3 at 2.9s into the
+   video. There is no video to watch back for these: an uploaded file is analysed without
+   anything recording it."* That second sentence is AC-2 — the absent evidence clip stated
+   rather than implied — and it is the half most easily lost, because nothing breaks without it.
+
+   Two `ws://…/ws` 404s appear in the browser console. **Known rig limitation, not a product
+   defect:** the sandbox's outbound proxy strips WebSocket upgrades, proven previously by the
+   API's own log accepting the same handshake from curl and node.
 
 ---
 
