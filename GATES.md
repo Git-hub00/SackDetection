@@ -655,6 +655,95 @@ on this camera's own frames.
 | Independent review | **NOT PERFORMED** — standing deviation. What backs it: the Blocker was reproduced against real footage before the fix, both fixes were verified by restoring the fault, and the model comparison was scored against a tally verified frame by frame. |
 | Gate impact | **G1 unaffected** — no requirement changed. **G5/G6 unchanged.** G6's package is materially better informed: the release notes can now state a measured count error on real footage instead of "unvalidated". |
 
+## The veto dropped, the honest figure lower, and an upload's doubt made visible (2026-08-21)
+
+Two things landed: the reworked counting rules after an independent review returned three
+blockers, and SAC-79. **The accuracy figure in this entry is worse than the one it replaces,
+and that is the entry's main content.**
+
+### A rule was deleted rather than tuned
+
+`38b03ee` added a human-overlap veto — drop a sack detection that overlaps a person, on the
+theory that a carried sack is the person. It is gone, and the 0.83 recall figure it produced
+is withdrawn with it. Three findings, each fatal on its own:
+
+* **A reviewer made it *add* a false count.** Dropping detections re-shuffles tracker ids, so
+  a veto that removes a true positive can hand one sack's history to another. A rule intended
+  to reduce over-counting increased it on a real clip.
+* **It was calibrated on single commit-time frames and ran on every frame.** The threshold was
+  chosen by eye on a handful of stills, then applied 25 times a second.
+* **It could be silently unwired.** The read was `getattr(cfg, "human_veto_iou", 0.0)`, and a
+  fixture that omitted the field made the rule a no-op. **Both 0.0 and 1.0 survived all 1,707
+  tests** — the whole configuration range was unobservable, so no test was measuring it.
+
+The last one is this project's most-repeated shape again: a check that inspects a description
+of a thing rather than the thing itself.
+
+### A message table was missing a row, so doubt about a removal was reported as doubt about a crossing
+
+Found while verifying the merge, not by the author. `UNCERTAIN_EXIT` had no entry in the
+operator-facing message table, so **every doubted removal reached a human described as a
+doubtful crossing** — the wrong direction of the wrong event. Added before merging.
+
+### The measured accuracy, both clips
+
+| clip | precision | recall | note |
+|---|---|---|---|
+| 1 | **1.00** | **1.00** | 9 of 9 |
+| 2 | **0.71** | **0.42** | 12 carried, 6 counted |
+
+**NFR-204's 0.97 floor is not met and is not close.** Recall is the binding half and **it is
+not the model**: carries that went uncounted spent **0–3 frames** with their box centre inside
+a tightly traced bed, against **14–45** for carries that counted — same detector, same
+confidence, same clip. Re-tracing one bed **4% higher** moved recall 0.42 → 0.50 with no code
+change. The shape the operator draws is worth more than every threshold in the system, which is
+why `ops/first-camera.md` leads with it.
+
+### SAC-79 — an upload's alerts stopped being thrown away
+
+`services/uploads.py` persisted `result.notes` and never `result.alerts`, so every FSM alert
+computed on the upload path was discarded by `_trim`. Measured on the owner's clip:
+**`alert_count` 0 → 6.** Alert rows **plus** one `COUNTS_FLAGGED_AS_DOUBTFUL` note, because
+`LoadDetail.tsx` renders `notes` and never reads `detail.alerts` — rows alone would have been
+invisible on the one screen a dispute is settled on. Reads `result.alerts` rather than the
+`on_uncertainty` callback, because that callback receives a wall clock and a replay's only
+locator is `FsmAlert.ts`.
+
+| Field | Value |
+|---|---|
+| Commits | `d28299f` (rework), merge **`e1306a1`**, `9f5ffc1` (SAC-79) on `main` |
+| **Deployed** | **YES — VM commit `f234a5f7`, branch `deploy/9f5ffc1-20260821-024302`.** Tree of `9f5ffc1` minus binaries hashing identically on both sides: **`6600d16e…`, 9,096 entries**. `alembic current` **unmoved** at `f1b3d76c8e59 (head)` — no migration in the delta, verified two ways. `/api/health` **200** through nginx, `db=True`, `redis=True`. **Nine containers up, and `load_settings()` succeeds inside api, upload-worker and camera-workers** — the two new mandatory keys were the predicted failure of this deploy and it did not occur, because compose mounts `./config` from the checkout and the VM holds no `docker-compose.override.yml`. Established before deploying rather than discovered after. Read **from inside the container**: `human_veto_iou` **0 occurrences** anywhere under `/srv`, `max_sack_bed_width_frac` **0.8**, `exit_continuity_iou` **0.01**, container config sha == host repo config sha. Day history **identical before and after**: 19 sessions, 127 count_events, 1 area, 1 camera, 10 media assets. Rollback `:previous` **genuine** — all five image ids are exactly what was `:latest` pre-deploy. `pg_dump` at `/data/backups/predeploy-db-20260821-024405.sql.gz`. `git add -A` was load-bearing a fifth time: the patch left **three** untracked files, not the two expected. |
+| Regressions re-checked on the VM | HUMAN row (track 999001) → `GET /api/sessions/19` **200** with the row **absent from `events[]`**, and the delete **verified by re-reading** (127 rows, 0 at that track). `PUT /api/site {"site_nane":"x"}` → **422 `extra_forbidden`**. `/ws` → **101**. |
+| Suite | **1,728 backend passed / 5 skipped**; **250 frontend**; ruff, ruff format, `python3 -m mypy app` (67 modules), `tsc --noEmit` clean. Counting-engine gate **100% branch** (527 statements / 176 branches, 176 tests) — the gate that was reported green while sitting at 99.23% now has a test enforcing its boundary rather than restating it. |
+| Independent review | **PERFORMED on the accuracy rework**, verdict *land with changes*, **three blockers, all three addressed**, merged only after re-verification in a clean worktree by the reviewer rather than the author. SAC-79 verified independently on the merged tree — **13/13 mutations still caught**. **G4 honoured:** SAC-79's author left it In Review and did not close its own change. |
+| CI | **Never ran — SAC-77, and it is now 192 runs.** Run 192, on this very commit `9f5ffc1`: `created_at == run_started_at == 02:35:34Z`, `updated_at 02:35:38Z`. Four seconds, same signature as run 182. Every figure above is a labelled local reproduction, driven by parsing `ci.yml` rather than a transcription of it. |
+| Gate impact | **G5/G6 unchanged, still AWAITING HUMAN; G7 unreachable.** G1 outstanding at four document versions. **OQ-21 open.** **NFR-204 moved backwards and honestly** — no requirement changed, but the number a reader would quote is lower than last entry's, because last entry's was produced by a rule now deleted. |
+| Open, ticketed | **SAC-77** CI, one org-owner click. **SAC-78** the diagnosis says no truck was in shot when one was — in progress. **SAC-80** *new*: a whole-frame placeholder `fixed_bed_zone` silences **all** of the zero-diagnoses and additionally disarms the sack-width rule, and it is **the live state of the pilot camera** — the state the owner's first real camera test starts from. |
+
+### What the VM would hand a camera in the morning, stated rather than assumed
+
+One area (`id 1`, "Unload point North", `auto_sessions_possible: false`) and one camera
+(`id 2`, RTSP via mediamtx, `is_primary: true`, `status: OFFLINE`, **`counts_sacks: false`**,
+whole-frame `fixed_bed_zone`). So nothing is counting there yet, and the reason is
+configuration rather than fault. Both are the owner's call per `ops/first-camera.md`; SAC-80
+now tracks the half that prose alone cannot enforce.
+
+### Three gaps in this round's verification, named
+
+1. **Model-blob drift on the VM — pre-existing, not introduced here.** The VM tracks 3 `.onnx`
+   files where local tracks 4, a consequence of every transfer excluding `*.onnx`. **It does
+   not affect the camera test:** the two models actually in use match local exactly
+   (`sack-detector-cuval-v1.onnx`, blob `fa8fc47b`, identical; `coco-context-yolov8m.onnx`
+   present and loading). The absent one is the variant the config documents as unusable.
+   Reconciling the blobs needs a transfer route that carries weights.
+2. **No suite was run in-container** for the 2,669 added lines. Verification was confined to
+   the deployed artifact deliberately; the suite figures above are from the build host.
+3. **SAC-79's path was verified by import and config load, not end to end on the VM.** The
+   owner's video was not re-uploaded there. `alerts` stood at **195** before deploy, which is
+   the baseline for a delta after the first real upload.
+
+---
+
 ## Four ways a zero gets explained, and a runbook for the first camera (2026-08-20, late)
 
 Three tickets raised from the previous round's findings, closed by three sessions working
