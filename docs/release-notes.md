@@ -1,8 +1,8 @@
-# Release notes — v1.8-pilot
+# Release notes — v1.9-pilot
 
 | Field | Value |
 |---|---|
-| Version | `1.8-pilot` (supersedes `1.7-pilot`) |
+| Version | `1.9-pilot` (supersedes `1.8-pilot`) |
 | Date | 21 August 2026 |
 | Branch | `main`. Everything in this document is merged; the default-branch click that this row used to be waiting on was made on 20 August (SAC-27). **This row and the two above it were stale for three releases** — the header said `1.5-pilot` while the sections below it had reached `1.7-pilot`, and the branch row described a merge that had already happened. Corrected here rather than quietly, because the version number at the top of a change record is the first thing a G6 reviewer reads. |
 | Running at | `http://20.219.133.103/cameras` — Azure VM `SackDetection`, `Standard_D16as_v5` |
@@ -28,6 +28,73 @@ ships the counting rules — one of them **deleted rather than tuned** — and *
 accuracy figure it reports**, because the higher one was produced by the deleted rule. Every
 section below is cumulative — the earlier findings are kept, not overwritten, because a
 release note that deletes last week's fault list reads as a product that never had one.
+
+---
+
+## v1.9-pilot — the zero stops blaming a truck it threw away itself (SAC-78)
+
+One change, and it is a correction to something the system was *saying* rather than to
+something it was counting.
+
+### What was wrong
+
+When a camera has no truck bed traced, the system has to work out where the bed is by finding
+the truck. If the part of the picture it watches is drawn so the truck falls outside it, the
+truck gets thrown away before anything can be worked out — and the report then said:
+
+> "…and no whole truck was ever in shot for the system to work it out on its own."
+
+A truck **was** in shot. It was found, and then discarded by the shape somebody drew. That
+sentence sends an operator hunting for a truck that was there all along.
+
+This is worse than saying nothing. Saying nothing makes somebody investigate; saying the wrong
+thing confidently makes them investigate the wrong thing, and it sounds like a system that has
+diagnosed itself.
+
+### What it says now
+
+That case gets its own sentence, which tells the operator the opposite: **a truck was in shot,
+and it was outside the part of the picture this camera watches** — with the number of frames it
+was in that position, and a "check that the watched part takes in the whole truck".
+
+**The old sentence is kept wherever it is true.** On your own mill footage the detector finds no
+truck at all, so nothing is discarded and nothing could have been — and that footage still gets
+the original wording. Which also means, stated plainly: **on the detector shipping today this
+new state can never fire.** It is there for a model that can see a lorry.
+
+### Also in this release
+
+* A test of ours was quietly claiming to cover a business rule it only half covers. Found by
+  regenerating the requirement matrix rather than assuming it had not moved. Corrected, and the
+  matrix now comes out exactly as it was.
+
+### Deployed
+
+Verified from outside the process that deployed it: file tree identical to this release on both
+sides (9,097 files hashed), nine services running, health check answering, database schema
+unmoved, and the day's records untouched. The new behaviour was confirmed **inside the running
+containers** and confirmed **absent from the previous images** — because a deploy that updates
+files but not the running program is a deploy that did nothing.
+
+### About the camera tile reading Offline
+
+Nothing is connected to the pilot VM, so Offline is the correct and expected state. Overnight we
+published a test clip to it to rehearse the route a real camera will take, and the tile went
+green and started analysing within seconds; the clip was then stopped, so it is Offline again.
+**There is no phone or camera to go and check** — the alert saying video is missing is the system
+correctly reporting that nothing is publishing to it.
+
+### Known issues
+
+| | |
+|---|---|
+| **CI has never run** — 192 attempts, each dead in about four seconds | SAC-77. One click by an organisation owner |
+| A **whole-frame placeholder truck bed** silences every explanation a zero would carry, and quietly disables one of the accuracy rules — **the current state of the pilot camera** | SAC-80 — the most likely thing to waste a first camera test |
+| Accuracy not certified — all 9 on one clip, 6 of 12 on the other | NFR-204 unmet, DR-102 open |
+| No real camera has ever been connected | the route to the VM is now rehearsed and documented, `ops/first-camera.md` §0b |
+| **Live counting has never been proven on the VM** — only uploads have | it needs a load opened against real records, which is the owner's to run |
+| No login on the dashboard; ports 80 and 1935 answer the internet | R-06 — restricting them needs your own source IP |
+| Nothing on screen says the counts are not production-valid | OQ-21, awaiting a decision |
 
 ---
 

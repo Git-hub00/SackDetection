@@ -655,6 +655,104 @@ on this camera's own frames.
 | Independent review | **NOT PERFORMED** — standing deviation. What backs it: the Blocker was reproduced against real footage before the fix, both fixes were verified by restoring the fault, and the model comparison was scored against a tally verified frame by frame. |
 | Gate impact | **G1 unaffected** — no requirement changed. **G5/G6 unchanged.** G6's package is materially better informed: the release notes can now state a measured count error on real footage instead of "unvalidated". |
 
+## The fifth way a zero gets explained, and the state a camera is actually in (2026-08-21, later)
+
+SAC-78 closed, which was the last of the four findings this round raised that a build could
+close. The other two need a person: SAC-77 one billing click, SAC-80 a next build.
+
+### What it fixes
+
+With **no traced bed** the counting region can only come from a detected vehicle (FS-306), and
+the loading-zone filter discarded a *vehicle* outside the watched part exactly as silently as it
+used to discard a sack. No vehicle survived, no region was derived, and case 1 fired:
+
+> "…and no whole truck was ever in shot for the system to work it out on its own."
+
+A truck **was** in shot. It was detected and thrown away by the operator's own drawn shape.
+That is worse than the silence it replaced: a silent zero makes somebody investigate, and a
+confidently wrong explanation makes them investigate the wrong thing with the authority of a
+system that appears to have diagnosed itself.
+
+### The crux, and why it is the whole feature
+
+`_would_have_been_tracked_as_a_vehicle` asks the **vehicle tracker itself** — its own
+`class_name` and its own `activation_confidence` — which are exactly the two conditions
+`VehicleTracker.update` filters on. Both near-misses would have made the new note lie in the
+same direction, blaming an operator's drawing for something else:
+
+* the `road_vehicle` **presence category** answers a different question and never feeds the region;
+* a vehicle box **below activation confidence** would have been dropped by the tracker whether
+  the watched part kept it or not — counting it fires the note where the truck was never trackable.
+
+**Case 1 keeps its wording where it is true**, which is the case measured on the owner's real
+footage: the shipped detector has no `vehicle` class, so nothing is discarded and the share stays
+below any positive threshold. That is also the honest limit of this change — **the new state is
+unreachable on the shipped model.** Correct code for a configuration this detector cannot
+presently produce.
+
+| Field | Value |
+|---|---|
+| Commits | `0a515a7`…`62baa87` on `sac-78-vehicle-discarded-by-watched-part`, merged as **`117e9ae`** (PR #12) |
+| Independent review | **PERFORMED.** Verdict *land*. Gates and mutations re-run by the reviewer rather than read: **7 of 7 mutations killed** on a green baseline of 250, counts agreeing with the author's table on all seven. The author left the PR open and unapproved; the reviewer merged it. |
+| Suite | **1,754 backend passed / 5 skipped**; **252 frontend**; ruff, ruff format, `python3 -m mypy app` (67 files), `tsc --noEmit` clean |
+| **Deployed** | **YES — VM `4f65f941`, branch `deploy/117e9ae-20260821-041458`.** Tree minus binaries hashing identically both sides: **`cde91d7e…`, 9,097 entries**, `dirty=0`. `alembic` **unmoved** at `f1b3d76c8e59` — no migration in the delta, verified by diffing the `versions/` listings rather than by assuming. `/api/health` **200**, db and redis true. **9/9 containers**, `load_settings()` succeeding **inside** api, upload-worker and camera-workers, with **0** tracebacks in any of the three since start. `git add -A` earned its keep a sixth time: `git apply` left 11 modified **plus one untracked** directory. |
+| SAC-78 proven in the **image**, both directions | `frames_with_vehicle_outside_zone`, `NOTE_TRUCK_NOT_WATCHED = "TRUCK_OUTSIDE_WATCHED_PART"` and `VEHICLE_SHARE_THAT_MEANS_THE_TRUCK_WAS_SHUT_OUT = 0.2` all present in the running **api** and **camera-workers** — and **all three absent from the `:previous` images**. A deploy that updates a checkout and not the image is a deploy that did nothing, and the negative half is what rules that out. |
+| History | `sessions 20→20`, `count_events 134→134`, areas/cameras/media unchanged. Session 20 — last night's upload — intact: `alert_count` **1**, notes `['UPLOAD_SOURCE','COUNTS_FLAGGED_AS_DOUBTFUL']`. |
+| CI | **Never ran — SAC-77.** Runs are created and die in 1–3 s with 404 logs, on `main` too, including docs-only commits. Every figure above is a labelled local reproduction. |
+| Open, ticketed | **SAC-77** CI, one org-owner click. **SAC-80** the whole-frame placeholder bed — silences *all* the zero states and disarms the sack-width rule, and it is the live state of the pilot camera. |
+
+### A figure of mine was wrong, and the reconciliation is the useful part
+
+I briefed the deploy to expect **127** `count_events`. It measured **134** and, instead of
+reporting a failure, reconciled it: rows in sessions 2–19 total **exactly 127**, and session 20
+— the upload I ran a few hours earlier — contributes **7**. My 127 was a *pre-session-20*
+baseline that I then reused as a post-session-20 expectation. The right response to a
+mismatched expectation is to find out which half is wrong, and this one found it.
+
+### Camera 2 reads OFFLINE, and it is not the phone
+
+The deploy reports camera 2 falling from `OK` to `OFFLINE`, with mediamtx answering `DESCRIBE
+… 404` and the worker logging `stream_waiting_for_publisher`, and suggests the owner check the
+phone. **That attribution is wrong and is corrected here rather than passed on.**
+
+There was no phone. Earlier the same night I published a 45 s clip to `phone/live` from inside
+the api container, to rehearse the exact chain a mill-LAN camera will use, and then **stopped it
+deliberately** as cleanup. So:
+
+* camera 2 was `OFFLINE` before that rehearsal — that is its resting state, since nothing is
+  connected to this VM;
+* the `OK` and `fps 15.08` the deploy saw pre-deploy were **produced by my publisher**;
+* the `OFFLINE` afterwards is the true state returning, not a regression from the deploy;
+* alert **198 `MISSING_VIDEO`** on camera 2 is the correct report of that, raised when
+  camera-workers restarted and found no publisher.
+
+Nothing about the deploy dropped a stream, and there is no phone for the owner to go and check.
+
+### What the rehearsal did establish, and where it stopped
+
+Measured on the VM, because the mill-LAN → Azure hop is the step most likely to decide whether
+a first camera test works at all:
+
+| | |
+|---|---|
+| RTMP ingest | mediamtx up 22 h, **1935 published**, security group **allows inbound 1935** |
+| Path and auth | **`phone/live`**, one publish account and one read account, credentials read from the VM's own `.env` and never into a log |
+| Publishing | accepted; ffmpeg held **~1.05× real time** stream-copying H.264 into FLV |
+| Pickup | camera 2 **`OFFLINE` → `OK`**, and the worker analysing it about every 100 ms |
+
+`ops/first-camera.md` §0b now carries the exact command, including the three traps whose
+symptoms look like other faults: UDP transport smearing the picture like a detector problem,
+camera audio codecs FLV cannot carry, and H.265 — the likely default on this camera model —
+being un-stream-copyable into FLV at all.
+
+**It stopped short of a live count.** That needs `counts_sacks` switched on and a load opened,
+which writes into the owner's own records, and it was refused as a state-changing action on
+their live data. So live *counting* on the VM remains unproven; the upload path is proven end to
+end there, in a browser. Camera 2 was left exactly as found — `counts_sacks: false`, placeholder
+bed untouched.
+
+---
+
 ## The veto dropped, the honest figure lower, and an upload's doubt made visible (2026-08-21)
 
 Two things landed: the reworked counting rules after an independent review returned three
