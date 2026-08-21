@@ -25,9 +25,48 @@ from app.services.events import CommitResult, EventDraft
 from app.services.session_manager import ASSIGNMENT_CHANNEL
 from app.vision.camera_worker import (
     NO_SESSION,
+    UNCERTAINTY_MESSAGES,
     AssignmentListener,
     SessionGatedSink,
 )
+
+
+class TestEveryEngineAlertReachesTheOperator:
+    """The seam that makes a refused count visible on a LIVE camera.
+
+    `pipeline._process` hands every `FsmAlert` to `on_uncertainty`, which looks the code
+    up here and asks `AlertService.raise_uncertainty` for a row. `raise_uncertainty`
+    refuses a code that is not in the FS-601 catalogue — and `on_uncertainty` catches
+    everything, so the refusal would become one `uncertainty_alert_failed` log line and
+    no alert. An operator would see nothing at all.
+
+    That matters most for `max_sack_bed_width_frac`, the one rule in this product that
+    removes a sack from somebody's count. Its refusal is recorded twice: a note, which
+    only `services/uploads.py` reads, and an alert, which is the live path's ONLY record
+    of it — `camera_worker` reads `result.notes` nowhere and `PipelineResult._trim`
+    discards them. So this route is the whole visibility guarantee on a real camera, and
+    a code the engine can emit but this path cannot raise would silently remove it.
+    """
+
+    def test_no_code_the_engine_can_emit_is_unraisable(self) -> None:
+        from typing import get_args
+
+        from app.services.alerts import CATALOGUE
+        from app.vision.counting_fsm import AlertCode
+
+        for code in get_args(AlertCode):
+            assert code in CATALOGUE, f"{code} would raise ValueError in raise_uncertainty"
+            assert code in UNCERTAINTY_MESSAGES, f"{code} would reach an operator unexplained"
+
+    def test_the_width_refusal_uses_a_code_this_path_can_raise(self) -> None:
+        """Named separately from the loop above, because this is the code that carries a
+        count REMOVAL to an operator and a rename that lost it would pass the loop."""
+        from app.services.alerts import CATALOGUE
+
+        assert "UNCERTAIN_CROSSING" in CATALOGUE
+        assert UNCERTAINTY_MESSAGES["UNCERTAIN_CROSSING"] == (
+            "A sack crossing could not be judged with confidence"
+        )
 
 
 class Recorder:

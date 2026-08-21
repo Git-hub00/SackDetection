@@ -114,6 +114,47 @@ def interior_zone(vehicle_bbox: BBox, bed_band: tuple[float, float], bed_inset: 
     return Box(zx1 + dx, zy1 + dy, zx2 - dx, zy2 - dy)
 
 
+def width_fraction(bbox: BBox, zone: Box) -> float:
+    """How much of ``zone``'s width this box spans. 0.0 when the zone is unusable.
+
+    One sack is a bounded fraction of a truck bed, and a bed the operator traced is the
+    one thing about the truck somebody measured. A box that spans most of it is the load,
+    or the tarpaulin over it, or the bed itself.
+
+    A ratio rather than a pixel bound, because pixels are a property of the encoder and
+    this is a property of the truck. Measured across the owner's two cameras, whose
+    frames are 352x288 and 478x268 and whose sacks occupy very different pixel areas:
+
+        clip 1, the nine boxes that counted       0.23 - 0.36 of the bed width
+        clip 2, the boxes that counted correctly  0.47 - 0.65
+        clip 2, the standing pile                 0.85 - 1.00
+        clip 2, widest tracked box in the bed     1.043
+
+    Each of those is the fraction on the frame the count was COMMITTED on, except the
+    last, which is a maximum over every frame. The two are different populations and
+    `FsmParams.max_sack_bed_width_frac` says why conflating them would misstate the
+    margin.
+
+    **The geometric argument does not survive these numbers, and the numbers win.** A
+    50 kg woven sack is about 0.9 m against a bed 2.2-2.4 m wide, which says "under 40%"
+    — and clip 2's real carries measure 0.47-0.65, because that camera sits close to the
+    tailgate and a sack nearer the lens is wider in the picture than the same sack on the
+    far side of the bed. So this is not a physical constant expressed as a ratio; it is a
+    per-installation number with a measured spread, which is why the bound that uses it
+    is config and why `FsmParams.max_sack_bed_width_frac` records how close the shipped
+    value sits to losing a real count.
+
+    Returns a fraction, not a verdict: the threshold is a config value and belongs to
+    the caller, and a pure ratio is what a test can pin exactly.
+    """
+    width = zone.x2 - zone.x1
+    if width <= 0.0:
+        # A degenerate zone means "no measurement of the bed this frame", and a rule
+        # that answered anyway would silently throw every detection away.
+        return 0.0
+    return max(0.0, bbox[2] - bbox[0]) / width
+
+
 def polygon_area(polygon: list[Point]) -> float:
     """Shoelace area in px². Used to refuse a calibration too small to hold a sack."""
     if len(polygon) < 3:

@@ -148,6 +148,34 @@ def test_missing_key_fails(tmp_path: Path) -> None:
         load_settings(_write(tmp_path, data))
 
 
+def test_the_keys_that_change_the_count_have_no_default(tmp_path: Path) -> None:
+    """A rule that removes a count may not arrive by default on an upgrade.
+
+    Three keys decide what the counting engine will and will not book:
+    `pipeline.max_sack_bed_width_frac` declines a +1, and `fsm.ghost_footprint_iou` and
+    `fsm.exit_continuity_iou` decide which counts get flagged. All three are declared
+    without a default, so a deployment whose `config.yaml` predates one of them fails to
+    start rather than silently acquiring it.
+
+    This is pinned because the version of this feature that was reviewed had exactly the
+    opposite arrangement: the two keys that only flagged were mandatory, and the one that
+    REMOVED counts carried `default=0.35` and was read through `getattr(..., 0.0)` — so
+    it switched itself on for every existing site, and both its on and its off value
+    passed the whole suite. `test_missing_key_fails` above does not cover these: it
+    proves the loader rejects one missing key, not that these particular keys are among
+    the ones it would reject.
+    """
+    for section, key in (
+        ("pipeline", "max_sack_bed_width_frac"),
+        ("fsm", "ghost_footprint_iou"),
+        ("fsm", "exit_continuity_iou"),
+    ):
+        data = _repo_config_dict()
+        del data[section][key]
+        with pytest.raises(SettingsError, match=key):
+            load_settings(_write(tmp_path, data))
+
+
 def test_unknown_root_key_fails(tmp_path: Path) -> None:
     data = _repo_config_dict()
     data["surprise"] = {"x": 1}

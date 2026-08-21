@@ -56,6 +56,22 @@ class PipelineCfg(_Section):
     reconnect_max_s: float = Field(gt=0)
     idle_poll_s: float = Field(gt=0)
     min_analysis_fps: float = Field(ge=0)
+    #: SAC-77. Widest a single sack box may be, as a fraction of the width of a bed the
+    #: operator TRACED (FS-103), before a +1 on it is DECLINED at commit time. 0 disables
+    #: the rule; it never applies without a traced bed — `VehicleZone.bed_traced` is what
+    #: enforces that, and `FsmParams.max_sack_bed_width_frac` carries the measurement and
+    #: the sweep behind the shipped value.
+    #:
+    #: Declined at commit time, not filtered before tracking: the box stays in the
+    #: tracker and the same track can be declined on one frame and counted on a later
+    #: one. Clip 2 does exactly that — track 15 is declined at 116.0 s and counted at
+    #: 117.1 s. An earlier draft of this rule did throw the box away ahead of tracking,
+    #: and the comment describing that outlived it by a commit.
+    #:
+    #: No default, deliberately, like `min_analysis_fps` above: this key changes the
+    #: number a mill acts on, and an existing deployment whose config predates it must
+    #: fail to start rather than silently acquire a rule that removes counts.
+    max_sack_bed_width_frac: float = Field(ge=0.0, le=4.0)
 
 
 class FsmCfg(_Section):
@@ -72,6 +88,11 @@ class FsmCfg(_Section):
     lost_retention_s: float = Field(gt=0)
     #: 0 disables the re-detected-ghost check; see FsmParams.ghost_footprint_iou.
     ghost_footprint_iou: float = Field(ge=0, le=1)
+    #: 0 disables the exit-continuity check; see FsmParams.exit_continuity_iou for the
+    #: measurement behind the default and the count it was wrong about. No default here
+    #: either — a key that changes which counts are flagged is a key an operator has to
+    #: have written down, and a missing one stops the process instead of guessing.
+    exit_continuity_iou: float = Field(ge=0, le=1)
 
 
 class TrackerCfg(_Section):

@@ -53,12 +53,19 @@ def sack_bbox(track_id: int, bbox: tuple[float, float, float, float], conf: floa
 class Harness:
     """Drives the FSM with a scripted clock and collects outputs."""
 
-    def __init__(self, params: FsmParams | None = None) -> None:
+    def __init__(
+        self, params: FsmParams | None = None, *, vehicles: list[VehicleZone] | None = None
+    ) -> None:
         self.fsm = CountingFsm(params or FsmParams())
         self.t = 0.0
         self.events: list = []
         self.alerts: list = []
         self.notes: list = []
+        #: The zones a step uses when it does not name its own. Defaults to the
+        #: vehicle-DERIVED zone, because that is the product's default mode: a test that
+        #: needs a bed the operator traced has to say so, which is the whole restriction
+        #: on `max_sack_bed_width_frac` made visible in every test that relies on it.
+        self.vehicles = vehicles
 
     def step(
         self,
@@ -68,7 +75,7 @@ class Harness:
     ) -> StepResult:
         self.t += dt
         if vehicles is None:
-            vehicles = [va()]
+            vehicles = self.vehicles if self.vehicles is not None else [va()]
         result = self.fsm.step(FrameInput(ts=self.t, sacks=sacks, vehicles=vehicles))
         self.events.extend(result.events)
         self.alerts.extend(result.alerts)
@@ -105,6 +112,29 @@ def drive_to_counted(h: Harness, track_id: int = 1, at=IN_A, vehicles=None) -> N
     h.step([sack(track_id, OUT)], vehicles)
     for _ in range(17):  # entry frame + 1.5 s dwell + margin
         h.step([sack(track_id, at)], vehicles)
+
+
+#: Just clear of ZONE_A's top edge, reachable from IN_A without teleporting.
+JUST_OUT_A = (150.0, 88.0)
+
+
+def walk_out(h: Harness, track_id: int = 1, *, conf: float = 0.9, step: float = 10.0):
+    """Carry the box out of ZONE_A the way a sack actually leaves: continuously.
+
+    Most fixtures here jump straight from `IN_A` to `OUT`, which is 5 box-diagonals in
+    one 0.1 s frame — convenient, and not a thing a sack can do. That was harmless while
+    nothing looked at *how* a box left, and it is not any more: `_flag_exit_discontinuity`
+    reads a jump as "the tracker put this id on something else" and flags the removal. So
+    the two tests that assert an exact alert COUNT walk the box out instead, and keep
+    their exact assertions rather than being loosened to accommodate the fixture.
+
+    Returns the position it stopped at, which is outside every zone.
+    """
+    y = IN_A[1]
+    while y > JUST_OUT_A[1]:
+        y = max(JUST_OUT_A[1], y - step)
+        h.step([sack(track_id, (IN_A[0], y), conf=conf)])
+    return JUST_OUT_A
 
 
 # ── BR-01: clean load counts exactly once ─────────────────────────────────
@@ -265,8 +295,9 @@ def test_loss_from_counted_inside_keeps_count_silently() -> None:
 def test_loss_from_exit_pending_raises_uncertain_exit_count_stands() -> None:
     h = Harness()
     drive_to_counted(h)
-    for _ in range(5):
-        h.step([sack(1, OUT)])
+    out = walk_out(h)
+    for _ in range(4):
+        h.step([sack(1, out)])
     for _ in range(30):
         h.step([])
     assert h.alert_codes() == ["UNCERTAIN_EXIT"]
@@ -362,13 +393,14 @@ def test_low_confidence_decision_raises_uncertainty_once_then_recovers() -> None
 def test_low_confidence_exit_raises_uncertain_exit_then_removes() -> None:
     h = Harness()
     drive_to_counted(h)
+    out = walk_out(h, conf=0.5)
     for _ in range(35):  # two exit-decision cycles at low confidence
-        h.step([sack(1, OUT, conf=0.5)])
+        h.step([sack(1, out, conf=0.5)])
     assert h.removes() == []
     assert "UNCERTAIN_EXIT" in h.alert_codes()
     assert h.alert_codes().count("UNCERTAIN_EXIT") == 1
     for _ in range(16):
-        h.step([sack(1, OUT, conf=0.9)])
+        h.step([sack(1, out, conf=0.9)])
     assert len(h.removes()) == 1
 
 
@@ -1199,11 +1231,13 @@ def test_config_mapping_is_asserted_not_coincidence() -> None:
         alert_cooldown_s = 9.0
         lost_retention_s = 60.0
         ghost_footprint_iou = 0.42
+        exit_continuity_iou = 0.31
 
     class Pipeline:
         fps = 5
         conf_display = 0.3
         conf_commit = 0.55
+        max_sack_bed_width_frac = 0.62
 
     params = FsmParams.from_config(Fsm(), Pipeline())
     assert params.nominal_interval_s == pytest.approx(0.2)
@@ -1213,6 +1247,8 @@ def test_config_mapping_is_asserted_not_coincidence() -> None:
     assert params.iou_ambig == 0.7 and params.iou_ambig_exit_margin == 0.2
     assert params.alert_cooldown_s == 9.0 and params.lost_retention_s == 60.0
     assert params.ghost_footprint_iou == 0.42
+    assert params.exit_continuity_iou == 0.31
+    assert params.max_sack_bed_width_frac == 0.62
 
 
 def test_nominal_interval_can_be_updated_when_the_sampler_sheds() -> None:
@@ -1357,3 +1393,435 @@ class TestASackCountsWithoutSettling:
             h.step([sack(1, OUT)], dt=interval)
             h.step([sack(1, OUT)], dt=interval)
             assert not h.loads(), f"a one-frame touch counted at interval {interval}"
+
+
+# ── The exit whose box jumped: flagged, and not blocked ────────────────────
+#
+# Measured on the owner's clip 1. A sack counted at t=35.3 s had its id jump at t=41.26
+# from a box centred (218,161) to one centred (315,210) — the NEXT sack, still being
+# carried up outside the bed, zero overlap, one frame apart. The engine read that as the
+# counted sack leaving and booked −1 at t=42.8, and FS-304 then refused the second
+# sack's +1 as a duplicate. LOAD stayed right at 9; NET came out 8 against a true 9.
+#
+# The rule below flags that −1 and lets it stand. Blocking it was implemented and
+# measured first: it fixes clip 1's NET exactly, and it rests on an overlap distribution
+# taken on the UPLOAD path at 12 fps while the deployed live path analyses at about 1.8,
+# where a genuine exit can legitimately have no overlap between looks — and neither clip
+# contains one genuine removal to check that against. See `_flag_exit_discontinuity`.
+
+
+def test_a_jumped_exit_is_flagged_and_the_count_still_stands() -> None:
+    h = Harness()
+    drive_to_counted(h)
+    for _ in range(20):
+        h.step([sack(1, OUT)])  # a teleport: 5 box-diagonals in one frame
+    assert h.alert_codes().count("UNCERTAIN_EXIT") == 1
+    assert len(h.removes()) == 1, "flagged, not blocked"
+
+
+def test_a_continuous_exit_is_not_flagged() -> None:
+    h = Harness()
+    drive_to_counted(h)
+    out = walk_out(h)
+    for _ in range(20):
+        h.step([sack(1, out)])
+    assert h.alert_codes() == []
+    assert len(h.removes()) == 1
+
+
+#: Two more points in no zone, far from each other and from OUT, so a box moving
+#: between them has zero overlap with where it just was.
+OUT_FAR = (50.0, 250.0)
+OUT_FARTHER = (330.0, 250.0)
+
+
+def test_the_flag_is_raised_once_per_episode_not_once_per_cooldown() -> None:
+    """One clip-bearing alert per EPISODE, the same promise `exit_frozen_alerted`
+    makes. An id that bounces between objects raises a fresh alert — and a fresh
+    evidence clip — every cooldown without the latch, for one unresolved doubt.
+
+    `t_confirm_out_s` is set past the run so the episode cannot end by the removal
+    completing; the point under test is what happens while it is still open.
+    """
+    h = Harness(FsmParams(t_confirm_out_s=1000.0))
+    drive_to_counted(h)
+    for _ in range(40):  # 12 s of bouncing, well past alert_cooldown_s = 5
+        h.step([sack(1, OUT)])
+        h.step([sack(1, OUT_FAR)])
+        h.step([sack(1, OUT_FARTHER)])
+    assert h.removes() == []
+    assert h.alert_codes().count("UNCERTAIN_EXIT") == 1
+
+
+def test_an_exit_at_exactly_the_continuity_threshold_is_not_flagged() -> None:
+    """The boundary, pinned with geometry rather than a round number: the small box is
+    wholly inside the large one and a fifth of its area, so the overlap is exactly
+    0.2 — and its CENTRE is above the zone, which is what makes it an exit at all.
+
+    Run at a threshold of 0.2 rather than the shipped 0.01, because it is the comparison
+    that is under test and not the default. What the default is, and why it is not 0.2,
+    is `test_a_fast_but_continuous_exit_is_not_flagged` below."""
+    h = Harness(FsmParams(exit_continuity_iou=0.2))
+    tall = (140.0, 60.0, 160.0, 160.0)  # centre (150,110): inside ZONE_A
+    slice_ = (140.0, 60.0, 160.0, 80.0)  # centre (150,70): outside, 1/5 of the area
+    from app.vision.geometry import iou as _iou
+
+    assert _iou(slice_, tall) == pytest.approx(0.2)
+    h.step([sack_bbox(1, (40.0, 40.0, 60.0, 60.0))])
+    for _ in range(17):
+        h.step([sack_bbox(1, tall)])
+    assert len(h.loads()) == 1
+    h.step([sack_bbox(1, slice_)])
+    assert h.alert_codes() == []
+
+
+def test_the_latch_clears_when_the_sack_is_seen_back_on_the_bed() -> None:
+    h = Harness(FsmParams(alert_cooldown_s=0.0))
+    drive_to_counted(h)
+    h.step([sack(1, OUT)])  # jump out: flagged
+    assert h.alert_codes().count("UNCERTAIN_EXIT") == 1
+    for _ in range(3):
+        h.step([sack(1, IN_A)])  # back on the bed: the latch clears
+    for _ in range(20):
+        h.step([sack(1, OUT)])  # a second jump must be flagged again
+    assert h.alert_codes().count("UNCERTAIN_EXIT") == 2
+
+
+def test_the_latch_clears_when_the_sack_is_loaded_again() -> None:
+    """The route that carried a stale latch. A −1 completes, the same sack is put back
+    on and earns a fresh +1, and then leaves again on a jumped box: that second removal
+    is a new doubt and has to be flagged as one."""
+    h = Harness(FsmParams(alert_cooldown_s=0.0))
+    drive_to_counted(h)
+    for _ in range(20):
+        h.step([sack(1, OUT)])  # flagged, and the −1 completes
+    assert len(h.removes()) == 1
+    assert h.alert_codes().count("UNCERTAIN_EXIT") == 1
+    for _ in range(17):
+        h.step([sack(1, IN_B)], vehicles=[vb()])  # re-loaded onto another vehicle
+    assert len(h.loads()) == 2
+    for _ in range(20):
+        h.step([sack(1, OUT)], vehicles=[vb()])
+    assert h.alert_codes().count("UNCERTAIN_EXIT") == 2
+
+
+def test_the_latch_clears_after_a_track_loss() -> None:
+    """A re-identification is the tracker vouching for the identity again, and the
+    dwell is re-earned from zero — so the next jump is a new episode."""
+    h = Harness(FsmParams(alert_cooldown_s=0.0))
+    drive_to_counted(h)
+    h.step([sack(1, OUT)])
+    assert h.alert_codes().count("UNCERTAIN_EXIT") == 1
+    for _ in range(30):
+        h.step([])  # lost from EXIT_PENDING (raises its own UNCERTAIN_EXIT)
+    assert h.state(1) == "LOST_FROM_EXIT_PENDING"
+    # Re-identified while still OUTSIDE, and somewhere else again. Coming back INSIDE
+    # would clear the latch by the other route and prove nothing about this one.
+    h.step([sack(1, OUT_FAR)])
+    assert h.alert_codes().count("UNCERTAIN_EXIT") == 3
+
+
+def test_the_alert_cooldown_still_applies_to_the_flag() -> None:
+    """A clip-bearing alert per track per cooldown, like every other one. The doubt is
+    latched either way, so a cooled-down flag is silent rather than deferred."""
+    h = Harness(FsmParams(alert_cooldown_s=100.0))
+    drive_to_counted(h)
+    h.step([sack(1, IN_A, conf=0.5)])
+    for _ in range(14):
+        h.step([sack(1, IN_A)])
+    h.fsm.tracks[1].last_alert_ts = h.t  # something alerted just now
+    for _ in range(20):
+        h.step([sack(1, OUT)])
+    assert h.alert_codes().count("UNCERTAIN_EXIT") == 0
+    assert h.fsm.tracks[1].exit_unverified is True
+
+
+def test_zero_disables_the_flag() -> None:
+    h = Harness(FsmParams(exit_continuity_iou=0.0))
+    drive_to_counted(h)
+    for _ in range(20):
+        h.step([sack(1, OUT)])
+    assert h.alert_codes() == []
+    assert len(h.removes()) == 1
+
+
+def test_the_flag_names_the_overlap_it_measured() -> None:
+    """A reviewer opening the alert has to be able to tell this apart from the two
+    other things that raise UNCERTAIN_EXIT."""
+    h = Harness()
+    drive_to_counted(h)
+    h.step([sack(1, OUT)])
+    detail = h.alerts[0].detail
+    assert "jumping" in detail and "0.00" in detail
+
+
+def test_the_config_default_enables_the_flag() -> None:
+    from app.core.settings import load_settings
+
+    assert load_settings().fsm.exit_continuity_iou > 0.0
+
+
+# ── A box too wide to be one sack, on a bed somebody measured ──────────────
+#
+# Measured on the owner's two cameras: the boxes that counted CORRECTLY span 0.23-0.36
+# (clip 1) and 0.47-0.65 (clip 2) of the operator's traced bed at the frame they commit
+# on, while the standing pile spans 0.85-1.00 and the widest tracked box ever seen inside
+# clip 2's bed spans 1.043. Two of clip 2's wrong counts were the pile boxed as one sack.
+#
+# The rule applies to a TRACED bed and to nothing else, so every test here has to say so
+# — `traced_a()` rather than `va()`. That is the point: the default FS-306 zone is 0.9 x
+# a detected truck box, and a rule that declines counts is not allowed a denominator the
+# detector chose.
+#
+# TRACED_A is 100 px wide, so a box's width in pixels IS its percentage of the bed.
+
+
+def traced_a(occl: float = 0.0) -> VehicleZone:
+    """ZONE_A as a bed the operator drew (FS-103), not one derived from a detection."""
+    return VehicleZone(vehicle_key="Traced bed", zone=ZONE_A, occlusion_frac=occl, bed_traced=True)
+
+
+def traced_b() -> VehicleZone:
+    """ZONE_B, 120 px wide against ZONE_A's 100, also traced."""
+    return VehicleZone(vehicle_key="Traced bed B", zone=ZONE_B, bed_traced=True)
+
+
+#: 0.85 of TRACED_A: the standing pile. Centre (150,150), inside.
+WIDE = (107.5, 140.0, 192.5, 160.0)
+#: 0.30 of TRACED_A: one sack. Same centre, so it is the same approach.
+NARROW = (135.0, 140.0, 165.0, 160.0)
+#: Somewhere in no zone, to break an attempt off.
+AWAY = (40.0, 40.0, 60.0, 60.0)
+
+
+def approach(h: Harness, bbox, *, frames: int, conf: float = 0.9, vehicles=None) -> None:
+    """One frame outside, then `frames` frames on this box inside the bed."""
+    h.step([sack_bbox(1, AWAY)], vehicles)
+    for _ in range(frames):
+        h.step([sack_bbox(1, bbox, conf=conf)], vehicles)
+
+
+def test_a_box_spanning_most_of_the_bed_is_not_counted() -> None:
+    h = Harness(vehicles=[traced_a()])
+    approach(h, WIDE, frames=20)
+    assert h.loads() == []
+
+
+def test_the_decline_is_recorded_on_the_session_record() -> None:
+    """The note is what an upload keeps: `services/uploads.py` is the only reader of
+    `result.notes` in the tree. It names the bed the refusal was measured against,
+    because a record that cannot say which truck it is about is not a record."""
+    h = Harness(vehicles=[traced_a()])
+    approach(h, WIDE, frames=20)
+    assert [(n.kind, n.track_id, n.vehicle_key) for n in h.notes] == [
+        ("TOO_WIDE_FOR_ONE_SACK", 1, "Traced bed")
+    ]
+
+
+def test_the_decline_is_also_raised_as_an_alert() -> None:
+    """The alert is what a LIVE camera keeps, and nothing else on that path does.
+
+    `camera_worker.py` wires `on_uncertainty` to the alert service and reads
+    `result.notes` nowhere; `PipelineResult._trim` then discards them. So a note alone
+    would mean a refused +1 on a real camera produced no note, no alert and no log line
+    — a rule that removes a sack from an operator's count in silence, on the one path
+    that is not a test. The detail names the measurement so a reviewer can tell it from
+    the confidence gate's alert, which shares the code.
+    """
+    h = Harness(vehicles=[traced_a()])
+    approach(h, WIDE, frames=20)
+    assert [a.code for a in h.alerts] == ["UNCERTAIN_CROSSING"]
+    assert h.alerts[0].vehicle_key == "Traced bed"
+    assert "0.85 of the traced bed" in h.alerts[0].detail
+    assert "confidence" not in h.alerts[0].detail
+
+
+def test_the_record_is_once_per_attempt_not_once_per_frame() -> None:
+    """The pile sits in the bed for minutes. One record per attempt, like the
+    confidence gate, or the review queue fills with the same box."""
+    h = Harness(vehicles=[traced_a()])
+    approach(h, WIDE, frames=60)
+    assert len(h.notes) == 1
+    assert len(h.alerts) == 1
+
+
+def test_a_second_attempt_leaves_a_second_record() -> None:
+    """The latch is per ATTEMPT, and it was never cleared when one ended.
+
+    Two approaches, broken apart by the box leaving the bed. A pile refused on the first
+    and a real sack refused on the second are two refusals about two different objects,
+    and a record that mentioned only the first would hide the one that cost a count.
+    """
+    h = Harness(vehicles=[traced_a()])
+    approach(h, WIDE, frames=20)
+    assert len(h.notes) == 1
+    for _ in range(3):
+        h.step([sack_bbox(1, AWAY)])  # out of the bed: the attempt is abandoned
+    for _ in range(20):
+        h.step([sack_bbox(1, WIDE)])
+    assert len(h.notes) == 2
+    assert len(h.alerts) == 2
+
+
+def test_a_box_at_exactly_the_bound_still_counts() -> None:
+    """Inclusive at the bound: 80 px of a 100 px bed is 0.80, which is allowed."""
+    h = Harness(vehicles=[traced_a()])
+    at_bound = (110.0, 140.0, 190.0, 160.0)
+    from app.vision.geometry import width_fraction
+
+    assert width_fraction(at_bound, ZONE_A) == pytest.approx(0.80)
+    approach(h, at_bound, frames=20)
+    assert len(h.loads()) == 1
+    assert h.notes == []
+    assert h.alerts == []
+
+
+def test_a_box_that_resolves_into_one_sack_is_counted_after_all() -> None:
+    """Declining, not deleting. The pile box sometimes shrinks onto a single sack, and
+    that sack has not been counted — refusing it forever would be a lost load. The box
+    stays in tracking throughout, which is why the same track can carry a refusal and a
+    count minutes apart; clip 2's track 15 does exactly that."""
+    h = Harness(vehicles=[traced_a()])
+    approach(h, WIDE, frames=20)
+    assert h.loads() == []
+    for _ in range(20):
+        h.step([sack_bbox(1, NARROW)])
+    assert len(h.loads()) == 1
+
+
+def test_the_retry_has_to_earn_a_fresh_dwell() -> None:
+    """A refusal resets the dwell, and the difference is a whole rule.
+
+    Without the reset the dwell stays parked past `t_confirm_in_s`, so the first narrow
+    frame after a refusal commits instantly — turning "one sack was in the bed for 1.5 s"
+    into "a pile was there for 1.5 s and then a sack appeared". The pile shrinking onto
+    one sack for a single frame would count it.
+    """
+    h = Harness(vehicles=[traced_a()])
+    # Exactly to the decision, so the refusal lands on the last frame of the approach and
+    # the dwell that follows is the one under test rather than whatever was left over.
+    approach(h, WIDE, frames=16)
+    assert [n.kind for n in h.notes] == ["TOO_WIDE_FOR_ONE_SACK"], "the refusal just fired"
+    for _ in range(14):
+        h.step([sack_bbox(1, NARROW)])
+    assert h.loads() == [], "1.4 s on a narrow box is not yet 1.5 s of presence"
+    h.step([sack_bbox(1, NARROW)])
+    assert len(h.loads()) == 1, "the dwell was re-earned from zero, and then it counts"
+
+
+def test_the_box_judged_is_the_one_this_frame_not_the_one_before() -> None:
+    """Which frame's box is on trial, pinned.
+
+    `_step_track` updates `track.last_bbox` at the END of the step, so during the
+    decision it still holds the PREVIOUS frame's box. A rule reading that would decide
+    about one box and count another: here the dwell is earned on a narrow box and the
+    frame the decision lands on is the pile, which is precisely the sequence a sack being
+    set down on top of the pile produces.
+    """
+    h = Harness(vehicles=[traced_a()])
+    h.step([sack_bbox(1, AWAY)])
+    for _ in range(15):
+        h.step([sack_bbox(1, NARROW)])
+    assert h.loads() == [], "not yet at the dwell — the decision has not been made"
+    h.step([sack_bbox(1, WIDE)])
+    assert h.loads() == [], "the decision frame's box is the pile, so nothing counts"
+    assert [n.kind for n in h.notes] == ["TOO_WIDE_FOR_ONE_SACK"]
+
+
+def test_the_rule_is_judged_against_the_traced_bed_not_the_first_zone() -> None:
+    """Selected by provenance, never by position in the list.
+
+    The box is inside both zones. It is 0.90 of ZONE_A and 0.75 of the wider ZONE_B, so
+    the two answers differ: against A it is refused, against B it counts. Only B is
+    traced, and A is first — so "the first zone containing the box" and "the bed somebody
+    measured" give opposite verdicts here, and the code has to mean the second.
+    """
+    from app.vision.geometry import width_fraction
+
+    box = (145.0, 140.0, 235.0, 160.0)  # 90 px, centre (190,150): in ZONE_A and ZONE_B
+    assert width_fraction(box, ZONE_A) == pytest.approx(0.90)
+    assert width_fraction(box, ZONE_B) == pytest.approx(0.75)
+    h = Harness(vehicles=[va(), traced_b()])
+    approach(h, box, frames=20, vehicles=[va(), traced_b()])
+    assert len(h.loads()) == 1
+    assert h.notes == []
+
+
+def test_a_derived_vehicle_zone_is_never_judged() -> None:
+    """The restriction, measured rather than promised.
+
+    Same box, same width, same bound — and no refusal, because this zone is
+    `interior_zone(truck_bbox, ...)` and not a bed anybody drew. In that mode the bound
+    would mean 0.8 x 0.9 = 0.72 of whatever box the detector put round the truck this
+    frame, on footage where nothing was measured. Both config files claimed the rule was
+    restricted this way before anything enforced it.
+    """
+    h = Harness(vehicles=[va()])
+    approach(h, WIDE, frames=20)
+    assert len(h.loads()) == 1
+    assert h.notes == []
+    assert h.alerts == []
+
+
+def test_the_width_check_comes_before_the_confidence_gate() -> None:
+    """A box that is both the whole pile and badly detected is reported as the pile.
+
+    They are different objections with different fixes — one is "your bed is traced
+    wrong or that is not a sack", the other is "the model is unsure" — and a reviewer
+    sent to the second for a case of the first looks at the wrong thing.
+    """
+    h = Harness(vehicles=[traced_a()])
+    approach(h, WIDE, frames=20, conf=0.5)
+    assert h.loads() == []
+    assert [n.kind for n in h.notes] == ["TOO_WIDE_FOR_ONE_SACK"]
+    assert "of the traced bed" in h.alerts[0].detail
+
+
+def test_zero_disables_the_width_bound() -> None:
+    h = Harness(FsmParams(max_sack_bed_width_frac=0.0), vehicles=[traced_a()])
+    approach(h, WIDE, frames=20)
+    assert len(h.loads()) == 1
+    assert h.notes == []
+
+
+def test_a_degenerate_zone_never_declines_a_count() -> None:
+    """`width_fraction` returns 0 for an unmeasurable zone, so the rule abstains. It
+    could not decline anyway — the FSM does not treat a degenerate zone as containing
+    anything — and this pins the abstention rather than leaving it to that."""
+    from app.vision.geometry import width_fraction
+
+    assert width_fraction((0.0, 0.0, 500.0, 20.0), DEGENERATE) == 0.0
+
+
+def test_the_config_default_enables_the_width_bound() -> None:
+    from app.core.settings import load_settings
+
+    assert load_settings().pipeline.max_sack_bed_width_frac > 0.0
+
+
+def test_a_fast_but_continuous_exit_is_not_flagged() -> None:
+    """The case that moved the default off the tracker's own `min_iou`.
+
+    The scenario table's `load_then_remove` glides a 24 px sack 20.6 px a frame, so
+    consecutive boxes overlap at 0.076 — twenty times faster, relative to its size, than
+    anything measured on the owner's cameras, and a legitimate exit. At 0.2 it was
+    flagged. The shipped rule asks only that the boxes touch.
+    """
+    from app.vision.geometry import iou as _iou
+
+    step = 20.6
+    a = (100.0, 100.0, 124.0, 124.0)
+    b = (100.0 - step, 100.0, 124.0 - step, 124.0)
+    assert _iou(a, b) == pytest.approx(0.076, abs=0.002)
+    assert _iou(a, b) > FsmParams().exit_continuity_iou
+
+    h = Harness()
+    drive_to_counted(h)
+    x = IN_A[0]
+    while x > 60.0:
+        x = max(60.0, x - step)
+        h.step([sack(1, (x, IN_A[1]), size=24.0)])
+    for _ in range(20):
+        h.step([sack(1, (60.0, IN_A[1]), size=24.0)])
+    assert len(h.removes()) == 1
+    assert h.alert_codes() == []

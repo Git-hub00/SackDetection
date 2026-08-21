@@ -29,6 +29,43 @@ pipeline:
   # number in a comment goes stale silently and a number in the message does not.
   # Lower it only alongside evidence that counts stay right.
   min_analysis_fps: 4.0
+  # SAC-77. The widest a single `sack` box may be, as a fraction of the operator's own
+  # traced bed, before the +1 on it is DECLINED. 0 disables it.
+  #
+  # Only with a traced bed (FS-103), and that is enforced in code and not just promised
+  # here. The default FS-306 counting zone is 0.9 x whichever box the detector drew round
+  # the truck this frame, so this bound applied there would mean 0.72 of a detection, on
+  # footage where nobody measured anything. The rule needs a denominator somebody stood
+  # in a yard and drew.
+  #
+  # Measured on the owner's two traced beds: the boxes that counted correctly span
+  # 0.23-0.36 (clip 1) and 0.47-0.65 (clip 2) at the frame they commit on, while the
+  # standing pile spans 0.85-1.00 and the widest tracked box seen anywhere inside clip
+  # 2's bed reaches 1.043 - wider than the bed itself, because that camera sits close to
+  # the tailgate.
+  #
+  # How much work this is doing differs enormously between the two cameras, and an
+  # operator should know which one they have. Of the TRACKED sack boxes whose centre
+  # falls inside the traced bed: clip 1 has 0 of 441 over 0.80 (its widest is 0.467, so
+  # the rule cannot fire there at all), and clip 2 has 219 of 373 - 59%. On a camera like
+  # the second one this rule is refusing most of what the detector offers, and the 0.147
+  # margin below is the whole of what keeps it from refusing a real sack too.
+  #
+  # 0.80 is the middle of the usable band, and the band is what matters here. Swept on
+  # clip 2: 0.70 to 0.85 give the identical seven counts, 0.65 destroys the real load at
+  # t=12.75, and 0.90 lets the whole-pile count at t=41.92 back in.
+  #
+  # What decides whether a real load survives is its width on the frame it COMMITS on.
+  # For clip 2's four undisputed real carries those are 0.466, 0.556, 0.560 and 0.653 —
+  # so 0.653 is exactly why 0.65 destroys one, and 0.80 clears the widest of them by
+  # 0.147 where 0.75 cleared it by 0.097.
+  #
+  # **Its failure mode is an undercount**, the one direction nobody can see, so every
+  # decline is recorded on both paths that reach a person: a TOO_WIDE_FOR_ONE_SACK note
+  # on the session record, which is what an upload keeps, and an UNCERTAIN_CROSSING alert
+  # in the review queue, which is what a live camera keeps. A bed traced narrower than the
+  # sacks in view is diagnosable from either.
+  max_sack_bed_width_frac: 0.80
 
 fsm:
   # SAC-55. How long a sack must be seen INSIDE before the load is committed.
@@ -59,6 +96,23 @@ fsm:
   iou_ambig_exit_margin: 0.10   # ambiguity hysteresis (enter 0.6, leave 0.5)
   alert_cooldown_s: 5           # one clip-bearing alert per track per cooldown
   lost_retention_s: 1800        # LOST_* tracks evicted after this (ghosts never)
+  # A -1 says a counted sack left the bed. This is how much the observation that leaves
+  # has to overlap the SAME track's previous observation before that claim is believed.
+  # Measured over 5,363 consecutive observations across the owner's two clips: 98.1% and
+  # 95.0% of them overlap their predecessor at IoU >= 0.8, because a sack carried at
+  # 12 fps moves a few pixels a frame. The 36 pairs below 0.2 are the tracker's
+  # re-identification branch putting a live id onto a different object, and one of them
+  # booked the only wrong count on clip 1. 0 restores the old behaviour exactly.
+  #
+  # It is 0.01 and NOT tracker.min_iou, which is where it started and what an earlier
+  # draft of this comment still claimed it equalled. The tidy argument was "believe a -1
+  # only when the tracker's overlap test vouches for the identity"; the product's OWN
+  # scenario table refuted it, because `load_then_remove` glides a 24 px sack 20.6 px a frame
+  # (0.076 overlap) — twenty times faster, relative to its size, than anything measured on
+  # the real cameras. 0.01 is how "the boxes must overlap at all" is written in a field
+  # that also uses 0 to mean off; the 20 real pairs at exactly 0.00 are identity jumps and
+  # one of them booked the wrong -1. Raise it towards 0.2 on footage where that is too lax.
+  exit_continuity_iou: 0.01
   # A new track id whose first box overlaps a known ghost's last box by this much
   # IS that ghost, re-detected after a detector dropout longer than track_buffer_s.
   # Measured on real mill footage: without it one stationary sack in the stacked
