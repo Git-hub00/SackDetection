@@ -1,10 +1,10 @@
-# Release notes — v1.4-pilot
+# Release notes — v1.8-pilot
 
 | Field | Value |
 |---|---|
-| Version | `1.5-pilot` (supersedes `1.4-pilot`) |
-| Date | 19 August 2026 |
-| Branch | `feature/SAC-64-product-build` and `feature/SAC-69-70-frontend` — **not yet merged to `main`** (see GATES.md; the repository *default* branch still needs one admin click) |
+| Version | `1.8-pilot` (supersedes `1.7-pilot`) |
+| Date | 21 August 2026 |
+| Branch | `main`. Everything in this document is merged; the default-branch click that this row used to be waiting on was made on 20 August (SAC-27). **This row and the two above it were stale for three releases** — the header said `1.5-pilot` while the sections below it had reached `1.7-pilot`, and the branch row described a merge that had already happened. Corrected here rather than quietly, because the version number at the top of a change record is the first thing a G6 reviewer reads. |
 | Running at | `http://20.219.133.103/cameras` — Azure VM `SackDetection`, `Standard_D16as_v5` |
 | Intended use | **Pilot installation in bring-up mode.** Not a replacement for manual tally counting. |
 | Gates | G0 and G3 approved. **G1 approved at 1.0 only — re-approval outstanding at 1.1, 1.2, 1.3 and 1.4.** G5 conditional pass (`docs/security-verdict.md`) and still AWAITING HUMAN. G6 is this document and is also AWAITING HUMAN, so **G7 cannot be reached**. |
@@ -20,9 +20,89 @@ that had every uploaded video counting zero, and carries **the first measured co
 against a hand tally on real mill footage**; `1.5-pilot` (19 August) builds the approved
 prototype into the product — cross-checked counting from more than one camera, a phone as a
 camera source, loads started by hand, the day's figures, and a rebuilt dashboard — and
-**changes a counting-model rule the design baseline had guaranteed structurally**. Every
+**changes a counting-model rule the design baseline had guaranteed structurally**;
+`1.6-pilot` (20 August) is the round that went and checked, and found five faults by running
+the product rather than reading it; `1.7-pilot` (20 August) gives a count of zero four
+explanations instead of silence, and ships the first camera runbook; `1.8-pilot` (21 August)
+ships the counting rules — one of them **deleted rather than tuned** — and **lowers the
+accuracy figure it reports**, because the higher one was produced by the deleted rule. Every
 section below is cumulative — the earlier findings are kept, not overwritten, because a
 release note that deletes last week's fault list reads as a product that never had one.
+
+---
+
+## v1.8-pilot — the counting rules shipped, and the honest number went down (SAC-79)
+
+The rule set that v1.7 said was "on a branch, **not** in this release" is now in it. The three
+blockers were closed, and closing one of them meant **deleting a rule rather than tuning it**.
+
+### The number to read, and it is lower than last week's
+
+| clip | of the sacks it counted, how many were real | of the real sacks, how many it counted |
+|---|---|---|
+| 1 | **all of them** (9 of 9) | **all of them** |
+| 2 | 71% | **42%** (6 of 12 carried) |
+
+Last release quoted 0.83 for the second figure. **That number is withdrawn**, along with the
+rule that produced it. It was produced by a filter that dropped a sack detection whenever it
+overlapped a person — reasonable on paper, since a carried sack is being carried by somebody.
+In review it turned out to sometimes make the count *worse*: removing a detection re-shuffles
+the internal identities, so one sack's history can be handed to a different sack, and a rule
+meant to stop over-counting caused it. It was also tuned by eye on a few still frames and then
+run 25 times a second, and it could be switched off by accident without a single test noticing.
+
+So the product now reports a **worse** figure than it did, and the worse figure is the true one.
+
+**The 0.97 target is not met.** The weak half is finding the sacks, not judging them — and it
+is **not the model's fault**. Carries that were missed spent 0–3 frames inside the traced truck
+bed; carries that were counted spent 14–45. Same camera, same footage, same detector. On one
+clip, re-tracing the bed **4% higher** took the figure from 42% to 50% with no software change
+at all. **How the bed is traced matters more than anything in the software**, which is why
+`ops/first-camera.md` puts it first.
+
+### An uploaded video now says when it doubted itself
+
+Uploading a video is what you do to settle an argument about a live count. Until now, every
+doubt the system raised during an upload was **calculated and then thrown away** — the report
+came back looking completely certain. On the owner's own clip it raised **six** doubts and
+showed **zero**.
+
+Those now reach the load's own page, both as flagged events and as one plain-language note,
+because the note is what that page actually displays. Where there is no video clip behind a
+flag — an upload has no rolling buffer to cut one from — **the record says so** rather than
+offering a link to nothing.
+
+A clean upload still says nothing. Silence continues to mean "no doubt", not "not checked".
+
+### Also fixed in this release
+
+* A doubted **removal** of a sack was being described to the operator as a doubted
+  **crossing** — the wrong event, in the wrong direction. One missing row in a message table.
+* A load page returned an error (500) if a person had been counted in that load.
+* Camera passwords could appear in error messages and diagnostics. Three separate places;
+  none of them print a password now.
+* The last connection outage before a camera worker stopped was silently lost.
+* The quality gate on the counting engine was reported as passing while it was failing.
+
+### Deployed
+
+On the VM, verified from outside the process that deployed it: the file tree matches this
+release exactly (9,096 files hashed on both sides), nine services running, the health check
+answering, and **the day's history untouched** — 19 loads and 127 counting events before and
+after. The previous version's images are kept and were confirmed to be genuinely the previous
+version, so a rollback is one command rather than a hope.
+
+### Known issues
+
+| | |
+|---|---|
+| **CI has never run** — now **192** attempts, every one dead in about four seconds with zero billable time | SAC-77. One click by an organisation owner; no agent can even read the setting |
+| A **whole-frame placeholder truck bed silences every explanation** a zero would otherwise carry, and quietly disables one of the accuracy rules — and **this is the current state of the pilot camera** | SAC-80 — new, and the most likely thing to waste a first camera test |
+| The diagnosis says no truck was in shot when one **was**, just outside the watched part | SAC-78 — in progress |
+| Accuracy not certified — all 9 on one clip, 6 of 12 on the other | NFR-204 unmet, DR-102 open |
+| No real camera has ever been connected | both kinds proven against faithful local servers, including a password-protected one |
+| No login on the dashboard; port 80 answers the internet | R-06 — restricting it needs your own source IP |
+| Nothing on screen says the counts are not production-valid | OQ-21, awaiting a decision |
 
 ---
 
