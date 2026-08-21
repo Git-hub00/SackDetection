@@ -105,3 +105,12 @@ dump.rdb
 
 # Fetched by ops/get-mediamtx.sh for the live-stream tests; 30 MB and platform-specific.
 ops/bin/
+
+# Scratch working directories for isolated subagents. Each one is a full second checkout
+# of this repository, so committing them would nest the repo inside itself and add tens of
+# thousands of duplicate entries. They are created per agent and removed when it finishes,
+# so they are transient by construction.
+#
+# Deliberately NOT `.claude/` — `.claude/skills/roles/` holds the agent role definitions
+# and those are source, tracked on purpose. Ignoring the parent would silently drop them.
+.claude/worktrees/
