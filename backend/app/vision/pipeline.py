@@ -278,6 +278,25 @@ class PipelineResult:
     #: many boxes there were), and two denominators counted at two moments is how a
     #: proportion comes out above 1 — the mill video averaged 2.13 boxes a frame.
     frames_with_sacks_outside_zone: int = 0
+    #: SAC-78. Frames on which the loading-zone filter threw away a detection that would
+    #: otherwise have become a VEHICLE track. The other half of the same silence: with no
+    #: hand-traced bed the counting region is derived from a detected vehicle (FS-306), so
+    #: a watched part drawn to exclude the truck leaves `frames_with_region` at 0 for a
+    #: reason that has nothing to do with the detector — and the diagnosis then reported
+    #: "no whole truck was ever in shot", about a truck that was in shot and was thrown
+    #: away by the operator's own drawn shape.
+    #:
+    #: **What counts is what the vehicle tracker would have accepted**, asked of that
+    #: tracker: its own `class_name` and its own `activation_confidence`. Not the
+    #: `road_vehicle` presence category (a different question — "how many vehicles came
+    #: past" — which is counted over the whole frame further down), and not a vehicle-ish
+    #: box at any confidence: a box below activation confidence would never have become a
+    #: track and so never have derived a region, so counting it would blame the operator's
+    #: drawing for a detector limit.
+    #:
+    #: Per FRAME and not per box, for the same reason as the counter above: `frames_processed`
+    #: has to be its denominator.
+    frames_with_vehicle_outside_zone: int = 0
     #: Caller-supplied callbacks that raised and were absorbed.
     callback_failures: int = 0
     #: Set when the loop stopped because of a fatal error rather than end-of-stream.
@@ -721,17 +740,31 @@ class CameraPipeline:
             raise _FatalPipelineError(f"detector failed: {exc}") from exc
         in_zone: list[Detection] = []
         # SAC-76. The rejected half of the same filter, counted instead of dropped in
-        # silence. Only the category that is counted as loading events (`COUNTS_EVENTS`,
-        # i.e. sacks) is tallied: the presence categories are counted on the WHOLE frame
-        # further down, so a person outside the watched part is not a lost count and says
-        # nothing about where the bed was drawn. Tallied here, where the fact is known,
-        # and added to the result beside `frames_processed` at the end of the frame.
+        # silence. This tally is only the category counted as loading events
+        # (`COUNTS_EVENTS`, i.e. sacks): the presence categories are counted on the WHOLE
+        # frame further down, so a person outside the watched part is not a lost count and
+        # says nothing about where the bed was drawn. Tallied here, where the fact is
+        # known, and added to the result beside `frames_processed` at the end of the frame.
         sacks_thrown_out = 0
+        # SAC-78. The same filter's other loss, and the one that made the diagnosis say
+        # something false: with no hand-traced bed the counting region comes from a
+        # detected vehicle (FS-306), so a vehicle discarded here is a region that never
+        # exists — and the run then reported "no whole truck was ever in shot" about a
+        # truck it had detected and thrown away itself.
+        vehicles_thrown_out = 0
         for detection in detections:
             if self.calibration.contains(detection.bbox):
                 in_zone.append(detection)
-            elif CATEGORY_OF_CLASS.get(detection.class_name) in COUNTS_EVENTS:
+                continue
+            # Two independent questions about one discarded box, so neither `if` can
+            # silence the other. They cannot both be true of today's classes — the vehicle
+            # tracker's class is `vehicle` and `CATEGORY_OF_CLASS` maps `road_vehicle` —
+            # but chaining them would make that coincidence load-bearing, and a fifth
+            # category added to `categories.py` would then stop this counter dead.
+            if CATEGORY_OF_CLASS.get(detection.class_name) in COUNTS_EVENTS:
                 sacks_thrown_out += 1
+            if self._would_have_been_tracked_as_a_vehicle(detection):
+                vehicles_thrown_out += 1
         # Media time: association and expiry are identity questions, and the
         # tracker must see the same intervals the FSM does.
         sacks, vehicles = self.tracker.update(in_zone, ts=frame.video_ts)
@@ -874,7 +907,7 @@ class CameraPipeline:
         # FS-804 progress bar built on this would otherwise read 100% having
         # counted nothing.
         #
-        # The three region counters are incremented HERE, beside it, for the same reason:
+        # The four region counters are incremented HERE, beside it, for the same reason:
         # they are reported as proportions of `frames_processed`, and incrementing them
         # next to `_derive_zones` or the zone filter (which is where the facts are known)
         # would let a frame that raised afterwards be counted in the numerator and not the
@@ -885,6 +918,8 @@ class CameraPipeline:
             result.frames_with_sacks += 1
         if sacks_thrown_out:
             result.frames_with_sacks_outside_zone += 1
+        if vehicles_thrown_out:
+            result.frames_with_vehicle_outside_zone += 1
         result.frames_processed += 1
 
     def _observe_backpressure(self, frame: Frame, elapsed_s: float, result: PipelineResult) -> None:
@@ -1185,6 +1220,31 @@ class CameraPipeline:
             tracks=adopted,
         )
         self._safe_call(self.on_preexisting, adopted)
+
+    def _would_have_been_tracked_as_a_vehicle(self, detection: Detection) -> bool:
+        """Whether the zone filter, in discarding this box, cost the run a vehicle track.
+
+        SAC-78. Asked of the **vehicle tracker itself** — its own `class_name` and its own
+        `activation_confidence` — and that is the whole correctness of the note this feeds.
+        `VehicleTracker.update` keeps exactly the detections matching those two conditions,
+        so exactly those detections are the ones that could have produced a vehicle track
+        and therefore, through `_derive_zones`, a counting region.
+
+        The two near-misses both make the note lie in the same direction, blaming an
+        operator's drawing for something else:
+
+        * `CATEGORY_OF_CLASS[...] == "vehicle"` is the presence category, whose detection
+          class is `road_vehicle` (see `categories.py`) — a different question, counted
+          over the whole frame further down, and never an input to the counting region.
+        * a `vehicle` box BELOW `activation_confidence` would have been dropped by the
+          tracker whether the watched part kept it or not, so it never had a region in it.
+          Counting it would fire the note on a camera where the truck was never trackable.
+        """
+        vehicles = self.tracker.vehicles
+        return (
+            detection.class_name == vehicles.class_name
+            and detection.confidence >= vehicles.params.activation_confidence
+        )
 
     def _derive_zones(self, vehicles: list[TrackedObject]) -> dict[str, VehicleZone]:
         """The regions a sack must cross into to be counted (FS-306).

@@ -335,6 +335,13 @@ class RegionCounters:
     #: lifetime, one badly drawn week would push every later load over the "the two shapes
     #: disagree" threshold.
     frames_with_sacks_thrown_away: int = 0
+    #: SAC-78's measurement, windowed the same way and needed live for the same reason: the
+    #: watched part comes out of `camera.calibration`, so a shape drawn to exclude the truck
+    #: is a camera misconfiguration that shows up on the next real load. Per-load for the
+    #: reason all of these are: over a worker's lifetime, one truck parked outside the
+    #: watched part for a morning would push every later load over the share and have them
+    #: all told a truck they never saw was shut out.
+    frames_with_truck_thrown_away: int = 0
 
     @classmethod
     def read(cls, result) -> RegionCounters:  # noqa: ANN001
@@ -345,6 +352,9 @@ class RegionCounters:
             frames_with_sacks=int(getattr(result, "frames_with_sacks", 0) or 0),
             frames_with_sacks_thrown_away=int(
                 getattr(result, "frames_with_sacks_outside_zone", 0) or 0
+            ),
+            frames_with_truck_thrown_away=int(
+                getattr(result, "frames_with_vehicle_outside_zone", 0) or 0
             ),
         )
 
@@ -367,6 +377,9 @@ class RegionCounters:
             frames_with_sacks=max(0, self.frames_with_sacks - opened.frames_with_sacks),
             frames_with_sacks_thrown_away=max(
                 0, self.frames_with_sacks_thrown_away - opened.frames_with_sacks_thrown_away
+            ),
+            frames_with_truck_thrown_away=max(
+                0, self.frames_with_truck_thrown_away - opened.frames_with_truck_thrown_away
             ),
         )
 
@@ -408,7 +421,8 @@ class LoadCoverage:
     Every counter that analysis needs therefore has to be windowed here, and a new one
     arriving there is a `TypeError` naming it rather than a load reported over the wrong
     span — which is how SAC-76's `frames_with_sacks_outside_zone` came to be measured per
-    load on this path as well as per file on the other.
+    load on this path as well as per file on the other, and SAC-78's
+    `frames_with_vehicle_outside_zone` after it.
     """
 
     #: Session ids already reported on, newest last. Bounded because a worker runs for
@@ -473,6 +487,7 @@ class LoadCoverage:
             frames_with_region=span.frames_with_region,
             frames_with_sacks=span.frames_with_sacks,
             frames_with_sacks_thrown_away=span.frames_with_sacks_thrown_away,
+            frames_with_truck_thrown_away=span.frames_with_truck_thrown_away,
             bed_traced=self._bed_traced,
             # A live load is always attributable to the camera that counted it, which is
             # this one. The "no camera was named" state belongs to uploads alone.
@@ -512,6 +527,7 @@ class LoadCoverage:
             frames_with_region=span.frames_with_region,
             frames_with_sacks=span.frames_with_sacks,
             frames_with_sacks_thrown_away=span.frames_with_sacks_thrown_away,
+            frames_with_truck_thrown_away=span.frames_with_truck_thrown_away,
         )
 
 

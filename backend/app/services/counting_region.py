@@ -24,7 +24,7 @@ system saying it.
 ## The ruling
 
 **A count of zero must never be indistinguishable from a count that could not be
-attempted.** When an analysis finishes there are exactly four states, and it must say
+attempted.** When an analysis finishes there are exactly five states, and it must say
 which:
 
 1. **No counting region could exist.** Nothing was ever there for a sack to be inside of.
@@ -53,10 +53,44 @@ which:
    front of the chain changes no answer, which was verified by mutation rather than
    assumed — and the belt is there because the braces are one edit from being cut.
 
+5. **No region was ever derived, and the truck the region would have come from was
+   discarded by the watched part.** SAC-78, and the one state here that existed to correct
+   a sentence rather than to break a silence. With no traced bed the counting region is
+   *a detected vehicle's bbox ∩ the bed band* (FS-306), so the vehicle detection is the
+   region's only source — and the zone filter discards a vehicle outside the watched part
+   exactly as silently as it used to discard a sack. No vehicle survives, no region is
+   derived, `region_never_existed` holds, and case 1 said **"no whole truck was ever in
+   shot for the system to work it out on its own"** over footage where a truck was in
+   shot, was detected, and was thrown away by the operator's own drawn shape. A silent
+   zero makes somebody investigate; a confidently wrong explanation makes them
+   investigate the wrong thing, with the authority of a system that appears to have
+   diagnosed itself.
+
+   What counts as "the truck the region would have come from" is not "a vehicle-ish box":
+   it is a detection the **vehicle tracker itself** would have kept — its own class and
+   its own activation confidence (`CameraPipeline._would_have_been_tracked_as_a_vehicle`).
+   A box under that confidence would never have become a track and so never have derived
+   a region, and counting it would fire this note on a camera where the truck was never
+   trackable — blaming an operator's drawing for a detector limit.
+
+   Unlike case 4, this state cannot be given its runs by where it sits in the chain: it
+   shares `region_never_existed` with case 1, which is tested first. So the edit that
+   decides between the two is **case 1's own condition**, `not truck_was_never_watched`,
+   and dropping it hands every case-5 run back the sentence this ticket exists to remove —
+   which is a named test failing, not a silence. Case 5 is still tested last, keeping the
+   convention that a state added later cannot quietly take a load from one added earlier,
+   and moving it to the front changes no answer.
+
 The state that matters most is **1 with sacks detected**: sacks in the picture on almost
 every frame beside a region on none is a contradiction the system can see in its own
 numbers. It is reported whatever the count is — a load that counted 2 of 9 because the
 truck was only in shot at the end is the same fault, quieter, and that is case 3.
+
+Case 1 keeps that wording wherever it is **true**, which is the case measured on the
+owner's own mill footage: the shipped detector has no `vehicle` class at all, so nothing
+was discarded and nothing could have been. Case 5 takes only the runs where the discard
+count says otherwise, and the two fixtures for them differ in that count and not in a
+question asked.
 
 ## Wording
 
@@ -72,11 +106,17 @@ The loading zone has no operator word to borrow: this product has no screen that
 them"), so nobody at a mill has ever been shown a name for it. Case 4 therefore calls it
 what it is — **the part of the picture this camera watches** — and, where it has to name
 the pair, **the two shapes marked out on this camera**. That phrase carries the whole
-difference between this state and the other three, which each name one thing the operator
+difference between this state and cases 1 and 3, which each name one thing the operator
 drew or did not draw.
 
+Case 5 borrows the same phrase for the watched part and says the opposite thing about the
+truck: **a truck was in shot, and it was outside the part of the picture this camera
+watches**. Where case 1 tells the operator no truck was there, this one tells them one was
+— which is the only difference between the two sentences that matters, and the reason the
+state exists.
+
 That "true in its own state" rule is also why there are two report classes and not one. The
-same four states arise on an **uploaded file** and on a **live load** (SAC-75), decided
+same five states arise on an **uploaded file** and on a **live load** (SAC-75), decided
 from the same counters by the same code — but a file can be put through again and a truck
 that has already been driven away cannot, and "this video" is not what an operator calls
 the load that was at the bay ten minutes ago. So the *judgement* is inherited whole and the
@@ -89,12 +129,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
-#: The note kinds written to `sessions.notes`. THREE, not one, because they are different
+#: The note kinds written to `sessions.notes`. FOUR, not one, because they are different
 #: facts about a load: the first is a fault to go and fix, the second is the scope of a
-#: count that did happen, the third is two drawings that do not meet. A single kind
-#: covering them would have to be named for one, and `NO_TRUCK_BED` on a load whose
-#: message says the truck WAS in shot for half the video is the sort of nearly-true label
-#: this whole change exists to stop shipping.
+#: count that did happen, the third is two drawings that do not meet, the fourth is one
+#: drawing that shut the truck out. A single kind covering them would have to be named for
+#: one, and `NO_TRUCK_BED` on a load whose message says the truck WAS in shot for half the
+#: video is the sort of nearly-true label this whole change exists to stop shipping.
 NOTE_NO_TRUCK_BED = "NO_TRUCK_BED"
 NOTE_PART_OF_THE_VIDEO = "TRUCK_SEEN_PART_OF_THE_TIME"
 #: SAC-76. The bed was marked out, and every sack was outside the part of the picture the
@@ -103,10 +143,19 @@ NOTE_PART_OF_THE_VIDEO = "TRUCK_SEEN_PART_OF_THE_TIME"
 #: missing bed nor a partial count, and filing it under either label would contradict its
 #: own text.
 NOTE_BED_NOT_WATCHED = "TRUCK_BED_NOT_WATCHED"
+#: SAC-78. No bed was marked out, so the region had to come from a detected truck — and the
+#: truck was outside the part of the picture the camera watches, so it was thrown away
+#: before a region could be derived from it. Emphatically NOT `NO_TRUCK_BED`: that kind's
+#: sentence says no truck was ever in shot, and this state is the one where one was. Two
+#: states sharing a kind would put the load page's rendering of one over the facts of the
+#: other, which is the nearly-true label in its purest form.
+NOTE_TRUCK_NOT_WATCHED = "TRUCK_OUTSIDE_WATCHED_PART"
 #: All of them together, for anything that wants every note bearing on whether the count
-#: could be taken — the load page's filter and the tests. A fourth kind added below
+#: could be taken — the load page's filter and the tests. A fifth kind added below
 #: belongs here too, or it will be written to the record and rendered by nothing.
-COUNT_COVERAGE_KINDS = frozenset({NOTE_NO_TRUCK_BED, NOTE_PART_OF_THE_VIDEO, NOTE_BED_NOT_WATCHED})
+COUNT_COVERAGE_KINDS = frozenset(
+    {NOTE_NO_TRUCK_BED, NOTE_PART_OF_THE_VIDEO, NOTE_BED_NOT_WATCHED, NOTE_TRUCK_NOT_WATCHED}
+)
 
 #: SAC-76. How much of a run the loading zone has to throw away before the two drawn
 #: shapes are called disagreeing. A sack passing outside the watched part on a handful of
@@ -119,6 +168,31 @@ COUNT_COVERAGE_KINDS = frozenset({NOTE_NO_TRUCK_BED, NOTE_PART_OF_THE_VIDEO, NOT
 #: fixture written to catch it (`test_an_empty_yard_is_not_reported_as_a_badly_drawn_one`).
 DISCARDED_SHARE_THAT_MEANS_DISAGREEMENT = 0.2
 
+#: SAC-78. How much of a run has to have had a trackable truck thrown away by the watched
+#: part before the watched part — rather than the absence of a truck — is named as the
+#: reason no region existed.
+#:
+#: **Its own constant and not the one above**, though the number is the same today, because
+#: it answers a different question about a different object. The one above asks when small,
+#: numerous, transient boxes discarded around the edge of a yard stop being traffic; this
+#: asks when a single large box, present on most frames it is present at all, was plainly
+#: parked outside the shape somebody drew. Sharing one constant would mean a later
+#: measurement on either object silently retuned the other, and the two have no reason to
+#: move together.
+#:
+#: Above zero for the same reason as its neighbour, and it is what keeps case 1's wording:
+#: a run with no truck detected has thrown none away, which is below any positive share, so
+#: the mill footage that has no `vehicle` class at all is still diagnosed as case 1.
+#:
+#: Said plainly, because it is a hole in the proof rather than a claim: **while the two hold
+#: the same value, no test can tell which of them the state below reads.** Substituting one
+#: for the other kills nothing, and that was verified by mutation rather than hoped. What is
+#: pinned is that a constant of this name exists at this value, that both boundaries sit
+#: where it puts them, and — separately and killably — which measured FIELD is compared
+#: against it. Give the two different values and the substitution becomes killable; do it
+#: because a measurement says so, never to close this gap.
+VEHICLE_SHARE_THAT_MEANS_THE_TRUCK_WAS_SHUT_OUT = 0.2
+
 
 def _plural(count: int) -> str:
     """`1,770` — grouped, because these run to four digits and get read off a screen."""
@@ -130,11 +204,11 @@ class RegionReport:
     """What one finished analysis can say about whether counting was possible at all.
 
     Every field is a measurement, not an opinion: `frames_with_region`,
-    `frames_with_sacks` and `frames_with_sacks_thrown_away` are counted by
-    `CameraPipeline._process` frame by frame, and `bed_traced`/`camera_named` are read off
-    the upload row and the camera it names. The decision and the wording are both derived
-    here so that there is one place where "this zero is unexplained" is defined, and one
-    place where it is put into words.
+    `frames_with_sacks`, `frames_with_sacks_thrown_away` and
+    `frames_with_truck_thrown_away` are counted by `CameraPipeline._process` frame by
+    frame, and `bed_traced`/`camera_named` are read off the upload row and the camera it
+    names. The decision and the wording are both derived here so that there is one place
+    where "this zero is unexplained" is defined, and one place where it is put into words.
 
     No field has a default. A missing measurement would default to a number that reads as
     "nothing to report", so a caller that forgot one would be given silence — which is the
@@ -162,6 +236,17 @@ class RegionReport:
     #: is 0 while `frames_with_sacks` is full, and on the misconfiguration the two swap
     #: places. On the same denominator as everything else here, `frames_analysed`.
     frames_with_sacks_thrown_away: int
+    #: SAC-78. Frames on which a detection the **vehicle tracker would have kept** was in
+    #: the picture and the loading-zone filter threw it away
+    #: (`PipelineResult.frames_with_vehicle_outside_zone`). The measurement that separates
+    #: case 5 from case 1: with no traced bed the region can only come from a detected
+    #: vehicle, so on the misconfiguration this is full while `frames_with_region` is 0,
+    #: and on genuinely truckless footage — the owner's own mill video, whose detector has
+    #: no `vehicle` class at all — it is 0 while `frames_with_region` is also 0. Those two
+    #: runs are told apart by this number and by nothing else, which is why it is required
+    #: rather than defaulted: a caller that forgot it would hand every case-5 run case 1's
+    #: sentence, and case 1's sentence about that run is false.
+    frames_with_truck_thrown_away: int
     #: Whether the camera this footage was attributed to has a hand-traced truck bed.
     bed_traced: bool
     #: Whether the upload named a camera at all. False changes the fix, not the fault:
@@ -254,6 +339,39 @@ class RegionReport:
             >= self.frames_analysed * DISCARDED_SHARE_THAT_MEANS_DISAGREEMENT
         )
 
+    @property
+    def truck_was_never_watched(self) -> bool:
+        """Case 5. No bed was drawn, and the watched part shut out the truck the region
+        would have been derived from.
+
+        Three conditions, and each one is load-bearing:
+
+        * `not bed_traced` — with a bed drawn, `_derive_zones` returns it on every frame
+          whatever the detector saw, so a discarded truck costs the run nothing and a
+          sentence blaming it would be false. A traced bed that still yielded no region is
+          case 1's third cause (a bed covering no area), and case 4 is the state for a
+          traced bed the watched part misses.
+        * `region_never_existed` — a region on any frame means a truck did survive the
+          filter, so the watched part is not shutting the truck out. Anything less than
+          "never" is case 3, which is already reported and is not this.
+        * a substantial share of the run with a trackable truck thrown away — see
+          `VEHICLE_SHARE_THAT_MEANS_THE_TRUCK_WAS_SHUT_OUT`. This is the clause that keeps
+          case 1's wording where it is true: footage with no truck detected at all has
+          thrown none away, and zero is below any positive share.
+
+        Both of the first two clauses are pinned on THIS property by their own tests as
+        well as through the verdict. `region_never_existed` is shared with case 1, so the
+        verdict alone cannot tell whether this state or the order of the chain refused a
+        run — and a clause that changes no note anybody reads is a clause a suite that only
+        asks for notes will not defend.
+        """
+        return (
+            not self.bed_traced
+            and self.region_never_existed
+            and self.frames_with_truck_thrown_away
+            >= self.frames_analysed * VEHICLE_SHARE_THAT_MEANS_THE_TRUCK_WAS_SHUT_OUT
+        )
+
     def _verdict(self) -> tuple[str, str] | None:
         """(kind, sentence), or None when the count needs no explaining.
 
@@ -268,12 +386,25 @@ class RegionReport:
         three drift apart. The contradiction sits in the middle deliberately: it is the
         reason the note exists, and it belongs between what happened and what to do.
 
-        Case 4 is tested LAST, after the two states that describe a different run, so that
+        Case 4 is tested AFTER the two states that describe a different run, so that
         cases 1 and 3 keep every load they had before this state existed. Its predicate
         refuses those runs on its own as well, so the order here is the second lock rather
         than the only one.
+
+        Case 5 is the only state here that takes runs case 1 used to have, because the two
+        share `region_never_existed` and are separated by nothing but whether the truck was
+        thrown away. So it is **case 1's own condition** that gives case 5 its runs, not the
+        order of the chain: `not self.truck_was_never_watched` there is the single edit that
+        decides between the two, and it fails a test the moment it is dropped. Case 5 is
+        then tested last like case 4, which keeps the convention that a state added later
+        cannot quietly take a load from one added earlier — and, as with case 4, moving it
+        to the front changes no answer.
+
+        Case 1 losing those runs is not a general state yielding to a specific one. Its
+        sentence on a case-5 run is not vaguer than case 5's, it is false: it says no truck
+        was ever in shot about footage in which one was detected and discarded.
         """
-        if self.region_never_existed:
+        if self.region_never_existed and not self.truck_was_never_watched:
             parts = [
                 f"No sacks were counted on this {self.SUBJECT}: {self._cause()}, so "
                 "there was nowhere for a sack to be counted onto.",
@@ -298,7 +429,7 @@ class RegionReport:
             # what to do — and written out rather than assembled from `_cause`/`_fix`,
             # because none of it varies: there is exactly one way for two drawn shapes to
             # miss each other. "Two shapes marked out on this camera" is the whole point
-            # of the sentence and the one thing the other three never say; the fix is a
+            # of the sentence and the one thing the other four never say; the fix is a
             # "check that", not a "do this", because what is measured is that every sack
             # fell outside the watched part, and the bed sitting outside it is the
             # explanation the operator has to confirm on their own picture.
@@ -313,6 +444,30 @@ class RegionReport:
                 "nothing is about the two shapes marked out on this camera and not about "
                 f"{self.NOT_ABOUT}. Check that the part of the picture being watched takes "
                 f"in the whole truck bed, {self.AFTER_CHECKING}",
+            )
+        if self.truck_was_never_watched:
+            # SAC-78. The three parts of case 1 in the same order — what happened, the
+            # numbers, what to do — saying the OPPOSITE thing about the truck, and written
+            # out rather than assembled from `_cause`/`_fix` because nothing in it varies:
+            # there is one way for a watched part to shut a truck out and the fix is the
+            # same "check that" on every camera it happens on.
+            #
+            # "A truck WAS in shot" is the whole point of the sentence and the exact claim
+            # case 1 makes the other way round. The fix names the whole TRUCK and not the
+            # truck bed, which is what tells this sentence from case 4's: with no bed marked
+            # out the region is derived from the truck itself (FS-306), so a watched part
+            # taking in only part of the truck is the same fault as one missing it entirely.
+            return (
+                NOTE_TRUCK_NOT_WATCHED,
+                f"No sacks were counted on this {self.SUBJECT}: a truck was in shot but "
+                "outside the part of the picture this camera watches, so the system could "
+                "not work out where its truck bed was and there was nowhere for a sack to "
+                "be counted onto. A truck was in the picture and outside the watched part "
+                f"on {_plural(self.frames_with_truck_thrown_away)} of the "
+                f"{_plural(self.frames_analysed)} frames looked at, so this count of "
+                "nothing is about the part of the picture this camera watches and not "
+                f"about {self.NOT_ABOUT}. Check that the part of the picture being watched "
+                f"takes in the whole truck, {self.AFTER_CHECKING}",
             )
         return None
 
@@ -389,7 +544,7 @@ class RegionReport:
 
 @dataclass(frozen=True)
 class LiveLoadReport(RegionReport):
-    """The same three states, said about a **live load** instead of an uploaded file.
+    """The same five states, said about a **live load** instead of an uploaded file.
 
     SAC-75. `80d68cd` gave an uploaded video a sentence explaining its zero and left the
     live path silent, and the live path is the one a mill meets first: somebody connects a
@@ -401,7 +556,7 @@ class LiveLoadReport(RegionReport):
     of case 1's sentence — is inherited unchanged, so a state that speaks on an upload
     speaks here and a genuine zero stays silent on both. A subclass that overrode
     `_verdict` would be the second copy of the decision this module exists to prevent, and
-    a note kind is *not* overridden either: the load page matches on the same two literals
+    a note kind is *not* overridden either: the load page matches on the same literals
     whichever path wrote them.
 
     What differs is what is true. There is no file to put through again — the truck has

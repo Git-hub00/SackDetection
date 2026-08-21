@@ -49,6 +49,14 @@ reads through the same `calibration_store` the upload worker uses. So it is a *c
 misconfiguration, it surfaces on the next real truck, and its sentence had to be told which
 path it is on — inherited unchanged it would have told a mill to put a live load through
 again.
+
+SAC-78's fifth state (`TRUCK_OUTSIDE_WATCHED_PART`) is reachable live for exactly the same
+reason and is worse here: it needs no bed traced, which is the state a camera is in on the
+day it is connected. A watched part drawn so that it excludes the truck leaves the region
+underived, and the live load then carried case 1's sentence — no whole truck was ever in
+shot — about a truck the worker had detected and discarded. Its measurement has to be
+windowed per load like every other, or one truck parked outside the watched part for a
+morning would have every load after it told the same thing.
 """
 
 from __future__ import annotations
@@ -508,6 +516,166 @@ class TestALiveLoadCanAlsoHitTheFourthState:
         assert _coverage_notes(factory, session_id) == []
 
 
+def _watched_part_only(watched: list[tuple[float, float]]) -> dict:
+    """A camera with a watched part drawn and **no** hand-traced truck bed.
+
+    SAC-78's setup, and the state a camera is in on the day it is connected: with no bed,
+    FS-306 has to derive the counting region from a detected truck, so the truck detection
+    is the only thing that can produce one.
+    """
+    return {
+        "current": {
+            "loading_zone": [[x / FRAME_W, y / FRAME_H] for x, y in watched],
+            "bed_band": {
+                "y1": scenarios.BED_BAND[0] / FRAME_H,
+                "y2": scenarios.BED_BAND[1] / FRAME_H,
+            },
+        }
+    }
+
+
+class TestALiveLoadCanAlsoHitTheFifthState:
+    """SAC-78's state, reached live — where it is worse than on an upload, because it needs
+    no bed traced and so is reachable on a camera nobody has calibrated yet.
+
+    The watched part comes out of `camera.calibration`, which the live worker reads through
+    the same `calibration_store` the upload worker uses, so a shape drawn to exclude the
+    truck is a camera misconfiguration that surfaces on the next real load — carrying, until
+    this state existed, a sentence saying no truck had been in shot.
+    """
+
+    def _run(self, factory: Any, *, watched: list[tuple[float, float]]) -> tuple[int, Any]:
+        calibration = _watched_part_only(watched)
+        area_id, camera_id = _camera(factory, calibration=calibration)
+        session_id = _open_load(factory, area_id)
+        worker = LiveWorker(
+            factory,
+            camera_id=camera_id,
+            calibration=calibration,
+            frames=WORKER_FRAMES,
+            # A truck in shot for the whole stream, and a sack sitting inside the watched
+            # part throughout — so the sack is tracked on every frame either way and none
+            # of the numbers below can be about it.
+            script=_script(WORKER_FRAMES, truck=range(WORKER_FRAMES)),
+            assignments=FakeAssignments({OPENS_AT: session_id, CLOSES_AT: NO_SESSION}),
+        )
+        result = worker.run()
+        _finalize(factory, session_id)
+        return session_id, result
+
+    def test_a_truck_the_watched_part_shuts_out_says_so_in_a_loads_words(
+        self, factory: Any
+    ) -> None:
+        from app.services.counting_region import NOTE_TRUCK_NOT_WATCHED
+
+        session_id, result = self._run(factory, watched=WATCHED_LEFT_OF_THE_BED)
+
+        # The measurement, as the pipeline took it: no region on any frame, the sack tracked
+        # on all of them, and the truck discarded on all of them.
+        assert result.frames_with_region == 0
+        assert result.frames_with_sacks == result.frames_processed
+        assert result.frames_with_vehicle_outside_zone == result.frames_processed
+
+        notes = _coverage_notes(factory, session_id)
+        assert [note["kind"] for note in notes] == [NOTE_TRUCK_NOT_WATCHED]
+        message = notes[0]["message"]
+        # The claim that used to be made about this load, gone.
+        assert "no whole truck was ever in shot" not in message
+        assert "a truck was in shot but outside the part of the picture" in message
+        # This load's own share of discards, not the worker's.
+        assert f"{LOAD_FRAMES} of the {LOAD_FRAMES} frames looked at" in message
+        assert str(WORKER_FRAMES) not in message
+        # And the words of a load, not of a file that could be put through again.
+        assert "on this load" in message
+        assert "file" not in message.lower()
+
+    def test_the_same_truck_inside_the_watched_part_says_nothing(self, factory: Any) -> None:
+        """The pair. One shape moves — the watched part now takes the truck in — and the
+        region is derived on every frame, so the load is a genuine zero and is met with
+        silence. The count is 0 on both runs, so nothing but the record differs."""
+        session_id, result = self._run(factory, watched=scenarios.LOADING_ZONE)
+
+        assert result.frames_with_region == result.frames_processed
+        assert result.frames_with_vehicle_outside_zone == 0
+        assert _row(factory, session_id).net_count == 0
+        assert _coverage_notes(factory, session_id) == []
+
+    def test_a_load_with_no_truck_in_shot_at_all_keeps_the_missing_bed_sentence(
+        self, factory: Any
+    ) -> None:
+        """**The criterion this fix is most likely to break**, live: the same uncalibrated
+        camera watching a yard with no truck in it.
+
+        Nothing was discarded because nothing was there, so case 1's sentence is true and
+        must be what the load carries. Differs from the first test in the script and in one
+        number, and a fifth state that fired on any regionless load would fail here.
+        """
+        area_id, camera_id = _camera(factory, calibration=None)
+        session_id = _open_load(factory, area_id)
+        worker = LiveWorker(
+            factory,
+            camera_id=camera_id,
+            calibration=None,
+            frames=WORKER_FRAMES,
+            script=_script(WORKER_FRAMES, truck=None),
+            assignments=FakeAssignments({OPENS_AT: session_id, CLOSES_AT: NO_SESSION}),
+        )
+        result = worker.run()
+        _finalize(factory, session_id)
+
+        assert result.frames_with_region == 0
+        assert result.frames_with_vehicle_outside_zone == 0
+        notes = _coverage_notes(factory, session_id)
+        assert [note["kind"] for note in notes] == [NOTE_NO_TRUCK_BED]
+        assert "no whole truck was ever in shot" in notes[0]["message"]
+
+    def test_the_discards_are_this_loads_own_and_not_the_workers(self, factory: Any) -> None:
+        """The windowing, on the counter this ticket adds, over the fixture built for it.
+
+        The worker sees the truck outside the watched part on all 80 frames of the stream;
+        the load is attached for 20 of them. Unwindowed, the note would read 66 of 66 — a
+        proportion measured over a different truck's frames, which is a number that looks
+        like evidence and is not.
+        """
+        from app.services.counting_region import NOTE_TRUCK_NOT_WATCHED
+
+        calibration = _watched_part_only(WATCHED_LEFT_OF_THE_BED)
+        area_id, camera_id = _camera(factory, calibration=calibration)
+        first = _open_load(factory, area_id, "Vehicle 1")
+        second = _open_load(factory, area_id, "Vehicle 2")
+        worker = LiveWorker(
+            factory,
+            camera_id=camera_id,
+            calibration=calibration,
+            frames=TWO_LOADS_FRAMES,
+            script=_script(TWO_LOADS_FRAMES, truck=range(TWO_LOADS_FRAMES)),
+            assignments=FakeAssignments(
+                {
+                    FIRST_OPENS: first,
+                    FIRST_CLOSES: NO_SESSION,
+                    SECOND_OPENS: second,
+                    SECOND_CLOSES: NO_SESSION,
+                }
+            ),
+        )
+        result = worker.run()
+        _finalize(factory, first)
+        _finalize(factory, second)
+
+        assert result.frames_with_vehicle_outside_zone == TWO_LOADS_FRAMES, "the lifetime figure"
+        first_note = _coverage_notes(factory, first)[0]
+        second_note = _coverage_notes(factory, second)[0]
+        assert first_note["kind"] == NOTE_TRUCK_NOT_WATCHED
+        assert second_note["kind"] == NOTE_TRUCK_NOT_WATCHED
+        assert f"{FIRST_SPAN} of the {FIRST_SPAN} frames looked at" in first_note["message"]
+        assert f"{SECOND_SPAN} of the {SECOND_SPAN} frames looked at" in second_note["message"]
+        # Three distinct strings, so no assertion above can be satisfied by another's value.
+        assert FIRST_SPAN != SECOND_SPAN
+        assert str(FIRST_SPAN) not in second_note["message"]
+        assert str(UNWINDOWED_AT_SECOND_CLOSE) not in second_note["message"]
+        assert str(TWO_LOADS_FRAMES) not in second_note["message"]
+
+
 class TestAPartialLoadReportsItsOwnProportion:
     """AC3. Not gated on the count being zero: a load that counted 2 of 9 because the truck
     was only in shot at the end is the same fault, quieter."""
@@ -655,12 +823,14 @@ class TestTheArithmeticOfAWindow:
             frames_with_region=40,
             frames_with_sacks=40,
             frames_with_sacks_thrown_away=4,
+            frames_with_truck_thrown_away=11,
         )
         closed = RegionCounters(
             frames_analysed=66,
             frames_with_region=40,
             frames_with_sacks=66,
             frames_with_sacks_thrown_away=9,
+            frames_with_truck_thrown_away=28,
         )
 
         span = closed.since(opened)
@@ -670,6 +840,7 @@ class TestTheArithmeticOfAWindow:
             frames_with_region=0,
             frames_with_sacks=26,
             frames_with_sacks_thrown_away=5,
+            frames_with_truck_thrown_away=17,
         )
 
     def test_every_counter_the_decision_needs_is_windowed(self) -> None:
@@ -899,6 +1070,7 @@ class TestTheLiveWordingIsTrueOfALiveLoad:
                     "frames_with_region": 48,
                     "frames_with_sacks": 48,
                     "frames_with_sacks_thrown_away": 0,
+                    "frames_with_truck_thrown_away": 0,
                     "bed_traced": True,
                     "camera_named": True,
                     **overrides,
@@ -917,6 +1089,8 @@ class TestTheLiveWordingIsTrueOfALiveLoad:
             report(frames_with_region=20, bed_traced=False),
             # 4 (SAC-76): the bed and the watched part drawn where they do not meet
             report(frames_with_sacks=0, frames_with_sacks_thrown_away=40),
+            # 5 (SAC-78): no bed, and the watched part drawn where the truck is not
+            report(frames_with_region=0, bed_traced=False, frames_with_truck_thrown_away=40),
         ]
         messages = [report_.message() or "" for report_ in reports]
         assert all(messages), "every state above must produce a sentence"
@@ -955,16 +1129,18 @@ class TestOnlyOnePlaceDecides:
     """
 
     @pytest.mark.parametrize(
-        ("region", "sacks", "thrown_away", "bed_traced"),
+        ("region", "sacks", "thrown_away", "trucks_thrown_away", "bed_traced"),
         [
-            (0, 48, 0, False),
-            (0, 0, 0, False),
-            (0, 48, 0, True),
-            (20, 48, 0, False),
-            (48, 48, 0, True),
-            (48, 0, 0, True),
-            (48, 0, 40, True),
-            (48, 0, 2, True),
+            (0, 48, 0, 0, False),
+            (0, 0, 0, 0, False),
+            (0, 48, 0, 0, True),
+            (20, 48, 0, 0, False),
+            (48, 48, 0, 0, True),
+            (48, 0, 0, 0, True),
+            (48, 0, 40, 0, True),
+            (48, 0, 2, 0, True),
+            (0, 48, 0, 40, False),
+            (0, 48, 0, 2, False),
         ],
         ids=[
             "nowhere to count, sacks seen",
@@ -975,10 +1151,17 @@ class TestOnlyOnePlaceDecides:
             "a genuine zero",
             "the bed and the watched part do not meet",
             "a few sacks carried past the edge",
+            "the truck shut out of the watched part",
+            "a truck driving past the edge",
         ],
     )
     def test_the_live_report_reaches_the_upload_paths_verdict(
-        self, region: int, sacks: int, thrown_away: int, bed_traced: bool
+        self,
+        region: int,
+        sacks: int,
+        thrown_away: int,
+        trucks_thrown_away: int,
+        bed_traced: bool,
     ) -> None:
         from app.services.counting_region import LiveLoadReport, RegionReport
 
@@ -987,6 +1170,7 @@ class TestOnlyOnePlaceDecides:
             "frames_with_region": region,
             "frames_with_sacks": sacks,
             "frames_with_sacks_thrown_away": thrown_away,
+            "frames_with_truck_thrown_away": trucks_thrown_away,
             "bed_traced": bed_traced,
             "camera_named": True,
         }

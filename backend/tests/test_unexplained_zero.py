@@ -62,6 +62,36 @@ zero that was never a measurement. Reproduced before it was fixed, over the real
 with the watched part drawn over the bed returned 1. Its fixtures are paired the same way,
 and the pairing is the point — an overlapping-zone fixture that discards nothing cannot
 tell the fourth state from the second, because right and wrong would both be 0.
+
+## SAC-78, the fifth state
+
+The state added after that is the only one of the five that existed to correct a *sentence*
+rather than to break a silence, and it is the one this file's own headline measurement can
+be mistaken for. With no hand-traced bed the counting region is derived from a detected
+vehicle (FS-306), so the vehicle detection is the region's only source — and the loading
+zone filter discards a vehicle outside the watched part exactly as silently as it used to
+discard a sack. Nothing survives to derive a region from, `region_never_existed` holds, and
+case 1 then told the operator:
+
+    ...and no whole truck was ever in shot for the system to work it out on its own.
+
+A truck WAS in shot. It was detected and thrown away by the operator's own drawn shape, and
+that sentence sends them hunting for a truck that was there all along while saying nothing
+about the shape that caused it.
+
+**The two runs are told apart by one number and by nothing else**, which makes the fixture
+pairing here load-bearing rather than decorative: the new state is trucks-discarded high
+with a region on no frame; the genuine no-truck case — the one measured on the owner's mill
+footage, whose detector's `vehicle` class count is **0** — is trucks-discarded 0 with a
+region on no frame. Zeros on both sides of the pair would make right and wrong the same
+value, which is what `TestATruckTheWatchedPartShutOut` exists not to do.
+
+And *which* detections count is the correctness of the whole state. The measurement counts
+only what the vehicle tracker itself would have kept — its own class name, its own
+activation confidence — because a box below that confidence would never have become a track
+and so never have derived a region. Counting one would fire the new sentence on a camera
+where the truck was never trackable, blaming an operator's drawing for a detector limit.
+That is pinned by its own pair of fixtures over the real pipeline.
 """
 
 from __future__ import annotations
@@ -84,6 +114,8 @@ from app.services.counting_region import (
     NOTE_BED_NOT_WATCHED,
     NOTE_NO_TRUCK_BED,
     NOTE_PART_OF_THE_VIDEO,
+    NOTE_TRUCK_NOT_WATCHED,
+    VEHICLE_SHARE_THAT_MEANS_THE_TRUCK_WAS_SHUT_OUT,
     RegionReport,
 )
 from app.services.events import EventCommitter
@@ -130,6 +162,10 @@ def _report(**overrides: Any) -> RegionReport:
             # drew agree, which is the other half of "a run that could count" and the
             # default case 4 has to be moved off to fire.
             "frames_with_sacks_thrown_away": 0,
+            # SAC-78. Nor was the truck thrown away — on this run there is a region on
+            # every frame, so one plainly survived. Case 5 has to move this AND
+            # `frames_with_region` to fire, which is what makes its fixture a pair.
+            "frames_with_truck_thrown_away": 0,
             "bed_traced": True,
             "camera_named": True,
             **overrides,
@@ -150,6 +186,47 @@ def _unwatched_bed(**overrides: Any) -> RegionReport:
     the sacks this one counts as discarded, so no single wrong number satisfies both.
     """
     return _report(**{"frames_with_sacks": 0, "frames_with_sacks_thrown_away": 1770, **overrides})
+
+
+def _truck_shut_out(**overrides: Any) -> RegionReport:
+    """SAC-78: no bed traced, and the watched part drawn so that the truck falls outside it.
+
+    Scaled to the mill video's frame count like its neighbours. A region on NO frame — with
+    no bed traced there is nothing to derive one from once the truck is discarded — and a
+    truck in the picture and thrown out on 1,770 of the 1,775 frames analysed.
+
+    It differs from `_no_truck_at_all()` below in exactly ONE field, and that is the point
+    of the pair: the two runs are the same shape, the same missing bed and the same count of
+    nothing, and the only thing separating "a truck was in shot and you drew round it" from
+    "no truck was ever in shot" is how many frames threw one away. Both being zero is the
+    fixture defect this pairing exists to avoid.
+
+    1,743 and not 1,770: every other frame count in this file is 1,770, so a sentence that
+    read its numerator off `frames_with_sacks` or off the sack discard count would produce
+    the same string as one that read it off the truck discard count. The three numbers here
+    are deliberately 1,770 sack frames, 0 sacks discarded and 1,743 trucks discarded — a
+    truck that rolled in a couple of seconds into the clip — so each can only come from its
+    own field.
+    """
+    return _report(
+        **{
+            "frames_with_region": 0,
+            "bed_traced": False,
+            "frames_with_truck_thrown_away": 1743,
+            **overrides,
+        }
+    )
+
+
+def _no_truck_at_all(**overrides: Any) -> RegionReport:
+    """Case 1, as measured on the product owner's own mill footage.
+
+    The shipped detector has no `vehicle` class at all — a class histogram over 11 frames of
+    that clip: `sack` 31, `human` 4, `road_vehicle` 1, `vehicle` **0** — so nothing was ever
+    discarded by the watched part and nothing could have been. This is the run whose wording
+    SAC-78 must not touch.
+    """
+    return _truck_shut_out(**{"frames_with_truck_thrown_away": 0, **overrides})
 
 
 class TestWhichKindOfZeroThisIs:
@@ -244,7 +321,7 @@ class TestWhichKindOfZeroThisIs:
         # Parses as a timestamp — the load page and the archive both read this field.
         datetime.fromisoformat(note["at"])
 
-    def test_the_three_kinds_are_distinct_and_pinned_as_stored(self) -> None:
+    def test_the_four_kinds_are_distinct_and_pinned_as_stored(self) -> None:
         """The kinds are wire values, so they are asserted as LITERALS.
 
         Every other assertion here compares a note's kind against the constant that
@@ -252,24 +329,29 @@ class TestWhichKindOfZeroThisIs:
         testing collapsed both kinds to one string and all 24 tests passed. A kind is
         written into `sessions.notes`, comes back out of `GET /api/sessions/{id}`, and is
         matched by name in `frontend/src/components/Caveats.tsx` — the literals are the
-        contract, and the three being DISTINCT is the point of there being three.
+        contract, and the four being DISTINCT is the point of there being four.
         """
         assert NOTE_NO_TRUCK_BED == "NO_TRUCK_BED"
         assert NOTE_PART_OF_THE_VIDEO == "TRUCK_SEEN_PART_OF_THE_TIME"
         assert NOTE_BED_NOT_WATCHED == "TRUCK_BED_NOT_WATCHED"
+        assert NOTE_TRUCK_NOT_WATCHED == "TRUCK_OUTSIDE_WATCHED_PART"
         assert COUNT_COVERAGE_KINDS == {
             "NO_TRUCK_BED",
             "TRUCK_SEEN_PART_OF_THE_TIME",
             "TRUCK_BED_NOT_WATCHED",
+            "TRUCK_OUTSIDE_WATCHED_PART",
         }
 
         nowhere = _report(frames_with_region=0, bed_traced=False).note()
         partial = _report(frames_with_region=412).note()
         unwatched = _unwatched_bed().note()
-        assert nowhere is not None and partial is not None and unwatched is not None
+        shut_out = _truck_shut_out().note()
+        assert nowhere is not None and partial is not None
+        assert unwatched is not None and shut_out is not None
         assert nowhere["kind"] == "NO_TRUCK_BED"
         assert partial["kind"] == "TRUCK_SEEN_PART_OF_THE_TIME"
         assert unwatched["kind"] == "TRUCK_BED_NOT_WATCHED"
+        assert shut_out["kind"] == "TRUCK_OUTSIDE_WATCHED_PART"
 
     def test_the_load_page_renders_every_kind_this_module_writes(self) -> None:
         """A note kind nothing on screen matches is a note nobody sees.
@@ -303,6 +385,8 @@ class TestWhichKindOfZeroThisIs:
             # The fourth, and the hardest of the four to say without the code's words:
             # the thing it is about has no operator-facing name anywhere in the product.
             _unwatched_bed(),
+            # The fifth, which names the same nameless shape and the truck it shut out.
+            _truck_shut_out(),
         ):
             message = report.message() or ""
             assert message
@@ -446,6 +530,177 @@ class TestABedNothingWasWatchingOverIt:
         assert empty.region_existed_throughout is False
 
 
+class TestATruckTheWatchedPartShutOut:
+    """SAC-78 · case 5: a truck was in shot, and the watched part threw it away.
+
+    Case 1's sentence — "no whole truck was ever in shot for the system to work it out on
+    its own" — was reachable on footage where one was. This class is about the run where
+    that sentence is FALSE and the run where it is TRUE, and about the single number that
+    separates them.
+
+    Every fixture is paired with the neighbour that must keep case 1, and the pairs differ
+    in that number rather than in the question asked. A pair with zeros on both sides would
+    make right and wrong the same value, which is the fixture defect this project has
+    shipped most often.
+    """
+
+    def test_a_truck_thrown_out_by_the_watched_part_is_reported(self) -> None:
+        """The sentence that had to exist. Its own kind, and its own three parts."""
+        note = _truck_shut_out().note()
+        assert note is not None
+        assert note["kind"] == NOTE_TRUCK_NOT_WATCHED
+        assert set(note) == {"kind", "message", "at"}
+        datetime.fromisoformat(note["at"])
+        message = note["message"]
+        # What happened, and it says the truck WAS there.
+        assert "a truck was in shot but outside the part of the picture this camera" in message
+        # The numbers, off the truck discard count and on the run's own denominator. 1,743
+        # can only have come from `frames_with_truck_thrown_away`.
+        assert "1,743 of the 1,775 frames looked at" in message
+        # What this count of nothing is about — the shape, not the footage.
+        assert "about the part of the picture this camera watches and not about" in message
+        assert "not about the video" in message
+        # And what to do: check the shape takes in the whole TRUCK, which is what tells this
+        # fix from case 4's "takes in the whole truck bed".
+        assert "takes in the whole truck, and put the file through again." in message
+
+    def test_footage_with_no_truck_in_it_keeps_case_ones_wording(self) -> None:
+        """**The criterion this fix is most likely to break**, and the run the product owner
+        measured: a detector with no `vehicle` class at all, so nothing was discarded.
+
+        Differs from the test above in one number and in nothing else. A fifth state that
+        fired on any run with no region would satisfy that test and fail this one.
+        """
+        note = _no_truck_at_all().note()
+        assert note is not None
+        assert note["kind"] == NOTE_NO_TRUCK_BED
+        message = note["message"]
+        assert "the truck bed has not been marked out for this camera" in message
+        assert "no whole truck was ever in shot for the system to work it out on its own" in message
+        assert "put the file through again" in message
+
+    def test_the_new_sentence_never_says_no_truck_was_in_shot(self) -> None:
+        """The two sentences must contradict each other, because the runs do.
+
+        Asserted from both sides on both messages: the claim SAC-78 is about is not that
+        case 5 says something extra, it is that case 1's claim is false here and gone.
+        """
+        shut_out = _truck_shut_out().message() or ""
+        no_truck = _no_truck_at_all().message() or ""
+
+        assert "no whole truck was ever in shot" not in shut_out
+        assert "has not been marked out for this camera" not in shut_out
+        assert "no whole truck was ever in shot" in no_truck
+        assert "a truck was in shot" not in no_truck
+        # And they really are two different sentences about the same count of nothing.
+        assert shut_out != no_truck
+
+    def test_a_camera_with_a_traced_bed_is_not_told_its_truck_was_shut_out(self) -> None:
+        """The sentence is about a region derived from a truck, so it needs there to be no
+        bed. With a bed traced, `_derive_zones` returns it on every frame whatever the
+        detector saw, so a discarded truck cost that run nothing — and a bed traced with no
+        region on any frame is case 1's third cause, a bed covering no area.
+
+        Predicate as well as verdict: case 1 is tried before this state, so dropping
+        `not bed_traced` changes no note anybody reads and a suite that only asked for the
+        note would not notice.
+        """
+        report = _truck_shut_out(bed_traced=True)
+        assert report.truck_was_never_watched is False
+        note = report.note()
+        assert note is not None
+        assert note["kind"] == NOTE_NO_TRUCK_BED
+        assert "covers nothing on this video's picture" in note["message"]
+
+    def test_a_region_on_any_frame_settles_it_however_many_trucks_were_discarded(self) -> None:
+        """One truck surviving the filter proves the watched part is not shutting them out.
+
+        A region for part of the run is case 3 — a truck in shot for part of it — and a
+        yard where another truck was also parked outside the watched part does not change
+        what that load's count covers. Predicate first, for the reason above.
+        """
+        report = _truck_shut_out(frames_with_region=412)
+        assert report.truck_was_never_watched is False
+        note = report.note()
+        assert note is not None
+        assert note["kind"] == NOTE_PART_OF_THE_VIDEO
+
+    def test_a_truck_past_the_edge_on_a_few_frames_is_not_the_watched_part_shutting_it_out(
+        self,
+    ) -> None:
+        """Below the share: a truck crossing the corner of the watched part on a handful of
+        frames of a long run is a vehicle driving past, and the run still has no bed and no
+        truck it could have derived a region from — so case 1, unchanged.
+
+        A thousand frames and 199 of them, in LITERALS rather than derived from the
+        constant. A boundary computed from the constant moves when the constant moves and
+        pins nothing, which is the trap that let two note kinds be collapsed into one with
+        the whole suite green.
+        """
+        note = _truck_shut_out(frames_analysed=1000, frames_with_truck_thrown_away=199).note()
+        assert note is not None
+        assert note["kind"] == NOTE_NO_TRUCK_BED
+
+    def test_and_the_share_that_does_mean_it_fires(self) -> None:
+        """The same boundary from the other side: one frame more and the sentence changes."""
+        note = _truck_shut_out(frames_analysed=1000, frames_with_truck_thrown_away=200).note()
+        assert note is not None
+        assert note["kind"] == NOTE_TRUCK_NOT_WATCHED
+
+    def test_the_share_is_a_fifth_of_the_run(self) -> None:
+        """The constant as a literal, for the reason the kinds are literals: the pair of
+        boundary tests above would both pass at any threshold if they computed their
+        fixtures from it. This is the assertion that fails when somebody widens the state to
+        fire on any run at all (0.0) or narrows it to fire on none (1.1).
+
+        It is a SEPARATE constant from the sack share, and honestly: while the two hold the
+        same value no test can tell which of them this state reads. What is pinned here is
+        that a constant of this name exists and is 0.2, so retuning the sack share is an
+        edit that has to be made to a differently named line. Which FIELD the state reads is
+        pinned, and by the assertion below rather than by this one.
+        """
+        assert VEHICLE_SHARE_THAT_MEANS_THE_TRUCK_WAS_SHUT_OUT == 0.2
+        assert DISCARDED_SHARE_THAT_MEANS_DISAGREEMENT == 0.2
+
+    def test_it_is_the_truck_discards_that_decide_and_not_the_sack_discards(self) -> None:
+        """The other measurement must not be able to fire this state.
+
+        A whole run of sacks thrown away by the watched part with NO truck ever discarded is
+        SAC-76's fault on a camera with no bed traced — and with no bed there is no
+        "two shapes that do not meet" to report, so it is case 1. A state that read the sack
+        counter would call it case 5 and tell the operator a truck was in shot.
+        """
+        note = _truck_shut_out(
+            frames_with_truck_thrown_away=0, frames_with_sacks_thrown_away=1775
+        ).note()
+        assert note is not None
+        assert note["kind"] == NOTE_NO_TRUCK_BED
+
+    def test_case_ones_own_condition_is_what_yields_the_run(self) -> None:
+        """The lock, asserted where it lives.
+
+        Case 1 and case 5 share `region_never_existed`, and case 1 is tested first — so
+        `not truck_was_never_watched` in case 1's branch is the single edit that decides
+        between the two. This asserts both predicates hold at once and that the verdict is
+        still case 5, which is what fails the moment that clause is dropped.
+        """
+        report = _truck_shut_out()
+        assert report.region_never_existed is True
+        assert report.truck_was_never_watched is True
+        note = report.note()
+        assert note is not None
+        assert note["kind"] == NOTE_TRUCK_NOT_WATCHED
+
+    def test_a_run_that_analysed_nothing_says_nothing(self) -> None:
+        """A file that decoded no frames cannot have thrown a truck away either, and a
+        proportion of zero frames is not a fact about anybody's drawing."""
+        empty = _truck_shut_out(
+            frames_analysed=0, frames_with_sacks=0, frames_with_truck_thrown_away=0
+        )
+        assert empty.truck_was_never_watched is False
+        assert empty.note() is None
+
+
 # ── Part 2: the three numbers the diagnosis rests on ───────────────────────────
 
 
@@ -471,6 +726,22 @@ def _bed_calibration(
                 [x2 / FRAME_W, y2 / FRAME_H],
                 [x1 / FRAME_W, y2 / FRAME_H],
             ],
+        }
+    }
+
+
+def _watched_part_only(zone: list[tuple[float, float]]) -> dict:
+    """A camera calibration with a watched part drawn and **no** hand-traced bed.
+
+    SAC-78's setup, and the difference from `_bed_calibration` is the whole ticket: with no
+    `fixed_bed_zone` the counting region has to be derived from a detected vehicle (FS-306),
+    so the vehicle detection is the only thing that can produce one — and this filter is
+    what decides whether it survives.
+    """
+    return {
+        "current": {
+            "loading_zone": [[x / FRAME_W, y / FRAME_H] for x, y in zone],
+            "bed_band": {"y1": BED_BAND[0] / FRAME_H, "y2": BED_BAND[1] / FRAME_H},
         }
     }
 
@@ -590,6 +861,12 @@ class TestThePipelineMeasuresWhetherItCouldCountAtAll:
         assert result.frames_with_region == 0
         # The contradiction, as two numbers from one run.
         assert result.frames_with_sacks == result.frames_processed
+        # SAC-78. And nothing was thrown away to explain the missing region — this clip has
+        # no truck in it at all, which is the mill camera's real situation and the run whose
+        # wording case 1 must keep. It is the paired opposite of
+        # `test_a_truck_the_watched_part_shuts_out_is_measured_as_thrown_away` below, and
+        # the two differ in this number.
+        assert result.frames_with_vehicle_outside_zone == 0
         assert [event.kind for event in result.events] == []
 
     def test_the_same_footage_with_the_bed_traced_counts_it(
@@ -641,7 +918,7 @@ class TestThePipelineMeasuresWhetherItCouldCountAtAll:
         `_process` raises after the zones are derived AND after the zone filter has run
         for every frame here, so a numerator incremented where the facts are known —
         rather than beside `frames_processed` — would report a region, or a sack thrown
-        away, on frames the run never finished.
+        away, or a truck thrown away, on frames the run never finished.
         """
         result = PipelineResult(retain=None)
         pipeline = _exploding_pipeline()
@@ -652,6 +929,7 @@ class TestThePipelineMeasuresWhetherItCouldCountAtAll:
         assert result.frames_with_region == 0
         assert result.frames_with_sacks == 0
         assert result.frames_with_sacks_outside_zone == 0
+        assert result.frames_with_vehicle_outside_zone == 0
 
     def test_a_bed_the_watched_part_never_reaches_throws_every_sack_away(
         self, factory: Any, tmp_path: Path
@@ -683,6 +961,12 @@ class TestThePipelineMeasuresWhetherItCouldCountAtAll:
         assert result.frames_with_region == result.frames_processed
         assert result.frames_with_sacks == 0
         assert result.frames_with_sacks_outside_zone == result.frames_processed
+        # SAC-78. And the two discard counters are not one counter: this clip has no truck
+        # in it, so a run that tallied every discarded sack as a discarded truck would
+        # report the whole run here. That is the pair for
+        # `test_a_truck_the_watched_part_shuts_out_is_measured_as_thrown_away`, where these
+        # two numbers come out the other way round.
+        assert result.frames_with_vehicle_outside_zone == 0
         assert [event.kind for event in result.events] == []
 
     def test_the_same_footage_watched_over_the_bed_counts_it(
@@ -741,6 +1025,7 @@ class TestThePipelineMeasuresWhetherItCouldCountAtAll:
                 frames_with_region=result.frames_with_region,
                 frames_with_sacks=result.frames_with_sacks,
                 frames_with_sacks_thrown_away=result.frames_with_sacks_outside_zone,
+                frames_with_truck_thrown_away=result.frames_with_vehicle_outside_zone,
                 bed_traced=True,
                 camera_named=True,
             ).note()
@@ -775,6 +1060,197 @@ class TestThePipelineMeasuresWhetherItCouldCountAtAll:
         assert result.frames_processed > 20
         assert result.frames_with_sacks == 0
         assert result.frames_with_sacks_outside_zone == 0
+        # SAC-78. It is not a lost SACK, and it is not nothing either: the same discarded
+        # truck is counted as a discarded truck, which is what stops the two counters being
+        # satisfiable by one shared zero on this fixture.
+        assert result.frames_with_vehicle_outside_zone == result.frames_processed
+
+    # ── SAC-78: the truck the region would have come from ─────────────────────
+
+    def test_a_truck_the_watched_part_shuts_out_is_measured_as_thrown_away(
+        self, factory: Any, tmp_path: Path
+    ) -> None:
+        """SAC-78, measured: the run whose diagnosis said no truck was ever in shot.
+
+        No bed traced, so the counting region can only come from the detected truck — and
+        the watched part is drawn to the left of where the truck is parked, so the filter
+        discards it on every frame. The three numbers together are the fault: a region on
+        NO frame (so case 1's shape holds), sacks tracked throughout (so the run was
+        watching something), and a truck thrown away on every frame — the number that was
+        missing and the only one that tells this from footage with no truck in it.
+        """
+        scenario = _truck_outside_the_watched_part()
+        video = scenario.write_video(tmp_path / "truck-shut-out.mp4")
+        session_id = _upload_session(factory)
+        pipeline = _pipeline(
+            scenario,
+            video,
+            factory=factory,
+            session_id=session_id,
+            camera_id=_camera(
+                factory, calibration=_watched_part_only(WATCHED_PART_LEFT_OF_THE_BED)
+            ),
+        )
+        result = pipeline.run()
+
+        assert result.frames_processed > 20
+        assert result.frames_with_region == 0
+        assert result.frames_with_sacks == result.frames_processed
+        assert result.frames_with_vehicle_outside_zone == result.frames_processed
+        assert [event.kind for event in result.events] == []
+
+    def test_the_same_footage_with_the_truck_in_the_watched_part_has_its_region(
+        self, factory: Any, tmp_path: Path
+    ) -> None:
+        """The paired fixture, and the proof the truck was there all along.
+
+        One list in the camera row differs — the part of the picture being watched — and
+        both numbers move to the opposite end: a region on every frame, and nothing thrown
+        away. Right and wrong are nowhere near each other, which is the property the fifth
+        state needed and case 1 alone did not have.
+        """
+        scenario = _truck_outside_the_watched_part()
+        video = scenario.write_video(tmp_path / "truck-watched.mp4")
+        session_id = _upload_session(factory)
+        pipeline = _pipeline(
+            scenario,
+            video,
+            factory=factory,
+            session_id=session_id,
+            camera_id=_camera(factory, calibration=_watched_part_only(LOADING_ZONE)),
+        )
+        result = pipeline.run()
+
+        assert result.frames_processed > 20
+        assert result.frames_with_region == result.frames_processed
+        assert result.frames_with_vehicle_outside_zone == 0
+
+    def test_a_truck_too_faint_to_track_is_not_counted_as_thrown_away(
+        self, factory: Any, tmp_path: Path
+    ) -> None:
+        """**The crux of the measurement.** The same truck outside the same watched part, at
+        a confidence the vehicle tracker would have refused.
+
+        `VehicleTracker.update` keeps only detections at or above `activation_confidence`,
+        so a box below it would have derived no region whether the watched part kept it or
+        not. Counting it would fire the new sentence on a camera where the truck was never
+        trackable — telling a mill their drawn shape is wrong about a detector limit, which
+        is the same class of false explanation this ticket exists to remove.
+        """
+        faint = TrackerBundle().vehicles.params.activation_confidence - 0.1
+        scenario = _truck_outside_the_watched_part(confidence=faint)
+        video = scenario.write_video(tmp_path / "faint-truck.mp4")
+        session_id = _upload_session(factory)
+        pipeline = _pipeline(
+            scenario,
+            video,
+            factory=factory,
+            session_id=session_id,
+            camera_id=_camera(
+                factory, calibration=_watched_part_only(WATCHED_PART_LEFT_OF_THE_BED)
+            ),
+        )
+        result = pipeline.run()
+
+        assert result.frames_processed > 20
+        # No region either way — which is exactly why the discard count has to be honest.
+        assert result.frames_with_region == 0
+        assert result.frames_with_vehicle_outside_zone == 0
+
+    def test_but_the_same_box_above_that_confidence_is(self, factory: Any, tmp_path: Path) -> None:
+        """The boundary from the other side, one step above the threshold rather than well
+        clear of it: the pair differs in a tenth of a point of confidence and in nothing
+        else, so neither test can be satisfied by a filter that ignores confidence.
+        """
+        just_enough = TrackerBundle().vehicles.params.activation_confidence
+        scenario = _truck_outside_the_watched_part(confidence=just_enough)
+        video = scenario.write_video(tmp_path / "just-enough-truck.mp4")
+        session_id = _upload_session(factory)
+        pipeline = _pipeline(
+            scenario,
+            video,
+            factory=factory,
+            session_id=session_id,
+            camera_id=_camera(
+                factory, calibration=_watched_part_only(WATCHED_PART_LEFT_OF_THE_BED)
+            ),
+        )
+        result = pipeline.run()
+
+        assert result.frames_processed > 20
+        assert result.frames_with_vehicle_outside_zone == result.frames_processed
+
+    def test_a_passing_road_vehicle_is_not_the_truck_the_region_comes_from(
+        self, factory: Any, tmp_path: Path
+    ) -> None:
+        """The other near-miss, and it fails in the same direction.
+
+        `road_vehicle` is the presence category's detection class (`categories.py`) — the
+        answer to "how many vehicles came past", counted over the whole frame further down
+        and never an input to the counting region. A car driving past outside the watched
+        part costs the run no region, so counting it would accuse an operator's drawing of
+        a fault nothing was observed to cause.
+        """
+        scenario = _truck_outside_the_watched_part(truck_class="road_vehicle")
+        video = scenario.write_video(tmp_path / "road-vehicle.mp4")
+        session_id = _upload_session(factory)
+        pipeline = _pipeline(
+            scenario,
+            video,
+            factory=factory,
+            session_id=session_id,
+            camera_id=_camera(
+                factory, calibration=_watched_part_only(WATCHED_PART_LEFT_OF_THE_BED)
+            ),
+        )
+        result = pipeline.run()
+
+        assert result.frames_processed > 20
+        assert result.frames_with_region == 0
+        assert result.frames_with_vehicle_outside_zone == 0
+
+
+def _truck_outside_the_watched_part(
+    *, confidence: float = 0.95, truck_class: str = "vehicle", frames: int = 48
+) -> Scenario:
+    """A truck parked where the watched part is not, with a sack that stays inside it.
+
+    One clip, analysed against two different watched parts, so the only difference between
+    the pair is the shape somebody drew. The sack sits at `scenarios.OUTSIDE` for the whole
+    clip — inside `WATCHED_PART_LEFT_OF_THE_BED` and never on the bed — so it is tracked
+    throughout on both runs and cannot be what any of the numbers below are about.
+
+    `confidence` and `truck_class` exist for the two near-misses that would make the note
+    lie: a truck too faint for the vehicle tracker to have kept, and a `road_vehicle` box,
+    neither of which could have derived a counting region in the first place.
+    """
+    from app.vision.detect import Detection, ScriptedDetector
+
+    class _Truck(Scenario):
+        def detection_script(self) -> list[list[Detection]]:
+            return [
+                [
+                    Detection(
+                        bbox=scenarios.VEHICLE_BBOX,
+                        confidence=confidence,
+                        class_name=truck_class,
+                    )
+                    if detection.class_name == "vehicle"
+                    else detection
+                    for detection in frame
+                ]
+                for frame in super().detection_script()
+            ]
+
+        def detector(self) -> ScriptedDetector:
+            return ScriptedDetector(self.detection_script())
+
+    return _Truck(
+        name=f"truck_outside_{truck_class}_{int(confidence * 100)}",
+        frames=frames,
+        tracks=[scenarios.Track(track_id=1, waypoints=[(0, scenarios.OUTSIDE)])],
+        vehicle=True,
+    )
 
 
 def _sack_onto_the_bed_scenario() -> Scenario:
@@ -841,10 +1317,12 @@ def _late_truck_scenario() -> Scenario:
 def _exploding_pipeline() -> CameraPipeline:
     """A pipeline whose every frame fails AFTER the zones for it are known.
 
-    A truck and a sack inside the watched part, and a third box outside it, are detected
-    on each of the four frames — so all THREE counters would be incremented by a numerator
-    placed next to `_derive_zones` or next to the zone filter; the FSM then raises, so
-    `frames_processed` stays 0. That is the mismatch the placement guards against.
+    A truck and a sack inside the watched part, and a sack AND a truck outside it, are
+    detected on each of the four frames — so all FOUR counters would be incremented by a
+    numerator placed next to `_derive_zones` or next to the zone filter; the FSM then
+    raises, so `frames_processed` stays 0. That is the mismatch the placement guards
+    against, and every counter needs a reason to be non-zero here or its assertion below
+    passes whether the increment is in the right place or the wrong one.
     """
     import numpy as np
 
@@ -879,6 +1357,9 @@ def _exploding_pipeline() -> CameraPipeline:
                 # without it the third counter would be 0 on this fixture whether it was
                 # incremented in the right place or the wrong one.
                 Detection(bbox=(2.0, 10.0, 26.0, 34.0), confidence=0.9, class_name="sack"),
+                # SAC-78, and the same argument for the fourth counter: a truck above that
+                # same edge, at a confidence the vehicle tracker would have accepted.
+                Detection(bbox=(40.0, 8.0, 120.0, 40.0), confidence=0.95, class_name="vehicle"),
             ]
 
     class _AngryFsm(CountingFsm):
@@ -1012,9 +1493,14 @@ class TestAnUploadSaysWhyItCountedNothing:
         assert row.net_count == 0
         notes = _region_notes(row)
         assert len(notes) == 1
+        assert notes[0]["kind"] == NOTE_NO_TRUCK_BED
         message = notes[0]["message"]
         assert "truck bed has not been marked out for this camera" in message
         assert "Sacks were in the picture on" in message
+        # SAC-78. This clip really has no truck in it, so the claim is true and stays. It
+        # is the sentence the new fifth state must not take from this run, and the pair for
+        # `test_a_truck_shut_out_by_the_watched_part_arrives_with_its_reason` below.
+        assert "no whole truck was ever in shot" in message
 
     def test_a_load_that_could_be_counted_says_nothing_extra(
         self, factory: Any, tmp_path: Path
@@ -1145,6 +1631,97 @@ class TestAnUploadSaysWhyItCountedNothing:
 
         assert row.net_count == 0
         assert _region_notes(row) == []
+
+    def test_a_truck_shut_out_by_the_watched_part_arrives_with_its_reason(
+        self, factory: Any, tmp_path: Path
+    ) -> None:
+        """SAC-78 end to end: the run that used to be told no truck was ever in shot.
+
+        Same footage shape as the note above — a count of nothing, a bed nobody traced —
+        and the opposite sentence, because a truck WAS in shot and the operator's own drawn
+        shape is what threw it away. This is the assertion that could not have passed
+        before: the record the load's page reads carried a statement about this footage
+        that was false.
+        """
+        scenario = _truck_outside_the_watched_part()
+        video = scenario.write_video(tmp_path / "shut-out.mp4")
+        _, row = _run_upload(
+            factory,
+            scenario,
+            video,
+            camera_id=_camera(
+                factory, calibration=_watched_part_only(WATCHED_PART_LEFT_OF_THE_BED)
+            ),
+        )
+
+        assert row.status == "COMPLETED"
+        assert row.net_count == 0
+        notes = _region_notes(row)
+        assert len(notes) == 1
+        # Its OWN kind: `NO_TRUCK_BED` on a load whose message says a truck WAS in shot
+        # would be a label contradicting the sentence under it.
+        assert notes[0]["kind"] == NOTE_TRUCK_NOT_WATCHED
+        message = notes[0]["message"]
+        assert "a truck was in shot but outside the part of the picture" in message
+        # And the claim that used to be made about this footage is gone.
+        assert "no whole truck was ever in shot" not in message
+        # The proportion is a real measurement off this run, not a constant: every frame
+        # analysed threw the truck away, so the two numbers in the sentence are the same.
+        numerator, denominator = _frame_counts_in(message)
+        assert numerator == denominator > 20
+
+    def test_the_same_footage_with_the_truck_in_view_says_nothing_extra(
+        self, factory: Any, tmp_path: Path
+    ) -> None:
+        """The pair, through the whole runner: one list in the camera row differs, the
+        truck survives, a region exists on every frame, and the record gains no sentence.
+
+        The count is still 0 — the sack never reaches the bed — which is what makes this
+        the pair worth having: the number is identical on both runs and only the record
+        differs. A fifth state that fired on any zero would satisfy the test above and fail
+        this one.
+        """
+        scenario = _truck_outside_the_watched_part()
+        video = scenario.write_video(tmp_path / "in-view.mp4")
+        _, row = _run_upload(
+            factory,
+            scenario,
+            video,
+            camera_id=_camera(factory, calibration=_watched_part_only(LOADING_ZONE)),
+        )
+
+        assert row.status == "COMPLETED"
+        assert row.net_count == 0
+        assert _region_notes(row) == []
+
+    def test_a_yard_of_discarded_sacks_and_no_truck_is_still_told_no_truck_was_there(
+        self, factory: Any, tmp_path: Path
+    ) -> None:
+        """The neighbour that decides whether the fifth state reads the right measurement.
+
+        No bed traced, a watched part drawn away from everything, and sacks thrown away on
+        every frame — but no truck in the footage at all. Case 1's sentence is true of this
+        run and must be what the record carries. A pipeline that tallied a discarded sack as
+        a discarded truck would put the new sentence here, telling the operator a truck was
+        in shot on footage that has none: the same class of false explanation as the fault
+        this ticket removes, pointing the other way.
+        """
+        scenario = _sack_onto_the_bed_scenario()
+        video = scenario.write_video(tmp_path / "sacks-only.mp4")
+        _, row = _run_upload(
+            factory,
+            scenario,
+            video,
+            camera_id=_camera(
+                factory, calibration=_watched_part_only(WATCHED_PART_LEFT_OF_THE_BED)
+            ),
+        )
+
+        assert row.net_count == 0
+        notes = _region_notes(row)
+        assert len(notes) == 1
+        assert notes[0]["kind"] == NOTE_NO_TRUCK_BED
+        assert "no whole truck was ever in shot" in notes[0]["message"]
 
     def test_the_reason_is_the_first_note_a_reader_meets(self, factory: Any) -> None:
         """Ordering, because it is a fact about a screen. The record opens with the file's

@@ -573,6 +573,13 @@ class UploadRunner:
             frames_with_sacks_thrown_away=int(
                 getattr(result, "frames_with_sacks_outside_zone", 0) or 0
             ),
+            # SAC-78. The fourth counter, wired the same defensive way. A result object
+            # that does not carry it reports no truck thrown away, which is the same answer
+            # as a watched part that shut none out — so case 1 keeps that run, which is
+            # where it was before this ticket.
+            frames_with_truck_thrown_away=int(
+                getattr(result, "frames_with_vehicle_outside_zone", 0) or 0
+            ),
             bed_traced=bool(getattr(calibration, "uses_fixed_bed", False)),
             camera_named=camera_id is not None,
         ).note()

@@ -975,6 +975,49 @@ describe('a count that could not be attempted', () => {
     expect(sheet.split('\n')).toContain(`about this count,"${BED_NOT_WATCHED}"`)
   })
 
+  /**
+   * SAC-78. The server's own words again, copied from `app/services/counting_region.py`.
+   *
+   * The fourth kind, and the only one that replaced a sentence rather than a silence: this
+   * page used to render `NO_TRUCK_BED` here, telling the operator no truck had been in shot
+   * about footage in which one was detected and thrown away by the shape they drew.
+   */
+  const TRUCK_SHUT_OUT =
+    'No sacks were counted on this video: a truck was in shot but outside the part of ' +
+    'the picture this camera watches, so the system could not work out where its truck ' +
+    'bed was and there was nowhere for a sack to be counted onto. A truck was in the ' +
+    'picture and outside the watched part on 1,743 of the 1,775 frames looked at, so ' +
+    'this count of nothing is about the part of the picture this camera watches and not ' +
+    'about the video. Check that the part of the picture being watched takes in the ' +
+    'whole truck, and put the file through again.'
+
+  it('says why a zero from a truck outside the watched part is not an answer', async () => {
+    api = fakeApi({
+      '/api/sessions/1042': unexplained({
+        notes: [{ kind: 'TRUCK_OUTSIDE_WATCHED_PART', message: TRUCK_SHUT_OUT, at: at('06:13') }],
+      }),
+    })
+    const { view } = mount(<LoadDetail />, { route: '/loads/1042', path: '/loads/:id' })
+    expect(await screen.findByText(TRUCK_SHUT_OUT)).toBeInTheDocument()
+    // Same voice as the other three: a fact about what was watched, no red and no alarm.
+    expect(screen.getByText(TRUCK_SHUT_OUT)).toHaveClass('stat-note')
+    expect(view.container.querySelector('[role="alert"]')).toBeNull()
+    // The figure is left as the zero it was, and the page does not also claim no truck
+    // was there — which is the sentence this kind exists to replace.
+    expect(document.querySelector('.stat-value')).toHaveTextContent('0')
+    expect(view.container.textContent).not.toContain('no whole truck was ever in shot')
+  })
+
+  it('carries that sentence into the count sheet as well', () => {
+    const sheet = countSheet(
+      unexplained({
+        notes: [{ kind: 'TRUCK_OUTSIDE_WATCHED_PART', message: TRUCK_SHUT_OUT, at: at('06:13') }],
+      }),
+      'Main gate',
+    )
+    expect(sheet.split('\n')).toContain(`about this count,"${TRUCK_SHUT_OUT}"`)
+  })
+
   it('reports a partial count too, which is the same fault with a number on it', async () => {
     const partial =
       'The truck was only in shot for part of this video — 412 of the 1,775 frames looked ' +
