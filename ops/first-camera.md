@@ -130,9 +130,24 @@ For a **network (IP) camera** such as the CP Plus CP-UNC-TA41L3C-LQ:
 | **PoE injector** (~₹600–900) or a small **PoE switch** (~₹1,500) | one cable carries data *and* power |
 | **Cat6 cable**, camera to injector and injector to router | Cat5e works; Cat6 costs almost the same |
 
-**There is no Ethernet-to-USB path for this camera.** An adapter of that kind neither
-powers the camera nor carries RTSP. If somebody suggests one, it is the wrong shape of
-answer to the question.
+**A USB-Ethernet adapter cannot power the camera** — PoE is 48 V and USB gives 5 V. So an
+adapter is not a substitute for the injector or for the camera's 12 V supply.
+
+It *is*, however, a perfectly good way to carry the video: a real adapter is a real network
+interface, and RTSP over it is ordinary traffic. §2b is the whole setup written out, and it
+is a good one — plugging the camera straight into a laptop is the fastest way to a first
+count.
+
+This paragraph previously read *"There is no Ethernet-to-USB path for this camera. An adapter
+of that kind neither powers the camera nor carries RTSP."* The second half of that was simply
+wrong, and it is corrected here rather than deleted, because it would have talked somebody out
+of a setup that works.
+
+**One thing to check before you buy or trust one.** A thin lead with RJ45 on one end and USB-A
+on the other and no module in the middle is a **console/rollover cable**, not an adapter: no
+chipset, no network interface, nothing will ever appear. A real adapter is a small box
+(AX88179, RTL8153 or similar) and your laptop shows **a new network connection appear** when
+you plug it in. If no new connection appears, stop there — that is the fault.
 
 ```
   camera ──Cat6── PoE injector  (the "PoE" / "P+D" port)
@@ -163,6 +178,70 @@ Power it and give it thirty seconds.
 Note the IP. If the camera came up on a fixed factory address (often `192.168.1.108`)
 and your router hands out a different range, either set the camera to DHCP from its web
 page or put your laptop temporarily on the camera's range to reach it.
+
+---
+
+## 2b. If the camera is plugged straight into your laptop
+
+No router in the path. This is the **fastest route to a first count** and it needs one thing
+doing by hand, which is the step everybody misses.
+
+```
+  camera ──Cat6── PoE injector ──Cat6── USB-Ethernet adapter ── laptop
+                  (or the camera's 12 V supply)                    │
+                                                          Wi-Fi still ON — you need it
+```
+
+**Leave Wi-Fi on.** The laptop ends up on two networks at once, and that is what makes this
+work: the adapter reaches the camera, Wi-Fi reaches the VM, and `ffmpeg` reads from one and
+writes to the other. **No IP forwarding and no router configuration** — the bridging happens
+in the application, not in the kernel.
+
+### Give the laptop an address, because nothing is handing them out
+
+Plugged into a router the camera is given an IP. Plugged into a laptop **nothing hands out
+addresses**, so the camera falls back to its factory static — on CP Plus (a Dahua OEM) almost
+always **`192.168.1.108`**. Your laptop has to be put on that subnet manually:
+
+| | |
+| --- | --- |
+| Windows | Settings → Network → *the new Ethernet adapter* → Edit IP settings → **Manual**, IPv4 on. IP `192.168.1.10`, mask `255.255.255.0`, **gateway blank** |
+| Linux | `sudo ip addr add 192.168.1.10/24 dev <iface>` then `sudo ip link set <iface> up` |
+
+Leave the gateway **empty**. Filling it in points the laptop's default route down a cable with
+no internet on it, and Wi-Fi stops working.
+
+Then `ping 192.168.1.108`.
+
+> **The clash to watch for.** Home and office routers very often use `192.168.1.x` themselves.
+> If your Wi-Fi is on that range too, the two collide and traffic goes to the wrong interface.
+> Fix it from the camera's side once you are logged in: move the **camera** to an unused range
+> such as `10.10.10.108`, and set the adapter to `10.10.10.10`.
+
+### If the ping fails
+
+1. **CP Plus IPC Config Tool** (Windows; it is Dahua's *ConfigTool*). **The right tool for
+   this.** It discovers cameras by broadcast, so it finds them *even when the subnet is
+   wrong* — which on a direct link is the usual state — and it can change the camera's IP from
+   inside itself. Try this before anything else.
+2. `arp -a`, about a minute after powering the camera.
+3. `nmap -sn 192.168.1.0/24`, once the laptop is static on that range.
+
+### The password is one you set, not one you find
+
+There is nothing to discover. Current firmware ships **un-activated**: the first visit to the
+camera's web page forces you to create the admin password. Older units accept `admin`/`admin`
+once and then force a change. A second-hand camera whose password nobody has needs the physical
+**reset** button held 10–15 s while powered.
+
+**The page to use is the camera's own: `http://192.168.1.108` in a browser.**
+
+> **Not the cloud apps.** gCMOB, gDMSS and Easy4ip reach the camera through CP Plus's servers by
+> serial number and **never expose a LAN RTSP address**. They are a dead end for this, however
+> convenient they look.
+
+From there, carry on at §3 for the RTSP path, and use §0b's `ffmpeg` command to push it to the
+VM — the address in the `-i` argument is just the camera's own, exactly as VLC proved it.
 
 ---
 
