@@ -267,6 +267,70 @@ rate you will notice.
 If that path is wrong for your firmware, the web page lists the real one under
 **Setup → Network → RTSP**. Do not guess twice; read it.
 
+### Two settings on the camera that make a correct URL fail
+
+Both were hit on the first real camera, and both produce errors that point nowhere near the
+cause.
+
+**`RTSP over TLS`, under Setting → System → Safety → System Service.** Factory-enabled on at
+least some CP Plus firmware. With it on, the camera accepts the TCP connection on 554 and then
+**resets it the instant a plaintext RTSP request arrives** — no `401`, no `404`, no response
+line at all. In ffmpeg that surfaces as:
+
+```
+[tcp] Successfully connected to 192.168.137.50 port 554
+[rtsp] Failed reading RTSP data: Error number -10054 occurred
+```
+
+`-10054` is `WSAECONNRESET`. Nothing in it suggests TLS, and it is indistinguishable at a
+glance from a wrong password, a connection limit or a firewall. The tell is that the reset
+arrives **before any RTSP status line** — a wrong password gets you a `401`, so no response at
+all means the conversation never started.
+
+**Untick it.** This is not a workaround: `ffmpeg`, `mediamtx` and the OpenCV reader inside the
+counting workers all speak plain RTSP, and `rtsps://` is not a supported transport anywhere in
+this product. The link that actually crosses the internet — the relay in §0b — stays
+authenticated regardless.
+
+**`Digest Algorithm for Authentication`** sits on the same page and is worth knowing about for
+the same reason: it changes how credentials are answered, and getting it wrong looks like a
+password problem rather than a settings problem.
+
+### Reading the errors in the order they arrive
+
+Each of these is *progress* over the one above it, which is the useful thing to know when you
+are staring at a terminal wondering whether you are getting closer:
+
+| what ffmpeg says | what it means | what to do |
+| --- | --- | --- |
+| `Failed reading RTSP data … -10054` | reset before any reply — RTSP is not serving plaintext | untick **RTSP over TLS** |
+| `401 Unauthorized` | RTSP works, the password did not | check it; a password with `@` must be `%40` in the URL |
+| `404 Not Found` | RTSP works, the password worked, the **path** is wrong | sweep the candidates below |
+| a moving `frame=` counter | it works | leave the window open |
+
+### Finding the stream path when the documented one 404s
+
+`/cam/realmonitor?channel=1&subtype=1` is the Dahua-OEM path and is usually right. When it is
+not, do not guess twice — try the known set and let the camera tell you:
+
+```powershell
+$paths = @(
+  "/cam/realmonitor?channel=1&subtype=0", "/cam/realmonitor?channel=1&subtype=1",
+  "/cam/realmonitor?channel=1&subtype=2", "/Streaming/Channels/101",
+  "/Streaming/Channels/102", "/live", "/live/ch0", "/h264/ch1/main/av_stream",
+  "/stream1", "/video1", "/media/video1", "/11", "/12"
+)
+foreach ($p in $paths) {
+  $u = "rtsp://admin:PASSWORD@CAMERA_IP:554$p"
+  $out = & ffprobe -v error -rtsp_transport tcp -timeout 5000000 `
+           -show_entries stream=codec_name,width,height -of csv=p=0 $u 2>&1
+  if ($LASTEXITCODE -eq 0) { "WORKS -> $p   ($out)" }
+}
+```
+
+Percent-encode the password. Whatever prints `WORKS` is the path; pass it to
+`ops/push-camera.ps1` as `-StreamPath`.
+
 ### Prove it in VLC first
 
 *Media → Open Network Stream →* paste the URL. If VLC shows the picture, the URL is
