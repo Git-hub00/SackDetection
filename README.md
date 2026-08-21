@@ -22,9 +22,15 @@ Read this before quoting anything about accuracy.
 - **No hand-counted reference clip exists yet** (DR-102). Until somebody at the site
   writes down what they counted, precision and recall for this footage cannot be
   measured at all — so the floor is not merely unmet, it is unmeasured.
-- **The dashboard says so.** While no model has been measured against a human count,
-  every screen carries `Bring-up model — counts not production-valid`. That banner
-  is on by default (`model.banner` in [`config/config.yaml`](config/config.yaml)).
+- **The API says so; the dashboard does not.** This entry used to read *"The dashboard
+  says so. While no model has been measured against a human count, every screen carries
+  `Bring-up model — counts not production-valid`."* No screen carries it. The shell
+  renders no banner strip, no model name and no accuracy wording, deliberately, and
+  `frontend/src/__tests__/shell.test.tsx` asserts it does not. `model.banner` is still
+  `true` in [`config/config.yaml`](config/config.yaml) and no longer puts anything on a
+  screen. The fact now lives in `GET /api/health` as `"bring_up_model": true`, and in
+  the per-model `*.eval.json` verdicts. Checked by loading the dashboard and Settings
+  in a browser against a fresh install — [`docs/LOCAL-SETUP.md`](docs/LOCAL-SETUP.md) §9.
 - **There is no authentication.** None. Access control is the host firewall's job
   and nothing else's — see [Security posture](#security-posture).
 
@@ -70,6 +76,15 @@ rather than quietly accepted.
 
 ## Run it locally
 
+> **➜ [`docs/LOCAL-SETUP.md`](docs/LOCAL-SETUP.md) is the step-by-step guide, and it is
+> a transcript rather than a description** — every command in it was executed against a
+> pristine `git clone`, with the real error messages it hit on the way. Use it if you
+> want a working install; the summary below is orientation, not instructions.
+>
+> It covers prerequisites with tested versions, the `.env` file, both the Docker Compose
+> path and running backend and frontend directly, migrations, the test suites and their
+> real baselines, and a troubleshooting list of errors somebody actually met.
+
 Requires Docker with Compose v2. A GPU is needed for on-site throughput but not to
 bring the stack up.
 
@@ -113,8 +128,25 @@ docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d --build
 | Ingest (RTMP) | `rtmp://<host>:1935/phone` | `--profile ingest` only, see below |
 
 PostgreSQL and Redis publish **no** host ports — they are reachable only on the
-compose network. Alembic migrations run on API start, so there is no separate
-migrate step.
+compose network.
+
+> **Migrations are a step of their own. They do NOT run on api start.** This line
+> previously read *"Alembic migrations run on API start, so there is no separate
+> migrate step"*, and that was wrong — it is the reason a fresh clone appears broken.
+> Nothing in the image, the compose file or the api's startup invokes Alembic. Without
+> this command the api serves HTTP and 500s on every request with
+> `relation "cameras" does not exist`, while `session-manager` crash-loops on
+> `relation "sessions" does not exist`:
+>
+> ```bash
+> docker compose run --rm --no-deps -T api alembic upgrade head
+> docker compose restart api session-manager camera-workers upload-worker
+> ```
+>
+> `ops/DEPLOY.md` §3 step 7 and `ops/install.md` §4 both say so — install.md having
+> already been corrected for the same mistake once. This file was the one still
+> disagreeing. Verified on a pristine clone —
+> [`docs/LOCAL-SETUP.md`](docs/LOCAL-SETUP.md) §4.4 is the transcript.
 
 First run, in this order — the order matters, because a camera with no calibration
 counts nothing and a bay with no primary camera commits nothing:
@@ -138,10 +170,10 @@ listens on a public port, so it requires the `MTX_PUBLISH_*` credentials.
 ## Develop and test
 
 ```bash
-# Backend
+# Backend — needs a live PostgreSQL; see docs/LOCAL-SETUP.md §6 for the one-liner
 pip install -e './backend[dev]'
 cd backend && python3 -m pytest -q          # unit + integration
-python3 -m ruff check . && python3 -m mypy .
+python3 -m ruff check . && python3 -m mypy app
 
 # Frontend
 cd frontend && npm ci
@@ -150,10 +182,25 @@ npm run lint        # tsc --noEmit
 npm run dev         # vite dev server
 ```
 
+`mypy app`, not `mypy .` — that is what CI gates on. `mypy .` also walks `tests/`,
+which is not clean and is not checked: it reports 144 errors in 31 files. This line
+used to say `python3 -m mypy .`.
+
+On a fresh clone the suites give **1751 passed / 8 skipped** (backend) and **252
+passed** (frontend). Eight skips, not five: five need a reachable MinIO, one needs a
+real RTSP publisher (`ops/get-mediamtx.sh`), and two need site footage that is
+deliberately not committed. All eight are statements about the machine, not the code —
+[`docs/LOCAL-SETUP.md`](docs/LOCAL-SETUP.md) §6 lists them with their own skip reasons.
+
 Two pytest markers gate the slow paths: `slow` (near-2 GiB uploads, soak
 simulations — nightly only) and `postgres` (needs a live PostgreSQL). ONNX Runtime
 is an optional extra (`./backend[onnx]`), deliberately: the counting path stays
 provable with no inference runtime installed at all.
+
+> **The test fixtures DROP the schema of whatever database `DATABASE_URL` names.**
+> `fresh_migrated_engine` in `backend/tests/dbutil.py` runs `DROP SCHEMA public CASCADE`
+> before migrating. Never point it at a database another process is using — including
+> your own dev database. Failures that move around between runs are the symptom.
 
 [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs four jobs — backend
 (ruff, format, mypy, tests, plus a **100 % branch coverage gate on the counting
@@ -196,6 +243,7 @@ See [`.gitignore`](.gitignore), which explains each rule.
 | Requirement traceability | [`docs/traceability.md`](docs/traceability.md) |
 | Release notes | [`docs/release-notes.md`](docs/release-notes.md) |
 | Acceptance verdicts (generated) | [`docs/acceptance-report.json`](docs/acceptance-report.json) |
+| Local setup, from a fresh clone | [`docs/LOCAL-SETUP.md`](docs/LOCAL-SETUP.md) |
 | Host prep and bring-up | [`ops/install.md`](ops/install.md) |
 | Model provenance and measurements | [`models/README.md`](models/README.md) |
 | Site fine-tuning records | [`training/sites/README.md`](training/sites/README.md) |

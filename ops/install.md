@@ -125,16 +125,32 @@ Primary commits nothing.
 5. **Set the recording policy per camera.** ⚠️ **Recording currently writes no file**
    (FS-902 deviation, TDD §2.2) — the policy is stored and the retention honoured, but
    nothing produces the MP4. Leave it Off until that is built.
-6. **Check Settings → System.** Every service chip (`session-manager`,
-   `camera-supervisor`) must be green, every camera should show fps and lag, and the
-   model versions table should show the active model marked *not validated* — which
-   is correct until NFR-204 is met on real footage.
+6. **Check `/api/health`, not a Settings page.**
 
-   If a service chip is red, **nothing is being counted**, and every camera will read
+   > This step used to read *"Check Settings → System. Every service chip
+   > (`session-manager`, `camera-supervisor`) must be green ... and the model versions
+   > table should show the active model marked not validated"*. **That page does not
+   > exist.** The dashboard has five routes and Settings holds loading points, how
+   > loads start, what each camera counts, recording retention and cross-checking —
+   > no System section, no service chips, no model versions table. Checked by loading
+   > every page in a browser against a healthy stack (`docs/LOCAL-SETUP.md` §9).
+
+   The same facts, from the place that really reports them:
+
+   ```bash
+   curl -sS http://127.0.0.1/api/health | python3 -m json.tool
+   ```
+
+   `workers["session-manager"]` and `workers["camera-supervisor"]` must both be `true`,
+   and each camera appears under `cameras[]` with its status. The active model and
+   whether it has been validated come from `GET /api/models` — `validated: false` is
+   correct until the detection-quality floor is measured on real footage.
+
+   If a worker reads `false`, **nothing is being counted**, and every camera will read
    OFFLINE with "No worker is processing this camera". Check
-   `docker compose logs session-manager camera-workers`. This is deliberately loud:
-   green camera dots on a stack with no workers is the most misleading thing this
-   dashboard could show.
+   `docker compose logs session-manager camera-workers`. Green camera dots on a stack
+   with no workers is the most misleading thing this dashboard could show, which is why
+   the health payload is the thing to read rather than the dots.
 
 ## 3a-bis. Teaching the model this site's sacks (SAC-22)
 
