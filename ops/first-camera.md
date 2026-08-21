@@ -27,9 +27,15 @@ Three ways out. Pick one before you buy anything.
 
 | option | what it means | when it is right |
 | --- | --- | --- |
-| **Push to the VM** | something on the mill LAN pushes the stream *out* to the VM's RTMP port 1935. Nothing inbound needs opening | the pilot. This is what the VM is already set up for |
+| **Run the stack on the LAN** | the stack runs on a laptop or mill PC that is on the camera's own network, so it reaches the camera directly | **the simplest by a wide margin, and the one to try first.** No relay, no ffmpeg, no ingest credentials, no open ports. [`docs/LOCAL-SETUP.md`](../docs/LOCAL-SETUP.md) §9a is the whole path |
+| **Push to the VM** | something on the mill LAN pushes the stream *out* to the VM's RTMP port 1935. Nothing inbound needs opening | when the stack has to stay in Azure. This is what the VM is already set up for |
 | **Port-forward** | your router forwards a port to the camera, and the camera's RTSP is exposed to the internet | fastest to try, worst to keep — it puts a camera with a default-ish password on the public internet |
-| **Run the stack on site** | the stack moves to a machine on the mill LAN | the real answer for production, and out of scope for tomorrow |
+
+> **The first row used to say "out of scope".** It is not, and it is now the recommended
+> route for a pilot: the stack runs on macOS, Windows or Linux, and a stack on the
+> camera's LAN can simply open `rtsp://192.168.x.x/…` the way VLC does. Everything in
+> §0b below — the relay, the ingest credentials, the FLV codec constraint — exists **only**
+> because the VM cannot. If you are running locally, skip §0b entirely.
 
 **For the push option, one thing is already wired and one is not.** `ops/mediamtx.yml`
 defines exactly **one** path — `phone/live` — with two internal credentials scoped to it
@@ -41,10 +47,14 @@ The phone route in step 1 sidesteps all of this, which is the other reason to st
 
 ---
 
-## 0b. The actual command, if the camera is on the mill LAN
+## 0b. The actual command, if the camera is on the mill LAN *and the stack is in Azure*
+
+> **Skip this whole section if you are running the stack locally.** A local stack on the
+> camera's network opens the camera directly — [`docs/LOCAL-SETUP.md`](../docs/LOCAL-SETUP.md)
+> §9a. The relay below is for the Azure VM only.
 
 Step 0 said a camera on your LAN is not reachable from Azure and gave three options. This is
-option 1 — **push** — written out, because it is the only one that needs no router change and
+the **push** option — written out, because it is the only one that needs no router change and
 it is what the VM is already set up for. Everything below was **measured on the pilot VM**, not
 assumed.
 
@@ -88,13 +98,24 @@ ffmpeg -rtsp_transport tcp \
   at all, which makes ffmpeg fail for a reason that has nothing to do with video.
 * `-c:v copy` — no re-encoding, so an ordinary laptop can do this.
 
-**If it exits complaining about the codec, your camera is sending H.265.** FLV cannot carry it.
-Either switch the camera to H.264 in its own web page (Setup → Encode), which is better, or
-re-encode on the laptop, which costs CPU:
+**If it exits complaining about the codec, your camera is sending H.265.** FLV cannot carry it,
+and H.265 is a common factory default. Either switch the camera's **sub-stream** to H.264 in
+its own web page (**Setting → Camera → Video**), which is better, or re-encode on the laptop,
+which costs CPU:
 
 ```bash
   -an -c:v libx264 -preset veryfast -tune zerolatency -b:v 1500k
 ```
+
+> **Do not run the raw command above by hand if you can avoid it.** Use the wrapper for your
+> platform — [`ops/push-camera.sh`](push-camera.sh) on macOS and Linux,
+> [`ops/push-camera.ps1`](push-camera.ps1) on Windows. They do four things this command does
+> not: percent-encode the password (an `@` in it splits the URL at the wrong place and fails
+> looking exactly like a wrong password), prove the camera with `ffprobe` before relaying so a
+> camera fault and a relay fault cannot be confused, detect H.265 and say so instead of dying
+> mid-stream, and restart the relay when it drops — because a mounted camera gets knocked, and
+> a silently stopped relay reads as a counting fault. They prompt for credentials rather than
+> taking them as arguments, so nothing lands in shell history.
 
 Leave the command running. Closing that terminal stops the stream, and the tile goes Offline
 within seconds — which is the system telling the truth, not a fault.
@@ -206,10 +227,17 @@ always **`192.168.1.108`**. Your laptop has to be put on that subnet manually:
 | | |
 | --- | --- |
 | Windows | Settings → Network → *the new Ethernet adapter* → Edit IP settings → **Manual**, IPv4 on. IP `192.168.1.10`, mask `255.255.255.0`, **gateway blank** |
-| Linux | `sudo ip addr add 192.168.1.10/24 dev <iface>` then `sudo ip link set <iface> up` |
+| macOS | System Settings → Network → *the new adapter* → Details → TCP/IP → Configure IPv4 **Manually**. IP `192.168.1.10`, mask `255.255.255.0`, **router blank**. By command line: `sudo ifconfig en5 192.168.1.10 netmask 255.255.255.0 up` — replace `en5`; `networksetup -listallhardwareports` names the ports, and a USB adapter is the one that appears only when the lead is plugged in. **Not verified — written from `ifconfig(8)` and `networksetup(8)`, not run on a Mac** |
+| Linux | `sudo ip addr add 192.168.1.10/24 dev <iface>` then `sudo ip link set <iface> up`. `ip -brief link` names the interfaces |
 
-Leave the gateway **empty**. Filling it in points the laptop's default route down a cable with
-no internet on it, and Wi-Fi stops working.
+Leave the gateway / router **empty**. Filling it in points the laptop's default route down a
+cable with no internet on it, and Wi-Fi stops working.
+
+> **macOS is stricter about this than Windows.** It ranks network services in a fixed order
+> (System Settings → Network → ⋯ → Set Service Order) and sends default-route traffic to the
+> highest one that has a router. Give the camera adapter a router and it can outrank Wi-Fi,
+> which takes the machine off the internet while the relay still needs it. Leaving it blank is
+> what keeps both networks working at once.
 
 Then `ping 192.168.1.108`.
 
@@ -223,9 +251,15 @@ Then `ping 192.168.1.108`.
 1. **CP Plus IPC Config Tool** (Windows; it is Dahua's *ConfigTool*). **The right tool for
    this.** It discovers cameras by broadcast, so it finds them *even when the subnet is
    wrong* — which on a direct link is the usual state — and it can change the camera's IP from
-   inside itself. Try this before anything else.
-2. `arp -a`, about a minute after powering the camera.
+   inside itself. Try this before anything else. **There is no macOS build.** On a Mac the
+   substitutes are the scripts below, or borrowing a Windows machine once to set a static
+   address on the camera and never needing the tool again.
+2. The ARP table, about a minute after powering the camera. The command differs:
+   `arp -an` on macOS, `ip neigh` on Linux (which has no `arp` on a minimal install),
+   `arp -a` on Windows. **[`ops/find-camera.sh`](find-camera.sh)** does the right one for you
+   and matches by MAC — and by MAC is how you want to search, because the address moves.
 3. `nmap -sn 192.168.1.0/24`, once the laptop is static on that range.
+   `brew install nmap` on macOS, `sudo apt install nmap` on Linux.
 
 ### The password is one you set, not one you find
 
@@ -251,21 +285,42 @@ Open `http://<camera-ip>` in a browser and log in. The factory default is common
 `admin` / `admin`, and the camera will **force a password change on first login**. Set
 one and write it down — you will need it in the URL.
 
-CP Plus is a Dahua OEM, so the stream address is almost always:
+> ### ⚠ Read the stream path off the camera's own page. Do not guess it, and do not sweep for it.
+>
+> **This is the single biggest time-saver in this document.**
+>
+> The documented Dahua path for CP Plus is `/cam/realmonitor?channel=1&subtype=1`. On the
+> first real camera it returned **404**. So did eleven other documented candidates —
+> **twelve paths tried, twelve 404s**, one after another, each taking a minute.
+>
+> The path that actually worked was:
+>
+> ```
+> /video/live?channel=1&subtype=1
+> ```
+>
+> **The camera prints its own correct format**, on its web page under
+> **Setting → Network → Port**, beside the RTSP port. One page. Read it off there *first*
+> and the entire sweep below never happens.
+>
+> (Older firmware and other documentation put this under *Setup → Network → RTSP*. If the
+> page is not where this says, look for whichever Network page shows the RTSP port number —
+> the format string sits next to it.)
+
+CP Plus is a Dahua OEM, so the stream address is *often*:
 
 ```
-rtsp://admin:YOURPASS@<camera-ip>:554/cam/realmonitor?channel=1&subtype=0
+rtsp://admin:YOURPASS@<camera-ip>:554/cam/realmonitor?channel=1&subtype=1
 ```
+
+…and was not, on the camera this was measured against. Take the format from the camera.
 
 * `subtype=0` — main stream, full resolution
 * `subtype=1` — sub-stream, smaller
 
 **Use `subtype=1`.** The deployment VM has 4 vCPUs, and analysis is the bottleneck, not
 the network. A 1080p main stream buys nothing a sub-stream does not, and costs frame
-rate you will notice.
-
-If that path is wrong for your firmware, the web page lists the real one under
-**Setup → Network → RTSP**. Do not guess twice; read it.
+rate you will notice. The same is true on a laptop.
 
 ### Two settings on the camera that make a correct URL fail
 
@@ -296,6 +351,21 @@ authenticated regardless.
 the same reason: it changes how credentials are answered, and getting it wrong looks like a
 password problem rather than a settings problem.
 
+**H.265 on the sub-stream, under *Setting → Camera → Video*.** **H.265 is a common factory
+default and it cannot be stream-copied into FLV**, which is the container the RTMP relay in
+§0b uses. ffmpeg exits complaining about the codec, and nothing in the message suggests the
+camera's own encoder setting is the thing to change.
+
+**Set the sub-stream to H.264 there.** That is better than re-encoding, which costs CPU on the
+relaying machine for no gain. `ops/push-camera.sh` and `ops/push-camera.ps1` both detect H.265
+in the `ffprobe` output and refuse to start rather than failing halfway, and both offer a
+re-encode switch if you cannot change the camera.
+
+> This constraint is **the relay's**, not the counting stack's. A local stack reads the RTSP
+> stream directly and H.265 is not in its way — see
+> [`docs/LOCAL-SETUP.md`](../docs/LOCAL-SETUP.md) §9a. Normalise it to H.264 anyway while you
+> are in the settings; the sub-stream is small either way.
+
 ### Reading the errors in the order they arrive
 
 Each of these is *progress* over the one above it, which is the useful thing to know when you
@@ -305,16 +375,43 @@ are staring at a terminal wondering whether you are getting closer:
 | --- | --- | --- |
 | `Failed reading RTSP data … -10054` | reset before any reply — RTSP is not serving plaintext | untick **RTSP over TLS** |
 | `401 Unauthorized` | RTSP works, the password did not | check it; a password with `@` must be `%40` in the URL |
-| `404 Not Found` | RTSP works, the password worked, the **path** is wrong | sweep the candidates below |
+| `404 Not Found` | RTSP works, the password worked, the **path** is wrong | **read the path off the camera — *Setting → Network → Port***. Only sweep if that page is unreadable |
 | a moving `frame=` counter | it works | leave the window open |
 
 ### Finding the stream path when the documented one 404s
 
-`/cam/realmonitor?channel=1&subtype=1` is the Dahua-OEM path and is usually right. When it is
-not, do not guess twice — try the known set and let the camera tell you:
+**Read it off the camera first.** *Setting → Network → Port* prints the camera's own RTSP
+format string. On the one camera this was measured on, that page said
+`/video/live?channel=1&subtype=1` and **all twelve** of the candidates below returned 404 —
+including the documented Dahua path. Sweeping found nothing that reading would not have found
+in ten seconds.
+
+Sweep only when you cannot get into the camera's web page at all.
+
+**macOS / Linux:**
+
+```bash
+# Percent-encode the password: @ becomes %40. See the warning in section 0b.
+for p in \
+  "/video/live?channel=1&subtype=1" \
+  "/cam/realmonitor?channel=1&subtype=0" "/cam/realmonitor?channel=1&subtype=1" \
+  "/cam/realmonitor?channel=1&subtype=2" "/Streaming/Channels/101" \
+  "/Streaming/Channels/102" "/live" "/live/ch0" "/h264/ch1/main/av_stream" \
+  "/stream1" "/video1" "/media/video1" "/11" "/12"
+do
+  if out=$(ffprobe -v error -rtsp_transport tcp -timeout 5000000 \
+             -show_entries stream=codec_name,width,height -of csv=p=0 \
+             "rtsp://admin:PASSWORD@CAMERA_IP:554$p" 2>&1); then
+    printf 'WORKS -> %s   (%s)\n' "$p" "$out"
+  fi
+done
+```
+
+**Windows:**
 
 ```powershell
 $paths = @(
+  "/video/live?channel=1&subtype=1",
   "/cam/realmonitor?channel=1&subtype=0", "/cam/realmonitor?channel=1&subtype=1",
   "/cam/realmonitor?channel=1&subtype=2", "/Streaming/Channels/101",
   "/Streaming/Channels/102", "/live", "/live/ch0", "/h264/ch1/main/av_stream",
@@ -328,8 +425,10 @@ foreach ($p in $paths) {
 }
 ```
 
-Percent-encode the password. Whatever prints `WORKS` is the path; pass it to
-`ops/push-camera.ps1` as `-StreamPath`.
+`/video/live?channel=1&subtype=1` is first in both lists because it is the one that has
+actually been seen to work on this hardware. Percent-encode the password. Whatever prints
+`WORKS` is the path; pass it as `--stream-path` to `ops/push-camera.sh`, or `-StreamPath` to
+`ops/push-camera.ps1`.
 
 ### Prove it in VLC first
 

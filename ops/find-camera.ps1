@@ -3,6 +3,18 @@
   Prints the camera's current address, and the URLs to use with it.
 
 .DESCRIPTION
+  ON macOS OR LINUX, USE ops/find-camera.sh INSTEAD. This file is Windows-only: `arp -a`
+  prints MAC addresses with dashes here and with colons there, and
+  Get-NetAdapterStatistics does not exist there at all. The .sh twin normalises both MAC
+  spellings and reads the table with `ip neigh` on Linux or `arp -an` on macOS.
+  Keep the two in step -- if you change what one prints, change the other.
+
+  NOTE ON THE RTSP PATH PRINTED BELOW: `/cam/realmonitor?channel=1&subtype=1` is the
+  documented Dahua path. On the first real CP Plus camera it returned 404, as did eleven
+  other candidates; the one that worked was `/video/live?channel=1&subtype=1`. The camera
+  prints its own correct format under Setting > Network > Port -- read it off there rather
+  than sweeping.
+
   A camera left on DHCP behind Windows Internet Connection Sharing moves address
   constantly: ICS's lease table resets whenever the service restarts or the cable is
   unplugged, and both happen repeatedly while a camera is being mounted. Observed on one

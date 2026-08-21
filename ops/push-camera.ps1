@@ -3,6 +3,23 @@
   Relays a camera on THIS machine's local network up to the counting stack.
 
 .DESCRIPTION
+  ON macOS OR LINUX, USE ops/push-camera.sh INSTEAD. This file is Windows-only: it uses
+  Get-NetAdapter, Restart-Service SharedAccess and SecureString, none of which exist
+  there. The .sh twin does the same job with `ip neigh` / `arp -an` and `read -rs`.
+  Keep the two in step -- if you change what one does, change the other.
+
+  YOU MAY NOT NEED THIS SCRIPT AT ALL. It exists for one situation: the counting stack
+  cannot reach your camera, which in practice means the stack is on the Azure VM and the
+  camera is on a mill LAN. If you are running the stack LOCALLY on a machine that is on
+  the same LAN as the camera, the stack reaches the camera directly -- add a camera in the
+  dashboard, paste the RTSP URL, done. No relay, no ffmpeg, no ingest credentials. See
+  docs/LOCAL-SETUP.md, "Cameras on a local stack".
+
+  NOTE ON -StreamPath: the default below is the DOCUMENTED Dahua path. On the first real
+  CP Plus camera it returned 404, as did eleven other candidates; the path that worked was
+  `/video/live?channel=1&subtype=1`. Do not sweep paths -- the camera prints its own
+  correct format under Setting > Network > Port. Read it off there and pass -StreamPath.
+
   The counting stack runs in Azure. A camera on a private cable or a mill LAN is not
   reachable from there — `192.168.x.x` means "on the network of whoever is asking", and the
   server is asking from a data centre. Measured, from inside the deployed api container,
