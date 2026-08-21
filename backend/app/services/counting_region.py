@@ -386,7 +386,7 @@ class RegionReport:
         three drift apart. The contradiction sits in the middle deliberately: it is the
         reason the note exists, and it belongs between what happened and what to do.
 
-        Case 4 is tested LAST, after the two states that describe a different run, so that
+        Case 4 is tested AFTER the two states that describe a different run, so that
         cases 1 and 3 keep every load they had before this state existed. Its predicate
         refuses those runs on its own as well, so the order here is the second lock rather
         than the only one.
