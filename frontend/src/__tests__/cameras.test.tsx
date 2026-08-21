@@ -226,6 +226,123 @@ describe('the cameras screen', () => {
   })
 })
 
+/**
+ * SAC-81. Adding a camera is a probe, not a save, and it takes as long as a probe takes.
+ *
+ * The mill owner's report of their first real camera was two things at once: *"it just say
+ * adding and didnt add and didnt show any warning message i cant connect"*. Both halves are
+ * about this screen. Measured on the deployed code, the request took **13.4 s** — and
+ * `Adding…` for thirteen seconds with nothing moving is indistinguishable from a hang, so
+ * they read it as one. Then when it did answer, the refusal that reached the screen was
+ * "the stream could not be opened", which is the one sentence that fits a wrong password, a
+ * wrong path, an unsupported codec, and an address this server has no route to.
+ *
+ * So both are asserted here as WORDS on the screen: a figure that moves while the wait
+ * lasts, and afterwards the server's specific sentence rather than its generic headline.
+ */
+describe('adding a camera says what it is waiting for, and then what went wrong', () => {
+  const openTheForm = async (address: string) => {
+    mount(<Cameras />)
+    await userEvent.click(await screen.findByRole('button', { name: '+ Add a camera' }))
+    const field = screen.getByLabelText('Camera address')
+    await userEvent.clear(field)
+    await userEvent.type(field, address)
+    await userEvent.click(screen.getByRole('button', { name: 'Add camera' }))
+  }
+
+  /** The figure the screen is showing, read back out of it. */
+  const secondsShown = () => {
+    const text = screen.getByText(/s so far/).textContent ?? ''
+    const match = /(\d+)s so far/.exec(text)
+    // Loudly, rather than returning NaN: a helper that silently yields NaN makes every
+    // comparison below vacuously false and the test would pass against a missing figure.
+    expect(match, `no elapsed figure found in: ${text}`).not.toBeNull()
+    return Number(match?.[1])
+  }
+
+  it('counts the seconds off against the worst case, so a long wait is not read as a hang', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    try {
+      api = fakeApi({
+        '/api/areas': [area()],
+        '/api/cameras': [camera()],
+        '/api/sessions': sessionsRoute([]),
+        // Never answers, which is what thirteen seconds looks like from here.
+        'POST /api/cameras': new Hang(),
+      })
+      await openTheForm('rtsp://192.168.1.108:554/ch1')
+
+      // What is being tried — the operator's own address, so a mistyped one is visible
+      // while it is being waited on rather than after.
+      expect(await screen.findByText('rtsp://192.168.1.108:554/ch1')).toBeInTheDocument()
+      // And the bound, stated up front: 11 s = one candidate x (8 s decode + 3 s connect).
+      // The number comes from the backend's own timeouts; `test_camera_sources.py` fails if
+      // the two files stop agreeing about it.
+      expect(screen.getByText(/up to about 11s/)).toBeInTheDocument()
+      expect(screen.getByText(/8s to read a picture out of it/)).toBeInTheDocument()
+      expect(secondsShown()).toBeLessThan(2)
+
+      // The figure MOVES. A number that stops is a stopped clock that looks like a running
+      // one, which is the thing this screen was already doing with the word "Adding".
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5_000)
+      })
+      expect(secondsShown()).toBeGreaterThanOrEqual(5)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('shows the sentence that says WHICH failure it was, not the one that fits all of them', async () => {
+    // The shape `create_camera` refuses with: a generic headline in `error` and the
+    // diagnosis in `detail`. The client read `error` first and threw the rest away.
+    const said =
+      'rtsp://192.168.1.108:554/ch1 could not be opened: nothing at 192.168.1.108:554 ' +
+      'answered within 3s (the decoder said: the stream could not be opened). This server ' +
+      'cannot reach that address at all — no reply came back from it. See ops/first-camera.md §0b.'
+    api = fakeApi({
+      '/api/areas': [area()],
+      '/api/cameras': [camera()],
+      '/api/sessions': sessionsRoute([]),
+      'POST /api/cameras': new Refuse(422, {
+        error: 'the stream could not be opened',
+        detail: said,
+        attempts: [
+          {
+            url: 'rtsp://…@192.168.1.108:554/ch1',
+            ok: false,
+            failure: 'unreachable',
+            detail: 'nothing at 192.168.1.108:554 answered within 3s',
+            status: null,
+          },
+        ],
+        probe: {},
+      }),
+    })
+    await openTheForm('rtsp://192.168.1.108:554/ch1')
+
+    expect(await screen.findByText(said)).toBeInTheDocument()
+    // The headline on its own must not be what the operator is left with: it is true of
+    // every failure and therefore tells them nothing about this one.
+    expect(screen.queryByText('the stream could not be opened')).toBeNull()
+  })
+
+  it('still shows the headline when that is the only thing the server sent', async () => {
+    // Not every refusal carries a second sentence — the upload endpoints send only `error`
+    // — and preferring the specific one must not drop the general one where it is all there
+    // is. Otherwise the fix for a vague message becomes no message.
+    api = fakeApi({
+      '/api/areas': [area()],
+      '/api/cameras': [camera()],
+      '/api/sessions': sessionsRoute([]),
+      'POST /api/cameras': new Refuse(422, { error: 'area_id does not exist' }),
+    })
+    await openTheForm('rtsp://192.168.1.108:554/ch1')
+
+    expect(await screen.findByText('area_id does not exist')).toBeInTheDocument()
+  })
+})
+
 describe('one camera, with nothing being loaded', () => {
   it('offers the ticks and a start button, and explains the alternative', async () => {
     api = fakeApi({ '/api/sessions': sessionsRoute([]) })

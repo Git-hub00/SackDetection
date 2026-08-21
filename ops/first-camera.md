@@ -295,6 +295,24 @@ Open the dashboard. Then:
    phone" is a different message from "something answered but not with video", because
    they have different fixes.
 
+**It takes about ten seconds and the box says how long.** Saving a camera is a probe, not
+a save: the server opens the stream, waits up to 8 s for a picture, and if none comes
+dials the address once more to work out why. The box counts the seconds and states the
+worst case, so a long wait is not the same thing as a hang. It is not stuck; wait for it.
+
+**For a CCTV camera the refusal now says which of three things happened**, and they need
+three different actions:
+
+| what you read | what it means | what to do |
+| --- | --- | --- |
+| *this server cannot reach that address at all* | no reply of any kind came back. The address is almost certainly correct and simply not reachable from a data centre | **§0b above.** Push the stream to the VM; nothing about the camera needs changing |
+| *refused the connection* | the host IS there and nothing is serving on that port | check the camera's RTSP port, and that RTSP is switched on in the camera |
+| *something IS listening there* | the address and port are right and what came back was not a readable stream | check the username, password and the stream path after the host |
+
+The first of those is the one a mill LAN produces, and before this it read the same as a
+mistyped password — which sent the first person who tried it to check a password that was
+never wrong.
+
 **The one field that will catch you: `counts_sacks` defaults to `false`.**
 
 A camera saved without it streams a picture, appears healthy, shows a live tile — and

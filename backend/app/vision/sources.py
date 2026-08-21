@@ -40,6 +40,16 @@ connection, a 401 and an HTML page. So the endpoint is inspected at the protocol
 first (HTTP status and content type, or an RTSP `DESCRIBE`), and only something that
 claims to be video is then handed to the decoder to prove it really is (FS-101).
 
+**For an `RTSP` camera the same distinction is made afterwards instead, and only once the
+decoder has failed** (SAC-81). A CCTV URL carries its credentials, so it is never sent an
+unauthenticated `DESCRIBE` — that would refuse a working camera with "clear the password".
+But a bare TCP handshake carries no credentials and cannot be answered `401`, and it was
+being thrown away: the owner's first real camera reported *"the stream could not be
+opened"* for an address the server has no route to, which reads exactly like a mistyped
+password and sent them looking in the wrong place. `connect_only` now says which it was,
+*after* the decode, so a camera that works is never subjected to the check and cannot be
+refused by it. The order is the safety property; a test pins it, not this paragraph.
+
 **FS-106 is the id for all of the above** — the two kinds, the fixed candidate order, the
 six distinguished failures, and the decision made at the protocol level before a decoder is
 involved. The references to FS-101 stay because they are true and narrower: FS-101 enumerates
@@ -53,6 +63,7 @@ report a phone that had merely been handed a new address as a dead camera.
 
 from __future__ import annotations
 
+import errno
 import socket
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -87,13 +98,21 @@ DECODE_TIMEOUT_S = 8.0
 # Why a candidate failed. Four of these come straight from FS-101's list
 # (connection refused / auth failed / timeout / unsupported codec); the fifth and
 # sixth exist because "the name does not resolve" and "it decodes to nothing" are
-# also different jobs for whoever reads the message.
+# also different jobs for whoever reads the message. The seventh, `unreachable`,
+# exists because "nothing came back at all" is a different job again from "something
+# refused you", and it is the one a pilot install actually meets (FS-106).
 # ---------------------------------------------------------------------------
 #
 # A `Literal` rather than bare strings, so a misspelled failure name is a type error
 # instead of a value that quietly matches nothing and drops the fix out of the message.
 Failure = Literal[
-    "no_listener", "timed_out", "unresolved", "auth_required", "not_video", "not_decodable"
+    "no_listener",
+    "timed_out",
+    "unresolved",
+    "auth_required",
+    "not_video",
+    "not_decodable",
+    "unreachable",
 ]
 
 NO_LISTENER: Failure = "no_listener"
@@ -102,6 +121,11 @@ UNRESOLVED: Failure = "unresolved"
 AUTH_REQUIRED: Failure = "auth_required"
 NOT_VIDEO: Failure = "not_video"
 NOT_DECODABLE: Failure = "not_decodable"
+#: Nothing answered. Not a refusal — a refusal is `no_listener` and it *proves the host is
+#: there*. This is an ICMP unreachable, or silence until the timeout expires, and those two
+#: are deliberately one class because they have one fix: the address cannot be reached from
+#: where this server is standing, so the stream has to be pushed to it instead (FS-106).
+UNREACHABLE: Failure = "unreachable"
 
 #: The sentence that names the fix, one per failure. These are the words an operator
 #: acts on, so they name a screen and a button rather than a diagnosis.
@@ -124,6 +148,45 @@ FIXES: dict[Failure, str] = {
         "That endpoint answered as video but no picture came out of it. Lower the resolution "
         "in IP Webcam's Video preferences and start the server again"
     ),
+    UNREACHABLE: (
+        "Nothing at that address answered this server at all. Check the phone is on the same "
+        "network as this server — a phone on a different network cannot be dialled from here"
+    ),
+}
+
+#: Where the push route is written out. Named once so the sentence an operator reads and
+#: the runbook cannot drift apart, and so the reference is greppable from either end.
+PUSH_ROUTE_DOC = "ops/first-camera.md §0b"
+
+#: The fix for an `RTSP` camera, one per failure the connect-only check can reach.
+#:
+#: Separate from `FIXES` and not merely a translation of it. "Press Start server at the
+#: bottom of its screen" is nonsense about a CCTV camera on a pole, and the failure that
+#: matters most here has no counterpart on a phone at all: the counting stack runs on a VM
+#: in Azure and the camera is on the mill's own cable, so the address is *correct* and
+#: simply not reachable from where the server stands. That is the pilot's most likely
+#: failure and until now it was worded identically to a mistyped password (FS-106).
+RTSP_FIXES: dict[Failure, str] = {
+    UNREACHABLE: (
+        "This server cannot reach that address at all — no reply came back from it. A camera "
+        "on the mill's own network is not reachable from the counting server, however correct "
+        "its address is: the stream has to be pushed to the server instead. "
+        f"See {PUSH_ROUTE_DOC}"
+    ),
+    NO_LISTENER: (
+        "A refusal means that host IS reachable and nothing is serving on that port. Check "
+        "the camera's RTSP port, and that RTSP is switched on in the camera"
+    ),
+    UNRESOLVED: (
+        "Check the address as typed — this server could not turn it into a host and port to "
+        "dial. If it is a name rather than an IP address, this server may have no way to "
+        "look that name up"
+    ),
+    NOT_DECODABLE: (
+        "Something IS listening there, so the address and the port are right and what came "
+        "back is not a stream this can read. Check the username and password in the URL, and "
+        "the stream path after the host"
+    ),
 }
 
 #: Which fix to lead with when the candidates disagree. An endpoint that asked for a
@@ -135,6 +198,7 @@ _FIX_PRECEDENCE: tuple[Failure, ...] = (
     NOT_VIDEO,
     UNRESOLVED,
     NO_LISTENER,
+    UNREACHABLE,
     TIMED_OUT,
 )
 
@@ -343,6 +407,38 @@ def redacted(url: str) -> str:
     return f"{scheme}\u2026@{authority}{rest}"
 
 
+def without_credentials(text: str, url: str) -> str:
+    """Text that may quote a URL, with the credential taken back out of it.
+
+    `redacted()` takes a URL; this takes a *sentence with a URL somewhere in it*, which is
+    what a decoder hands back. FFmpeg quotes the address it was given into some of its
+    errors, so the reason string is not trusted to be clean just because ours are.
+
+    The substitution is safe where a hand-rolled one is not, because the needle is the
+    **whole URL exactly as it was passed to the decoder** — not a guess at where the
+    password ends — and the replacement is `redacted()`'s, rebuilt from the parse.
+
+    Then the result is checked against the credential itself, and the reason is dropped
+    entirely if any of it survived. That is the check on the thing rather than on a
+    description of it: it asks whether the password is in the output, not whether the code
+    that should have removed it was called. It can over-trigger — a one-character password
+    that happens to appear in a timing figure costs the reason its wording — and that is
+    the right direction to be wrong in, because the classification and the fix survive and
+    they are what the operator acts on.
+    """
+    cleaned = text.replace(url, redacted(url)) if url and url in text else text
+    try:
+        parsed = urlsplit(url) if url else None
+    except ValueError:
+        # The address cannot be read, so nothing can be established about which part of it
+        # was a credential. Withheld rather than guessed at.
+        return "the decoder's own words are withheld here: that address could not be read"
+    secrets = [part for part in (parsed.username, parsed.password) if part] if parsed else []
+    if any(secret in cleaned for secret in secrets):
+        return "the decoder's own words are withheld here: they quoted the camera's credentials"
+    return cleaned
+
+
 def candidate_urls(kind: str, address: str) -> list[str]:
     """Every URL worth trying for this camera, in the order to try them.
 
@@ -513,6 +609,113 @@ def _inspect_rtsp(url: str, *, timeout_s: float) -> Attempt:
     return Attempt(url=url, ok=True, detail=f"answered RTSP {status}", status=status)
 
 
+# ---------------------------------------------------------------------------
+# The connect-only check: what a decoder's "could not be opened" was hiding.
+# ---------------------------------------------------------------------------
+
+
+def connect_only(url: str, *, timeout_s: float = CONNECT_TIMEOUT_S) -> Attempt:
+    """Open a TCP connection to the address, send nothing, and close it (FS-106).
+
+    **Not a shortened `_inspect_rtsp`.** That function sends a `DESCRIBE`, and an
+    unauthenticated `DESCRIBE` to a CCTV camera is answered `401` — which is exactly why
+    `resolve_source` refuses to inspect an `RTSP` camera and why it must go on refusing.
+    This sends **no bytes at all**. A TCP handshake carries no credentials, so it cannot be
+    answered `401`, cannot produce an `auth_required` verdict, and cannot refuse a camera
+    that works.
+
+    What it can tell apart is the whole of the ticket, and it comes from the handshake
+    alone:
+
+    * the name does not resolve                     → `unresolved`
+    * an ICMP unreachable, or silence to the timeout → `unreachable`; nothing came back,
+      and for the pilot that means the camera is on a network this server cannot reach
+    * a refusal                                     → `no_listener`; the host IS there, so
+      the address is right and the port is not
+    * accepted                                      → `ok`; something is listening, and the
+      caller's decode failure is therefore about credentials, path or codec
+
+    Measured against the two things the owner actually hit, which had been arriving as one
+    sentence: an unroutable address answered `No route to host`, and a private LAN address
+    from inside Azure was blackholed into the decode timeout. Both are `unreachable` here,
+    which is right — they have the same fix — and neither is `not_decodable` any more.
+    """
+    parsed, port, problem = _dial_target(url)
+    if problem is not None:
+        return _fail(url, UNRESOLVED, problem)
+    host = parsed.hostname or ""
+    where = f"{Endpoint(host=host, port=port)}"
+    try:
+        # No `sendall`, no `recv`. Closed the instant it is up: the question was whether
+        # anything is there, and the answer arrived with the handshake.
+        with socket.create_connection((host, port), timeout=timeout_s):
+            pass
+    except OSError as exc:
+        return _connect_failure(url, where, exc, timeout_s)
+    return Attempt(url=url, ok=True, detail=f"{where} accepted a connection")
+
+
+#: The errnos that mean "nothing came back". `EHOSTUNREACH` is the measured one — the
+#: `No route to host` in the owner's ffmpeg log — and the network-level siblings mean the
+#: same thing to an operator, so they are not split into classes nobody can act on
+#: differently.
+_UNREACHABLE_ERRNOS = frozenset(
+    getattr(errno, name)
+    for name in ("EHOSTUNREACH", "ENETUNREACH", "ENETDOWN", "ETIMEDOUT", "EHOSTDOWN")
+    if hasattr(errno, name)
+)
+
+
+def _connect_failure(url: str, where: str, exc: OSError, timeout_s: float) -> Attempt:
+    """Classify a TCP handshake that did not complete.
+
+    Deliberately NOT `_socket_failure`. That one classifies a *conversation* — its
+    `TimeoutError` means "it accepted the connection and then said nothing", which is a
+    phone asleep mid-stream. Here nothing was ever sent, so a timeout means the SYN itself
+    went unanswered: the address is unreachable, not slow. One function serving both would
+    have to guess which of those it was looking at.
+    """
+    if isinstance(exc, socket.gaierror):
+        return _fail(
+            url, UNRESOLVED, f"the name in {where} could not be looked up ({_reason(exc)})"
+        )
+    if isinstance(exc, ConnectionRefusedError):
+        return _fail(url, NO_LISTENER, f"{where} refused the connection")
+    if isinstance(exc, TimeoutError):
+        return _fail(url, UNREACHABLE, f"nothing at {where} answered within {timeout_s:g}s")
+    if exc.errno in _UNREACHABLE_ERRNOS:
+        return _fail(url, UNREACHABLE, f"nothing at {where} answered ({_reason(exc)})")
+    # Something else went wrong at the socket layer — a permission, an address family. Read
+    # as "no answer" because that is what the caller observed, with the OS's own words kept
+    # so it is not silently filed as the common case.
+    return _fail(url, UNREACHABLE, f"{where} could not be dialled ({_reason(exc)})")
+
+
+def _dial_target(url: str) -> tuple[SplitResult, int, str | None]:
+    """The host and port to dial, or the sentence saying why there is none.
+
+    An `RTSP` address is used exactly as typed and nothing has parsed it before this point
+    — `candidate_urls` hands it straight through and the decoder takes the whole string —
+    so this is the first code to look inside it, and a malformed one must come back as a
+    finding rather than as a `ValueError` out of a probe. `socket.create_connection` with an
+    empty host dials **localhost**, which would report a machine-local RTSP server as the
+    operator's camera, so a missing host is refused here rather than dialled.
+    """
+    parsed = urlsplit(url)
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        return parsed, 0, f"that address has no usable port in it ({_reason(exc)})"
+    if not parsed.hostname:
+        return parsed, 0, "that address has no host in it to dial"
+    return parsed, port or _default_port(parsed.scheme), None
+
+
+def _default_port(scheme: str) -> int:
+    """The port a scheme means when the address does not say one."""
+    return {"https": 443, "http": 80, "rtsps": 322}.get(scheme.lower(), 554)
+
+
 def _read_line(connection: socket.socket, *, limit: int = 512) -> str:
     """The first line of a response, and no more of it than that."""
     chunks: list[bytes] = []
@@ -575,6 +778,7 @@ def resolve_source(
     decode_timeout_s: float = DECODE_TIMEOUT_S,
     inspect: Any = None,
     decode: Any = None,
+    classify: Any = None,
 ) -> Resolution:
     """Find the URL to store and open for this camera (FS-101).
 
@@ -594,14 +798,36 @@ def resolve_source(
     password". The extra round trip is worth it only where the address cannot carry
     credentials, which for IP Webcam is enforced by `parse_endpoint`.
 
+    **It is classified afterwards, and only once the decoder has already failed** (SAC-81,
+    FS-106). That reasoning above rules out sending a `DESCRIBE`; it never ruled out the
+    TCP handshake, which carries no credentials and cannot be answered `401`. So a decode
+    failure on an `RTSP` camera is followed by `connect_only` — no bytes sent — and its
+    verdict is what the operator is told: nothing answered / the port refused / something
+    is listening and would not give up a picture. Three fixes that until now shared one
+    sentence, and the first of them is the pilot's most likely failure.
+
+    **The order is the safety property, not an implementation detail.** A camera that
+    decodes never reaches the check, so the check cannot refuse a working camera and the
+    paragraph above stays true in full. Moving it ahead of the decode would restore the
+    exact fault this design was built to avoid, one round trip earlier, which is why the
+    order is pinned by a test rather than by this comment.
+
     Worst case is bounded by `len(candidates) × (connect_timeout_s + decode_timeout_s)`,
     and in the case that matters — a phone asleep or switched off — by the connect
-    timeout alone, because no decoder is opened for an endpoint that never answered.
+    timeout alone, because no decoder is opened for an endpoint that never answered. The
+    classification does not widen that bound: it costs at most `connect_timeout_s` on a
+    candidate whose `decode_timeout_s` has already been spent.
     """
     inspect = inspect or inspect_endpoint
     decode = decode or decode_endpoint
+    classify = classify or connect_only
     urls = candidate_urls(kind, address)
     inspect_first = kind == KIND_IPWEBCAM
+    # An IP Webcam candidate was inspected before the decoder ran and already carries its
+    # verdict, so classifying it again would be a second round trip for an answer already
+    # in hand — and would overwrite a more specific finding with a less specific one.
+    # `RTSP` is the kind that arrives here knowing nothing about the address at all.
+    classify_after_decode = kind == KIND_RTSP
 
     attempts: list[Attempt] = []
     for url in urls:
@@ -613,19 +839,16 @@ def resolve_source(
                 continue
         probe = decode(url, timeout_s=decode_timeout_s)
         if not probe.get("ok"):
-            reason = probe.get("reason") or "no reason given"
-            detail = (
-                f"{looked.detail}, but no frame could be decoded from it ({reason})"
-                if looked.detail
-                else reason
-            )
             attempts.append(
-                Attempt(
-                    url=url,
-                    ok=False,
-                    failure=NOT_DECODABLE,
-                    detail=detail,
-                    status=looked.status,
+                _decode_failure(
+                    url,
+                    probe,
+                    looked,
+                    # Passed only where it is wanted, and read AFTER `decode` has returned.
+                    # Both halves matter: an argument evaluated before the decode would
+                    # dial the camera first however this reads.
+                    classify=classify if classify_after_decode else None,
+                    connect_timeout_s=connect_timeout_s,
                 )
             )
             continue
@@ -667,6 +890,51 @@ def resolve_source(
     return resolution
 
 
+def _decode_failure(
+    url: str,
+    probe: dict[str, Any],
+    looked: Attempt,
+    *,
+    classify: Any,
+    connect_timeout_s: float,
+) -> Attempt:
+    """One candidate the decoder could not read, and — for `RTSP` — why (FS-106).
+
+    `classify` is `None` for an IP Webcam candidate, which was inspected before the decoder
+    ran and already carries a protocol-level verdict. It is `connect_only` for an `RTSP`
+    camera, which arrives here with nothing but "could not be opened", and it is called
+    **here**: after `decode` has returned false, never before it.
+    """
+    reason = without_credentials(str(probe.get("reason") or "no reason given"), url)
+    if classify is None:
+        detail = (
+            f"{looked.detail}, but no frame could be decoded from it ({reason})"
+            if looked.detail
+            else reason
+        )
+        return Attempt(
+            url=url, ok=False, failure=NOT_DECODABLE, detail=detail, status=looked.status
+        )
+    verdict = classify(url, timeout_s=connect_timeout_s)
+    if verdict.ok:
+        # Something is listening and would not give up a picture. The address is right and
+        # what is on it is not, which is a different job from either failure below.
+        return Attempt(
+            url=url,
+            ok=False,
+            failure=NOT_DECODABLE,
+            detail=f"{verdict.detail}, but no frame could be decoded from it ({reason})",
+            status=looked.status,
+        )
+    return Attempt(
+        url=url,
+        ok=False,
+        failure=verdict.failure,
+        detail=f"{verdict.detail} (the decoder said: {reason})",
+        status=verdict.status,
+    )
+
+
 def _success_detail(url: str, probe: dict[str, Any], attempts: list[Attempt]) -> str:
     """Name the endpoint that answered, and any that had to be ruled out first."""
     size = ""
@@ -689,13 +957,23 @@ def failure_detail(kind: str, address: str, attempts: tuple[Attempt, ...]) -> st
 
     An `RTSP` camera gets the probe's own reason and no IP Webcam advice: there is one
     address, the operator typed all of it, and "press Start server" would be nonsense
-    about a CCTV camera on a pole.
+    about a CCTV camera on a pole. It does get a fix of its own (SAC-81, FS-106), from
+    `RTSP_FIXES` and keyed on what `connect_only` established after the decode failed —
+    which is the difference between "check the password" and "this server cannot reach
+    that network at all, push the stream to it instead".
     """
     if not attempts:
         return f"No address could be built for {address!r}."
     if kind != KIND_IPWEBCAM:
         first = attempts[0]
-        return f"{redacted(first.url)} could not be opened: {first.detail}."
+        text = f"{redacted(first.url)} could not be opened: {first.detail}."
+        # `.get`, because `failure` is also set by paths this table does not cover — a
+        # candidate that was never classified keeps the sentence it always had rather than
+        # acquiring advice nobody established.
+        fix = RTSP_FIXES.get(first.failure) if first.failure else None
+        if fix:
+            text += f" {fix.rstrip('.')}."
+        return text
     failures = {attempt.failure for attempt in attempts}
     leading = next((name for name in _FIX_PRECEDENCE if name in failures), None)
     fix = FIXES[leading].rstrip(".") if leading else ""

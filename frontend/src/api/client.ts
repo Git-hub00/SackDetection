@@ -399,8 +399,19 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
       // upload strings, for instance), so they are surfaced verbatim instead of
       // being replaced by a generic failure.
       if (typeof detail === 'string') message = detail
-      else if (detail && typeof detail === 'object' && 'error' in detail)
-        message = String((detail as { error: unknown }).error)
+      else if (detail && typeof detail === 'object') {
+        // SAC-81: `detail` before `error`. A refused camera answers with BOTH — `error`
+        // is the headline that fits every failure ("the stream could not be opened") and
+        // `detail` is the sentence that says which one it actually was and what to do
+        // about it. Reading `error` first threw the whole diagnosis away at the door, so
+        // a server that had worked out "this address is not reachable from here, push the
+        // stream instead" still put "the stream could not be opened" on the screen. That
+        // is half of the owner's "didnt show any warning message": there was a message,
+        // and it was the one sentence that says nothing.
+        const shape = detail as { detail?: unknown; error?: unknown }
+        if (typeof shape.detail === 'string' && shape.detail) message = shape.detail
+        else if ('error' in shape) message = String(shape.error)
+      }
     } catch {
       /* a non-JSON error body: the status line is all we have */
     }
