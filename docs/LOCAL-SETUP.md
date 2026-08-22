@@ -413,6 +413,29 @@ the whole file regardless of profile, so they still have to be *present* — the
 placeholders in `.env.example` satisfy that. Leave them alone unless you are actually
 publishing video in from off-network.
 
+**More than one camera relayed in.** Two more `.env` keys exist and are deliberately absent
+from the table above: that table lists what the **compose files** interpolate, and these are
+read by `ops/make-ingest-config.*` instead — compose never sees them. `.env.example` ships
+both, commented out.
+
+`MTX_INGEST_PATHS` is a comma-separated list of ingest paths, each `app/stream`; unset, it
+means `phone/live` alone and the rendered config is byte for byte what it has always been.
+Entry 1 takes `MTX_PUBLISH_USER` / `MTX_PUBLISH_PASS` (compose requires those two by name)
+and entry *N* takes `MTX_PUBLISH_USER_N` / `MTX_PUBLISH_PASS_N`. Two things follow, and
+neither is enforced:
+
+* **The list is positional, so reordering it moves credentials between paths.** Both
+  cameras would still authenticate and still publish, each into the other's stream.
+  `ops/make-ingest-config.sh` **prints the path-to-credential pairing on every run**
+  because it cannot validate intent — that printout is the only check there is.
+* **Applying a change needs `docker compose --profile ingest up -d --force-recreate
+  mediamtx`, which drops whatever is publishing at that moment.** MediaMTX reads its config
+  once at startup, so the container has to be recreated; every live publisher is
+  disconnected and has to reconnect. Nothing else in the stack restarts.
+
+If you are running the stack on the camera's own LAN, none of this applies — see
+§9a. The relay and its credentials exist only for cameras the Docker host cannot reach.
+
 ### Copy it and fill it in
 
 ```bash

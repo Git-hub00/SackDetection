@@ -38,10 +38,36 @@ Three ways out. Pick one before you buy anything.
 > because the VM cannot. If you are running locally, skip §0b entirely.
 
 **For the push option, one thing is already wired and one is not.** `ops/mediamtx.yml`
-defines exactly **one** path — `phone/live` — with two internal credentials scoped to it
-and no anonymous access. A second camera needs a new path and new credentials generated
-into that file by `ops/make-ingest-config.sh` **before** `rtsp://…@mediamtx:8554/<path>`
-resolves to anything. Until then, one camera at a time.
+today defines **one** path — `phone/live` — with two internal credentials scoped to it and
+no anonymous access. That is no longer a ceiling: the path list is `MTX_INGEST_PATHS` in
+`.env`, comma-separated, and a second camera is a line of config rather than a change of
+code. Each entry is `app/stream`, each gets its own credential pair, and the generator
+refuses a repeated path or a shared publish user — two publishers on one path is a wrong
+count that nothing reports.
+
+```
+MTX_INGEST_PATHS=phone/live,cam2/live
+MTX_PUBLISH_USER=phone                 # entry 1
+MTX_PUBLISH_PASS=<24+ random characters>
+MTX_PUBLISH_USER_2=yardcam             # entry 2
+MTX_PUBLISH_PASS_2=<24+ different random characters>
+```
+
+Then `./ops/make-ingest-config.sh` to render it. Two things about that are worth knowing
+before you type it, because neither is checked for you:
+
+* **The list is positional.** Entry 1 takes `MTX_PUBLISH_USER` / `MTX_PUBLISH_PASS`, entry
+  *N* takes `MTX_PUBLISH_USER_N` / `MTX_PUBLISH_PASS_N`, so **reordering the list moves the
+  credentials between paths**. Swap two entries and both cameras still authenticate and
+  both still publish — into each other's streams. The generator **prints which credential
+  went to which path on every run** precisely because it cannot validate what you meant.
+  That printout is the check. Read it.
+* **Applying it drops whatever is publishing.** `docker compose --profile ingest up -d
+  --force-recreate mediamtx` recreates the container, so any publisher streaming at that
+  moment is disconnected and has to reconnect, and its camera tile reads Offline until it
+  does. Nothing else in the stack restarts. Do it deliberately, not mid-load.
+
+Full detail in [`ops/phone-over-internet.md`](phone-over-internet.md) §1b.
 
 The phone route in step 1 sidesteps all of this, which is the other reason to start there.
 
@@ -73,7 +99,7 @@ assumed.
 | --- | --- |
 | RTMP ingest running | `mediamtx` container **up**, port **1935 published** on all interfaces |
 | Firewall | the network security group **allows inbound 1935** |
-| Ingest path | **`phone/live`**, with one publish account and one read account |
+| Ingest path | **`phone/live`**, with one publish account and one read account. More paths are a line in `.env` — `MTX_INGEST_PATHS`, see §0 |
 | Camera record | camera **`id 2`** already points at `rtsp://mediamtx:8554/phone/live` |
 
 So you do not need to add a camera in the dashboard at all for a first test. Publish to the
@@ -386,7 +412,13 @@ format string. On the one camera this was measured on, that page said
 including the documented Dahua path. Sweeping found nothing that reading would not have found
 in ten seconds.
 
-Sweep only when you cannot get into the camera's web page at all.
+Sweep only when you cannot get into the camera's web page at all — and if you are using the
+wrapper scripts, **you do not have to sweep by hand at all**:
+[`ops/push-camera.sh`](push-camera.sh) and [`ops/push-camera.ps1`](push-camera.ps1) sweep
+their own twelve-candidate list whenever the configured path returns 404, print which one
+answered, use it for that run, and tell you to pass it as `--stream-path` / `-StreamPath`
+next time. They also point you at *Setting → Network → Port* first, for the same reason this
+section does. The loops below are for when you are working without them.
 
 **macOS / Linux:**
 

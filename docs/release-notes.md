@@ -31,6 +31,67 @@ release note that deletes last week's fault list reads as a product that never h
 
 ---
 
+## Security — the placeholder guard had stopped guarding anything
+
+On `main` since SAC-82 (`e4de2a9`). **Not deployed**: applying it recreates `mediamtx` and
+drops whatever is publishing at that moment, which is the owner's call to schedule. It is
+recorded here on its own because it is worth more than the feature it arrived with, and
+because nothing else in this document mentions it.
+
+### What was wrong
+
+`ops/make-ingest-config.*` renders the config for the RTMP ingest port. That port, 1935, is
+published on `0.0.0.0` and the pilot VM's security group has it open to `*` (see the
+deployment note under v1.5-pilot), so the publish password is the only thing in front of
+it — it is what stops a stranger feeding video into somebody's counter. The generator has
+therefore always refused a placeholder password. What it actually checked was the literal
+string `change-me-long-and-random`.
+
+**`.env.example` no longer ships that string.** What it does ship is
+`MTX_PUBLISH_PASS=REPLACE_ME_WITH_A_LONG_RANDOM_PASSWORD` — thirty-eight characters of
+letters and underscores. That is longer than the twelve-character minimum and contains none
+of the characters the generator refuses, so it cleared the length check and the character
+check as well. Every control in front of that port passed it.
+
+The consequence is one ordinary sequence: `cp .env.example .env`, fill in the database and
+object-store values, start the ingest profile. That put **a password published in a public
+git repository** on an internet-facing port, and the one control designed to prevent exactly
+that said nothing.
+
+### How it is known, rather than argued
+
+Both versions of the generator were run against the same two-line `.env` holding exactly
+what `cp .env.example .env` gives you:
+
+| | old generator (`da409be`) | new generator (`e4de2a9`) |
+|---|---|---|
+| Exit | `0` | `1` |
+| Output | `Wrote ops/mediamtx.yml for publish user 'REPLACE_ME_WITH_A_PUBLISH_USERNAME'.` | `FAILED: MTX_PUBLISH_USER still holds a placeholder from .env.example.` |
+| `ops/mediamtx.yml` | written, 4,282 bytes | not written |
+| What it put on `rtmpAddress: :1935` | `pass: REPLACE_ME_WITH_A_LONG_RANDOM_PASSWORD` | nothing |
+
+The old one did not merely fail to warn. It rendered a working config and **announced the
+publish user as `REPLACE_ME_WITH_A_PUBLISH_USERNAME`** in its success message, which reads
+as confirmation.
+
+### The mechanism, because it will happen again in some other file
+
+The check inspected **a description of the danger instead of the danger**. It named one
+string, that string was the placeholder at the time, and the two stayed in agreement only
+by coincidence. When the placeholder was renamed — an edit to a different file, in a
+different change, for a good reason — the check went on passing, and from that point
+passing was all it did. A guard that reports success is indistinguishable from a guard
+that works, and nothing in the code, the tests or the output told the two apart.
+
+The replacement refuses a family (`REPLACE_ME`, `REPLACE`, `change-me`, `changeme`,
+`CHANGEME`) rather than one value, and it refuses it in both scripts and in
+`ops/deploy.sh`, so a placeholder cannot pass one gate and fail a later one after the port
+is already open. That is narrower than it sounds — it is still a list of spellings — and the
+lasting protection is the habit: **when a check names a literal that lives in another file,
+the two have to be tied together or the check expires silently.**
+
+---
+
 ## v1.9-pilot — the zero stops blaming a truck it threw away itself (SAC-78)
 
 One change, and it is a correction to something the system was *saying* rather than to

@@ -140,7 +140,7 @@ docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d --build
 | Dashboard | `http://localhost/` | nginx, proxies `/api`, `/ws`, `/stream` to the API |
 | API + OpenAPI docs | `http://localhost:8080/api/docs` | FastAPI |
 | MinIO console | `http://localhost:9001` | S3 endpoint on `:9000` |
-| Ingest (RTMP) | `rtmp://<host>:1935/phone` | `--profile ingest` only, see below |
+| Ingest (RTMP) | `rtmp://<host>:1935/phone/live` | `--profile ingest` only, see below |
 
 PostgreSQL and Redis publish **no** host ports — they are reachable only on the
 compose network.
@@ -181,6 +181,15 @@ be relayed in: [`ops/phone-over-internet.md`](ops/phone-over-internet.md),
 [`ops/usb-camera.md`](ops/usb-camera.md), [`ops/usb-to-cloud.md`](ops/usb-to-cloud.md).
 The `ingest` profile starts MediaMTX and is the only service in the stack that
 listens on a public port, so it requires the `MTX_PUBLISH_*` credentials.
+
+`MTX_INGEST_PATHS` is a comma-separated list of ingest paths — one per camera, each
+`app/stream` — and leaving it unset means `phone/live` alone, exactly as before. Entry 1
+takes `MTX_PUBLISH_USER` / `MTX_PUBLISH_PASS` and entry *N* takes `MTX_PUBLISH_USER_N` /
+`MTX_PUBLISH_PASS_N`, so **the list is positional and reordering it moves credentials
+between paths**; `ops/make-ingest-config.sh` prints the pairing on every run because it
+cannot validate what you intended. Applying any change to the list needs
+`docker compose --profile ingest up -d --force-recreate mediamtx`, which **drops whatever
+is publishing at that moment** — every live publisher has to reconnect.
 
 ## Develop and test
 
