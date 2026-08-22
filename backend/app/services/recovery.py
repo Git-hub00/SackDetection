@@ -50,6 +50,17 @@ LAST_FRAME_KEY = "last_frame_ts:{camera_id}"
 #: operational state the worker writes and the API reads — and one place for these keys
 #: means a reader can find them all.
 WAITING_KEY = "waiting_for_publisher:{camera_id}"
+#: Why this camera's worker stopped, when it stopped because something was wrong.
+#:
+#: The third key of the same kind, and it exists because everything that stops a worker used
+#: to reach the operator as one sentence: "Camera Offline — Sack Count May Be Incomplete". A
+#: missing detector file, a database the worker cannot reach, a detector that dies mid-run and
+#: a cable pulled out of a camera all produced that, and only one of them is about the camera.
+#: The operator was sent to the cable every time. See `docs/failure-messages.md` §1.1.
+#:
+#: The value is `{"fault": <sentence>, "at": <iso8601>}`, or absent — never a blank sentence,
+#: because an empty banner is a message that failed to load.
+WORKER_FAULT_KEY = "worker_fault:{camera_id}"
 RESTART_MARKER_KEY = "restart_marker"
 
 #: Downtime shorter than this is not a gap. A worker restart during a deploy takes

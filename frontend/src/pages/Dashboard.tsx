@@ -25,7 +25,7 @@ import { useCameras } from '../hooks/useCameras'
 import { useFetch, useInterval } from '../hooks/useFetch'
 import { REFETCH_THROTTLE_MS, useRunningLoads } from '../hooks/useLoads'
 import { useLive, useLiveMessages } from '../ws/LiveContext'
-import { countingCams, liveCam, pointName, runningAt } from '../yard'
+import { cannotStartHere, countingCams, liveCam, pointName, runningAt } from '../yard'
 import { isConnected } from '../components/CameraPicture'
 
 /** How often the day's figures are re-read when nothing is being counted. */
@@ -233,6 +233,10 @@ export function Dashboard() {
                 const load = runningAt(running.loads, area.id)
                 const camera = liveCam(allCameras, area.id)
                 const startable = countingCams(allCameras, area.id).find(isConnected)
+                // Why a load cannot be started here, in the words that say what to do about
+                // it. `cannotStartHere` distinguishes three situations this row used to
+                // render as one greyed button and "camera not connected" — see its docstring.
+                const blocked = cannotStartHere(allCameras, area.id)
                 return (
                   <div className="row" key={area.id}>
                     <div className="row-grow">
@@ -240,9 +244,7 @@ export function Dashboard() {
                       <div className="sub">
                         {load
                           ? `started ${hhmm(load.started_at)} · ${nfmt(loadCount(load))} sacks so far`
-                          : camera
-                            ? 'waiting for a truck'
-                            : 'camera not connected'}
+                          : (blocked ?? 'waiting for a truck')}
                       </div>
                     </div>
                     {load ? (
@@ -259,6 +261,10 @@ export function Dashboard() {
                     <Btn
                       size="sm"
                       disabled={load ? !camera : !startable}
+                      // A disabled button with no explanation is a dead end. The sentence is
+                      // already on the row above, and it is on the button too so a hover
+                      // over the thing that will not work answers the question there.
+                      title={load ? undefined : (blocked ?? undefined)}
                       onClick={() => {
                         if (load && camera) navigate(`/cameras/${camera.id}`)
                         else if (!load && startable) actions.openStart(area, startable)

@@ -1,0 +1,308 @@
+# Every way this can fail, and what it says
+
+An audit of the whole application against one standard, written after SAC-81 — a camera that
+refused with *"the stream could not be opened"*, which was true, useless, and pointed
+nowhere. That message cost a day. This document asks whether the rest of the product has the
+same disease.
+
+## The standard
+
+A failure message passes only if it does all three:
+
+1. **States the fault.** Not a status code, not a stack trace, not silence.
+2. **Says which fault it was**, wherever the system can tell them apart. One sentence
+   covering *no route*, *wrong password* and *wrong path* is the SAC-81 defect. Its siblings
+   are what this document hunts.
+3. **Directs the operator.** Something a mill can act on, in mill-owner English.
+
+A row is `PASS` only if all three hold. `PARTIAL` means 1 and 2 hold and 3 does not — honest
+but with nowhere to go. `FAIL` means 1 or 2 is broken: silence, a status code, or one
+sentence standing in for several different faults with different fixes.
+
+**Silent failures are ranked above everything else.** A wrong answer with nothing on screen
+to say so is worse than an error, because nobody goes looking.
+
+## How this was measured
+
+Every row marked *measured* was **triggered**, and the "what the operator sees" column is
+what actually came back — not what the source says it will. That distinction is the whole
+point: the SAC-81 message was correct in `sources.py` and was destroyed one layer up in
+`client.ts`, so a message judged by reading the code is not audited. The API rows were
+triggered against a real app over a real migrated database (`TestClient`, and again with
+`raise_server_exceptions=False` where the question was what a browser gets). The camera
+worker rows were triggered by running the real `camera_worker.run()` in a real child process
+and reading its stdout, its exit code and the camera row afterwards.
+
+Rows marked **NOT TRIGGERED** are exactly that. They are not assumed good.
+
+## Headline
+
+| | |
+|---|---|
+| Failure paths enumerated | **68** |
+| Pass all three tests | **34** |
+| `PARTIAL` — honest, no direction | **8** |
+| `FAIL` | **25** |
+| of those, **silent** — nothing reaches any screen | **12** |
+| Rows that could not be triggered, marked unaudited | **1** (plus six areas listed in §9) |
+
+Of the 25 failures, **17 are one defect**: the server computed a specific, operator-facing
+sentence and it reached no screen. That is why §5 exists as a section of its own.
+
+### The single worst thing
+
+**Anything that stops a camera worker is reported to the operator as "Camera Offline", and
+the sentence naming the real fault is thrown away.**
+
+A missing detector file, a detector that dies mid-run, a database the worker cannot reach, a
+malformed `config.yaml`, ten consecutive frame failures — all of them end with
+`Camera.status = OFFLINE` and the dashboard saying *"Camera Offline — Sack Count May Be
+Incomplete"*. Which sends the operator to the cable, the switch and the camera. Which is
+where a day was already lost.
+
+The diagnosis exists. `model_resolve.NoModelAvailable` is a paragraph written for exactly
+this person — it names the three places it looked, tells them to train or register a model,
+and says why it refused to start. Measured: it reaches **stderr, as a Python traceback**, and
+nothing else. The camera row moves to `OFFLINE`, the log line is `camera_worker_stopped` —
+byte-identical to the line a clean, deliberate stop writes — and the screen says the camera
+is offline.
+
+That is SAC-81 exactly, one layer down, on the surface that already cost the day.
+
+---
+
+## 1. The camera path
+
+### 1.1 A worker that cannot start, or dies
+
+| # | Surface | How to trigger | What the operator sees now | Verdict | Sev |
+|---|---|---|---|---|---|
+| 1.1a | Camera worker · no detector weights | Empty `models/`, no active `model_versions` row, `model.active: auto`. **Measured** by running the real `run()` in a child process. | Dashboard: *"Camera Offline — Sack Count May Be Incomplete"*. Camera page: *"No picture from this camera"*. Log: `camera_worker_stopped`. The `NoModelAvailable` paragraph goes to stderr only. | **FAIL** — states a fault, names the wrong one, directs the operator to the camera when the fault is a file on the server | **P1** |
+| 1.1b | Camera worker · database unreachable at startup | Stop Postgres, start a worker | Nothing at all. The crash happens before `LiveReporter` exists, so no status is written: the row keeps whatever it had, including `OK`. Only the supervisor's `camera_worker_died exitcode=1` says anything. | **FAIL** — silent; a camera can read `OK` with no worker behind it until the API's heartbeat override catches up | **P1** |
+| 1.1c | Camera worker · detector dies mid-run | ONNX runtime fault on a live frame | `SYSTEM` alert *"AI unavailable on this camera: …"* raised by the pipeline → `LiveReporter.on_alert` has no mapping for `SYSTEM` → `log.warning` and return. Source closed, loop ends, status `OFFLINE`. Screen: *"Camera Offline"*. | **FAIL** — the specific sentence exists and reaches only the log | **P1** |
+| 1.1d | Camera worker · N consecutive frame failures | Corrupt frames from a decoder | Same as 1.1c: *"camera worker stopped after N consecutive frame failures: …"* → log only → *"Camera Offline"* | **FAIL** | **P1** |
+| 1.1e | Camera worker · `config.yaml` malformed or a key missing | Break `config.yaml` | `SettingsError` naming the file and the key. Reaches stderr. Every worker exits; every camera eventually reads `OFFLINE` with the generic sentence. | **FAIL** — the message is excellent and invisible | **P2** |
+| 1.1f | Camera supervisor · camera row disappears | Delete a camera while its worker runs | `log.error("camera_missing")`, worker returns, supervisor stops restarting. Correct, and there is nothing to show — the camera is gone from the screen too. | **PASS** | — |
+
+### 1.2 What the API computes and nothing renders
+
+The backend builds a per-camera `banners` list for exactly this purpose. `CameraOut.banners`
+and `CameraHealthOut.banners` carry it, `client.ts` declares the field, and its own comment
+says it is *"built server-side so every surface says the same thing about the same camera"*.
+
+**Nothing in the frontend renders it.** `grep banners src/` returns the type declaration and
+nothing else.
+
+| # | The sentence the server sends | What it was written to prevent | Where it goes | Verdict | Sev |
+|---|---|---|---|---|---|
+| 1.2a | *"Waiting for the camera to start — no video yet"* | SAC-48, whose entire point is that this is **not** an outage: the stream server answered, nothing is publishing, press start on the phone. The comment in `health.py` says an offline sentence here *"starts a hunt for a network fault"*. | Nowhere. The tile says `Offline` / `No picture`. | **FAIL** — the exact wrong-fault substitution SAC-48 exists to prevent | **P1** |
+| 1.2b | *"Analysing at 2.1 fps — only 3 looks per sack, counts may be low (needs 5 fps)"* | SAC-45. A camera can be online, sharp, in focus and still be analysed too slowly to follow a dropping sack — **the count drifts down silently**. | Burned into the video overlay only. `_banners_for`'s own comment says it is *"shown … on the camera card"*. It is not. | **FAIL** — silent low count. This is the worst *class* of defect in the brief | **P1** |
+| 1.2c | *"No worker is processing this camera — nothing is being counted"* | Distinguishing "the stream is down" (a cable) from "no process is decoding" (a service). The constant's own comment says *"the fix is different"*. | Nowhere, **twice over**: nothing rendered banners, and `/api/cameras` — the only camera endpoint the dashboard fetches — never built this one. It was assembled by `/api/health` alone, which no component calls. | **FAIL** | **P1** |
+| 1.2d | *"Below recommended quality — accuracy not warranted"* | FS-102. An IP Webcam phone has no readable frame rate and always lands here. | Nowhere. | **FAIL** | **P2** |
+| 1.2e | *"Poor Camera View — Counting Accuracy May Be Affected"* | FS-104. Lens blocked, blurred, or the camera has been knocked — which invalidates the calibrated bed. | Nowhere. `status: 'POOR_VIEW'` is treated as *connected*, so the tile shows the picture with a green **Live** dot and no caveat. | **FAIL** — a knocked camera looks healthy | **P1** |
+
+### 1.3 Adding and testing a camera — the SAC-81 surface
+
+| # | Surface | How to trigger | What the operator sees now | Verdict | Sev |
+|---|---|---|---|---|---|
+| 1.3a | `POST /api/cameras` · stream will not open | Add a camera on an unreachable address. **Measured** in `test_camera_sources.py`. | 422, `detail.detail` = the fix named first, then every candidate URL tried and how each failed. Rendered verbatim by `SetupDialogs`. | **PASS** | — |
+| 1.3b | `POST /api/cameras` · address is not a URL | `rtsp://` with no host | 422 naming which part is missing | **PASS** | — |
+| 1.3c | `POST /api/cameras/{id}/test` | Press *Check this camera now* | 200 `ok:false` with the server's sentence and the candidates, rendered verbatim | **PASS** | — |
+| 1.3d | `POST /api/cameras` · point does not exist | **Measured** | 422 `"area_id does not exist"` | **PARTIAL** — names the field, not what to do; unreachable from the UI, which only offers points that exist | P4 |
+| 1.3e | `POST /api/cameras/{id}/calibration` · zone too small | **Measured** in `test_delete_area.py` / `test_api.py` | *"the loading zone covers 812 px² of a 1920x1080 frame — too small to contain a sack, so the camera would count nothing"* | **PASS** — a model row for the whole document | — |
+| 1.3f | Camera detector chosen that is not installed | Set `detect_model` to a typo | 422 from `UnknownDetector` naming the installed detectors | **PASS** | — |
+
+### 1.4 The camera screen
+
+| # | Surface | How to trigger | What the operator sees now | Verdict | Sev |
+|---|---|---|---|---|---|
+| 1.4a | *"Count sacks on this camera"* / *"Stop counting"* fails | 500 or a refusal from `PUT /api/cameras/{id}` while a load is running | **Nothing.** `setError` writes to a state whose only renderer sits inside the *Start a load* card, which is not mounted while a load is running. No toast on this path either. The button appears to do nothing and the operator believes the change took. | **FAIL** — silent, and the belief it leaves behind is about whether this camera's tally counts | **P1** |
+| 1.4b | Ticking a category fails | Refuse `PUT /api/cameras/{id}` | Toast *"People could not be changed on Dock cam"*, the tick put back to the stored value, and the server's sentence rendered under the ticks. **Checked and cleared**: the state looked unrendered like 1.4a, but the control that sets it lives inside the same card as its renderer and cannot be pressed while a load is running, so the sentence is always beside the thing that failed. | **PASS** | — |
+| 1.4c | The camera list cannot be read | API down | *"The cameras could not be read: …"* plus a **Try again** button, and three distinguished cases (error / still reading / genuinely not found) | **PASS** — exemplary | — |
+| 1.4d | The picture drops | Kill the relay | *"The camera stopped sending — trying again"*, and it does retry | **PASS** | — |
+| 1.4e | Removing a camera fails | Refuse the DELETE | Rendered in the dialog, separate state so one sentence cannot appear twice | **PASS** | — |
+
+---
+
+## 2. Loads and the dashboard
+
+| # | Surface | How to trigger | What the operator sees now | Verdict | Sev |
+|---|---|---|---|---|---|
+| 2a | *Start a load* is disabled | A point whose camera is offline, **or** a point with no camera at all | A greyed button and *"camera not connected"*. Two different faults with two different fixes — go and look at the camera, versus add a camera in Settings — under one sentence, and no `title` on the disabled button to say even that much. | **FAIL** — SAC-81's shape, and the operator cannot start a load | **P2** |
+| 2b | `POST /api/sessions/start` · a load is already open here | **Measured** | 409 *"area already has an open session (7, ACTIVE)"* | **PARTIAL** — names the load, does not say to finish it first | P3 |
+| 2c | `POST /api/areas/{id}/loads` · nothing ticked | **Measured** | 422 *"select at least one category to count — a load that counts nothing would produce an empty record while the cameras appear to be working"* | **PASS** | — |
+| 2d | `POST /api/sessions/{id}/end` · already finished | **Measured** | 409 *"session is already COMPLETED"* | **PARTIAL** — no direction, but there is nothing to do; the screen re-reads | P4 |
+| 2e | Correcting a load that is still running | **Measured** | 409 *"session 7 is ACTIVE; a correction can only be applied once loading has finished, because it fixes the final count and this count is still moving"* | **PASS** | — |
+| 2f | A load's page cannot be read | API down | *"That load could not be read: …"* | **PASS** | — |
+| 2g | The loads table refresh fails over rows already read | Refuse the second poll | Rows stay, with *"The loads could not be read: …"* above them | **PASS** — stale-with-a-warning, deliberately | — |
+| 2h | Removing a loading point that still has a camera | **Measured** | 409 quoting the server verbatim: *"still has 1 camera on it (Dock cam)"* | **PASS** | — |
+| 2i | The live feed goes quiet | Kill Redis; the socket stays open and mute | `CountingPill` stops calling the count current and says when the last one landed. The watchdog makes silence measurable. | **PASS** — the best-handled failure in the product | — |
+| 2j | A count event cannot be written | Break the `count_events` insert | A `SYSTEM` alert row *"Event write failed — count unchanged: …"*. **The frontend consumes no alerts at all** (§5b), so: the sack was counted, the write failed, the total is low by one, and no screen says so. | **FAIL** — silent wrong count | **P1** |
+| 2k | A presence sighting cannot be written | Same | Pipeline note *"a human seen on track 4 could not be recorded — the human count is low by one"*. Written to `result.notes`, which on the live path nothing persists. | **FAIL** — silent | P2 |
+| 2l | A count is suppressed as a duplicate the engine thought was new | One sack moved between two trucks | `SYSTEM` alert *"… count not stored"* → §5b → nowhere | **FAIL** — silent | P2 |
+| 2m | Timezone `TZ` is not a real timezone | `TZ=Asia/Kolkatta` | 503 *"the plant timezone TZ='Asia/Kolkatta' is not a timezone this system knows …; today's figures would be computed on the wrong day boundary, so they are not being computed at all"* | **PASS** — refuses rather than silently using UTC, which in a +05:30 yard would file a shift under the wrong day | — |
+| 2n | The count sheet download | Always available | Built in the browser from data already on screen; cannot fail against the network | **PASS** | — |
+| 2o | *Download clip* when the file is gone from the volume | Unmount or hand-delete the media volume; the `media_assets` row survives | `<a href download>` on `/api/media/{id}`. A 410 *"the media file is no longer on disk"* is a JSON body the browser will not show — Chromium reports a failed download with no reason. Retention deletes the row with the file, so this is the unmounted-volume and hand-deleted case, not the ordinary one. | **FAIL** — silent | P2 |
+
+---
+
+## 3. Storage and dependencies
+
+| # | Surface | How to trigger | What the operator sees now | Verdict | Sev |
+|---|---|---|---|---|---|
+| 3a | Archive or download an archive with `object_store.enabled: true` and no MinIO credentials — **the shipped default with no `.env`** | **Measured** with `raise_server_exceptions=False`: `POST /api/sessions/1/archive` → **`500`, body `Internal Server Error`**, not even JSON | A bare 500. `build_object_store` raises `ObjectStoreError` **inside the FastAPI dependency**, before the route body runs, so `_store_or_409` — which exists to name `object_store.enabled` and both environment variables — is **unreachable code**. FSD §"Failure modes" specifies a 409 with that message. | **FAIL** — a status code where a specification requires a sentence | **P1** |
+| 3b | Object store switched off cleanly (`enabled: false`) | Set it false | 409 *"object storage is not configured — set object_store.enabled in config.yaml and MINIO_ACCESS_KEY / MINIO_SECRET_KEY in the environment"* | **PASS** | — |
+| 3c | MinIO unreachable during an archive | Stop MinIO | `ObjectStoreError("object store unreachable: …")` → `ArchiveError` → 502 with the reason, and a note on the session record | **PASS** | — |
+| 3d | MinIO returns a short write | **NOT TRIGGERED** — needs a MinIO that truncates | Source reads back the stored size and refuses: *"stored N bytes of M — the object is truncated"* | **unaudited** | — |
+| 3e | No archive has been made yet | **Measured** | 404 *"no archive has been stored for session 7 — POST /api/sessions/7/archive to create one"* | **PASS** | — |
+| 3f | Media volume cannot be measured | `chmod 000` the media root | `GET /api/storage` → 503 `{error: "the media volume could not be measured", media_root, reason}` — deliberately not a 500, so the Settings badge is not frozen at its last good value | **PASS** | — |
+| 3g | Disk at the STOP threshold | Fill the volume past `stop_pct` | 507 *"Storage is full — uploads are stopped until space is freed. Counting continues."* | **PASS** | — |
+| 3h | Postgres down · API read | Stop Postgres | `GET /api/health` reports `db: false`. Every other endpoint 500s, and the screens say *"The loads could not be read: 500 Internal Server Error"*. Nothing says the database is down, and **nothing renders `/api/health` at all** (§5a). | **FAIL** — the one field that names this fault is fetched by nobody | **P2** |
+| 3i | Redis down · API | Stop Redis | `health.redis: false` (§5a: unrendered). The websocket connects, then the pump reports the bus unresponsive and closes; the client reconnects and `CountingPill` marks the counts stale. | **PARTIAL** — staleness is honest, the cause is not named | P2 |
+| 3j | Redis down · MJPEG relay | Stop Redis, open a camera | The generator raises after the 200 has been sent. The response body ends; Chromium fires no `error` for a stream that already decoded a frame, so the last frame stays. The camera-status poll is what eventually takes it down. | **PARTIAL** — covered by another mechanism, says nothing itself | P3 |
+| 3k | Redis down · worker publishing | Stop Redis | `LiveReporter._safe` swallows to `log.debug`. Counting continues and is durable, which is right; the live view simply stops. | **PARTIAL** | P3 |
+| 3l | Redis down · `POST /api/sessions/{id}/end` | Stop Redis, finish a load | The button succeeds; the assignment announcement is logged as a warning. Deliberate — the committer refuses a closed session anyway. | **PASS** | — |
+| 3m | API process not running at all | Stop the backend | Every screen shows the browser's own network wording — *"The loads could not be read: Failed to fetch"* in Chromium, different text in Firefox. It is not a sentence a mill can act on and it does not say the backend is down. | **FAIL** — every screen, every read | **P2** |
+
+---
+
+## 4. The upload path
+
+**No screen consumes any of this.** `api.uploads`, `api.upload`, `api.uploadFile` and
+`api.cancelUpload` exist in `client.ts` and no component calls them; there is no Uploads
+page. These rows therefore audit the **API response**, which is what a caller gets, and are
+capped at P3 because no operator is in front of them.
+
+| # | Surface | How to trigger | What the caller sees now | Verdict | Sev |
+|---|---|---|---|---|---|
+| 4a | A `.txt` file | **Measured** | 422 `{"error": "Unsupported format — allowed: MP4, MKV, AVI, MOV (H.264/H.265)"}` | **PASS** | — |
+| 4b | An `.mp4` that is not a video | **Measured** | 422 `{"error": "File is corrupt or unreadable", "probe": {...}}` | **PASS** | — |
+| 4c | Audio-only container | Export a video-less MKV | 422 *"No video stream found"* — deliberately distinct from 4b, because the two send somebody to different places | **PASS** | — |
+| 4d | Over 2 GB | Stream a larger file | 413 *"File exceeds the 2 GB limit"*, aborted mid-stream with the partial file removed | **PASS** | — |
+| 4e | A resolution / frame-rate / duration bomb | 16k frames, 1000 fps metadata | 422 naming the bound **and the measurement**: *"Video resolution 16384x16384 exceeds the 7680x4320 limit."* | **PASS** | — |
+| 4f | Camera id that does not exist | **Measured** | 422 *"That camera does not exist. Pick one from the list, or leave it unset."* | **PASS** — refused rather than silently analysed with whole-frame settings | — |
+| 4g | Too many uploads at once | Queue past `max_concurrent` | 429 *"Too many uploads are already being processed. Wait for one to finish."* | **PASS** | — |
+| 4h | Disk full | Past `stop_pct` | 507 *"Storage is full — uploads are stopped until space is freed. Counting continues."* | **PASS** | — |
+| 4i | **Storage write fails mid-upload** | `ENOSPC` while streaming to disk | Server sends 500 `detail: "could not store the upload: [Errno 28] No space left on device"` — a **string** `detail`. `api.uploadFile` only looks for `detail.error`, so a string is discarded and the caller gets *"500 Internal Server Error"*. **This is SAC-81's exact shape in a second copy of the parse.** | **FAIL** — the specific diagnosis is destroyed at the door | P3 |
+| 4j | The analysis crashes midway | Feed a file that breaks the decoder | `Upload.error = "Analysis failed: <python exception>"`, status `FAILED`, and the partial session kept and marked | **PARTIAL** — honest, but the sentence is a Python exception and there is no direction | P3 |
+| 4k | The stored file has vanished before analysis | Delete it from `media/uploads` | `Upload.error = "The uploaded file is no longer on disk."` | **PARTIAL** — no direction | P3 |
+| 4l | An upload is cancelled | Press cancel | Status `CANCELLED`, the partial session kept and labelled, and the status test is in the `WHERE` clause so a race cannot resurrect it | **PASS** | — |
+| 4m | Preview of a queued upload | Open the preview before the worker starts | The relay waits 20 s rather than 5, so a queued upload does not look like a dead one | **PASS** | — |
+| 4n | Redis down during a preview | Stop Redis | The generator raises after the 200; the `<img>` keeps its last frame or shows nothing. No message. | **FAIL** — silent, no surface | P3 |
+
+---
+
+## 5. Whole surfaces the API serves and no screen reads
+
+Not individual messages — whole diagnostic channels that exist end-to-end on the wire and
+have no consumer. Recorded because §1.2, 2j and 3h all reduce to one of these.
+
+| # | Channel | What is on it | Consumers in `src/` | Sev |
+|---|---|---|---|---|
+| 5a | `GET /api/health` | `db`, `redis`, per-service and per-camera worker liveness, the active model, the bring-up flag, and every camera's banners | **none** | P2 |
+| 5b | `GET /api/alerts`, and `SessionDetail.alerts` | Every `SYSTEM` write failure, every counting uncertainty (the FS-604 review queue), camera outage periods, clock skew, and the storage alert | **none** | P1 for 2j; the queue itself needs a screen and is out of an audit's scope |
+| 5c | `GET /api/storage` | The storage meter and its `WARN`/`ALERT`/`STOP` level | **none** | P3 |
+| 5d | `SessionDetail.gaps` | Which windows of a load went unwatched | **none** — though the boolean `has_unverified_gap` beside it *is* rendered, as a sentence and a pill | P3 |
+
+`camera.banners` (§1.2) is the fifth and the worst, and is listed there rather than here
+because each of its five sentences is a distinct wrong-fault substitution.
+
+---
+
+## 6. Rows that pass, kept on purpose
+
+Not padding. These are the shapes the fixes were modelled on, and the reason the codebase
+scores as well as it does on the read paths.
+
+* **`useFetch`'s three rules.** A failed refetch keeps the data and shows the error beside
+  it; a late reply cannot overwrite a newer one; and data is dropped when the *question*
+  changes but kept when only the *answer* is refreshed. That last distinction is why
+  `/loads/7` → `/loads/8` no longer shows load 7's figures under load 8's heading.
+* **`EmptyBecause`.** Three states — could not be read, still reading, genuinely empty — in
+  one component, so no list in the product can render an error as emptiness.
+* **`null` is never `0`.** `duration_s`, `avg_per_load`, `analysis_fps`, `busiest_area`,
+  `final_count` are all nullable precisely because a zero and an unknown are opposite
+  claims, and each is rendered in words.
+* **The counting-region notes.** A count of nothing and a count that had nowhere to happen
+  used to reach the screen in identical words. The server now decides which happened and
+  writes the sentence; `Caveats.tsx` renders it verbatim.
+* **`storage_verdict` has one ladder.** The endpoint, the retention worker and the upload
+  guard all consult it, after two mutations of a duplicate copy survived the whole suite.
+
+---
+
+## 7. Fixed in this pass
+
+Seven fixes, each with tests, each mutation-verified. `backend/tests/test_failure_messages.py`
+and `frontend/src/__tests__/failure-messages.test.tsx` hold them.
+
+| # | Fix | FS |
+|---|---|---|
+| 1.2a–e | **The camera's banners are rendered** — on the grid tile and on the camera's own page, verbatim (`components/CameraBanners.tsx`). Five server-side diagnoses that reached nobody now reach the screen. | FS-104 |
+| 1.1a–e | **A worker that cannot start, or that dies, records why.** `LiveReporter.set_fault` writes the sentence to `system_state` (the same mechanism SAC-48 used for "waiting"), `run()` gained the `except Exception` it never had, and the API renders that sentence **in place of** the generic offline one — because "Camera Offline" is a false claim about a camera that is sitting there perfectly reachable. Cleared once a worker starts, so a fault does not outlive its repair. | FS-104 |
+| 1.2c | **`/api/cameras` now builds the no-worker sentence too.** It was only ever built by `/api/health`, which nothing in the dashboard fetches — so the one banner distinguishing a stopped service from a pulled cable could not reach a screen even once the banners were rendered. It joins the offline sentence rather than replacing it: the two do not contradict each other, and FS-104's wording is only displaced by a sentence that makes it untrue. | FS-104 |
+| 3a | **Object storage enabled without credentials answers the specified 409**, naming both variables and both ways out, instead of a bare 500. | FS-1301 |
+| 1.4a | The camera screen's *count sacks* toggle reports its own failure — a toast for what did not happen, and the server's reason in the card that is mounted whether or not a load is running. | FS-101 |
+| 2a | *Start a load* says **which of three** reasons it is disabled, and what to do about each (`yard.ts`'s `cannotStartHere`). | FS-405 |
+| 3m | A backend that is not answering produces a sentence instead of the browser's `Failed to fetch` — including the fact that counting itself is probably still running, which is the half nobody would guess. | FS-802 |
+| 4i | `uploadFile` reads a string `detail` — the second copy of the SAC-81 parse, with the bug still in it. | FS-802 |
+
+### Mutation verification
+
+Each fix was broken, the suite run, and the fix restored. Two mutations survived the first
+pass and are recorded here rather than hidden — both were vacuous tests, and both were
+closed:
+
+* **`reporter.clear_fault()` deleted from `run()`** — every test still passed, because the
+  test called `clear_fault` directly and so described the method rather than testing that
+  anything used it. `run()` is `# pragma: no cover`, so only a process test can cover the
+  wiring. Now 2 tests fail.
+* **`no_worker=False` wired into `list_cameras`** — every test still passed, because the one
+  test of that endpoint had a fault set, and a fault replaces the offline sentence, which
+  makes whether the no-worker one was built unobservable. Now 1 test fails.
+
+## 8. Left undone, and why
+
+* **5b, the alert queue (P1 for row 2j).** A failed count write raises an alert row and no
+  screen reads it. Closing it properly means a review screen — FS-604 — which is a feature,
+  not an audit fix. The narrower half of it (say on the load's own page that a count write
+  failed) needs a field on `SessionSummary` and a migration. Both are bigger than this pass.
+* **2j/2k/2l at the source.** These are the same defect as 5b from the other end.
+* **2o, the clip download.** Fixing it properly means fetching the file and reading the
+  error body rather than handing the URL to the browser, which changes how large downloads
+  behave. Worth doing deliberately, not in an audit.
+* **3h, naming Postgres as the cause on screen.** The honest fix is rendering `/api/health`
+  (5a), which is a new panel.
+* **4j/4k wording.** No screen consumes them; rewording an API string nobody reads is
+  motion, not progress.
+* **Everything in §4 below P3.**
+
+Two things were investigated, found not to be defects, and left alone. Both are recorded
+because "looks wrong, is deliberate" is worth writing down once:
+
+* **Row 1.4b** — a camera's category ticks. The failure state looked unrendered in the same
+  way 1.4a was, but the control that sets it lives inside the card that renders it and cannot
+  be reached while a load is running. The sentence is always beside the thing that failed.
+* **`/api/health` reporting a dead worker's last analysis rate** while `/api/cameras`
+  withholds it. That asymmetry is a documented decision with a test pinning it: health is the
+  diagnostic surface and the last rate a worker managed is what somebody investigating wants;
+  the operator surface withholds it because a stale reading presented as current is a
+  measurement nobody took. A change to "tidy up the inconsistency" was written, found to
+  contradict that test, and reverted.
+
+## 9. What could not be triggered here
+
+Marked unaudited rather than assumed good.
+
+* **A real camera.** No camera on this host. The camera-source paths were audited through
+  `test_camera_sources.py`'s recorded failures and by reading the resolver, not by unplugging
+  anything. The deployed VM has a real camera publishing to it and was deliberately not
+  touched.
+* **MinIO.** Not running here. 3c and 3d are read from source, and 3c's wrapping is covered
+  by `test_session_archive.py`.
+* **A GPU path.** CPU-only host.
+* **A truncated object-store write (3d).**
+* **`ENOSPC` on the media volume (4i's server half).** The client half of 4i was triggered
+  directly against the parse.
+* **The browser-level rows** (2o, 3j, 4n) were reasoned from the measured Chromium
+  behaviour already recorded in `CameraPicture.tsx` and `live.py`, not re-measured.
