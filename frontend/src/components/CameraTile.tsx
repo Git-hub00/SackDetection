@@ -6,11 +6,19 @@
  * view), counting (a truck is being loaded), waiting for a truck (nothing to do). The
  * badge names which one; the picture is not the badge, because a quiet bay and a dead
  * camera look identical in a still frame.
+ *
+ * **And the badge is not the whole answer either.** `Offline` is one word for several
+ * faults that send somebody to different places: a cable, a phone nobody pressed start on,
+ * a service that is not running, a detector file that is missing. The server already works
+ * out which and writes the sentence (`_banners_for`, FS-104); this tile renders it, because
+ * for a while nothing did and every one of those read as `Offline`. See
+ * `docs/failure-messages.md` §1.2.
  */
 
 import type { Camera, SessionSummary } from '../api/client'
 import { watchingWords } from '../categories'
 import { loadCount, nfmt } from '../format'
+import { CameraBanners } from './CameraBanners'
 import { CameraPicture, NoPicture, isConnected } from './CameraPicture'
 import { CountingPill } from './CountingPill'
 import { Pill } from './ui'
@@ -75,6 +83,7 @@ export function CameraTile({
         <div className="meta">
           {counting ? 'Counts' : 'Looks for'}: {watchingWords(camera.detect_categories)}
         </div>
+        <CameraBanners camera={camera} />
         <div className="open-hint">Open camera →</div>
       </div>
     </button>

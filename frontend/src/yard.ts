@@ -45,6 +45,32 @@ export const liveCam = (cameras: Camera[], areaId: number): Camera | undefined =
   return at.find((camera) => isConnected(camera) && camera.counts_sacks) ?? at.find(isConnected)
 }
 
+/**
+ * Why a load cannot be started at this loading point — or `null` when one can be.
+ *
+ * Three different situations, and the previous screen gave them one sentence and a greyed
+ * button: *"camera not connected"*. Add a camera in Settings, tick Sacks on the camera you
+ * have, and go and look at a camera that is down are three different jobs for three
+ * different people, and a mill cannot pick between them from one sentence — which is the
+ * SAC-81 defect in miniature (`docs/failure-messages.md` §2a).
+ *
+ * Ordered from the emptiest state outwards, so the answer is always the FIRST thing that
+ * has to be true: a point with no cameras at all is told to add one rather than told that
+ * the camera it does not have is offline.
+ *
+ * The words are the reason and the fix in one sentence, because a reason with no fix is
+ * where this product keeps losing days.
+ */
+export const cannotStartHere = (cameras: Camera[], areaId: number): string | null => {
+  if (camerasAt(cameras, areaId).length === 0)
+    return 'No camera is attached to this loading point yet. Add one in Settings.'
+  if (countingCams(cameras, areaId).length === 0)
+    return 'No camera here is set to count sacks. Open a camera and press “Count sacks on this camera”.'
+  if (!countingCams(cameras, areaId).some(isConnected))
+    return 'The camera that counts here is not sending. Open it and press “Check this camera now” to see why.'
+  return null
+}
+
 /** Statuses that mean a load is open and still counting. */
 export const OPEN_STATUSES = ['ACTIVE', 'DEPARTING'] as const
 

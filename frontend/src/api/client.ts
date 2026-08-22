@@ -384,11 +384,52 @@ export class ApiError extends Error {
   }
 }
 
+/**
+ * `status` on an `ApiError` when the request never reached a server at all.
+ *
+ * Zero because there was no HTTP response to take a status from, and callers that branch on
+ * a status (`exc.status === 404`) must not match this by accident.
+ */
+export const NO_RESPONSE = 0
+
+/**
+ * What a screen says when nothing answered.
+ *
+ * `fetch` rejects with the BROWSER'S words for a dead server — `Failed to fetch` in
+ * Chromium, `NetworkError when attempting to fetch resource.` in Firefox — and every screen
+ * in this product renders that verbatim inside its own sentence: *"The loads could not be
+ * read: Failed to fetch"*. A mill cannot act on that, and it does not say what has actually
+ * happened.
+ *
+ * Three things are worth saying and only the third is obvious:
+ *
+ * 1. what failed — this screen could not reach the system;
+ * 2. **that counting is probably still running.** The cameras are separate processes writing
+ *    straight to the database; the dashboard being unreachable does not stop a single sack
+ *    being counted. Without this sentence the natural reading of a blank screen during a
+ *    load is that the count has been lost, which would send somebody to restart the one
+ *    thing that is still working;
+ * 3. what to do.
+ */
+export const NO_RESPONSE_MESSAGE =
+  'this screen cannot reach the counting system. Counting itself may well be running — ' +
+  'the cameras record straight to the database and do not go through this screen. ' +
+  'If the system was just restarted, wait a moment and try again; otherwise it needs starting.'
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(path, {
-    ...init,
-    headers: { 'Content-Type': 'application/json', ...(init?.headers ?? {}) },
-  })
+  let response: Response
+  try {
+    response = await fetch(path, {
+      ...init,
+      headers: { 'Content-Type': 'application/json', ...(init?.headers ?? {}) },
+    })
+  } catch (exc: unknown) {
+    // A rejected `fetch` is not a failed request, it is no request: nothing answered. The
+    // browser's own wording is kept as the `detail` — it is the only clue to a DNS or TLS
+    // fault, and an on-call engineer reading a screenshot needs it — while the sentence a
+    // person reads is ours. See NO_RESPONSE_MESSAGE.
+    throw new ApiError(NO_RESPONSE, NO_RESPONSE_MESSAGE, exc)
+  }
   if (!response.ok) {
     let detail: unknown
     let message = `${response.status} ${response.statusText}`
@@ -538,14 +579,34 @@ export const api = {
     // Omitted rather than sent empty when no camera is chosen: the field is typed
     // `int | None` server-side and an empty string is not either of those.
     if (cameraId != null) form.append('camera_id', String(cameraId))
-    const response = await fetch('/api/uploads', { method: 'POST', body: form })
+    let response: Response
+    try {
+      response = await fetch('/api/uploads', { method: 'POST', body: form })
+    } catch (exc: unknown) {
+      throw new ApiError(NO_RESPONSE, NO_RESPONSE_MESSAGE, exc)
+    }
     if (!response.ok) {
       const body = await response.json().catch(() => ({}))
       const detail = body?.detail ?? body
-      const message =
-        detail && typeof detail === 'object' && 'error' in detail
-          ? String((detail as { error: unknown }).error)
-          : `${response.status} ${response.statusText}`
+      // SAC-81's parse, and this was the second copy of it with the bug still in.
+      //
+      // A `detail` that is a plain STRING was thrown away here and replaced by the status
+      // line. That is not a hypothetical shape: the one refusal on this route that carries a
+      // string is the one that matters most — `500 could not store the upload: [Errno 28] No
+      // space left on device`. So a full disk reported itself as "500 Internal Server Error",
+      // which is the SAC-81 failure exactly: the server worked out the diagnosis and named the
+      // fix, and the client discarded it at the door.
+      //
+      // `detail` before `error` for the same reason `request` does it: a refusal can carry
+      // both, and `error` is the headline that fits every failure while `detail` is the
+      // sentence that says which one this was.
+      let message = `${response.status} ${response.statusText}`
+      if (typeof detail === 'string' && detail) message = detail
+      else if (detail && typeof detail === 'object') {
+        const shape = detail as { detail?: unknown; error?: unknown }
+        if (typeof shape.detail === 'string' && shape.detail) message = shape.detail
+        else if ('error' in shape) message = String(shape.error)
+      }
       throw new ApiError(response.status, message, detail)
     }
     return (await response.json()) as Upload

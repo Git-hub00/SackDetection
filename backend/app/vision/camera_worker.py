@@ -858,6 +858,95 @@ class LiveReporter:
         except Exception as exc:  # noqa: BLE001 - reporting must not stop the worker
             log.warning("camera_waiting_write_failed", camera_id=self._camera_id, error=str(exc))
 
+    def set_fault(self, sentence: str) -> None:
+        """Record WHY this worker stopped, so the screen can say something useful.
+
+        The whole of `docs/failure-messages.md` §1.1 is this method's absence. Everything
+        that stops a camera worker ended with `Camera.status = OFFLINE`, and the dashboard
+        renders that as *"Camera Offline — Sack Count May Be Incomplete"* — a sentence about a
+        camera, for a fault that is usually not about the camera at all. Measured, by running
+        the real `run()` in a child process with no detector weights: the row went to
+        `OFFLINE`, the log line was `camera_worker_stopped` (the same line a deliberate stop
+        writes), and `NoModelAvailable` — a paragraph naming the three places it looked and
+        what to do — reached stderr and nothing else. The operator is then sent to the cable.
+
+        Written to `system_state` for the same three reasons `set_waiting` is: no migration,
+        it is the table this worker already writes its last-frame stamp to, and the value is
+        transient operational state rather than a property of the camera.
+
+        The status is left wherever the caller put it. `OFFLINE` is true — nothing is being
+        counted — and this does not contradict it. What changes is the SENTENCE, exactly as
+        SAC-48 did for a phone nobody had pressed start on.
+        """
+        from datetime import UTC, datetime
+
+        from sqlalchemy.dialects.postgresql import insert
+
+        from app.services.recovery import WORKER_FAULT_KEY
+
+        said = sentence.strip()
+        if not said:
+            # A blank fault would render as an empty banner, which reads as a message that
+            # failed to load. No sentence, no row.
+            return
+        value = {"fault": said, "at": datetime.now(UTC).isoformat()}
+        try:
+            with self._factory() as db:
+                key = WORKER_FAULT_KEY.format(camera_id=self._camera_id)
+                statement = insert(SystemState).values(key=key, value=value)
+                db.execute(
+                    statement.on_conflict_do_update(
+                        index_elements=[SystemState.key], set_={"value": value}
+                    )
+                )
+                db.commit()
+            self._safe(
+                lambda: self._redis.publish(
+                    "ws:cameras",
+                    json.dumps(
+                        {
+                            "t": "camera",
+                            "camera_id": self._camera_id,
+                            "status": self._status,
+                            "fault": said,
+                        }
+                    ),
+                )
+            )
+            log.error("camera_worker_fault", camera_id=self._camera_id, fault=said)
+        except Exception as exc:  # noqa: BLE001 - reporting a fault must not mask it
+            # The log line is the fallback and it is deliberately `error`: if this write is
+            # the thing that failed, the fault sentence must still be somewhere.
+            log.error(
+                "camera_fault_write_failed",
+                camera_id=self._camera_id,
+                fault=said,
+                error=str(exc),
+            )
+
+    def clear_fault(self) -> None:
+        """Forget a recorded fault, because this worker has got past the point of it.
+
+        Called once startup has completed. Without it a missing model file fixed an hour ago
+        would still be on the screen of a camera that is counting perfectly — which is the
+        same class of error as the fault it reports, pointing the operator at a problem that
+        is no longer there.
+        """
+        from sqlalchemy import delete
+
+        from app.services.recovery import WORKER_FAULT_KEY
+
+        try:
+            with self._factory() as db:
+                db.execute(
+                    delete(SystemState).where(
+                        SystemState.key == WORKER_FAULT_KEY.format(camera_id=self._camera_id)
+                    )
+                )
+                db.commit()
+        except Exception as exc:  # noqa: BLE001 - clearing a note must not stop counting
+            log.warning("camera_fault_clear_failed", camera_id=self._camera_id, error=str(exc))
+
     def set_status(self, status: str) -> None:
         """Write `Camera.status`, which nothing else writes.
 
@@ -983,6 +1072,55 @@ class FrameHandler:
             self._images.offer(observation.ts, image, observation.vehicles)
         if self._reporter is not None:
             self._reporter.on_frame(observation, image)
+
+
+#: What to add to a fault sentence that is already written for an operator.
+#:
+#: `NoModelAvailable` and `SettingsError` are prose: they name where they looked, what to run
+#: and why they refused. Nothing needs adding to them except the one fact they cannot know —
+#: that this camera has therefore stopped counting.
+_STOPPED_COUNTING = "This camera has stopped counting until that is fixed."
+
+
+def fault_sentence(exc: BaseException) -> str:
+    """One sentence for the screen, from whatever stopped this worker.
+
+    Three tiers, and the tiers are the point rather than tidiness:
+
+    * **A fault whose own message is already written for an operator** is passed through with
+      only "this camera has stopped counting" added. `NoModelAvailable` names the three places
+      it looked and tells somebody to train or register a model; `SettingsError` names the
+      config file and the key. Re-wording either would lose the part that can be acted on,
+      which is the mistake this whole audit is about.
+    * **A fault this module can recognise but whose message is machinery** gets a sentence of
+      its own. A database error says `connection to server at "db" (172.18.0.2), port 5432
+      failed`, which is true and is not what a mill reads; what they need is that the counting
+      system's database is not answering and that nobody has to touch the camera.
+    * **Anything else** names the fault type and the exact log line to search for. That is
+      thin, and it is honest: an unrecognised fault has no sentence, and inventing one would
+      be guessing at the fix. It still beats "Camera Offline", because it says the fault is
+      not the camera and gives an on-call engineer the one string that finds the traceback.
+    """
+    from app.core.settings import SettingsError
+    from app.vision.model_resolve import NoModelAvailable
+
+    if isinstance(exc, NoModelAvailable | SettingsError):
+        return f"{exc} {_STOPPED_COUNTING}"
+    # Imported here rather than at module scope for the reason everything in
+    # `build_pipeline` is: the supervisor imports this module to read `SERVICE` alone.
+    from sqlalchemy.exc import SQLAlchemyError
+
+    if isinstance(exc, SQLAlchemyError):
+        return (
+            "This camera is not being watched because the counting system's database is not "
+            "answering. Nothing is wrong with the camera. The system needs restarting, or its "
+            f"database does. ({type(exc).__name__}) {_STOPPED_COUNTING}"
+        )
+    return (
+        "This camera stopped because of a fault in the counting system, not in the camera: "
+        f"{type(exc).__name__}: {exc}. Search the system log for camera_worker_fault for the "
+        f"full detail. {_STOPPED_COUNTING}"
+    )
 
 
 def _stop_on_sigterm() -> None:  # pragma: no cover - signal wiring, see run()
@@ -1192,6 +1330,11 @@ def run(camera_id: int) -> None:  # pragma: no cover - the loop is a process ent
             source.on_waiting = reporter.set_waiting
 
         log.info("camera_worker_started", camera_id=camera_id, primary=camera.is_primary)
+        # Startup is over, so whatever stopped the last attempt is no longer the truth.
+        # Cleared HERE rather than at the top of `run()`: clearing on entry would blank the
+        # sentence a moment before the same fault reproduced it, and a camera that fails to
+        # start in a restart loop would flicker between a real diagnosis and none.
+        reporter.clear_fault()
         reporter.set_status("OK")
         # `iter_frames(result)`, not `run()`, so the counters the coverage notes are taken
         # from are on an object this function holds. Identical otherwise: `run()` is this
@@ -1204,6 +1347,38 @@ def run(camera_id: int) -> None:  # pragma: no cover - the loop is a process ent
         # rather than left to propagate so the process also exits 0 — the supervisor logs
         # `camera_worker_died` with an exit code, and an ordinary stop is not a death.
         log.info("camera_worker_stopping", camera_id=camera_id)
+    except Exception as exc:  # noqa: BLE001 - the fault has to reach a screen, then re-raise
+        # **A crash must say why, in a sentence, somewhere an operator will look.** This
+        # handler did not exist, and the consequence is `docs/failure-messages.md` §1.1: the
+        # `finally` below wrote OFFLINE, the log wrote `camera_worker_stopped` — the same line
+        # a deliberate stop writes — and the exception went to stderr as a traceback. So a
+        # missing detector file, a database that is not answering and a cable pulled out of a
+        # camera were one sentence on the dashboard, and it was the sentence about the cable.
+        #
+        # Re-raised, deliberately. The supervisor's restart-with-backoff is driven by the
+        # child's exit code, and swallowing this would turn a permanent fault into a worker
+        # that exits 0 forever while the supervisor treats each exit as a clean stop. The
+        # process still dies; it now says why first.
+        log.error(
+            "camera_worker_failed",
+            camera_id=camera_id,
+            error=str(exc),
+            error_type=type(exc).__name__,
+            exc_info=True,
+        )
+        if reporter is not None:
+            reporter.set_fault(fault_sentence(exc))
+        else:
+            # Nothing is reachable to write to: the failure happened before a reporter
+            # existed, which means `load_settings` or the database connection was the thing
+            # that failed. The log line above is the whole of what can be said, and saying so
+            # here stops a reader assuming the screen got it.
+            log.error(
+                "camera_worker_fault_unreportable",
+                camera_id=camera_id,
+                fault=fault_sentence(exc),
+            )
+        raise
     finally:
         # A worker stopping mid-session still holds the best frames it saw. Writing
         # them is better than discarding them: a session that ends because the process

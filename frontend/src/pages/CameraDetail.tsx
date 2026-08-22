@@ -12,6 +12,7 @@
 import { useCallback, useState, type ReactNode } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 import { api, type CameraProbe } from '../api/client'
+import { CameraBanners } from '../components/CameraBanners'
 import { CameraPicture, NoPicture, isConnected } from '../components/CameraPicture'
 import { CountingPill } from '../components/CountingPill'
 import { LoadActionDialogs, finishedWords, useLoadActions } from '../components/LoadActions'
@@ -59,7 +60,23 @@ export function CameraDetail() {
   const running = useRunningLoads()
   const [saving, setSaving] = useState(false)
   const [removing, setRemoving] = useState(false)
+  // A failed tick, shown under the ticks. The control that sets this lives inside the
+  // "Start a load" card and so does its sentence: a failure has to appear beside the thing
+  // that failed, not somewhere else on the screen.
   const [error, setError] = useState<string | null>(null)
+  /**
+   * A failed write from the "This camera" card, shown in that card.
+   *
+   * Its own state for the same reason `removeError` has one — a failure belongs beside the
+   * control that produced it, and one shared sentence cannot be in two places at once.
+   *
+   * It had no state of its own, and that was a **silent** failure: "Count sacks on this
+   * camera" wrote into `error`, whose only renderer is inside the "Start a load" card, which
+   * is not mounted while a load is running. This is the card that is always mounted. So the
+   * button reported nothing, and the operator was left believing this camera's tally had
+   * been switched on or off when it had not — a belief about whether a camera counts.
+   */
+  const [writeError, setWriteError] = useState<string | null>(null)
   // The removal box keeps its own failure, so the same sentence cannot appear twice on one
   // screen — once in the box and once behind it.
   const [removeError, setRemoveError] = useState<string | null>(null)
@@ -205,6 +222,14 @@ export function CameraDetail() {
                 ) : (
                   <NoPicture>No picture from this camera</NoPicture>
                 )}
+              </div>
+              {/* Directly under the picture, and rendered whether or not there is one: the
+                  sentence that says WHY there is no picture is the whole point, and a camera
+                  that is sending can still be sending too slowly to count (SAC-45) or have
+                  been knocked out of position (FS-104). "No picture from this camera" on its
+                  own is the SAC-81 sentence again — true, and pointing nowhere. */}
+              <div className="stack-notes">
+                <CameraBanners camera={camera} />
               </div>
               {connected && (
                 <div className="legend" style={{ marginTop: 'var(--s3)' }}>
@@ -421,6 +446,7 @@ export function CameraDetail() {
                       return
                     }
                     setSaving(true)
+                    setWriteError(null)
                     api
                       .updateCamera(camera.id, { counts_sacks: !camera.counts_sacks })
                       .then(() => {
@@ -431,9 +457,19 @@ export function CameraDetail() {
                             : `${camera.name} now counts the sacks at ${point}`,
                         )
                       })
-                      .catch((exc: unknown) =>
-                        setError(exc instanceof Error ? exc.message : String(exc)),
-                      )
+                      .catch((exc: unknown) => {
+                        // Both, and neither on its own is enough. The toast says what did
+                        // NOT happen — the operator pressed a button and has to know the
+                        // setting did not move — and the note keeps the server's own reason
+                        // on screen after the toast has gone.
+                        setWriteError(exc instanceof Error ? exc.message : String(exc))
+                        toast(
+                          camera.counts_sacks
+                            ? `${camera.name} is still counting — that could not be changed`
+                            : `${camera.name} still does not count — that could not be changed`,
+                          '!',
+                        )
+                      })
                       .finally(() => setSaving(false))
                   }}
                 >
@@ -466,6 +502,7 @@ export function CameraDetail() {
                   Remove camera
                 </Btn>
               </div>
+              {writeError && <Note>{writeError}</Note>}
               {probe && (
                 <Note>
                   {probe.ok ? 'The camera answered. ' : 'The camera did not answer. '}

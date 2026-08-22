@@ -64,7 +64,7 @@ from app.schemas.api import (
     StorageOut,
 )
 from app.services.detection_settings import SELECTION_TTL_S, read_selection, write_selection
-from app.services.recovery import WAITING_KEY
+from app.services.recovery import WAITING_KEY, WORKER_FAULT_KEY
 from app.services.retention import storage_verdict
 from app.vision.categories import ALL_CATEGORIES, narrow, to_payload
 from app.vision.geometry import polygon_area
@@ -302,7 +302,9 @@ def set_area_mode(area_id: int, body: AreaModeIn, db: Session = DbSession) -> Ar
 # ── Cameras ────────────────────────────────────────────────────────────────
 
 
-def _camera_out(row: Camera, settings: Settings, *, waiting: bool = False) -> CameraOut:
+def _camera_out(
+    row: Camera, settings: Settings, *, waiting: bool = False, fault: str | None = None
+) -> CameraOut:
     """One camera, with the warnings that belong to it.
 
     Every endpoint that returns a camera goes through here. Four of them used to build
@@ -313,8 +315,23 @@ def _camera_out(row: Camera, settings: Settings, *, waiting: bool = False) -> Ca
     worse than one that is always absent: it reads as "this camera is fine now".
     """
     camera = CameraOut.model_validate(row)
-    camera.banners = _banners_for(camera, settings, waiting=waiting)
+    camera.banners = _banners_for(camera, settings, waiting=waiting, fault=fault)
     return camera
+
+
+def _one_camera_out(row: Camera, settings: Settings, db: Session) -> CameraOut:
+    """`_camera_out` for a single row, with both of its `system_state` notes read.
+
+    A funnel of its own because there are now two of those notes and four callers. Each of
+    those callers reading them separately is how one endpoint ends up reporting a fault and
+    the next one does not — the exact drift the docstring above records for `banners`.
+    """
+    return _camera_out(
+        row,
+        settings,
+        waiting=row.id in _waiting_cameras(db, [row.id]),
+        fault=_camera_faults(db, [row.id]).get(row.id),
+    )
 
 
 @router.get("/cameras", response_model=list[CameraOut])
@@ -329,6 +346,7 @@ def list_cameras(db: Session = DbSession, settings: Settings = AppSettings) -> l
     rows = db.execute(select(Camera).order_by(Camera.id)).scalars().all()
     workers = _worker_liveness(settings, [row.id for row in rows])
     waiting = _waiting_cameras(db, [row.id for row in rows])
+    faults = _camera_faults(db, [row.id for row in rows])
     out = []
     for row in rows:
         camera = CameraOut.model_validate(row)
@@ -340,7 +358,17 @@ def list_cameras(db: Session = DbSession, settings: Settings = AppSettings) -> l
         # Built from the CORRECTED status, not the stored one: the no-worker override
         # above is exactly the case where the two disagree, and banners derived from
         # the row would say OK for a camera this response reports as OFFLINE.
-        camera.banners = _banners_for(camera, settings, waiting=row.id in waiting)
+        camera.banners = _banners_for(
+            camera,
+            settings,
+            waiting=row.id in waiting,
+            fault=faults.get(row.id),
+            # This is the response the Live and Grid screens read, and until now the
+            # no-worker sentence was only ever built by `/api/health` — which nothing in the
+            # dashboard fetches. So the one banner that distinguishes "a service is not
+            # running" from "a cable is out" existed and reached no screen.
+            no_worker=not workers.get(f"camera-worker:{row.id}", False),
+        )
         out.append(camera)
     return out
 
@@ -418,7 +446,7 @@ def create_camera(
         )
     db.commit()
     db.refresh(row)
-    return _camera_out(row, settings, waiting=row.id in _waiting_cameras(db, [row.id]))
+    return _one_camera_out(row, settings, db)
 
 
 @router.put("/cameras/{camera_id}", response_model=CameraOut)
@@ -508,7 +536,7 @@ def update_camera(
             row.detect_model = wanted
     db.commit()
     db.refresh(row)
-    return _camera_out(row, settings, waiting=row.id in _waiting_cameras(db, [row.id]))
+    return _one_camera_out(row, settings, db)
 
 
 def _what_holds_the_camera(db: Session, camera_id: int) -> dict[str, int]:
@@ -715,7 +743,7 @@ def set_calibration(
     }
     db.commit()
     db.refresh(row)
-    return _camera_out(row, settings, waiting=row.id in _waiting_cameras(db, [row.id]))
+    return _one_camera_out(row, settings, db)
 
 
 def _resolve_or_422(kind: str, address: str) -> Resolution:
@@ -829,7 +857,7 @@ def set_recording(
     row.recording_retention_days = body.retention_days
     db.commit()
     db.refresh(row)
-    return _camera_out(row, settings, waiting=row.id in _waiting_cameras(db, [row.id]))
+    return _one_camera_out(row, settings, db)
 
 
 # ── Alerts ─────────────────────────────────────────────────────────────────
@@ -974,33 +1002,48 @@ def delete_media(
 def health(db: Session = DbSession, settings: Settings = AppSettings) -> HealthOut:
     camera_rows = list(db.execute(select(Camera).order_by(Camera.id)).scalars())
     health_waiting = _waiting_cameras(db, [row.id for row in camera_rows])
-    cameras = [
-        CameraHealthOut(
+    health_faults = _camera_faults(db, [row.id for row in camera_rows])
+    # Read BEFORE the responses are built rather than patched into them afterwards. A camera
+    # whose worker is not running is not being watched, whatever the row says, so that fact
+    # has to be an input to the banners and not an addition to them — otherwise the sentence
+    # is chosen from a status the response then contradicts, which is the drift the note on
+    # `_camera_out` records.
+    workers = _worker_liveness(settings, [row.id for row in camera_rows])
+    cameras: list[CameraHealthOut] = []
+    for row in camera_rows:
+        no_worker = not workers.get(f"camera-worker:{row.id}", False)
+        entry = CameraHealthOut(
             id=row.id,
             name=row.name,
-            status=row.status,  # type: ignore[arg-type]
+            status="OFFLINE" if no_worker else row.status,  # type: ignore[arg-type]
             below_floor=row.below_floor,
             fps=(row.probe or {}).get("fps"),
+            # The row as stored, unlike `list_cameras`, which blanks it for a camera with no
+            # worker. The asymmetry is deliberate and is not an oversight to tidy up: this is
+            # the diagnostic surface and the last rate a dead worker managed is exactly what
+            # somebody investigating wants — `test_health_reports_the_stored_rate_and_its_warning`
+            # pins it. `/api/cameras` is the operator surface and withholds it there, because
+            # a stale reading presented as current is a measurement nobody took.
             analysis_fps=row.analysis_fps,
-            banners=_banners_for(row, settings, waiting=row.id in health_waiting),
         )
-        for row in camera_rows
-    ]
+        # Built from `entry`, not from `row`, and that is the point of `_Bannerable`: the
+        # no-worker override above is exactly where the two statuses disagree, and banners
+        # derived from the row would say nothing at all for a camera stored as `OK` whose
+        # worker is not running — which is the case this override exists for.
+        entry.banners = _banners_for(
+            entry,
+            settings,
+            waiting=row.id in health_waiting,
+            fault=health_faults.get(row.id),
+            no_worker=no_worker,
+        )
+        cameras.append(entry)
     try:
         db.execute(text("SELECT 1"))
         db_ok = True
     except Exception:  # noqa: BLE001 - health must report, not raise
         db_ok = False
     model = active_model(db)
-    workers = _worker_liveness(settings, [row.id for row in cameras])
-    # A camera whose worker is not running is not being watched, whatever the row
-    # says. Reported here rather than trusted from `Camera.status`, because a stale
-    # OK on a stopped worker is exactly the failure this field exists to catch.
-    for entry in cameras:
-        if not workers.get(f"camera-worker:{entry.id}", False):
-            entry.status = "OFFLINE"
-            if BANNER_NO_WORKER not in entry.banners:
-                entry.banners = [*entry.banners, BANNER_NO_WORKER]
     return HealthOut(
         cameras=cameras,
         db=db_ok,
@@ -1142,7 +1185,40 @@ def _waiting_cameras(db: Session, camera_ids: list[int]) -> set[int]:
     }
 
 
-def _banners_for(camera: _Bannerable, settings: Settings, *, waiting: bool = False) -> list[str]:
+def _camera_faults(db: Session, camera_ids: list[int]) -> dict[int, str]:
+    """Why each camera's worker stopped, for the cameras whose worker said so.
+
+    The other half of `docs/failure-messages.md` §1.1: the worker records a sentence
+    (`LiveReporter.set_fault`), and this is what carries it to the response. Absent for a
+    camera that is running, or one that stopped without being able to say why.
+
+    One query for the page, exactly like `_waiting_cameras` above and for the same reason.
+
+    A blank or non-string sentence is dropped rather than passed on: an empty banner renders
+    as a message that failed to load, which is a new way of saying nothing.
+    """
+    if not camera_ids:
+        return {}
+    keys = {WORKER_FAULT_KEY.format(camera_id=cid): cid for cid in camera_ids}
+    rows = db.execute(select(SystemState).where(SystemState.key.in_(keys))).scalars().all()
+    out: dict[int, str] = {}
+    for row in rows:
+        if not isinstance(row.value, dict):
+            continue
+        said = row.value.get("fault")
+        if isinstance(said, str) and said.strip():
+            out[keys[row.key]] = said.strip()
+    return out
+
+
+def _banners_for(
+    camera: _Bannerable,
+    settings: Settings,
+    *,
+    waiting: bool = False,
+    fault: str | None = None,
+    no_worker: bool = False,
+) -> list[str]:
     from app.vision.health import (
         BANNER_BELOW_FLOOR,
         BANNER_OFFLINE,
@@ -1153,10 +1229,30 @@ def _banners_for(camera: _Bannerable, settings: Settings, *, waiting: bool = Fal
 
     out: list[str] = []
     if camera.status in ("OFFLINE", "UNREACHABLE"):
-        # SAC-48. The waiting sentence REPLACES the offline one rather than joining it.
-        # Both at once would be self-contradictory to read — "cannot be reached" beside
-        # "press start on the phone" — and the operator would have to guess which applies.
-        out.append(BANNER_WAITING if waiting else BANNER_OFFLINE)
+        # Four sentences for one status, and which of them appear is decided here, because
+        # SAC-48's argument applies to some pairs of them and not to others: two sentences
+        # that send somebody to different places are self-contradictory to read together, and
+        # two that explain each other are not.
+        #
+        # A recorded FAULT REPLACES the offline sentence, on SAC-48's precedent and for its
+        # reason. The worker got far enough to say what was actually wrong with it, and
+        # "Camera Offline" is then a false claim about a camera that may be sitting there
+        # perfectly reachable: a missing detector file, a database that is not answering and
+        # a stopped service are none of them the camera. Underneath "Camera Offline" the
+        # sentence would sit below the one that sends the operator to the cable, which is
+        # what cost the day this whole audit came out of.
+        if fault:
+            out.append(fault)
+        else:
+            out.append(BANNER_WAITING if waiting else BANNER_OFFLINE)
+            # NO WORKER JOINS it rather than replacing it, and the difference from the fault
+            # above is not arbitrary. These two sentences do not contradict each other: the
+            # first is the mandated statement that the count may be incomplete, the second
+            # says which of the two things went wrong — one is a cable and the other is a
+            # service to start. And FS-104's wording is what the alert catalogue pins, so it
+            # is only ever displaced by a sentence that makes it untrue, which this is not.
+            if no_worker and BANNER_NO_WORKER not in out:
+                out.append(BANNER_NO_WORKER)
     elif camera.status == "POOR_VIEW":
         out.append(BANNER_POOR_VIEW)
     if camera.below_floor:

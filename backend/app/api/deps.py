@@ -37,6 +37,19 @@ def get_db() -> Iterator[Session]:
         yield session
 
 
+#: FS-1301. What an operator reads when object storage is switched on and cannot be built.
+#:
+#: The store's own sentence names the setting and the two variables; this adds the two ways
+#: out, because "these are not set" is a diagnosis and not yet an instruction — and one of the
+#: two ways out is the right answer for a mill that does not want archives at all, which
+#: nothing was telling anybody.
+STORE_UNCONFIGURED_HINT = (
+    "Set them in .env (see .env.example) and restart, or set object_store.enabled to false "
+    "in config.yaml if this mill does not keep session archives. Counting is unaffected "
+    "either way — only the downloadable copy of a load is."
+)
+
+
 def get_object_store() -> ObjectStore | None:
     """The configured session-archive store, or None when object storage is off.
 
@@ -48,8 +61,31 @@ def get_object_store() -> ObjectStore | None:
 
     Not cached. A store that was unreachable at process start must not stay unreachable
     in this process's memory once the operator has fixed it.
+
+    **A refused construction is translated here, and it was not.** `build_object_store`
+    raises when `object_store.enabled` is true and the MinIO credentials are unset — which is
+    the shipped `config.yaml` against a `.env` whose placeholders were never replaced, so it
+    is the first thing a new installation hits. A dependency raising anything that is not an
+    `HTTPException` is a 500, and measured, that is what it was: **`500`, with the body
+    `Internal Server Error` and not even JSON** — while `_store_or_409` sat twenty lines away
+    holding the sentence FS-1301 specifies, unreachable.
+
+    A 409 and not a 503, and the same status as `_store_or_409`'s, because it is the same
+    kind of answer: nothing is broken, this installation has not been given a store. The
+    SENTENCE is what differs, and it has to — "not configured" and "configured with half the
+    settings missing" send somebody to different files.
     """
-    return build_object_store(get_settings())
+    from fastapi import HTTPException
+
+    from app.services.object_store import ObjectStoreError
+
+    try:
+        return build_object_store(get_settings())
+    except ObjectStoreError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail=f"{exc} — {STORE_UNCONFIGURED_HINT}",
+        ) from exc
 
 
 DbSession = Depends(get_db)

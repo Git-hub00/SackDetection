@@ -567,6 +567,11 @@ a.nav-item,a.btn,a.linklike{text-decoration:none}
 .row + .row{border-top:1px solid var(--border)}
 .row-grow{flex:1}
 .stack{display:grid;gap:var(--s4);align-content:start}
+/* A run of `stat-note` sentences stacked under something — the camera's banners under its
+   picture. `grid` rather than the default inline flow, because `stat-note` is a <span> and
+   two of them would otherwise run together on one line as if they were one sentence. */
+.stack-notes{display:grid;gap:3px;margin-top:var(--s3)}
+.stack-notes:empty{display:none;margin-top:0}
 /* The prototype's inline margin-top on stacked form fields, named. Same values. */
 .mt2{margin-top:var(--s2)}
 .mt3{margin-top:var(--s3)}
