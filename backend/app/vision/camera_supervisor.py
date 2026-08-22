@@ -12,6 +12,37 @@ decoding must not keep showing a green dot.
 Restart backoff is capped and the reason is logged rather than being retried in a
 tight loop: a camera whose URL is wrong will never come up, and a restart storm on it
 would starve the ones that work.
+
+## Why the rescan compares more than the list of ids (FS-103, FS-308)
+
+`camera_worker.run` reads the camera row **once**, detaches it (`db.expunge`) and keeps
+what it read for the life of the process: the address it opened, the calibration it
+counts against, whether it commits counts at all, and whether it takes the FS-901
+stills. Nothing re-reads any of them. So until this rescan compared them, a worker was
+whatever the row said at the moment it started, forever.
+
+FS-103 says a saved calibration "takes effect immediately". Measured on a local install
+before this: the operator traced the truck bed (`PUT /api/cameras/1/calibration` → 200,
+stored and echoed back), started the next load, and it counted **0** and told them *"the
+truck bed has not been marked out for this camera"* — the one sentence that was no longer
+true, and the exact instruction they had just followed. The running worker was still on
+the no-bed calibration and had no way to learn otherwise. That is the shape FS-1205
+already ruled out for the category selection, in its own words: a worker that is
+"silently wrong until restart" is not recoverable, and nothing was going to restart this
+one.
+
+The fix is at this layer rather than in the pipeline on purpose. A live pipeline captures
+its calibration deliberately — `LoadCoverage` reads `bed_traced` once so that a bed
+traced *during* a load cannot rewrite the note for the load that is finishing — so
+hot-swapping the shape underneath a running FSM would break an invariant that is there
+for a reason. Replacing the process does not: a restart mid-load is already a supported
+path (`run` re-adopts the open session and re-seeds the durable counters), so the new
+worker picks the load straight back up with the new shapes.
+
+Only the fields the worker captures at start are compared. `detect_categories` is
+deliberately **not** among them — FS-1205 has the worker re-reading that through a
+watcher every few seconds, and restarting a process for something already live would
+drop the live view and the FSM's tracks to change nothing.
 """
 
 from __future__ import annotations
@@ -35,13 +66,110 @@ SERVICE = "camera-supervisor"
 RESTART_START_S = 2.0
 RESTART_MAX_S = 60.0
 #: How often the camera list is re-read, so an operator adding a camera does not
-#: have to restart the stack.
+#: have to restart the stack. Also how long an edit to an existing camera — a traced bed,
+#: a corrected address — takes to reach the worker for it, which is what FS-103's "takes
+#: effect immediately" amounts to in practice.
 RESCAN_S = 30.0
+#: How long a worker gets to stop after SIGTERM before it is killed. It has one shutdown
+#: path and it is short (close the capture, mark the row OFFLINE), so this is generous
+#: rather than tuned; it is a bound on the supervisor's own loop, not a target.
+TERMINATE_GRACE_S = 5.0
 
 
-def _enabled_cameras(factory) -> list[int]:  # noqa: ANN001
+#: What a worker fixes at startup, as a comparable value. Everything in it is read once
+#: by `camera_worker.run`/`build_pipeline` and never again, so a change to any of it is a
+#: worker running against a row that no longer exists.
+#:
+#: `detect_categories` is absent on purpose (see the module docstring): FS-1205 makes that
+#: one live already.
+WorkerSignature = tuple[object, ...]
+
+
+def _worker_signature(camera: Camera) -> WorkerSignature:
+    """The row as the worker for it captured it.
+
+    The calibration contributes only the three shapes `calibration_from_stored` actually
+    reads. Not the whole column: `history` grows on every save and
+    `recalibration_recommended` is a notice for a screen, so hashing the column would
+    restart a worker for edits that cannot change one count.
+    """
+    current = (camera.calibration or {}).get("current") or {}
+    return (
+        camera.stream_url,
+        # Normalised to tuples so a list from JSONB and a tuple from anywhere else compare
+        # equal — the point is whether the SHAPE moved, not how the driver spelled it.
+        _points(current.get("loading_zone")),
+        _band(current.get("bed_band")),
+        _points(current.get("fixed_bed_zone")),
+        bool(camera.is_primary),
+        bool(camera.counts_sacks),
+        camera.detect_model,
+        camera.area_id,
+    )
+
+
+def _points(value: object) -> tuple[tuple[float, float], ...] | None:
+    if not isinstance(value, list):
+        return None
+    out = []
+    for point in value:
+        if isinstance(point, list | tuple) and len(point) == 2:
+            out.append((float(point[0]), float(point[1])))
+    return tuple(out)
+
+
+def _band(value: object) -> tuple[float, float] | None:
+    if not isinstance(value, dict):
+        return None
+    y1, y2 = value.get("y1"), value.get("y2")
+    if y1 is None or y2 is None:
+        return None
+    return (float(y1), float(y2))
+
+
+def _camera_signatures(factory) -> dict[int, WorkerSignature]:  # noqa: ANN001
+    """Every camera with the signature its worker should be running against."""
     with factory() as db:
-        return [int(row) for row in db.execute(select(Camera.id).order_by(Camera.id)).scalars()]
+        rows = db.execute(select(Camera).order_by(Camera.id)).scalars().all()
+        return {int(row.id): _worker_signature(row) for row in rows}
+
+
+def _stale_workers(
+    signatures: dict[int, WorkerSignature], started_with: dict[int, WorkerSignature]
+) -> list[int]:
+    """Cameras whose running worker was started from a row that has since changed.
+
+    Only cameras present in BOTH: one that has gone from the database is handled by the
+    removal path below, and one with no worker yet will be started from the current row
+    anyway — reporting either here would terminate a process that does not exist or
+    restart one that is already right.
+    """
+    return sorted(
+        camera_id
+        for camera_id, signature in signatures.items()
+        if camera_id in started_with and started_with[camera_id] != signature
+    )
+
+
+def _stop(child, camera_id: int) -> None:  # noqa: ANN001
+    """Terminate a worker and wait for it, before anything can replace it.
+
+    Waited for rather than fired and forgotten, because the caller is about to start a
+    replacement on the same camera. Two workers on one camera are two decoders with two
+    independent sets of track ids, and FS-304 de-duplicates a commit per (track, vehicle,
+    event type) — so an overlap can commit the same sack twice, which is the one error in
+    this system that nothing downstream can detect.
+
+    `terminate` is SIGTERM, which `camera_worker.run` handles into a clean stop that marks
+    the camera OFFLINE. The kill is for a child wedged somewhere that does not return: the
+    wait is bounded so one stuck worker cannot stop this process from supervising the rest.
+    """
+    child.terminate()
+    child.join(TERMINATE_GRACE_S)
+    if child.is_alive():
+        log.warning("camera_worker_kill_after_grace", camera_id=camera_id)
+        child.kill()
+        child.join(TERMINATE_GRACE_S)
 
 
 def _mark_offline(factory, camera_id: int) -> None:  # noqa: ANN001
@@ -68,6 +196,11 @@ def main() -> None:  # pragma: no cover - process supervision
     children: dict[int, multiprocessing.Process] = {}
     backoff: dict[int, float] = {}
     next_start: dict[int, float] = {}
+    #: The row each running worker was started from. Written when the process starts and
+    #: compared on every rescan — a worker whose row has moved is replaced rather than
+    #: left counting against shapes nobody can see any more.
+    started_with: dict[int, WorkerSignature] = {}
+    signatures: dict[int, WorkerSignature] = {}
     last_scan = last_beat = 0.0
     known: list[int] = []
 
@@ -77,7 +210,20 @@ def main() -> None:  # pragma: no cover - process supervision
         if now - last_scan >= RESCAN_S:
             last_scan = now
             try:
-                known = _enabled_cameras(factory)
+                signatures = _camera_signatures(factory)
+                known = sorted(signatures)
+                # Terminated, not signalled some other way: `run` handles SIGTERM into a
+                # clean stop that marks the camera OFFLINE, and the loop below then
+                # restarts it from the row as it is now. Dropping the entry here is what
+                # makes that a restart rather than a `camera_worker_died` with backoff —
+                # this is an operator's edit, not a fault, and it must not be punished
+                # with a growing delay.
+                for camera_id in _stale_workers(signatures, started_with):
+                    child = children.pop(camera_id, None)
+                    started_with.pop(camera_id, None)
+                    if child is not None:
+                        _stop(child, camera_id)
+                    log.info("camera_worker_restarting_row_changed", camera_id=camera_id)
             except Exception as exc:  # noqa: BLE001 - keep supervising what is running
                 log.error("camera_scan_failed", error=str(exc))
 
@@ -101,12 +247,17 @@ def main() -> None:  # pragma: no cover - process supervision
             )
             process.start()
             children[camera_id] = process
+            # Recorded from the same scan the worker is about to read the row for. A
+            # signature taken later could be a row edited in between, which would leave
+            # the worker one edit behind and this supervisor believing it was current.
+            started_with[camera_id] = signatures.get(camera_id, ())
             backoff.setdefault(camera_id, RESTART_START_S)
             log.info("camera_worker_started", camera_id=camera_id, pid=process.pid)
 
         # A camera removed from the database loses its worker.
         for camera_id in [key for key in children if key not in known]:
             children.pop(camera_id).terminate()
+            started_with.pop(camera_id, None)
             log.info("camera_worker_removed", camera_id=camera_id)
 
         if now - last_beat >= BEAT_INTERVAL_S:
