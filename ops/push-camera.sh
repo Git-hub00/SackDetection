@@ -33,6 +33,12 @@
 #     wrong password and is not one. This is the most common self-inflicted failure here.
 #   * PROVES THE CAMERA WITH ffprobe BEFORE STARTING THE RELAY, so a camera fault and a
 #     relay fault cannot be confused for each other.
+#   * FINDS THE STREAM PATH RATHER THAN GUESSING IT. A 404 means RTSP answered and the
+#     password worked and only the path is wrong, so a 404 on the configured path is not
+#     fatal here: the known candidates are swept, the one that answers is reported and
+#     used. THE SWEEP IS THE FALLBACK, NOT THE ANSWER -- the camera prints its own correct
+#     format on its web page under Setting > Network > Port, and on the first real camera
+#     twelve paths were guessed by hand while that page sat there stating the right one.
 #   * FINDS THE CAMERA BY MAC when you do not give it an address, because a camera on
 #     DHCP moves -- one moved four times in an afternoon.
 #   * RESTARTS THE RELAY if it drops, because a mounted camera gets knocked and a cable
@@ -50,6 +56,9 @@
 #     * the ARP table parser, against captured real output of `ip neigh`, `arp -an`
 #       (macOS format) and `arp -a` (Windows dashes);
 #     * mask(), against the real credential-bearing line ffprobe emits;
+#     * the stream-path sweep, against an unreachable address: every candidate is tried,
+#       each failure is named, and the run ends in the 404 guidance rather than hanging.
+#       No camera here returns 404, so the SUCCESS branch of the sweep is not verified;
 #     * the ffprobe invocation, against an unreachable address -- this ffmpeg accepts the
 #       flags and exits 1 rather than hanging;
 #     * `bash -n` and `shellcheck` clean.
@@ -70,11 +79,32 @@ set -euo pipefail
 CAMERA_IP=""
 VM_HOST=""
 INGEST_PATH="phone/live"
-# The path MEASURED WORKING on the real CP Plus camera. The documented Dahua path
-# /cam/realmonitor?channel=1&subtype=1 returned 404 on it, as did eleven others.
-# The camera prints its own correct format under Setting > Network > Port -- read it off
-# there rather than sweeping. See ops/first-camera.md.
-STREAM_PATH="/video/live?channel=1&subtype=1"
+# NEITHER documented path is a winner and this one is not treated as one.
+# /cam/realmonitor?channel=1&subtype=1 is right on most Dahua-OEM units and returned 404
+# on the real CP Plus camera this was written against; /video/live?channel=1&subtype=1 is
+# right on that one and wrong on the others. Hard-coding either overfits to one camera, so
+# a 404 here costs one extra probe rather than a failure: STREAM_PATH_CANDIDATES below is
+# swept and the path that answers is reported and used.
+# THE AUTHORITY IS THE CAMERA, NOT THIS LINE. Setting > Network > Port prints the unit's
+# own RTSP format string. Read it off there and pass --stream-path. See ops/first-camera.md.
+# Identical to $StreamPath in ops/push-camera.ps1: the two are twins, and a default that
+# differed by platform is how the pair came to disagree in the first place.
+STREAM_PATH="/cam/realmonitor?channel=1&subtype=1"
+# Swept in this order when the configured path 404s. Same twelve, same order, in the .ps1.
+STREAM_PATH_CANDIDATES=(
+    "/cam/realmonitor?channel=1&subtype=0"
+    "/cam/realmonitor?channel=1&subtype=1"
+    "/video/live?channel=1&subtype=0"
+    "/video/live?channel=1&subtype=1"
+    "/Streaming/Channels/101"
+    "/Streaming/Channels/102"
+    "/live"
+    "/live/ch0"
+    "/h264/ch1/main/av_stream"
+    "/stream1"
+    "/video1"
+    "/media/video1"
+)
 CAMERA_USER="admin"
 CAMERA_MAC=""
 SUBNET=""
@@ -314,7 +344,11 @@ mask() {
         -e "s|user=${PUB_USER_ENC}|user=...|g"
 }
 
-RTSP="rtsp://${CAMERA_USER}:${CAM_PASS_ENC}@${CAMERA_IP}:554${STREAM_PATH}"
+# A function rather than one assignment, because the sweep below may settle on a
+# different stream path and the relay must then use THAT url, not the one first built.
+rtsp_for() { printf 'rtsp://%s:%s@%s:554%s' "$CAMERA_USER" "$CAM_PASS_ENC" "$CAMERA_IP" "$1"; }
+
+RTSP="$(rtsp_for "$STREAM_PATH")"
 RTMP="rtmp://${VM_HOST}:1935/${INGEST_PATH}?user=${PUB_USER_ENC}&pass=${PUB_PASS_ENC}"
 say "camera : rtsp://${CAMERA_USER}:...@${CAMERA_IP}:554${STREAM_PATH}"
 say "target : rtmp://${VM_HOST}:1935/${INGEST_PATH}?user=...&pass=..."
@@ -326,14 +360,62 @@ head_ "Proving the camera"
 say "ffprobe first, so a camera fault and a relay fault cannot be confused."
 # -timeout is microseconds for the rtsp demuxer. -rtsp_transport tcp because UDP drops
 # packets and smears the picture in a way that reads as a detector fault.
-set +e
-PROBE="$(ffprobe -v error -rtsp_transport tcp -timeout 8000000 \
-    -select_streams v:0 -show_entries stream=codec_name,width,height \
-    -of default=nw=1 "$RTSP" 2>&1)"
-PROBE_RC=$?
-set -e
+PROBE=""
+probe_path() {          # $1 stream path, $2 -timeout in microseconds; sets PROBE
+    local rc
+    set +e
+    PROBE="$(ffprobe -v error -rtsp_transport tcp -timeout "$2" \
+        -select_streams v:0 -show_entries stream=codec_name,width,height \
+        -of default=nw=1 "$(rtsp_for "$1")" 2>&1)"
+    rc=$?
+    set -e
+    return "$rc"
+}
 
-if [ $PROBE_RC -ne 0 ]; then
+if probe_path "$STREAM_PATH" 8000000; then PROBE_RC=0; else PROBE_RC=$?; fi
+PROBE_FIRST="$PROBE"
+
+# A 404 is the one failure worth acting on rather than only reporting: it means RTSP
+# answered AND the password worked, and only the path is wrong. So the known candidates
+# are swept and the one that answers is used. A wrong default therefore costs one extra
+# probe instead of a run that stops.
+if [ "$PROBE_RC" -ne 0 ] && printf '%s' "$PROBE_FIRST" | grep -q '404'; then
+    bad "404 on $STREAM_PATH -- RTSP answered and the password worked. The PATH is wrong."
+    say ""
+    say "THE CAMERA ALREADY KNOWS THE ANSWER. Open http://${CAMERA_IP}/ and read"
+    say "Setting > Network > Port. It prints this unit's own RTSP format string:"
+    say "    RTSP Format: rtsp://<Username>:<Password>@<IP Address>:554/video/live?channel=1&subtype=0"
+    say "That page is the authority. On the first real camera twelve paths were guessed by"
+    say "hand while that page sat there stating the right one. The sweep below is the"
+    say "FALLBACK, for when you cannot get into the camera's web page at all."
+    say ""
+    say "sweeping ${#STREAM_PATH_CANDIDATES[@]} known paths, up to 4s each"
+    for cand in "${STREAM_PATH_CANDIDATES[@]}"; do
+        # `if`, not `[ ... ] && continue`: under `set -e` a false test as the last command
+        # of the loop body ends the script instead of skipping one candidate.
+        if [ "$cand" = "$STREAM_PATH" ]; then continue; fi
+        if probe_path "$cand" 4000000; then
+            PROBE_RC=0
+            STREAM_PATH="$cand"
+            good "answered: $cand"
+            say "using it for this run. Next time pass it directly:"
+            say "    --stream-path '$cand'"
+            say "and confirm it against Setting > Network > Port, which is the authority."
+            break
+        fi
+        say "no answer: $cand"
+    done
+    # The relay must use the path that answered, not the one first built.
+    RTSP="$(rtsp_for "$STREAM_PATH")"
+    if [ "$PROBE_RC" -ne 0 ]; then
+        # The configured path's error, not the last candidate's: that is the one that
+        # says what the camera did, and the sweep's tail is all the same 404.
+        PROBE="$PROBE_FIRST"
+        bad "None of the ${#STREAM_PATH_CANDIDATES[@]} known paths answered either."
+    fi
+fi
+
+if [ "$PROBE_RC" -ne 0 ]; then
     bad "The camera did not answer."
     printf '%s\n' "$PROBE" | mask | while IFS= read -r l; do say "$l"; done
     printf '\n'
@@ -354,13 +436,15 @@ if [ $PROBE_RC -ne 0 ]; then
     say "      handled by this script, so that is NOT the cause here."
     printf '\n'
     say "  404 Not Found"
-    say "      RTSP works, the password worked, the PATH is wrong. Do not sweep candidate"
-    say "      paths -- twelve documented ones were tried on the real camera and all"
-    say "      twelve returned 404. THE CAMERA PRINTS ITS OWN CORRECT FORMAT on its web"
-    say "      page under Setting > Network > Port. Read it off there and pass it as"
-    say "      --stream-path. On the camera this was written against it was"
-    say "      /video/live?channel=1&subtype=1, NOT the documented Dahua"
-    say "      /cam/realmonitor?channel=1&subtype=1."
+    say "      RTSP works, the password worked, the PATH is wrong -- and the sweep above"
+    say "      already tried every path this script knows, so guessing is finished."
+    say "      THE CAMERA PRINTS ITS OWN CORRECT FORMAT. Open http://${CAMERA_IP}/ and"
+    say "      read Setting > Network > Port, which states it outright:"
+    say "        RTSP Format: rtsp://<Username>:<Password>@<IP Address>:554/video/live?channel=1&subtype=0"
+    say "      Pass that path as --stream-path. On the camera this was written against it"
+    say "      was /video/live?channel=1&subtype=1, NOT the documented Dahua"
+    say "      /cam/realmonitor?channel=1&subtype=1 -- which is why neither is hard-coded"
+    say "      as the answer and why that page, not this list, is the authority."
     printf '\n'
     say "  timeout / no route"
     say "      wrong address, or the camera stopped answering. ./ops/find-camera.sh"

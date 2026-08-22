@@ -15,10 +15,20 @@
   dashboard, paste the RTSP URL, done. No relay, no ffmpeg, no ingest credentials. See
   docs/LOCAL-SETUP.md, "Cameras on a local stack".
 
-  NOTE ON -StreamPath: the default below is the DOCUMENTED Dahua path. On the first real
-  CP Plus camera it returned 404, as did eleven other candidates; the path that worked was
-  `/video/live?channel=1&subtype=1`. Do not sweep paths -- the camera prints its own
-  correct format under Setting > Network > Port. Read it off there and pass -StreamPath.
+  NOTE ON -StreamPath: NEITHER documented path is a winner, and the default is not
+  treated as one. `/cam/realmonitor?channel=1&subtype=1` is right on most Dahua-OEM units
+  and returned 404 on the first real CP Plus camera; `/video/live?channel=1&subtype=1` is
+  right on that one and wrong on the others. So a 404 on the configured path is not fatal:
+  $StreamPathCandidates is swept, the path that answers is reported and used, and a wrong
+  default costs one extra probe rather than a run that stops. The default and the candidate
+  list are IDENTICAL to STREAM_PATH / STREAM_PATH_CANDIDATES in ops/push-camera.sh -- a
+  default that differed by platform is how these two came to disagree in the first place.
+
+  THE AUTHORITY IS THE CAMERA, NOT THE LIST. Setting > Network > Port prints the unit's own
+  RTSP format string -- on the camera this was written against, that page said
+  `rtsp://<Username>:<Password>@<IP Address>:554/video/live?channel=1&subtype=0` the whole
+  time, while twelve paths were guessed by hand. Read it off there and pass -StreamPath.
+  The sweep is the fallback for when you cannot get into the camera's web page at all.
 
   The counting stack runs in Azure. A camera on a private cable or a mill LAN is not
   reachable from there — `192.168.x.x` means "on the network of whoever is asking", and the
@@ -45,6 +55,12 @@
       password and is not. This is the single most common self-inflicted failure here;
     * proves the camera with ffprobe BEFORE starting the relay, so a camera fault and a
       relay fault cannot be confused for each other;
+    * finds the stream path rather than guessing it. A 404 means RTSP answered and the
+      password worked and only the path is wrong, so the known candidates get swept and
+      the one that answers is reported and used;
+    * MASKS THE CREDENTIALS IN ffprobe's OWN OUTPUT. ffprobe echoes the URL it was given
+      back into its error text, password and all, so an unmasked failure printed a
+      password to the terminal on every failed probe;
     * restarts the relay if it drops, because a mounted camera gets knocked and a cable
       gets nudged, and a silent stop reads as a counting fault.
 
@@ -64,6 +80,7 @@ param(
   # The ingest path already configured on the stack.
   [string]$IngestPath = "phone/live",
   # Sub-stream. The main stream buys nothing: analysis is the bottleneck, not bandwidth.
+  # A 404 on this is recoverable -- see $StreamPathCandidates and the note above.
   [string]$StreamPath = "/cam/realmonitor?channel=1&subtype=1",
   [string]$CameraUser = "admin",
   # Re-encode instead of stream-copying. Needed only if the camera sends H.265, which the
@@ -74,6 +91,24 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+
+# Swept in this order when the configured path 404s. Same twelve, same order, as
+# STREAM_PATH_CANDIDATES in ops/push-camera.sh. Not a parameter, for the same reason it is
+# not one there: the list is what the script knows, and -StreamPath is how you override it.
+$StreamPathCandidates = @(
+  "/cam/realmonitor?channel=1&subtype=0"
+  "/cam/realmonitor?channel=1&subtype=1"
+  "/video/live?channel=1&subtype=0"
+  "/video/live?channel=1&subtype=1"
+  "/Streaming/Channels/101"
+  "/Streaming/Channels/102"
+  "/live"
+  "/live/ch0"
+  "/h264/ch1/main/av_stream"
+  "/stream1"
+  "/video1"
+  "/media/video1"
+)
 
 function Say($m) { Write-Host "  $m" }
 function Head($m) { Write-Host ""; Write-Host "== $m" -ForegroundColor Cyan }
@@ -180,10 +215,33 @@ $camPassEnc = [System.Uri]::EscapeDataString((Plain $camPassSecure))
 $pubUserEnc = [System.Uri]::EscapeDataString($pubUser)
 $pubPassEnc = [System.Uri]::EscapeDataString((Plain $pubPassSecure))
 
-$rtsp = "rtsp://${CameraUser}:${camPassEnc}@${CameraIp}:554${StreamPath}"
+# ffprobe echoes the URL it was given -- credentials and all -- back into its OWN error
+# text. Verified in ops/push-camera.sh against the real line: a failed probe printed
+#     rtsp://admin:Pass%4012345@192.0.2.1:554/...: Connection refused
+# Until this function existed, the .sh masked that and this file did not, so the Windows
+# twin printed a password to the terminal on every failed probe. Every line of ffprobe's
+# output now goes through this before it is displayed.
+#
+# .Replace() and NOT -replace: -replace takes a REGEX, and the URL-encoder leaves `.`
+# unescaped, so an encoded credential containing a dot would be read as "any character"
+# and what got masked would depend on what else was on the line. .Replace() is literal.
+# The .sh twin uses `sed` for the same job -- the behaviour is the twin, not the mechanism.
+function Mask($text) {
+  if ($null -eq $text) { return "" }
+  $out = [string]$text
+  $out = $out.Replace(":${camPassEnc}@", ":...@")
+  $out = $out.Replace("pass=${pubPassEnc}", "pass=...")
+  $out = $out.Replace("user=${pubUserEnc}", "user=...")
+  return $out
+}
+
+# A function rather than one assignment, because the sweep in section 6 may settle on a
+# different stream path and the relay must then use THAT url, not the one first built.
+function RtspFor($path) { "rtsp://${CameraUser}:${camPassEnc}@${CameraIp}:554${path}" }
+
+$rtsp = RtspFor $StreamPath
 $rtmp = "rtmp://${VmHost}:1935/${IngestPath}?user=${pubUserEnc}&pass=${pubPassEnc}"
-$shown = "rtsp://${CameraUser}:...@${CameraIp}:554${StreamPath}"
-Say "camera : $shown"
+Say "camera : $(Mask $rtsp)"
 Say "target : rtmp://${VmHost}:1935/${IngestPath}?user=...&pass=..."
 
 # ── 5. ffmpeg present? ──────────────────────────────────────────────────────────
@@ -199,22 +257,83 @@ Good ((ffmpeg -version 2>&1 | Select-Object -First 1))
 # ── 6. Prove the camera before blaming the relay ────────────────────────────────
 Head "Proving the camera"
 Say "ffprobe first, so a camera fault and a relay fault cannot be confused."
-$probe = & ffprobe -v error -rtsp_transport tcp -select_streams v:0 `
-           -show_entries "stream=codec_name,width,height" -of default=nw=1 `
-           -timeout 8000000 $rtsp 2>&1
-if ($LASTEXITCODE -ne 0) {
+# -timeout is microseconds for the rtsp demuxer. -rtsp_transport tcp because UDP drops
+# packets and smears the picture in a way that reads as a detector fault.
+$probe = @()
+function ProbePath($path, $timeoutUs) {
+  # A non-zero exit from ffprobe IS the signal here -- a 404 is what triggers the sweep --
+  # so the probe has to be allowed to fail and then be read. PowerShell 7.3 and later can
+  # turn a native command's non-zero exit into a TERMINATING error while
+  # $ErrorActionPreference is "Stop" ($PSNativeCommandUseErrorActionPreference), which
+  # would throw past the check below and never sweep at all. Assigning the preference
+  # inside the function scopes it to the function, so nothing else in the script relaxes.
+  $ErrorActionPreference = "Continue"
+  $script:probe = & ffprobe -v error -rtsp_transport tcp -select_streams v:0 `
+                    -show_entries "stream=codec_name,width,height" -of default=nw=1 `
+                    -timeout $timeoutUs (RtspFor $path) 2>&1
+  return $LASTEXITCODE
+}
+
+$probeRc = ProbePath $StreamPath 8000000
+$probeFirst = $probe
+
+# A 404 is the one failure worth acting on rather than only reporting: it means RTSP
+# answered AND the password worked, and only the path is wrong. So the known candidates
+# are swept and the one that answers is used. A wrong default therefore costs one extra
+# probe instead of a run that stops. Identical to the .sh twin, down to the trigger.
+if ($probeRc -ne 0 -and ($probeFirst | Out-String) -match '404') {
+  Bad "404 on $StreamPath -- RTSP answered and the password worked. The PATH is wrong."
+  Say ""
+  Say "THE CAMERA ALREADY KNOWS THE ANSWER. Open http://${CameraIp}/ and read"
+  Say "Setting > Network > Port. It prints this unit's own RTSP format string:"
+  Say "    RTSP Format: rtsp://<Username>:<Password>@<IP Address>:554/video/live?channel=1&subtype=0"
+  Say "That page is the authority. On the first real camera twelve paths were guessed by"
+  Say "hand while that page sat there stating the right one. The sweep below is the"
+  Say "FALLBACK, for when you cannot get into the camera's web page at all."
+  Say ""
+  Say "sweeping $($StreamPathCandidates.Count) known paths, up to 4s each"
+  foreach ($cand in $StreamPathCandidates) {
+    # -ceq, not -eq: the shell's `=` is case-sensitive and PowerShell's -eq is not, and a
+    # path differing only in case would be skipped here and swept there.
+    if ($cand -ceq $StreamPath) { continue }
+    $probeRc = ProbePath $cand 4000000
+    if ($probeRc -eq 0) {
+      Good "answered: $cand"
+      Say "using it for this run. Next time pass it directly:"
+      Say "    -StreamPath '$cand'"
+      Say "and confirm it against Setting > Network > Port, which is the authority."
+      $StreamPath = $cand
+      break
+    }
+    Say "no answer: $cand"
+  }
+  # The relay must use the path that answered, not the one first built.
+  $rtsp = RtspFor $StreamPath
+  if ($probeRc -ne 0) {
+    # The configured path's error, not the last candidate's: that is the one that says
+    # what the camera did, and the sweep's tail is all the same 404.
+    $probe = $probeFirst
+    Bad "None of the $($StreamPathCandidates.Count) known paths answered either."
+  }
+}
+
+if ($probeRc -ne 0) {
   Bad "The camera did not answer."
-  ($probe | Out-String).Trim().Split("`n") | ForEach-Object { Say $_ }
+  ($probe | Out-String).Trim().Split("`n") | ForEach-Object { Say (Mask $_) }
   Say ""
   Say "401 / Unauthorized      the password is wrong. Note that a password containing @"
   Say "                        is handled by this script, so that is not the cause here."
-  Say "404 / Not found         wrong stream path. Read the real one off the camera's own"
-  Say "                        page under Setup - Network - RTSP, and pass -StreamPath."
-  Say "                        Hikvision-OEM CP Plus units use /Streaming/Channels/102."
+  Say "404 / Not found         the path is wrong -- and the sweep above already tried"
+  Say "                        every path this script knows, so guessing is finished."
+  Say "                        THE CAMERA PRINTS ITS OWN CORRECT FORMAT. Open"
+  Say "                        http://${CameraIp}/ and read Setting > Network > Port:"
+  Say "                          RTSP Format: rtsp://<Username>:<Password>@<IP Address>:554/video/live?channel=1&subtype=0"
+  Say "                        Pass that path as -StreamPath. That page, not this"
+  Say "                        script's list, is the authority."
   Say "timeout / no route      wrong address, or the camera stopped answering."
   exit 1
 }
-($probe | Out-String).Trim().Split("`n") | ForEach-Object { Good $_ }
+($probe | Out-String).Trim().Split("`n") | ForEach-Object { Good (Mask $_) }
 if (($probe | Out-String) -match "hevc") {
   Bad "This camera is sending H.265, which the ingest format cannot carry."
   Say "Either set the camera to H.264 in Setup - Encode, which is better, or re-run this"
@@ -227,6 +346,17 @@ Head "Relaying — leave this window open"
 Say "Closing it stops the stream, and the camera tile goes Offline within seconds."
 Say "That is the system reporting the truth, not a fault."
 Say "Ctrl+C to stop."
+Say ""
+# ffmpeg's output below is deliberately NOT put through Mask, and this is a trade-off
+# rather than an oversight. Its progress line ends in a CARRIAGE RETURN rather than a
+# newline, so anything that reads it line by line -- Mask included, since it has to be
+# handed a line before it can return one -- holds the whole thing back until the process
+# exits. A moving `frame=` counter is the one signal that says the relay is working, and
+# keeping it live is worth more than masking it. So the operator is warned instead. The
+# .sh twin makes the same call, for the same reason, in the same place.
+Say "NOTE: if ffmpeg errors below, its message may quote the stream URL with the"
+Say "encoded camera password in it. Do not paste this window into a chat or a ticket"
+Say "without deleting that line."
 $vcodec = if ($Reencode) { @("-c:v","libx264","-preset","veryfast","-tune","zerolatency","-b:v","1500k") }
           else { @("-c:v","copy") }
 $attempt = 0
@@ -237,6 +367,8 @@ while ($true) {
   # -rtsp_transport tcp: UDP drops packets over Wi-Fi and smears the picture in a way that
   # reads as a detector fault. -an: nothing here uses audio, and several camera audio
   # codecs cannot go into FLV at all, which makes ffmpeg fail for reasons unrelated to video.
+  # Not piped through Mask -- see the note above section 7's loop. $rtsp is whatever the
+  # probe settled on, which may be a swept path rather than -StreamPath as given.
   & ffmpeg -hide_banner -loglevel warning -stats -rtsp_transport tcp -i $rtsp -an @vcodec -f flv $rtmp
   Bad "relay stopped (exit $LASTEXITCODE) — retrying in 5s"
   Start-Sleep -Seconds 5

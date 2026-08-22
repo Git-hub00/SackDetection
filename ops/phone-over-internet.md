@@ -104,8 +104,15 @@ them before it mounts anything:
 
 ```
 MTX_PUBLISH_USER=phone
-MTX_PUBLISH_PASS=change-me-long-and-random
+MTX_PUBLISH_PASS=<paste 24+ random characters; letters, digits, - and _ only>
 ```
+
+That second line is a fill-in, not a value to copy. The generator refuses **every**
+placeholder `.env.example` ships as well as the older `change-me-long-and-random` this
+guide used to print here, and it refuses `: # & = ?` and spaces outright rather than
+escaping them — the credential travels as `?user=&pass=` on an RTMP URL and MediaMTX has
+no other way to receive one. See the security note in
+[`docs/release-notes.md`](../docs/release-notes.md) for why that guard was rewritten.
 
 Then render the config. **Larix users, use this:**
 
@@ -137,6 +144,48 @@ is `ops/mediamtx.yml` — **gitignored**, because in password mode it holds the 
 
 Re-run the generator whenever you change modes or the password.
 
+### 1b. More than one camera on the same ingest server
+
+Everything above describes one path, `phone/live`, because for a long time that was the
+only path there was. It is now a **list**. `MTX_INGEST_PATHS` in `.env` is comma-separated
+and every entry is `app/stream` — both segments, because MediaMTX builds the path from the
+whole RTMP URL:
+
+```
+MTX_INGEST_PATHS=phone/live,cam2/live
+MTX_PUBLISH_USER=phone                 # entry 1
+MTX_PUBLISH_PASS=<24+ random characters>
+MTX_PUBLISH_USER_2=yardcam             # entry 2
+MTX_PUBLISH_PASS_2=<24+ different random characters>
+```
+
+Leave `MTX_INGEST_PATHS` out entirely and nothing changes: the generator declares
+`phone/live` alone with the two unsuffixed keys, byte for byte the file it has always
+written. That matters because a camera is publishing to `phone/live` right now.
+
+**One path per camera, and the generator refuses a repeated one.** Two publishers on one
+path is a wrong count that nothing reports: MediaMTX accepts the second stream, the camera
+worker reads whichever frames arrive, and both cameras go on looking healthy. It refuses a
+shared publish user for the same reason — one credential covering two paths means a stolen
+one is not contained to the camera it was taken from.
+
+Two things about this are load-bearing, and neither is enforced for you.
+
+> **The list is POSITIONAL.** Entry 1 takes `MTX_PUBLISH_USER` / `MTX_PUBLISH_PASS` —
+> `docker-compose.yml` requires those two by name — and entry *N* takes
+> `MTX_PUBLISH_USER_N` / `MTX_PUBLISH_PASS_N`. **Reordering the list moves the credentials
+> with it.** Swap two entries and both cameras still authenticate and both still publish,
+> each filling the other's stream. Nothing in the stack can tell that apart from working,
+> which is why the generator **prints which credential went to which path on every run**:
+> it cannot check what you meant, so it shows you what you got. Read that block. It is the
+> only place the pairing is visible before a camera is pointed at the wrong path.
+
+> **Applying a path change drops whatever is publishing.** The change takes effect through
+> `docker compose --profile ingest up -d --force-recreate mediamtx`, which **recreates the
+> container**: any publisher streaming at that moment is disconnected and has to reconnect,
+> and a camera tile goes Offline until it does. Nothing else in the stack restarts. Schedule
+> it, rather than discovering it mid-load.
+
 ### 2. On the VM — start the ingest service
 
 ```powershell
@@ -147,6 +196,13 @@ The `--profile ingest` is required every time; without it the service is simply 
 started, which is the right default for anyone not in this situation.
 `--force-recreate` matters: MediaMTX reads its config **once at startup**, so a container
 that is already running keeps the old file.
+
+**It also drops whatever is publishing at that moment.** Recreating the container breaks
+every live RTMP connection into it, and each publisher has to reconnect — the phone stops
+until you restart the broadcast, and a camera relay reconnects on its own retry loop. The
+camera tile reads Offline in between, which is the system reporting the truth. This is the
+cost of every path or credential change, so it is worth doing once deliberately rather than
+twice by accident.
 
 Check it:
 ```powershell
@@ -336,7 +392,8 @@ Its verdict is the fastest thing to paste to anyone helping you.
 | `docker compose` errors before starting anything | `MTX_PUBLISH_*` unset in `.env` | Set them, then run the generator. Required in `-Open` mode too, though the values are ignored |
 | `mediamtx` exits immediately | `ops/mediamtx.yml` missing or stale | Run `ops/make-ingest-config` and start again |
 | MediaMTX log: `path 'phone/live' is not configured` | Old config declaring `phone` only | `git pull`, re-run the generator, `up -d --force-recreate mediamtx` |
-| MediaMTX log: `path 'X' is not configured` for some other X | The URL path and the declared path differ | Both segments joined must equal `phone/live` |
+| MediaMTX log: `path 'X' is not configured` for some other X | The URL path and the declared path differ | Both segments joined must equal one of the paths in `MTX_INGEST_PATHS` — the generator prints the list it declared |
+| `authentication failed` on a **second** camera with the right password typed in | `MTX_INGEST_PATHS` is positional and the entries were reordered, so `_2`'s credentials now belong to a different path | Compare the pairing the generator printed against the camera you are pointing where. Nothing validates it — the print is the check |
 | MediaMTX log: `no one is publishing to path 'phone'` | Correct and expected before the phone starts | Start broadcasting, then add the camera |
 | Camera refuses to save | Nothing is publishing | Start the phone broadcasting first, then add the camera |
 | Camera saves then goes OFFLINE | Phone stopped, mobile signal dropped, or the IP changed | Reopen Larix and press record; re-check the firewall source IP |
