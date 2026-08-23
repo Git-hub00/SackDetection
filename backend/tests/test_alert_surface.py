@@ -26,11 +26,13 @@ from __future__ import annotations
 
 import os
 import re
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+import numpy as np
 import pytest
 import sqlalchemy as sa
 from sqlalchemy import select
@@ -41,11 +43,18 @@ from app.schemas.api import AlertOut
 from app.services import count_integrity
 from app.services.alerts import CATALOGUE, AlertService
 from app.services.events import EventCommitter, EventDraft
+from app.vision.counting_fsm import FsmEvent
+from app.vision.pipeline import CameraPipeline
+from app.vision.stream import Frame
 from tests.dbutil import fresh_migrated_engine
 
 pytestmark = pytest.mark.postgres
 
 TS = datetime(2026, 8, 14, 10, 0, 0, tzinfo=UTC)
+#: A SECOND crossing. Distinct from `TS` because a crossing is part of the sack
+#: identity: two drafts differing only in truck are two sacks, and two differing only
+#: in instant are also two sacks. A retry re-commits one draft and keeps its own `ts`.
+TS2 = TS + timedelta(seconds=90)
 
 
 class SpyPublisher:
@@ -124,23 +133,85 @@ def _seed(factory: Any, *, loaded: int = 9) -> tuple[int, int]:
         return int(camera.id), int(row.id)
 
 
+@dataclass
+class _AlertLike:
+    """A row shaped like `count_integrity.AlertRow` and nothing more.
+
+    Used only where the question is what the READER does with a given ``extra`` — including
+    the shapes no writer produces but JSONB permits. Where the question is what the write
+    path produces, these tests drive the real committer instead.
+
+    ``extra`` is deliberately typed `Any`: the whole point is the values the column allows
+    and the protocol's ``dict | None`` does not.
+    """
+
+    code: str
+    message: str
+    started_at: datetime
+    camera_id: int | None
+    extra: Any
+
+
+class _PipelineFields:
+    """Exactly the four fields `CameraPipeline._draft` reads off ``self``.
+
+    A stand-in rather than a whole `CameraPipeline`, which needs a detector, a tracker, an
+    FSM and a frame source to construct. What matters is that the draft is built by the
+    PRODUCTION constructor, so this carries the pipeline's fields and nothing else.
+
+    ``vehicle_label`` is ONE field, exactly as it is on the real pipeline — which is the
+    point. It is allocated once per session and stamped onto every draft the session
+    produces, so a fixture cannot use it to tell two trucks apart, because production
+    cannot either.
+    """
+
+    def __init__(self, session_id: int, camera_id: int | None, label: str = "Vehicle 1") -> None:
+        self.session_id = session_id
+        self.camera_id = camera_id
+        self.vehicle_label = label
+        self.source_tag = "LIVE"
+
+
 def _draft(
     session_id: int,
     camera_id: int | None,
     *,
     track: int = 4,
     type_: str = "LOAD",
-    vehicle: str = "Vehicle 1",
-):
-    return EventDraft(
-        session_id=session_id,
-        camera_id=camera_id,
+    vehicle_key: str | None = "veh-1",
+    at: datetime = TS,
+    label: str = "Vehicle 1",
+) -> EventDraft:
+    """One decided count, built the way a camera worker builds it.
+
+    Through `CameraPipeline._draft`, deliberately, and this is round three's blocker written
+    as a fixture rule. The version this replaces constructed `EventDraft` directly with a
+    per-truck ``vehicle`` argument — so the tests exercised a distinction the mill cannot
+    produce, and the identity built on ``vehicle_label`` passed a suite while being a
+    per-session constant in the field. Building through the pipeline's own constructor means
+    this fixture can express only what a camera worker can express: one label per session,
+    and ``vehicle_key`` as the per-truck discriminator.
+
+    It also means a `_draft` that stops threading ``vehicle_key`` onto the draft FAILS these
+    tests rather than passing them, which is the property the old fixture lacked.
+
+    ``at`` is the crossing's instant. Two calls that differ only in ``at`` are two genuine
+    crossings; re-committing ONE returned draft is a retry of one crossing.
+    """
+    frame = Frame(
+        image=np.zeros((1, 1, 3), dtype=np.uint8),
+        ts=at.timestamp(),
+        video_ts=at.timestamp() - 1_000.0,
+        index=0,
+    )
+    event = FsmEvent(
+        kind=type_,  # type: ignore[arg-type]
         track_id=track,
-        vehicle_label=vehicle,
-        type=type_,  # type: ignore[arg-type]
-        ts=TS,
+        vehicle_key=vehicle_key,  # type: ignore[arg-type]
+        ts=frame.video_ts,
         confidence=0.9,
     )
+    return CameraPipeline._draft(_PipelineFields(session_id, camera_id, label), event, frame)  # type: ignore[arg-type]
 
 
 def _lost_sack(
@@ -152,7 +223,9 @@ def _lost_sack(
     type_: str = "LOAD",
     at: datetime = TS,
     resolved_at: str | None = None,
-    vehicle: str | None = "Vehicle 1",
+    vehicle_key: str | None = "veh-1",
+    crossing_at: datetime | None = TS,
+    label: str | None = "Vehicle 1",
 ) -> int:
     """One count-write alert row, shaped exactly as `_raise_system_alert` writes it.
 
@@ -167,11 +240,17 @@ def _lost_sack(
         count_integrity.TRACK_ID: track,
         count_integrity.ATTEMPTS: 1,
     }
-    # Defaults to `_draft`'s own vehicle so a row written here and a draft committed there
-    # are the same sack. `vehicle=None` writes the shape a build older than review B1's fix
-    # produced, which is a row that cannot be attributed to a crossing.
-    if vehicle is not None:
-        extra[count_integrity.VEHICLE] = vehicle
+    # Defaults match `_draft`'s, so a row written here and a draft committed there are the
+    # same sack. `vehicle_key=None` / `crossing_at=None` write the shape an OLDER BUILD
+    # produced — a row that cannot be attributed to a truck, or to a crossing — which is
+    # what a deployed database already holds and what the floor form of the sentence exists
+    # for. `label` is written for a reader of the queue and is part of no key.
+    if vehicle_key is not None:
+        extra[count_integrity.VEHICLE_KEY] = vehicle_key
+    if crossing_at is not None:
+        extra[count_integrity.CROSSING_TS] = count_integrity.crossing_stamp(crossing_at)
+    if label is not None:
+        extra[count_integrity.VEHICLE] = label
     if resolved_at is not None:
         extra[count_integrity.RESOLVED_AT] = resolved_at
     with factory() as db:
@@ -922,8 +1001,11 @@ class TestADuplicateIsNotAlwaysProofTheCountIsStored:
         """
         camera_id, session_id = _seed(factory, loaded=0)
         committer = EventCommitter(factory, SpyPublisher())
-        first = _draft(session_id, camera_id, track=5, vehicle="Vehicle 1")
-        second = _draft(session_id, camera_id, track=5, vehicle="Vehicle 2")
+        # Two TRUCKS on one track. Both drafts carry the session's single
+        # `vehicle_label` — production cannot do otherwise — so `vehicle_key` is the only
+        # thing that tells them apart, which is the point of the fixture.
+        first = _draft(session_id, camera_id, track=5, vehicle_key="veh-A")
+        second = _draft(session_id, camera_id, track=5, vehicle_key="veh-B", at=TS2)
 
         _refuse_count_events(factory)
         assert committer.commit(second).status == "failed"
@@ -935,13 +1017,20 @@ class TestADuplicateIsNotAlwaysProofTheCountIsStored:
         assert committer.commit(second).status == "duplicate"
 
         with factory() as db:
-            stored = list(db.execute(select(CountEvent.track_id, CountEvent.vehicle_label)).all())
+            stored = list(
+                db.execute(
+                    select(
+                        CountEvent.track_id,
+                        CountEvent.extra[count_integrity.VEHICLE_KEY].astext,
+                    )
+                ).all()
+            )
             loaded = db.execute(
                 select(SessionRow.loaded_count).where(SessionRow.id == session_id)
             ).scalar_one()
             rows = list(db.execute(select(Alert)).scalars())
             said = count_integrity.sentence(rows)
-        assert stored == [(5, "Vehicle 1")], "only the first truck's sack is in the table"
+        assert stored == [(5, "veh-A")], "only the first truck's sack is in the table"
         assert loaded == 1, "two sacks were decided and the total is 1"
         assert said is not None, "the load lost a sack and every surface would read clean"
         assert said.startswith("A sack counted on this load could not be saved"), said
@@ -960,8 +1049,8 @@ class TestADuplicateIsNotAlwaysProofTheCountIsStored:
         camera_id, session_id = _seed(factory, loaded=0)
         committer = EventCommitter(factory, SpyPublisher())
 
-        stored = _draft(session_id, camera_id, track=6, vehicle="Truck A")
-        dropped = _draft(session_id, camera_id, track=6, vehicle="Truck B")
+        stored = _draft(session_id, camera_id, track=6, vehicle_key="veh-A")
+        dropped = _draft(session_id, camera_id, track=6, vehicle_key="veh-B", at=TS2)
         assert committer.commit(stored).status == "committed"
         assert committer.commit(dropped).status == "duplicate"
 
@@ -969,9 +1058,14 @@ class TestADuplicateIsNotAlwaysProofTheCountIsStored:
             rows = list(db.execute(select(Alert)).scalars())
             said = count_integrity.sentence(rows)
         assert len(rows) == 1
-        assert (rows[0].extra or {})[count_integrity.VEHICLE] == "Truck B", (
+        # On `vehicle_key`, not on `vehicle`: the label is the session's and is the SAME on
+        # both drafts, so asserting on it could not tell the dropped sack from the stored one.
+        assert (rows[0].extra or {})[count_integrity.VEHICLE_KEY] == "veh-B", (
             "the row names the sack that was dropped, not the one that was stored"
         )
+        assert (rows[0].extra or {})[count_integrity.CROSSING_TS] == (
+            count_integrity.crossing_stamp(TS2)
+        ), "and which crossing of that track it was"
         assert (rows[0].extra or {}).get(count_integrity.RESOLVED_AT) is None
         assert said is not None
         assert said.startswith("A sack counted on this load could not be saved"), said
@@ -986,10 +1080,10 @@ class TestADuplicateIsNotAlwaysProofTheCountIsStored:
         camera_id, session_id = _seed(factory, loaded=0)
         committer = EventCommitter(factory, SpyPublisher())
         # The lost sack is on the record before the other one is even attempted.
-        _lost_sack(factory, session_id, track=5, camera_id=camera_id, vehicle="Vehicle 2")
+        _lost_sack(factory, session_id, track=5, camera_id=camera_id, vehicle_key="veh-B")
 
         assert (
-            committer.commit(_draft(session_id, camera_id, track=5, vehicle="Vehicle 1")).status
+            committer.commit(_draft(session_id, camera_id, track=5, vehicle_key="veh-A")).status
             == "committed"
         )
 
@@ -1011,7 +1105,7 @@ class TestADuplicateIsNotAlwaysProofTheCountIsStored:
 
         for vehicle in ("Vehicle 1", "Vehicle 2"):
             assert (
-                committer.commit(_draft(session_id, camera_id, track=8, vehicle=vehicle)).status
+                committer.commit(_draft(session_id, camera_id, track=8, vehicle_key=vehicle)).status
                 == "failed"
             )
         _allow_count_events(factory)
@@ -1257,12 +1351,12 @@ class TestTheSentenceIsAboutTheCountAndNotAboutTheBookkeeping:
 
         _refuse_count_events(factory)
         assert (
-            committer.commit(_draft(session_id, camera_id, track=5, vehicle="Vehicle 2")).status
+            committer.commit(_draft(session_id, camera_id, track=5, vehicle_key="veh-B")).status
             == "failed"
         )
         _allow_count_events(factory)
         assert (
-            committer.commit(_draft(session_id, camera_id, track=5, vehicle="Vehicle 1")).status
+            committer.commit(_draft(session_id, camera_id, track=5, vehicle_key="veh-A")).status
             == "committed"
         )
 
@@ -1334,6 +1428,303 @@ class TestTheSentenceIsAboutTheCountAndNotAboutTheBookkeeping:
         with factory() as db:
             grouped = {session_id: list(db.execute(select(Alert)).scalars())}
             found = _durable_sacks(db, grouped)
-        assert found == {session_id: {(camera_id, "LOAD", 205, "Vehicle 1")}}, (
-            "one identity asked about, one durable answer — not sixty events"
+        assert found == {
+            session_id: {(camera_id, "LOAD", 205, "veh-1", count_integrity.crossing_stamp(TS))}
+        }, "one identity asked about, one durable answer — not sixty events"
+
+
+class TestTheIdentityIsPerTruckAndNotPerSession:
+    """Round three's blocker: the discriminator was a per-session constant.
+
+    The fix for review B1 keyed the count-write identity on ``draft.vehicle_label``. That
+    field is allocated once per session (`session_store.allocate_vehicle_label`), reaches
+    `CameraPipeline` as ONE attribute, and is stamped onto every draft the session produces
+    — so the identity compared two copies of one string and could not discriminate anything
+    a camera worker can emit. Two sacks decided, one stored, and every surface read clean:
+    byte for byte what the code did before any of this existed.
+
+    It survived three rounds of review because the fixtures were **more discriminating than
+    production** — they hand-built drafts with ``vehicle="Vehicle 1"`` and ``"Vehicle 2"``
+    inside one session, a distinction the mill cannot produce. So every test here builds its
+    drafts through `CameraPipeline._draft`, and the first one pins the constant itself: if the
+    identity ever collapses back onto the session's label, these fail.
+    """
+
+    def test_two_trucks_in_one_session_share_one_label_and_are_still_two_sacks(
+        self, factory: Any
+    ) -> None:
+        """The load-bearing test. It fails if the identity degenerates to the session label.
+
+        Both drafts come out of the production constructor, so both carry the SAME
+        ``vehicle_label`` — that is asserted here rather than assumed, because it is the fact
+        that made the old identity inert. What must still differ is the sack identity the
+        alert path keys on.
+        """
+        camera_id, session_id = _seed(factory, loaded=0)
+        truck_a = _draft(session_id, camera_id, track=5, vehicle_key="veh-A")
+        truck_b = _draft(session_id, camera_id, track=5, vehicle_key="veh-B", at=TS2)
+
+        assert truck_a.vehicle_label == truck_b.vehicle_label, (
+            "production allocates one label per session — if this ever differs, the premise "
+            "of this test class has changed and the identity must be re-examined"
         )
+        assert truck_a.vehicle_key != truck_b.vehicle_key, "the FSM's discriminator differs"
+
+        committer = EventCommitter(factory, SpyPublisher())
+        _refuse_count_events(factory)
+        assert committer.commit(truck_a).status == "failed"
+        assert committer.commit(truck_b).status == "failed"
+        _allow_count_events(factory)
+
+        with factory() as db:
+            rows = list(db.execute(select(Alert)).scalars())
+            said = count_integrity.sentence(rows)
+            keys = {count_integrity.sack_key(row) for row in rows}
+        assert len(keys) == 2, f"two trucks, two sack identities, got {keys}"
+        assert said is not None and said.startswith("2 sacks"), said
+
+    def test_a_dropped_count_on_a_second_truck_is_not_cleared_by_the_first_ones_write(
+        self, factory: Any
+    ) -> None:
+        """The end-to-end shape of the blocker, through the real committer.
+
+        Truck B's write fails, truck A's lands, truck B's retry comes back ``duplicate``
+        because the table's FS-304 key does not mention the truck. On the shipped code
+        `_durable_row_is_this_sack` said "same sack" — because it compared the session label
+        with itself — and the loss was stamped resolved. The load then read clean while its
+        total was short by one.
+        """
+        camera_id, session_id = _seed(factory, loaded=0)
+        committer = EventCommitter(factory, SpyPublisher())
+        truck_a = _draft(session_id, camera_id, track=7, vehicle_key="veh-A")
+        truck_b = _draft(session_id, camera_id, track=7, vehicle_key="veh-B", at=TS2)
+
+        _refuse_count_events(factory)
+        assert committer.commit(truck_b).status == "failed"
+        _allow_count_events(factory)
+        assert committer.commit(truck_a).status == "committed"
+        assert committer.commit(truck_b).status == "duplicate"
+
+        with factory() as db:
+            rows = list(db.execute(select(Alert)).scalars())
+            said = count_integrity.sentence(rows)
+        outstanding = [row for row in rows if count_integrity.is_outstanding(row)]
+        assert len(outstanding) == 1, "truck B's loss is still outstanding"
+        assert said is not None, "the load lost a sack and nothing said so"
+        assert said.startswith("A sack counted on this load could not be saved"), said
+
+    def test_the_durable_check_says_no_for_a_different_truck_and_yes_for_this_one(
+        self, factory: Any
+    ) -> None:
+        """`_durable_row_is_this_sack` over the two drafts one session can actually produce.
+
+        Called directly, because this is the single predicate the blocker turned into a
+        constant. On the shipped code both calls returned True.
+        """
+        camera_id, session_id = _seed(factory, loaded=0)
+        committer = EventCommitter(factory, SpyPublisher())
+        mine = _draft(session_id, camera_id, track=9, vehicle_key="veh-A")
+        other = _draft(session_id, camera_id, track=9, vehicle_key="veh-B", at=TS2)
+        assert committer.commit(mine).status == "committed"
+
+        assert committer._durable_row_is_this_sack(mine) is True, "the stored row IS this crossing"
+        assert committer._durable_row_is_this_sack(other) is False, (
+            "the stored row is a different truck's sack — this count was dropped"
+        )
+
+
+class TestTwoCrossingsSharingATrackAndATruckAreTwoSacks:
+    """Round three's M-A: an identity of ``(camera, type, track, vehicle_key)`` still folds.
+
+    `tracker.py` sets ``_next_id = 1`` at construction, so a camera-worker restart mid-session
+    reissues track ids while the session keeps its single label; and one truck can be
+    attributed two genuine crossings of one track. Both give two sacks the same four-part
+    key, so both coalesced into one row and the load was told it lost one.
+
+    The crossing itself is therefore part of the identity — and the test in the other
+    direction matters just as much, because a retry must NOT become a second sack. That is
+    what `SackPipeline` does once per frame while the queue drains, and counting those as
+    sacks is the SAC-91 defect this file exists to keep closed.
+    """
+
+    def test_two_crossings_of_one_track_on_one_truck_are_two_rows(self, factory: Any) -> None:
+        camera_id, session_id = _seed(factory, loaded=0)
+        committer = EventCommitter(factory, SpyPublisher())
+        first = _draft(session_id, camera_id, track=1, vehicle_key="veh-A", at=TS)
+        second = _draft(session_id, camera_id, track=1, vehicle_key="veh-A", at=TS2)
+        assert first.vehicle_key == second.vehicle_key, "same truck, same track"
+
+        _refuse_count_events(factory)
+        assert committer.commit(first).status == "failed"
+        assert committer.commit(second).status == "failed"
+        _allow_count_events(factory)
+
+        with factory() as db:
+            rows = list(db.execute(select(Alert)).scalars())
+            said = count_integrity.sentence(rows)
+        assert len(rows) == 2, "two crossings, two rows — not one row saying 'attempts: 2'"
+        assert said is not None and said.startswith("2 sacks"), said
+
+    def test_a_retry_of_one_crossing_is_still_one_sack(self, factory: Any) -> None:
+        """The other direction. Re-committing ONE draft is what the retry queue does."""
+        camera_id, session_id = _seed(factory, loaded=0)
+        committer = EventCommitter(factory, SpyPublisher())
+        draft = _draft(session_id, camera_id, track=2, vehicle_key="veh-A")
+
+        _refuse_count_events(factory)
+        for _ in range(5):
+            assert committer.commit(draft).status == "failed"
+        _allow_count_events(factory)
+
+        with factory() as db:
+            rows = list(db.execute(select(Alert)).scalars())
+            said = count_integrity.sentence(rows)
+        assert len(rows) == 1, "five attempts at one crossing is one lost sack"
+        assert (rows[0].extra or {})[count_integrity.ATTEMPTS] == 5
+        assert said is not None and said.startswith("A sack counted"), said
+
+    def test_a_genuine_duplicate_retransmission_of_one_crossing_still_dedups(
+        self, factory: Any
+    ) -> None:
+        """The retry lands, and a further replay of the same draft keeps the load clean.
+
+        The case the crossing component must not break: the count for THIS crossing really is
+        durable, and the load must stop saying it is short.
+        """
+        camera_id, session_id = _seed(factory, loaded=0)
+        committer = EventCommitter(factory, SpyPublisher())
+        draft = _draft(session_id, camera_id, track=3, vehicle_key="veh-A")
+
+        _refuse_count_events(factory)
+        assert committer.commit(draft).status == "failed"
+        _allow_count_events(factory)
+        assert committer.commit(draft).status == "committed"
+        assert committer.commit(draft).status == "duplicate"
+
+        with factory() as db:
+            rows = list(db.execute(select(Alert)).scalars())
+            said = count_integrity.sentence(rows)
+        assert len(rows) == 1, "the episode stays in the FS-604 queue"
+        assert said is None, "the count is durable, so no load sentence"
+
+
+class TestAMalformedExtraStillMakesTheLoadSayItIsShort:
+    """Round three's M-B: a non-object JSONB ``extra`` took the loads page down.
+
+    ``alerts.extra`` is JSONB, so the column permits ``null``, ``1``, ``"str"``, ``[]`` and
+    ``true``. Every read did ``row.extra or {}`` and then ``.get``, which is an
+    ``AttributeError`` on any truthy non-object — HTTP 500 for the whole page, for every load
+    on it, because of one malformed row.
+
+    The module's own thesis is that a row it cannot read must still make its load say the
+    total is short. So the requirement is three-part and each part is asserted below: it must
+    not crash, it must still surface the load as short, and it must NOT claim an exact count
+    it cannot support.
+    """
+
+    SHAPES = [None, 1, "str", [], True, [1, 2, 3], "", 0]
+
+    @pytest.mark.parametrize("shape", SHAPES)
+    def test_the_sentence_survives_and_says_the_record_does_not_settle_it(self, shape: Any) -> None:
+        row = _AlertLike(
+            code="SYSTEM",
+            message="Event write failed — count unchanged: boom",
+            started_at=TS,
+            camera_id=1,
+            extra=shape,
+        )
+        assert count_integrity.is_count_write_failure(row) is True, (
+            "the message-prefix fallback is exactly what an unreadable row is for"
+        )
+        assert count_integrity.sack_key(row) is None, "no identity can be read off it"
+        said = count_integrity.sentence([row])
+        assert said is not None, "a load with an unreadable row is still short"
+        assert said.startswith("At least one sack"), said
+        assert "the record does not say how many" in said, (
+            "missing information is surfaced as missing, not silently as an exact count"
+        )
+
+    @pytest.mark.parametrize("shape", SHAPES)
+    def test_the_loads_page_renders_instead_of_500ing(self, factory: Any, shape: Any) -> None:
+        """Through the API helper the page actually calls, which is where the 500 came from."""
+        from app.api.routers.sessions import _count_integrity
+
+        camera_id, session_id = _seed(factory, loaded=7)
+        with factory() as db:
+            db.add(
+                Alert(
+                    session_id=session_id,
+                    camera_id=camera_id,
+                    code="SYSTEM",
+                    severity="red",
+                    message="Event write failed — count unchanged: boom",
+                    started_at=TS,
+                    ended_at=TS,
+                    extra=shape,
+                )
+            )
+            db.commit()
+        with factory() as db:
+            found = _count_integrity(db, [session_id])
+        assert session_id in found, "the load still says its total is short"
+        assert found[session_id].startswith("At least one sack"), found[session_id]
+
+    def test_a_readable_row_beside_a_malformed_one_does_not_become_exact(
+        self, factory: Any
+    ) -> None:
+        """One identified sack plus one unreadable row is a FLOOR, not two.
+
+        The unreadable row cannot be shown to be a DIFFERENT sack from the identified one, so
+        the record supports "at least 1" — review Mo1's rule, over the new failure shape.
+        """
+        camera_id, session_id = _seed(factory, loaded=7)
+        _lost_sack(factory, session_id, track=11, camera_id=camera_id)
+        with factory() as db:
+            db.add(
+                Alert(
+                    session_id=session_id,
+                    camera_id=camera_id,
+                    code="SYSTEM",
+                    severity="red",
+                    message="Event write failed — count unchanged: boom",
+                    started_at=TS,
+                    ended_at=TS,
+                    extra="not an object",
+                )
+            )
+            db.commit()
+            rows = list(db.execute(select(Alert)).scalars())
+        assert count_integrity.outstanding(rows) == count_integrity.Outstanding(
+            sacks=1, exact=False
+        )
+
+
+class TestARowThatCannotNameItsCrossingIsAFloor:
+    """A row from an older build names a track but not WHICH crossing of it.
+
+    Two such rows on one track are indistinguishable — they may be two sacks or one sack seen
+    twice — so the count they contribute to is a floor and the sentence has to say so.
+    Reporting it as exact is how two lost sacks read as one, and rows in this shape are
+    sitting in deployed databases now.
+    """
+
+    def test_a_row_with_no_crossing_makes_the_answer_inexact(self, factory: Any) -> None:
+        camera_id, session_id = _seed(factory, loaded=7)
+        _lost_sack(factory, session_id, track=12, camera_id=camera_id, crossing_at=None)
+        with factory() as db:
+            rows = list(db.execute(select(Alert)).scalars())
+        key = count_integrity.sack_key(rows[0])
+        assert key is not None, "it still names a sack"
+        assert count_integrity.is_discriminating(key) is False
+        said = count_integrity.sentence(rows)
+        assert said is not None and said.startswith("At least one sack"), said
+
+    def test_a_row_with_both_halves_is_exact(self, factory: Any) -> None:
+        camera_id, session_id = _seed(factory, loaded=7)
+        _lost_sack(factory, session_id, track=12, camera_id=camera_id)
+        with factory() as db:
+            rows = list(db.execute(select(Alert)).scalars())
+        key = count_integrity.sack_key(rows[0])
+        assert key is not None and count_integrity.is_discriminating(key) is True
+        said = count_integrity.sentence(rows)
+        assert said is not None and said.startswith("A sack counted"), said
