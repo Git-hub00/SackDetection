@@ -20,6 +20,7 @@ from typing import Any
 from uuid import uuid4
 
 import pytest
+import sqlalchemy as sa
 
 from app.models import Alert, Camera, LoadingArea, SessionRow
 from app.services import count_integrity
@@ -150,6 +151,45 @@ class TestTheLoadsPayloadCarriesTheSentence:
         rows = client.get("/api/sessions").json()["items"]
         row = next(item for item in rows if item["id"] == session_id)
         assert row["count_integrity"] is None
+
+    def test_the_sentence_lands_on_the_load_that_lost_the_count(self, client: Any) -> None:
+        """MY-12. Each sentence is filed against ITS OWN load, over a page of several.
+
+        A mutation writing every sentence against `session_ids[0]` survived the whole suite,
+        because every test of this endpoint had exactly one load on the page — so "the load
+        that lost the count" and "the first load on the page" were the same row and nothing
+        could tell them apart. On a real History page they are not: the mutation puts
+        *"check it against the weighbridge"* on a clean load and takes it off the short one,
+        which is both halves of the failure this work exists to close, at once.
+
+        The short load is deliberately NOT first. The endpoint orders `started_at DESC`, so
+        the clean load is given the later time and the order is asserted rather than assumed
+        — a test that let the two coincide again would go quietly vacuous.
+        """
+        camera_id, short_id = _seed(client.factory)
+        _, clean_id = _seed(client.factory)
+        with client.factory() as db:
+            db.execute(
+                sa.update(SessionRow)
+                .where(SessionRow.id == short_id)
+                .values(started_at=TS + timedelta(days=9))
+            )
+            db.execute(
+                sa.update(SessionRow)
+                .where(SessionRow.id == clean_id)
+                .values(started_at=TS + timedelta(days=10))
+            )
+            db.commit()
+        _lost_count(client.factory, short_id, camera_id)
+
+        items = client.get("/api/sessions").json()["items"]
+        ids = [item["id"] for item in items]
+        assert ids[0] == clean_id, "the clean load is first, or this test proves nothing"
+        assert ids[1] == short_id
+
+        by_id = {item["id"]: item["count_integrity"] for item in items}
+        assert by_id[short_id] is not None, "the load that lost the count says so"
+        assert by_id[clean_id] is None, "and the load that did not, does not"
 
     def test_an_uncertainty_on_the_load_leaves_it_null(self, client: Any) -> None:
         """A flagged crossing is not a lost count, on the wire as well as in the service."""

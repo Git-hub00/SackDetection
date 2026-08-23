@@ -17,6 +17,16 @@ import { screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import css from '../index.css?raw'
+import caveatsSrc from '../components/Caveats.tsx?raw'
+import loadTableSrc from '../components/LoadTable.tsx?raw'
+import liveLoadCardSrc from '../components/LiveLoadCard.tsx?raw'
+import loadDialogsSrc from '../components/LoadDialogs.tsx?raw'
+import cameraTileSrc from '../components/CameraTile.tsx?raw'
+import loadDetailSrc from '../pages/LoadDetail.tsx?raw'
+import cameraDetailSrc from '../pages/CameraDetail.tsx?raw'
+import loadsSrc from '../pages/Loads.tsx?raw'
+import countSheetSrc from '../countSheet.ts?raw'
+import { countSheet } from '../countSheet'
 import { AlertBanners, newestFirst, severityWords } from '../components/AlertBanners'
 import { LoadTable } from '../components/LoadTable'
 import { Alerts } from '../pages/Alerts'
@@ -521,5 +531,138 @@ describe('the rail', () => {
     // A 0 here would claim there is nothing to look at, which is a different statement
     // from "this could not be read" — the distinction the rest of the rail already makes.
     await waitFor(() => expect(alerts.textContent?.trim()).toBe('⚠ Alerts'))
+  })
+})
+
+// ── SAC-91: every surface that prints a total ──────────────────────────────
+
+/**
+ * The invariant `Caveats.tsx` asserts, checked against the source.
+ *
+ * That file's header claimed "the table, the load's page, the camera screen and the
+ * downloaded count sheet all say the same thing about the same load", and two of its own
+ * four were not wired — found by a reviewer downloading the CSV, which is the only way a
+ * missing line in a file nobody renders can be found. So the list is a table in that file
+ * now, and this reads the table out of it and checks each row, the way
+ * `test_unexplained_zero.py` reads `COUNT_NOTE_KINDS` out of the same file.
+ *
+ * Source-level on purpose. A rendering test per surface would need each screen's whole
+ * fixture set, and the failure being guarded is not "this screen renders it wrongly" — it is
+ * "this screen was never wired at all", which is exactly what an import proves or disproves.
+ * The behaviour of the component itself is tested above and below.
+ */
+describe('every surface that prints a load total carries the caveat', () => {
+  const sources: Record<string, string> = {
+    'LoadTable.tsx': loadTableSrc,
+    'LoadDetail.tsx': loadDetailSrc,
+    'countSheet.ts': countSheetSrc,
+    'CameraDetail.tsx': cameraDetailSrc,
+    'LiveLoadCard.tsx': liveLoadCardSrc,
+    'Loads.tsx': loadsSrc,
+    'LoadDialogs.tsx': loadDialogsSrc,
+    'CameraTile.tsx': cameraTileSrc,
+  }
+
+  it('names the same eight surfaces in Caveats.tsx as the code wires', () => {
+    const table = [...caveatsSrc.matchAll(/^ \* \| (?!Surface|---)(.+?) \| (.+?) \| `(.+?)` \((`.+?`)\) \|$/gm)]
+    expect(table.length).toBe(8)
+    const named = table.map((row) => row[4].replaceAll('`', ''))
+    expect(new Set(named)).toEqual(new Set(Object.keys(sources)))
+  })
+
+  it.each(Object.entries(sources))('%s renders count_integrity', (_name, src) => {
+    // The USE, not the import. The first version of this matched the bare identifier, so
+    // deleting the `<CountIntegrity …/>` from a screen left the import line behind and the
+    // test still passed — a mutation removing the camera screen's sentence survived it. A
+    // rendered tag or a called predicate is the thing that puts words in front of somebody.
+    expect(/<(CountIntegrity|ShortCountPill|LoadCaveatPills)\b|isShort\(/.test(src)).toBe(true)
+  })
+})
+
+describe('the count sheet somebody carries to the weighbridge', () => {
+  const short = (over = {}) =>
+    detail({ id: 1042, count_integrity: SHORT, net_count: 118, loaded_count: 118, ...over })
+
+  it('prints the caveat, above the final count', () => {
+    const csv = countSheet(short(), 'Main gate')
+    // The reviewer's finding, inverted: the file used to hold `final count,118` and nothing
+    // else for a load whose page read "could not be saved… check it against the weighbridge".
+    expect(csv).toContain(`about this count,"${SHORT}"`)
+    expect(csv.indexOf('about this count')).toBeLessThan(csv.indexOf('final count'))
+    expect(csv).toContain('final count,118')
+  })
+
+  it('is the server sentence verbatim, not a second wording', () => {
+    const csv = countSheet(short(), 'Main gate')
+    const line = csv.split('\n').find((row) => row.startsWith('about this count')) as string
+    expect(line.slice('about this count,'.length)).toBe(`"${SHORT}"`)
+  })
+
+  it('says nothing at all on a load whose total is whole', () => {
+    const csv = countSheet(detail({ count_integrity: null }), 'Main gate')
+    expect(csv).not.toContain('about this count')
+    expect(csv).not.toContain('weighbridge')
+  })
+})
+
+describe('the review queue distinguishes a wrong total from a red condition', () => {
+  const lost = alert({
+    id: 9001,
+    code: 'SYSTEM',
+    severity: 'red',
+    session_id: 1042,
+    message: 'Event write failed — count unchanged: connection reset by peer',
+    banner: 'System error — counts may be affected',
+    extra: { fault: 'count_write_failed', event_type: 'LOAD', track_id: 12, attempts: 5 },
+  })
+
+  const rowFor = async (rows: unknown[], id: number) => {
+    fakeApi({ '/api/alerts': rows, '/api/cameras': [] })
+    mount(<Alerts />)
+    const message = await screen.findByText(new RegExp(String(id) === '9001' ? 'Event write failed' : 'sent nothing'))
+    return message.closest('.row') as HTMLElement
+  }
+
+  it('gives a lost count the tone reserved for a wrong number', async () => {
+    const row = await rowFor([lost], 9001)
+    expect(row.querySelector('.pill--short')).not.toBeNull()
+  })
+
+  it('does NOT give a camera outage that tone', async () => {
+    // `ui.tsx`: "a tone that means 'wrong number' and is also used for 'needs a look' means
+    // neither" — and the queue was giving every red row the wrong-number tone, in the commit
+    // that wrote the rule. A camera being down is red and is not a wrong total.
+    const row = await rowFor([alert({ id: 7001, severity: 'red' })], 7001)
+    expect(row.querySelector('.pill--short')).toBeNull()
+    expect(row.querySelector('.pill--alarm')).not.toBeNull()
+  })
+
+  it('is still visibly red, so the distinction costs no urgency', () => {
+    // Both tones resolve to the danger colour. The separation is about MEANING; softening a
+    // real red would be a worse fix than the collapse it replaces.
+    expect(css).toMatch(/\.pill--alarm\{color:var\(--danger\)/)
+  })
+
+  it('names which sack went missing, and how many attempts failed', async () => {
+    const row = await rowFor([lost], 9001)
+    // `extra.track_id` and `extra.event_type` had no consumer at all: on the wire, absent
+    // from the client type, read by nothing. The event never landed, so this row is the only
+    // record that the sack existed.
+    expect(row.textContent).toContain('a sack going on, tracked as 12')
+    expect(row.textContent).toContain('5 attempts to save it failed')
+  })
+
+  it('says a recovered write is recovered, so the queue is not read as eight short loads', async () => {
+    const row = await rowFor(
+      [{ ...lost, extra: { ...lost.extra, resolved_at: at('07:02') } }],
+      9001,
+    )
+    expect(row.textContent).toContain('no longer short by it')
+    expect(row.textContent).not.toContain('total is short by it')
+  })
+
+  it('says an unrecovered one is still short', async () => {
+    const row = await rowFor([lost], 9001)
+    expect(row.textContent).toContain('total is short by it')
   })
 })

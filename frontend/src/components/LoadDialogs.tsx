@@ -11,6 +11,7 @@ import { useState, type ReactNode } from 'react'
 import type { SessionDetail, SessionSummary } from '../api/client'
 import { watching, type CategoryKey } from '../categories'
 import { countedByCameras, dur, hhmm, loadCount, loadRef, minutesSince, nfmt } from '../format'
+import { CountIntegrity } from './Caveats'
 import { Btn, KV, Modal, Note } from './ui'
 import { NOTHING_TICKED, WhatToCount } from './WhatToCount'
 
@@ -107,6 +108,11 @@ export function FinishLoadDialog({
         </span>
         <span className="stat-value num">{nfmt(loadCount(load))}</span>
         <span className="stat-note">sacks · running {dur(minutesSince(load.started_at))}</span>
+        {/* The last moment before the number becomes the load's record. Asking "save the
+            count?" over a total known to be short, with nothing saying so, is the worst
+            placement of this silence in the product: everywhere else the operator can still
+            go and look, and here they are being asked to commit. */}
+        <CountIntegrity load={load} />
       </div>
       <p style={{ margin: 'var(--s3) 0 0' }}>Finish this load and save the count?</p>
       {error && <Note>{error}</Note>}

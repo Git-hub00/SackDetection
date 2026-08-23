@@ -235,27 +235,34 @@ def _count_integrity(db: Session, session_ids: list[int]) -> dict[int, str]:
     History screen shows a page of loads and a per-row query there is the difference
     between a page that loads and one that times out on a year of them.
 
-    The SQL narrows to SYSTEM to keep the result small — a History page of 50 loads with
-    uncertainties on them would otherwise load every one of those rows to throw them away.
-    It is deliberately **not** the correctness guard, and a mutation says so: removing this
-    `where` breaks no test, because `count_integrity.is_count_write_failure` checks the code
-    again in Python and that check is what the tests pin. The doubled guard is the pattern
-    `counting_region.py` states in its case 4 — the belt is here because the braces are one
-    edit from being cut — and naming which of the two is load-bearing is the point of
-    writing it down.
+    **There used to be a second `where Alert.code == "SYSTEM"` here, and it is gone.**
 
-    What the correctness guard buys: a load's uncertainties never reach this sentence. Those
-    say an event inside the count is doubtful; this says the count is short. Collapsing them
+    The docstring that shipped with it said the code check in Python "is what the tests pin"
+    and that this `where` was therefore free. Both halves were false: a mutation dropping
+    the Python check survived the suite twice, and a mutation dropping this `where` survived
+    it as well. Two guards for one rule, neither of them pinned, each one's justification
+    resting on the other being tested — which is how a rule ends up enforced nowhere.
+
+    So there is one guard now, in `count_integrity.is_count_write_failure`, and
+    `test_alert_surface.py` pins it: an alert carrying the count-write marker under another
+    code must not put "check the weighbridge" on a load. That is where the guard belongs,
+    because that predicate is also called over rows this query never selected — from the
+    detail serialiser, and from anything that later reads a load's alerts.
+
+    The perf argument for narrowing in SQL does not survive contact with the numbers either.
+    `session_id IN (...)` is the selective predicate — at most `per_page` loads' alerts, and
+    a load carries a handful — so the codes thrown away in Python are a handful of rows on a
+    query that was always going to run. Buying that back by keeping an untested copy of a
+    correctness rule is the trade `ops/find-camera.sh` made three times last night.
+
+    What the one guard buys: a load's uncertainties never reach this sentence. Those say an
+    event inside the count is doubtful; this says the count is missing one. Collapsing them
     would put "check the weighbridge" on every ambiguous crossing, and a mark on every load
     is worth exactly what no mark is worth.
     """
     if not session_ids:
         return {}
-    rows = (
-        db.execute(select(Alert).where(Alert.session_id.in_(session_ids), Alert.code == "SYSTEM"))
-        .scalars()
-        .all()
-    )
+    rows = db.execute(select(Alert).where(Alert.session_id.in_(session_ids))).scalars().all()
     grouped: dict[int, list[Alert]] = {}
     for row in rows:
         if row.session_id is not None:

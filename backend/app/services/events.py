@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any, Literal, Protocol, cast
 
 import structlog
@@ -24,6 +24,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.models import Alert, CountEvent, SessionRow
+from app.services import count_integrity
 from app.services.count_integrity import COUNT_WRITE_FAULT
 from app.services.counts import (
     final_count_sql,
@@ -121,6 +122,14 @@ COUNTABLE_SESSION_STATUSES = ("ACTIVE", "DEPARTING", "PROCESSING")
 WS_EVENTS_CHANNEL = "ws:events"
 
 DEDUP_CONSTRAINT = "uq_count_events_dedup"
+
+#: Appended to a count-write alert's message once the retry for that sack lands — SAC-91.
+#: Appended rather than substituted so the row still reads as the failure it records, and so
+#: `count_integrity.COUNT_WRITE_MESSAGE_PREFIX` still recognises the legacy shape. A reviewer
+#: working the FS-604 queue needs to be able to tell the episodes that recovered from the
+#: ones that did not; the load's own page distinguishes them already, and the queue must not
+#: be the surface that cannot.
+RETRY_RECOVERED_SUFFIX = " — retried and stored, this load's total is no longer short by it"
 
 
 class CommitSink:
@@ -311,6 +320,13 @@ class EventCommitter(CommitSink):
                 track_id=draft.track_id,
                 type=draft.type,
             )
+            # SAC-91. `duplicate` is FS-304 stating this event IS durably stored — the
+            # first attempt landed while the caller saw a failure, or another retry got
+            # there. Either way the count is in the database and the load must stop
+            # saying it is short. This is the answer `_drain_retry_queue` gets most often
+            # on a recovered draft, so leaving it out would leave the flag standing on
+            # exactly the loads that recovered.
+            self._resolve_system_alert(draft)
             return CommitResult(status="duplicate")
         except Exception as exc:
             session.rollback()
@@ -320,6 +336,9 @@ class EventCommitter(CommitSink):
         finally:
             session.close()
 
+        # SAC-91. Before the publish, so a dashboard woken by the count message re-reads a
+        # load whose flag is already cleared rather than one that still claims to be short.
+        self._resolve_system_alert(draft)
         counters = self._read_counters(draft.session_id)
         self._publish(draft, counters)
         return CommitResult(
@@ -404,16 +423,99 @@ class EventCommitter(CommitSink):
             # dashboard resyncs on reconnect (FS-707).
             log.warning("event_publish_failed", error=str(exc), session_id=draft.session_id)
 
+    def _outstanding_alert_query(self, draft: EventDraft) -> Any:
+        """The still-unresolved count-write alert for THIS sack, if one was already written.
+
+        Keyed on the FS-304 dedup quadruple — session, camera, event type, track — because
+        that is the definition of "the same event" everywhere else in this file. The UNIQUE
+        constraint on `count_events` would refuse a second insert for this quadruple as a
+        duplicate; a second ALERT row for it is the same claim in the other direction, and
+        reporting one lost sack as several is the SAC-91 defect.
+
+        ``resolved_at IS NULL`` is part of the key, not a filter over the answer. A sack
+        that failed, was recovered by a retry, and then failed again on a later crossing is
+        a second episode and deserves its own row — the same rule `alerts.open_alert`
+        follows for a condition that ends and recurs.
+
+        `camera_id` is compared with `is_(None)` when it is None for the reason
+        `AlertService._find_open` gives: an upload or catch-up replay has no camera, and a
+        truthiness test would fold two cameras' losses into one row.
+        """
+        query = select(Alert).where(
+            Alert.session_id == draft.session_id,
+            Alert.code == "SYSTEM",
+            Alert.extra["fault"].astext == COUNT_WRITE_FAULT,
+            Alert.extra[count_integrity.EVENT_TYPE].astext == str(draft.type),
+            Alert.extra[count_integrity.TRACK_ID].astext == str(draft.track_id),
+            Alert.extra[count_integrity.RESOLVED_AT].astext.is_(None),
+        )
+        if draft.camera_id is None:
+            return query.where(Alert.camera_id.is_(None))
+        return query.where(Alert.camera_id == draft.camera_id)
+
     def _raise_system_alert(self, draft: EventDraft, exc: Exception) -> None:
+        """One row per lost sack, updated on every re-attempt — SAC-91.
+
+        `SackPipeline._drain_retry_queue` re-attempts every queued draft once per frame, and
+        this is called from every failure. Inserting a row each time meant one lost sack
+        wrote one row per frame until the queue drained, and `count_integrity` — which
+        counted rows — told the operator *"5 sacks counted on this load could not be
+        saved"* for a single sack. Six rows in 69 seconds were measured on one pilot
+        session. The retry is FSD §13 and is correct; this reporting was not.
+
+        So a repeat failure of the same draft UPDATES the row already standing for it. The
+        message is refreshed because the newest exception is the useful one (a connection
+        refused that becomes a disk-full is news), and ``attempts`` records how many times
+        it has been tried — the number that was previously being read as a sack count.
+
+        ``started_at`` is deliberately NOT moved: it is the moment the sack was lost, and a
+        row whose timestamp crept forward with each retry would make the queue unreadable
+        about when the load actually went short.
+
+        `reviewed_at` is left exactly as it is, for the reason `close_alert` gives: somebody
+        having looked at this episode is not undone by the machine trying again.
+        """
+        message = f"Event write failed — count unchanged: {exc}"
         try:
             with self._factory() as session:
+                existing = (
+                    session.execute(
+                        self._outstanding_alert_query(draft).order_by(Alert.started_at.asc())
+                    )
+                    .scalars()
+                    .first()
+                )
+                if existing is not None:
+                    # Reassigned rather than mutated in place: `extra` is a plain JSONB
+                    # column, so SQLAlchemy sees no change to a dict that was edited
+                    # through its own reference and the UPDATE is never emitted. That
+                    # failure is silent — the commit succeeds and nothing is written.
+                    extra = dict(existing.extra or {})
+                    attempts = extra.get(count_integrity.ATTEMPTS)
+                    extra[count_integrity.ATTEMPTS] = (
+                        attempts + 1
+                        if isinstance(attempts, int) and not isinstance(attempts, bool)
+                        else 2
+                    )
+                    extra["last_attempt_at"] = draft.ts.isoformat()
+                    existing.extra = extra
+                    existing.message = message
+                    session.commit()
+                    log.info(
+                        "count_write_alert_coalesced",
+                        session_id=draft.session_id,
+                        alert_id=existing.id,
+                        track_id=draft.track_id,
+                        attempts=extra[count_integrity.ATTEMPTS],
+                    )
+                    return
                 session.add(
                     Alert(
                         session_id=draft.session_id,
                         camera_id=draft.camera_id,
                         code="SYSTEM",
                         severity="red",
-                        message=f"Event write failed — count unchanged: {exc}",
+                        message=message,
                         started_at=draft.ts,
                         # Closed as written: the write failed at this instant and is
                         # not an ongoing condition. Left open, every transient blip
@@ -428,14 +530,18 @@ class EventCommitter(CommitSink):
                         ended_at=draft.ts,
                         # The structural marker `count_integrity` keys on, so the
                         # load's sentence does not depend on parsing the message
-                        # above. `type` and `track_id` are here because a reviewer
-                        # reading the queue needs to know WHICH count went missing,
-                        # and this row is the only record of it — the event never
-                        # landed, so there is nothing in `count_events` to join to.
+                        # above. `event_type` and `track_id` name WHICH count went
+                        # missing — this row is the only record of it, because the
+                        # event never landed and there is nothing in `count_events`
+                        # to join to — and they are also the identity this fault is
+                        # coalesced and counted on, so a lost sack is reported once
+                        # however many times it is retried.
                         extra={
                             "fault": COUNT_WRITE_FAULT,
-                            "event_type": str(draft.type),
-                            "track_id": draft.track_id,
+                            count_integrity.EVENT_TYPE: str(draft.type),
+                            count_integrity.TRACK_ID: draft.track_id,
+                            count_integrity.ATTEMPTS: 1,
+                            "last_attempt_at": draft.ts.isoformat(),
                         },
                     )
                 )
@@ -444,6 +550,56 @@ class EventCommitter(CommitSink):
             # DB fully down: the failure is already in the structured log;
             # recovery (FS-1101) reconciles from durable events on restart.
             log.error("system_alert_write_failed", session_id=draft.session_id)
+
+    def _resolve_system_alert(self, draft: EventDraft) -> None:
+        """The count for this sack is durable now — stop the load claiming it is short.
+
+        SAC-91's second half. A retry that succeeded left the alert standing, so the load's
+        page went on saying its total was low over a total that was by then correct: the
+        same class of untruth as the silence this whole area exists to close, and it also
+        destroyed the argument `Caveats.tsx` used to justify showing this one caveat in red
+        — that the total "*is* smaller than what was observed, by a known mechanism". Once
+        the retry lands, it is not.
+
+        Called on `committed` and on `duplicate`. Duplicate is FS-304 saying the event is
+        already stored — either the first attempt landed while this caller saw a failure, or
+        another retry got there — and in both cases the count is in the database, which is
+        the only question this answers.
+
+        The ROW is kept and stamped rather than deleted or closed. FS-604 says nothing
+        auto-expires from the queue, and "a write failed and the retry recovered it" is an
+        episode worth a reviewer's eyes; what it is not is a reason to send somebody to the
+        weighbridge. `ended_at` is untouched because it already equals `started_at` — the
+        failure was always a moment, and this is not the moment ending.
+
+        Best effort, and silent about its own failure beyond a log line, for the same reason
+        `_raise_system_alert` is: the count is durably stored either way, and a commit must
+        not fail because the bookkeeping behind it did.
+        """
+        try:
+            with self._factory() as session:
+                rows = list(session.execute(self._outstanding_alert_query(draft)).scalars().all())
+                if not rows:
+                    return
+                stamp = datetime.now(UTC).isoformat()
+                for row in rows:
+                    extra = dict(row.extra or {})
+                    extra[count_integrity.RESOLVED_AT] = stamp
+                    row.extra = extra
+                    # Appended, so the row still reads as the failure it records and the
+                    # `COUNT_WRITE_MESSAGE_PREFIX` fallback still recognises it. A reviewer
+                    # opening the queue needs to know this one came back.
+                    if RETRY_RECOVERED_SUFFIX not in row.message:
+                        row.message = f"{row.message}{RETRY_RECOVERED_SUFFIX}"
+                session.commit()
+                log.info(
+                    "count_write_alert_resolved",
+                    session_id=draft.session_id,
+                    track_id=draft.track_id,
+                    rows=len(rows),
+                )
+        except Exception as exc:  # noqa: BLE001 - the count is durable; this is bookkeeping
+            log.warning("system_alert_resolve_failed", session_id=draft.session_id, error=str(exc))
 
 
 def recompute_all_counters(session: Session, session_id: int) -> dict[str, int]:

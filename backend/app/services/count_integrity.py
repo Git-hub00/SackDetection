@@ -14,6 +14,56 @@ the load's total was low, and the number an operator acted on looked exactly lik
 that was right. That is the one failure this project ranks above every other: a wrong figure
 with nothing on screen to say it is wrong, because nobody goes looking.
 
+## One sack, one row — SAC-91
+
+The first version of this file counted **alert rows** and called them sacks. It was wrong,
+and wrong in the direction that matters: it turned a silent wrong count into a *stated* one
+that was wrong in a new way.
+
+`SackPipeline._drain_retry_queue` re-attempts every queued draft **once per frame**, and each
+re-attempt that fails calls `EventCommitter._raise_system_alert` again. So one lost sack wrote
+one alert row per frame until the queue drained, and a load that lost a single sack said
+*"5 sacks counted on this load could not be saved"*. Measured on the deployed pilot: six rows
+inside 69 seconds on one session — the retry pattern, not six sacks. An operator taking that
+to the weighbridge is hunting five sacks that were never lost, which is a worse position than
+the silence it replaced, because now there is a number to trust.
+
+The retry mechanism (FSD §13) is correct. It was the reporting that multiplied. Two changes
+close it, and both live on the writer's side rather than being patched over here:
+
+* **`_raise_system_alert` coalesces.** A repeat failure of the same draft UPDATES the row it
+  already wrote — bumping ``extra["attempts"]`` and refreshing the message — instead of
+  inserting a second one. The identity it folds on is ``(session, camera, event_type,
+  track_id)``: exactly the quadruple `count_events`' FS-304 UNIQUE constraint calls one
+  event. If the database would refuse the second insert as the same sack, this must not
+  report it as two.
+* **This module counts DISTINCT SACKS, never rows.** Coalescing alone would still be one row
+  per sack per *worker restart* — the queue is in memory, so a restarted worker re-attempts
+  from the FSM instead and can write a fresh row. Counting the identities rather than the
+  rows makes the number right whatever the writer did, which is where a count belongs.
+
+`extra["track_id"]` and ``extra["event_type"]`` are what make that possible, and this is the
+consumer they were missing. A row that carries neither cannot be attributed to a sack at all
+— see the lower-bound wording below.
+
+## What is outstanding, not what ever failed — SAC-91
+
+The second half of the same defect: a retry that SUCCEEDS left the load flagged for ever,
+over a total that was by then correct. The load's page said the figure was short while the
+figure was right, which is the same class of lie as saying nothing, and it also destroyed the
+argument `Caveats.tsx` used to justify departing from its own "no red" rule — that the total
+"*is* smaller than what was observed, by a known mechanism". After a landed retry that is
+simply false.
+
+So `EventCommitter` stamps ``extra["resolved_at"]`` when the count for that sack becomes
+durable — on a `committed` retry and on a `duplicate`, which is the FS-304 way of saying it
+was already stored — and **the sentence is derived from what is still outstanding**, not from
+what ever failed.
+
+The ROW stays in the FS-604 queue with its resolution written on it. FS-604 says nothing
+auto-expires, and "a write failed and the retry recovered it" is a real episode a reviewer
+should see; what it is not is a reason to tell a weighbridge that today's total is wrong.
+
 ## Why the sentence is composed here rather than read off the alert
 
 The alert's own ``message`` is the machine record — ``"Event write failed — count
@@ -48,25 +98,32 @@ stop saying so because the process that wrote its alert was an older build. An u
 row costs a missing sentence on a load that is genuinely short — the exact failure being
 closed.
 
+**Those legacy rows are also why the sentence has a lower-bound form.** A row with no
+``track_id`` cannot be attributed to a sack, so a load carrying them cannot be told how many
+sacks it lost — and the honest thing is to say so rather than to count the rows, which is the
+very mistake SAC-91 exists to undo. The pilot's own table proves the case: six rows, ``extra``
+NULL on every one of them, and nothing stored that could settle whether that was one sack or
+six.
+
 ## What it deliberately does NOT do
 
-**It says nothing about a clean load.** No alerts, or alerts that are not count-write
-failures, and the sentence is ``None`` — not "0 counts were lost", not a green tick. A page
-that marks every load trains the mill to scroll past the mark, and then the one that matters
-is invisible for the same reason it was before. `test_alert_surface.py` fails if a load with
-no such alert gains any sentence at all.
+**It says nothing about a clean load.** No alerts, alerts that are not count-write failures,
+or count-write failures whose retries all landed, and the sentence is ``None`` — not "0 counts
+were lost", not a green tick. A page that marks every load trains the mill to scroll past the
+mark, and then the one that matters is invisible for the same reason it was before.
+`test_alert_surface.py` fails if a load with no outstanding failure gains any sentence at all.
 
-**It does not claim the total is short by exactly N.** One alert row is one failed *attempt*,
-and FSD §13's retry queue re-attempts the draft: an attempt that failed and then landed
-leaves the row behind as a record of the attempt with the count correct. So the sentence says
-what is certainly true — counts here were made and could not be saved, so this total may be
-lower than what was counted — and names how many attempts failed. Claiming a precise
-shortfall would be a number nobody measured, which is the thing this file exists to refuse.
+**It does not name a shortfall it cannot support.** Where every outstanding failure carries a
+sack identity the count is exact, because the identities are what is being counted. Where any
+of them does not, the number becomes a floor and the sentence says the record does not settle
+it. Claiming a precise shortfall over rows that cannot supply one is what this file got wrong
+the first time.
 """
 
 from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Protocol
 
@@ -78,29 +135,56 @@ COUNT_WRITE_FAULT = "count_write_failed"
 #: the marker existed — see the module docstring.
 COUNT_WRITE_MESSAGE_PREFIX = "Event write failed"
 
+#: ``extra`` keys on a count-write failure row. Named here rather than spelled as literals
+#: at each end, because the writer (`services.events`) and the two readers (this module and
+#: the FS-604 queue's serialiser) have to agree on them exactly, and a typo in one of three
+#: string literals is a channel that silently carries nothing — the shape of failure this
+#: whole area exists to close.
+TRACK_ID = "track_id"
+EVENT_TYPE = "event_type"
+#: When the count for this sack became durable — a landed retry, or a `duplicate` answer,
+#: which is FS-304 saying it was already stored. Its presence is what takes the row out of
+#: the load's sentence while leaving it in the review queue.
+RESOLVED_AT = "resolved_at"
+#: How many times the write for this one sack has been attempted and failed. The number the
+#: first version of this file mistook for a number of sacks.
+ATTEMPTS = "attempts"
+
 
 class AlertRow(Protocol):
-    """The three fields read off an alert row.
+    """The fields read off an alert row.
 
     A protocol rather than an import of the ORM class: this is called from the API
     serialiser over rows it already holds, and from tests over plain objects. Nothing here
     needs a database session.
+
+    ``camera_id`` is part of the sack identity below and so is part of this contract.
     """
 
     code: str
     message: str
     started_at: datetime
+    camera_id: int | None
     extra: dict | None
+
+
+#: One lost sack, identified the way `count_events` identifies one event: the FS-304 dedup
+#: quadruple minus the session, which is already the grouping key everywhere this is used.
+SackKey = tuple[int | None, str, int]
 
 
 def is_count_write_failure(row: AlertRow) -> bool:
     """True for an alert that says a decided count could not be written.
 
-    ``code == "SYSTEM"`` is checked as well as the marker, not instead of it. SYSTEM is the
-    FS-601 code for three unrelated faults (FS-905 storage thresholds, FS-305 write
-    failures, FS-504 clock skew), so the code alone is not the fault; and a marker without
+    ``code == "SYSTEM"`` is the guard, and it is the ONLY one — see `_count_integrity` in
+    `api/routers/sessions.py`, which used to repeat it in SQL and no longer does. SYSTEM is
+    the FS-601 code for three unrelated faults (FS-905 storage thresholds, FS-305 write
+    failures, FS-504 clock skew), so the code alone is not the fault; and the marker without
     the code would let a future writer file this fault under a code whose banner contradicts
-    it.
+    it, or — the case actually worth pinning — let a load's *uncertainties* reach a sentence
+    that says its total is short. Those say an event inside the count is doubtful; this says
+    the count is missing one. `test_alert_surface.py` pins that this check is what separates
+    them, over a row carrying the marker under another code.
     """
     if row.code != "SYSTEM":
         return False
@@ -110,25 +194,112 @@ def is_count_write_failure(row: AlertRow) -> bool:
     return row.message.startswith(COUNT_WRITE_MESSAGE_PREFIX)
 
 
+def is_outstanding(row: AlertRow) -> bool:
+    """True for a count-write failure whose count is still not stored.
+
+    The whole difference between "this load lost a sack" and "this load lost a sack and got
+    it back". Only the first belongs under a total.
+    """
+    if not is_count_write_failure(row):
+        return False
+    return (row.extra or {}).get(RESOLVED_AT) in (None, "")
+
+
+def sack_key(row: AlertRow) -> SackKey | None:
+    """Which sack this row is about, or None when the row cannot say.
+
+    None for the legacy rows described in the module docstring — written before ``extra``
+    carried anything — and for any future writer that forgets the identity. It is returned
+    rather than guessed, because a guess here becomes a number on a count sheet.
+    """
+    extra = row.extra or {}
+    track = extra.get(TRACK_ID)
+    event_type = extra.get(EVENT_TYPE)
+    if not isinstance(track, int) or isinstance(track, bool):
+        return None
+    if not isinstance(event_type, str) or event_type == "":
+        return None
+    return (row.camera_id, event_type, track)
+
+
 def count_write_failures(rows: Iterable[AlertRow]) -> list[AlertRow]:
-    """This load's count-write failures, oldest first."""
+    """This load's count-write failures, oldest first — resolved ones included.
+
+    The FS-604 queue's view: every episode, whether or not the retry recovered it.
+    """
     return sorted(
         (row for row in rows if is_count_write_failure(row)), key=lambda row: row.started_at
     )
 
 
+@dataclass(frozen=True)
+class Outstanding:
+    """What is still missing from this load's total.
+
+    ``sacks`` is a count of distinct sacks, never of alert rows. ``exact`` is False when at
+    least one outstanding row carried no sack identity, which makes ``sacks`` a floor and
+    changes the sentence to say so.
+    """
+
+    sacks: int
+    exact: bool
+
+    def __bool__(self) -> bool:
+        return self.sacks > 0
+
+
+def outstanding(rows: Iterable[AlertRow]) -> Outstanding:
+    """The distinct sacks this load has counted and not stored.
+
+    Rows that carry an identity collapse onto it however many of them there are — that is
+    the whole point, and it is what makes the answer independent of how many times the retry
+    queue ran. Rows that carry none cannot be told apart from each other, so together they
+    contribute exactly one to the floor: they are known to be at least one lost sack and
+    known not to settle how many.
+    """
+    identified: set[SackKey] = set()
+    unidentified = 0
+    for row in rows:
+        if not is_outstanding(row):
+            continue
+        key = sack_key(row)
+        if key is None:
+            unidentified += 1
+        else:
+            identified.add(key)
+    if unidentified == 0:
+        return Outstanding(sacks=len(identified), exact=True)
+    return Outstanding(sacks=len(identified) + 1, exact=False)
+
+
+#: The two halves every form of the sentence ends with. One string so a reworded direction
+#: cannot end up on the load's page and not on the count sheet.
+_DIRECTION = (
+    "Check it against the weighbridge before you use this figure, "
+    "and see Alerts for what failed and when."
+)
+
+
 def sentence(rows: Sequence[AlertRow]) -> str | None:
     """The load's count-integrity sentence, or None when there is nothing to say."""
-    failures = count_write_failures(rows)
-    if not failures:
+    missing = outstanding(rows)
+    if not missing:
         return None
+    if missing.exact:
+        subject = (
+            "A sack counted on this load could not be saved"
+            if missing.sacks == 1
+            else f"{missing.sacks} sacks counted on this load could not be saved"
+        )
+        return f"{subject}, so this total may be lower than what was counted. {_DIRECTION}"
+    # The floor form. It names what is certain — at least this many — and says outright that
+    # the record cannot settle the rest, rather than counting rows and calling them sacks.
     subject = (
-        "A sack counted on this load could not be saved"
-        if len(failures) == 1
-        else f"{len(failures)} sacks counted on this load could not be saved"
+        "At least one sack counted on this load could not be saved"
+        if missing.sacks == 1
+        else f"At least {missing.sacks} sacks counted on this load could not be saved"
     )
     return (
-        f"{subject}, so this total may be lower than what was counted. "
-        "Check it against the weighbridge before you use this figure, "
-        "and see Alerts for what failed and when."
+        f"{subject}, and the record does not say how many. "
+        f"This total may be lower than what was counted. {_DIRECTION}"
     )

@@ -42,7 +42,7 @@
 
 import { useMemo, useState } from 'react'
 import { Link } from 'react-router-dom'
-import { api, type Alert } from '../api/client'
+import { COUNT_WRITE_FAULT, api, type Alert } from '../api/client'
 import { severityWords } from '../components/AlertBanners'
 import { Btn, Card, CardBody, CardHead, Chip, EmptyBecause, Pill } from '../components/ui'
 import { dayIndex, dayLabel, dayShort, hhmm, loadRef } from '../format'
@@ -66,6 +66,56 @@ const SITE_WIDE = 'The whole site'
 /** Every code present in what came back, so the filter offers what exists and not a
  *  hard-coded catalogue that could drift from the server's. */
 const codesIn = (alerts: Alert[]): string[] => [...new Set(alerts.map((a) => a.code))].sort()
+
+/**
+ * Whether this row says a decided count could not be stored — FS-305.
+ *
+ * The same structural marker `count_integrity.is_count_write_failure` keys on, and the same
+ * `code === 'SYSTEM'` guard for the same reason: SYSTEM covers three unrelated faults, so
+ * the marker alone is not the fault, and an uncertainty carrying it must not be dressed as
+ * a lost count. Read here rather than re-derived from the message, because the message ends
+ * in a driver's exception and matching on it is what a rewording silently breaks.
+ */
+const isLostCount = (alert: Alert): boolean =>
+  alert.code === 'SYSTEM' && alert.extra?.fault === COUNT_WRITE_FAULT
+
+/**
+ * WHICH sack this row is about, in words — the consumer `extra.track_id` never had.
+ *
+ * The event never landed, so this row is the only record that the sack existed: there is
+ * nothing in `count_events` to join to. A reviewer working the queue has to be able to say
+ * which crossing to go and look at, and until this rendered them the fields were on the
+ * wire, undeclared in `client.ts`, and read by nothing.
+ *
+ * `attempts` is here too, and it is the number this whole ticket is about: it is what the
+ * load's sentence used to be counting when it reported one lost sack as five. Named as
+ * attempts, where it is true.
+ */
+function lostCountDetail(alert: Alert): string | null {
+  if (!isLostCount(alert)) return null
+  const extra = alert.extra ?? {}
+  const parts: string[] = []
+  if (typeof extra.track_id === 'number') {
+    const what =
+      extra.event_type === 'REMOVE'
+        ? 'a sack coming off'
+        : extra.event_type === 'LOAD'
+          ? 'a sack going on'
+          : 'a sighting'
+    parts.push(`${what}, tracked as ${extra.track_id}`)
+  }
+  if (typeof extra.attempts === 'number' && extra.attempts > 1)
+    parts.push(`${extra.attempts} attempts to save it failed`)
+  // The half a reviewer most needs and the queue could not previously show: whether the
+  // retry got it back. Without this, every recovered write sits here looking like a load
+  // that is still short — and the operator has no way to tell which are which.
+  parts.push(
+    typeof extra.resolved_at === 'string' && extra.resolved_at !== ''
+      ? 'a later attempt saved it — this load’s total is no longer short by it'
+      : 'it is still not saved — this load’s total is short by it',
+  )
+  return parts.length === 0 ? null : parts.join(' · ')
+}
 
 export function Alerts() {
   const queue = useUnreviewedAlerts()
@@ -236,6 +286,9 @@ export function Alerts() {
                           needs to know before deciding what to do about it. */}
                       {alert.ended_at === null && ' · still happening'}
                     </div>
+                    {lostCountDetail(alert) !== null && (
+                      <div className="sub">{lostCountDetail(alert)}</div>
+                    )}
                     {failed[alert.id] !== undefined && (
                       <div className="sub">
                         That could not be marked as looked at: {failed[alert.id]}. It is still
@@ -243,7 +296,23 @@ export function Alerts() {
                       </div>
                     )}
                   </div>
-                  <Pill tone={alert.severity === 'red' ? 'short' : 'idle'}>{severity.word}</Pill>
+                  {/* `short` ONLY for a lost count. `ui.tsx` reserves that tone for "the
+                      number beside this is WRONG" and says outright that reusing it for
+                      "have a look at this" makes it mean neither — and this line was doing
+                      exactly that for every red row, in the commit that wrote the rule. A
+                      camera outage and a full disk are red conditions, not wrong totals, so
+                      they take `alarm`: the same red weight, a different claim. */}
+                  <Pill
+                    tone={
+                      isLostCount(alert)
+                        ? 'short'
+                        : alert.severity === 'red'
+                          ? 'alarm'
+                          : 'idle'
+                    }
+                  >
+                    {severity.word}
+                  </Pill>
                   <Btn size="sm" disabled={busy === alert.id} onClick={() => review(alert)}>
                     {busy === alert.id ? 'Marking…' : 'Mark reviewed'}
                   </Btn>

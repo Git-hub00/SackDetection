@@ -13,6 +13,7 @@
 import { useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { api, type SessionSummary } from '../api/client'
+import { CountIntegrity } from '../components/Caveats'
 import { CountingPill } from '../components/CountingPill'
 import { LoadTable } from '../components/LoadTable'
 import { LoadActionDialogs, finishedWords, useLoadActions } from '../components/LoadActions'
@@ -116,6 +117,11 @@ export function Loads() {
                     sacks so far · started {hhmm(load.started_at)} · running{' '}
                     {dur(minutesSince(load.started_at, now))}
                   </span>
+                  {/* The running card prints a total, so it carries the caveat — the rule
+                      `Caveats.tsx` states and four surfaces including this one did not keep.
+                      The table below it marks short rows already; a card above the table
+                      showing the same load clean would contradict it on one screen. */}
+                  <CountIntegrity load={load} />
                 </div>
                 <div style={{ marginLeft: 'auto', display: 'flex', gap: 'var(--s2)' }}>
                   <Btn disabled={!camera} onClick={() => camera && navigate(`/cameras/${camera.id}`)}>

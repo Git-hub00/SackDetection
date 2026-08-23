@@ -12,8 +12,41 @@
  * exclamation, and nothing about how wrong the number might be — a gap says what is missing,
  * and stops.
  *
- * One file so the words exist once. The table, the load's page, the camera screen and the
- * downloaded count sheet all say the same thing about the same load.
+ * One file so the words exist once, and **every surface that prints a load's total reads it**
+ * — an invariant this header used to assert and the code did not keep. A reviewer downloaded
+ * the count sheet for a load whose page read *"5 sacks… Check it against the weighbridge"*
+ * and got `final count,118` and nothing else: the one surface with no caveat was the sheet
+ * somebody carries to the weighbridge, which already carried the other three facts. The
+ * camera screen was unmarked too, and so were the dashboard's live card, the Loads running
+ * card, the Finish dialog and the camera grid tile.
+ *
+ * So the list is written down, and it is the whole list:
+ *
+ * | Surface | What it shows | Component |
+ * |---|---|---|
+ * | Loads table | pill on the row | `LoadCaveatPills` (`LoadTable.tsx`) |
+ * | A load's own page | full sentence under the figure | `CountIntegrity` (`LoadDetail.tsx`) |
+ * | The downloaded count sheet | an `about this count` line | `countSheet` (`countSheet.ts`) |
+ * | The camera screen | full sentence under the figure | `CountIntegrity` (`CameraDetail.tsx`) |
+ * | The dashboard's live card | full sentence under the figure | `CountIntegrity` (`LiveLoadCard.tsx`) |
+ * | The Loads running card | full sentence under the figure | `CountIntegrity` (`Loads.tsx`) |
+ * | The Finish dialog | full sentence under the figure | `CountIntegrity` (`LoadDialogs.tsx`) |
+ * | The camera grid tile | pill beside the count | `ShortCountPill` (`CameraTile.tsx`) |
+ *
+ * `frontend/src/__tests__/alerts.test.tsx` asserts that table against the components, so a
+ * surface added later without a caveat fails a test rather than being found by a reviewer
+ * with a CSV.
+ *
+ * **Nothing that prints a load's total is exempt from THIS caveat**, and the rule is narrower
+ * than it sounds. The two coverage facts above are not on every one of these surfaces and are
+ * not meant to be — a gap and a pre-loaded truck change how to read a figure, and there are
+ * places (a grid tile, a modal) with room for a number and not for three sentences. This one
+ * says the figure is WRONG, so the test it has to pass is only "does this surface show a
+ * total", and all eight do.
+ *
+ * The Dashboard's banner strip is deliberately NOT on the list and cannot be: a count-write
+ * failure is written CLOSED, so FS-602's `ended_at IS NULL` strip can never carry it. That is
+ * precisely why the live card beneath the strip has to.
  */
 
 import type { SessionDetail, SessionNote, SessionSummary } from '../api/client'
@@ -116,7 +149,7 @@ export const FLAGGED_EVENT_NOTE_KINDS = [
  * that is the one ranked worst, because nobody goes looking for a wrong number that does not
  * announce itself.
  *
- * ## Why this one is red when the four above it are not
+ * ## Why this one is red when the four above it are not — re-argued, SAC-91
  *
  * The rule at the top of this file — "No red, no banner, no exclamation, and nothing about
  * how wrong the number might be" — was written against a **precision figure and a quality
@@ -126,27 +159,68 @@ export const FLAGGED_EVENT_NOTE_KINDS = [
  *
  * This is not that. The cameras saw the sack, the system decided it, and then lost it. The
  * total is not a complete measurement of what was observed — it is smaller than what was
- * observed, by a known mechanism. FS-601 rates that `red` and `ux-design.md` §1.3 requires
- * degradation to carry a persistent visual marker, so it gets the severity colour the alert
- * itself has. It is the only caveat that does, and no other may take it: a colour that means
- * "this number is wrong" and is also used for "have a look at this" means neither.
+ * observed, by a known mechanism.
+ *
+ * **That sentence was false when it was first written here, and the fix is what makes it
+ * true.** The sentence used to be derived from every count-write alert a load had ever
+ * carried, so a retry that SUCCEEDED left the load red for ever over a total that was by
+ * then correct — and "it *is* smaller than what was observed" is exactly the claim a
+ * recovered retry falsifies. Red rested on an argument the code did not support.
+ *
+ * It is derived from what is **currently outstanding** now (`count_integrity.is_outstanding`,
+ * and `EventCommitter` stamps `resolved_at` when the retry lands), so while this sentence is
+ * on screen a decided count really is not in the database. FS-601 rates that `red` and
+ * `ux-design.md` §1.3 requires degradation to carry a persistent visual marker, so it gets
+ * the severity colour the alert itself has.
+ *
+ * It is the only caveat that does, and no other may take it: a colour that means "this
+ * number is wrong" and is also used for "have a look at this" means neither. That rule was
+ * broken in the same commit that wrote it — the FS-604 queue gave every red alert the
+ * `short` tone — and `ui.tsx`'s `alarm` is the tone that separates them again.
  *
  * ## The words, and the silence
  *
  * The sentence is the server's, verbatim (`app/services/count_integrity.py`), for the reason
- * every other sentence on this page is: two versions of one fact is worse than one.
+ * every other sentence on this page is: two versions of one fact is worse than one. That
+ * includes its number: it counts distinct SACKS, not alert rows, and says "at least" where
+ * the stored rows cannot settle how many. A browser re-deriving any of that would be a
+ * second answer to the question this file exists to answer once.
  *
  * `null` on every clean load, and that is the load-bearing half. Not "0 counts were lost",
  * not a green tick. A page that marks every load trains the mill to scroll past the mark,
- * and then the one that matters is invisible for the same reason it was before.
+ * and then the one that matters is invisible for the same reason it was before. `null` also
+ * on a load whose lost count came back, which is the same principle one step on.
  */
 export const SHORT_COUNT_SHORT = 'total may be short'
 
-/** Full sentence, for a load's own page. */
+/** Whether this load is currently saying its total is short. One predicate, so eight
+ *  surfaces cannot disagree about which loads are marked. */
+export const isShort = (load: SessionSummary): boolean =>
+  load.count_integrity !== null && load.count_integrity.trim() !== ''
+
+/**
+ * Full sentence, wherever a load's total is printed.
+ *
+ * Not "for a load's own page" any more — that is what it said while three of the four
+ * surfaces this file names went unmarked. It takes a `SessionSummary`, which is what every
+ * one of those surfaces already holds, so wiring a new one is an import and a line.
+ */
 export function CountIntegrity({ load }: { load: SessionSummary }) {
-  const said = load.count_integrity
-  if (said === null || said.trim() === '') return null
-  return <span className="stat-note short-count">{said}</span>
+  if (!isShort(load)) return null
+  return <span className="stat-note short-count">{load.count_integrity}</span>
+}
+
+/**
+ * The pill, on its own — for a surface with room for a mark and not a sentence.
+ *
+ * Split out of `LoadCaveatPills` rather than reusing it: the camera grid tile deliberately
+ * shows no coverage pills (it is a picture with a number on it, not a row of facts), and
+ * "this number is wrong" is the one mark it cannot afford to leave off. A tile showing 118
+ * for a load that lost a sack must not be scannable as a clean tile.
+ */
+export function ShortCountPill({ load }: { load: SessionSummary }) {
+  if (!isShort(load)) return null
+  return <Pill tone="short">{SHORT_COUNT_SHORT}</Pill>
 }
 
 export const countNotes = (load: SessionDetail): SessionNote[] =>
@@ -231,16 +305,16 @@ export function LoadCaveatPills({ load }: { load: SessionSummary }) {
   // The short-count pill is outside `hasCaveats` on purpose: that helper is the two
   // coverage flags, and widening it would put this pill through a predicate whose name
   // says something else. A load can be short with neither flag set.
-  if (!hasCaveats(load) && load.count_integrity === null) return null
+  if (!hasCaveats(load) && !isShort(load)) return null
   return (
     <>
       {/* First, and the only red one. A row whose total is known to be lower than what was
           counted must not be scannable as a clean row — somebody looking for the load that
           disagrees with the weighbridge is exactly who this pill is for. */}
-      {load.count_integrity !== null && (
+      {isShort(load) && (
         <>
           {' '}
-          <Pill tone="short">{SHORT_COUNT_SHORT}</Pill>
+          <ShortCountPill load={load} />
         </>
       )}
       {load.has_unverified_gap && (

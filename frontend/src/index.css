@@ -648,4 +648,17 @@ a.nav-item,a.btn,a.linklike{text-decoration:none}
    earns the severity colour, because it is the only one that says the number above it is
    WRONG rather than saying what the number does not cover. */
 .stat-note.short-count{color:var(--danger);font-weight:var(--w-med)}
+/* The same sentence on the dashboard's live card, which is white text on a dark blurred
+   pane over moving video. `--danger` there is a dark red on a dark translucent ground and
+   is barely readable — and the one sentence on the page that says the number above it is
+   WRONG is the last one that may be hard to read. So on that card it carries its own solid
+   ground instead of being tinted text. */
+.live .stat-note.short-count,.live .short-count{
+  color:#fff;background:var(--danger-edge);font-weight:var(--w-med);
+  display:inline-block;margin-top:var(--s2);padding:3px 9px;border-radius:6px;max-width:46ch
+}
 .pill--short{color:var(--danger);background:var(--danger-bg)}
+/* A red FS-601 condition that is NOT a lost count — a camera down, a full disk. Same
+   weight as .pill--short, because red is red and the queue must not soften a real red;
+   a separate class so the source can be checked for which meaning it is claiming. */
+.pill--alarm{color:var(--danger);background:var(--danger-bg)}

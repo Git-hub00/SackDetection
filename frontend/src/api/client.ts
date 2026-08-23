@@ -136,9 +136,41 @@ export interface Alert {
   ended_at: string | null
   evidence_asset_id: number | null
   reviewed_at: string | null
-  /** Evidence provenance: `clip` is complete | partial | unavailable | failed. */
-  extra: { clip?: string; clip_coverage?: number; reason?: string } | null
+  /**
+   * Whatever the writer of this row put on it. Two families of key so far, and the type
+   * declares both because a type that declares one makes the other unreadable.
+   *
+   * Evidence provenance: `clip` is complete | partial | unavailable | failed, with
+   * `clip_coverage` when partial, and `evidence`/`evidence_reason` where there was never
+   * going to be footage (SAC-57).
+   *
+   * The count-write fault (FS-305): `fault`, and then WHICH sack it was — `event_type` and
+   * `track_id` — plus `attempts`, and `resolved_at` once the retry landed. These were on the
+   * wire with nothing declared and nothing reading them, so `tsc` would have rejected the
+   * first component that tried: a channel that exists end to end and cannot be consumed,
+   * which is the shape of failure this whole area exists to close. `Alerts.tsx` reads them.
+   *
+   * Optional and loosely typed on purpose. This is a JSONB column written by several
+   * services and by builds of different ages — a row from a deployed database may carry
+   * none of these — so every read is a narrowing, never an assumption.
+   */
+  extra: {
+    clip?: string
+    clip_coverage?: number
+    reason?: string
+    evidence?: string
+    evidence_reason?: string
+    fault?: string
+    event_type?: string
+    track_id?: number
+    attempts?: number
+    resolved_at?: string | null
+  } | null
 }
+
+/** Written into `extra.fault` by the count-write failure path. Mirrors
+ *  `app/services/count_integrity.COUNT_WRITE_FAULT`; the name is the wire contract. */
+export const COUNT_WRITE_FAULT = 'count_write_failed'
 
 export interface Gap {
   id: number

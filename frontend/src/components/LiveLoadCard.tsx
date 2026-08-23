@@ -15,6 +15,7 @@ import type { Camera, SessionDetail } from '../api/client'
 import { dur, hhmm, loadCount, minutesSince, nfmt, putOnTakenOff } from '../format'
 import { useNow } from '../hooks/useNow'
 import { CameraPicture, NoPicture, isConnected } from './CameraPicture'
+import { CountIntegrity } from './Caveats'
 import { CountingPill } from './CountingPill'
 import { PerCameraPane } from './PerCamera'
 import { Btn } from './ui'
@@ -60,6 +61,12 @@ export function LiveLoadCard({
             {/* The load's figure, exactly as the server consolidated it. */}
             <span className="live-count num">{nfmt(loadCount(load))}</span>
             <span className="live-unit">sacks on the truck</span>
+            {/* FS-305, and the Dashboard's only surface for it. The banner strip above this
+                card renders `ended_at IS NULL` and a failed count write is written CLOSED,
+                so the strip can never carry this fault — which left the ONE screen where
+                the live count is actually read with nothing to say the figure was short.
+                Here, under the 50px number it is about. */}
+            <CountIntegrity load={load} />
           </div>
           <div className="live-meta">
             <div>
