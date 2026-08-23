@@ -212,11 +212,14 @@ class TestFfprobeOutputIsMaskedOnBothPlatforms:
     The .sh masked it and the .ps1 did not, so Windows printed a password on every failed
     probe. These tests run both mask implementations rather than compare their source."""
 
-    #: The real line a failed probe emits, with the password already URL-encoded the way
-    #: both scripts encode it. `Pass@12345` -> `Pass%4012345` is the documented real case:
-    #: an unencoded `@` splits the URL at the wrong place and fails looking exactly like a
-    #: wrong password.
-    CAM_PASS_ENC = "Pass%4012345"
+    #: The line a failed probe emits, with the password already URL-encoded the way both
+    #: scripts encode it. `Mill/North` -> `Mill%2FNorth` is the case that matters: a raw
+    #: `/` in a password ends the URL's authority early, so the address does not parse at
+    #: all and the failure looks exactly like a wrong password. (A raw `@` does parse --
+    #: userinfo splits at the LAST `@` -- which is why the example here is not one.)
+    #: Chosen so that masked and unmasked differ: a fixture like "x" would be hidden by
+    #: any sed expression at all, including a wrong one.
+    CAM_PASS_ENC = "Mill%2FNorth"
     PUB_USER_ENC = "phone"
     PUB_PASS_ENC = "a-long-random-one"
     PROBE_LINE = (

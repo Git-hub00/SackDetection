@@ -84,7 +84,7 @@ unverified step as a tested one is the exact failure this project keeps correcti
 | Docker Compose path (§4) | executed | not executed. Docker Desktop is the supported route and the compose files contain nothing platform-specific — no `platform:` pin, no host paths, no `network_mode: host` | not executed. Docker Desktop on the WSL2 backend |
 | Backend/frontend directly (§5) | executed | not executed | not executed |
 | Tests (§6) | executed | not executed | not executed. **The `python3` spelling in §6 is wrong on Windows** — see §1a |
-| `ops/find-camera.sh`, `ops/push-camera.sh` | **partly.** Executed: argument handling, `--help`, IPv4 and MAC validation, URL-encoding, credential masking, the ARP-table parser against captured real output of `ip neigh` / `arp -an` / `arp -a`, the `ffprobe` call, `bash -n`, `shellcheck`. **Not** executed: the network sweep and the relay — this host has no `ping`, `arp`, `ip` or `ifconfig` installed, and no camera | not executed. macOS branches inside the scripts are marked `# UNVERIFIED (macOS)` at each line | n/a — Windows uses the `.ps1` twins |
+| `ops/find-camera.sh`, `ops/push-camera.sh` | **partly.** Executed: argument handling, `--help`, IPv4 and MAC validation, URL-encoding, credential masking, the `ffprobe` call, `bash -n`, `shellcheck`. `find-camera.sh` is additionally run **end to end** — both list mode and select mode, and every failure path — against captured real output of `ip neigh` / `arp -an` / `arp -a` fed in through its `SACK_FAKE_ARP_TABLE` test hook (`backend/tests/test_find_camera_twins.py`, 63 assertions, 24 of 24 mutations killed). **Not** executed: the network sweep itself and the relay — this host has no `ping`, `arp`, `ip` or `ifconfig` installed, and no camera | not executed. macOS branches inside the scripts are marked `# UNVERIFIED (macOS)` at each line | n/a — Windows uses the `.ps1` twins. `find-camera.ps1` cannot be run here at all; what is checked is the twin comparison, and its own header says so |
 | `backend/requirements.txt` | resolved and dry-run-installed here | **not installed on macOS** | **not installed on Windows** |
 
 **Nothing in this document was run on a Mac or on Windows.** The macOS and Windows
@@ -1103,10 +1103,37 @@ in a single afternoon — `.3`, `.196`, `.126`, `.50` — because every DHCP ser
 lease table when it restarts or the cable is unplugged, and both happen repeatedly while a
 camera is being mounted. So find it by MAC, which does not change.
 
-Replace the MAC below with your camera's own. Your make may also ship a discovery tool
-that finds a camera with no DHCP lease at all — the ones per make are listed in
-[`ops/first-camera.md`](../ops/first-camera.md) §2, along with ONVIF discovery, which is
-make-independent.
+Your make may also ship a discovery tool that finds a camera with no DHCP lease at all —
+the ones per make are listed in [`ops/first-camera.md`](../ops/first-camera.md) §2, along
+with ONVIF discovery, which is make-independent.
+
+**Start by listing everything.** With no MAC given, the script prints every device that
+answered, each with its hardware address and its three URLs. That is the right first
+command when you have several cameras, or one whose label you have not read yet:
+
+| Platform | Command |
+|---|---|
+| **macOS / Linux** | `./ops/find-camera.sh --subnet 192.168.1` |
+| **Windows** | `.\ops\find-camera.ps1 -Subnet 192.168.1` |
+
+It looks like this — note that not everything listed is a camera; your own machine and the
+router answer ARP too, so the way to tell is to open each `http://` page:
+
+```
+  OK 3 device(s) answered on 192.168.1
+
+  OK 192.168.1.1   (3c:84:6a:11:22:33)
+  Web page   http://192.168.1.1
+  RTSP       rtsp://admin:<password>@192.168.1.1:554/video/live?channel=1&subtype=1
+  Relay it   ./ops/push-camera.sh --camera-ip 192.168.1.1
+
+  OK 192.168.1.108   (0a:1b:2c:3d:4e:5f)
+  ...
+```
+
+**Then follow one camera by its MAC.** Once you know which address is which camera, pass
+its hardware address and the script picks out that one. Any spelling works — colons,
+dashes, upper case, lower case, or the twelve run-together digits printed on the label:
 
 | Platform | Command |
 |---|---|
@@ -1502,7 +1529,7 @@ Stated so nothing in this document is mistaken for something it is not:
 | The RTSP address for a particular make, and ONVIF discovery | [`ops/camera-brands.md`](../ops/camera-brands.md) |
 | Running several cameras at once, and what it costs | [`ops/first-camera.md`](../ops/first-camera.md) §7, and §9a.8 above |
 | Every way a camera can fail, and what to do about each | [`ops/first-camera.md`](../ops/first-camera.md) §8, [`docs/failure-messages.md`](failure-messages.md) |
-| Finding a camera whose address keeps moving | [`ops/find-camera.sh`](../ops/find-camera.sh) (macOS/Linux), [`ops/find-camera.ps1`](../ops/find-camera.ps1) (Windows) |
+| Listing every camera on a subnet, or finding one whose address keeps moving | [`ops/find-camera.sh`](../ops/find-camera.sh) (macOS/Linux), [`ops/find-camera.ps1`](../ops/find-camera.ps1) (Windows) |
 | Host prep on a new machine, firewall, backups | [`ops/install.md`](../ops/install.md) |
 | Deploying to a server, verification, rollback | [`ops/DEPLOY.md`](../ops/DEPLOY.md) |
 | A camera the stack cannot reach | [`ops/push-camera.sh`](../ops/push-camera.sh) (macOS/Linux), [`ops/push-camera.ps1`](../ops/push-camera.ps1) (Windows), [`ops/first-camera.md`](../ops/first-camera.md) §0b |

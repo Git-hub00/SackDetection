@@ -26,7 +26,7 @@
 # WHAT IS VERIFIED, AND WHAT IS NOT
 #   Verified by running, on Linux:
 #     * argument parsing and --help;
-#     * MAC normalisation (f8-20-97-6a-16-8f, f8:20:97:6a:16:8f, F820976A168F all equal);
+#     * MAC normalisation (0a-1b-2c-3d-4e-5f, 0a:1b:2c:3d:4e:5f, 0A1B2C3D4E5F all equal);
 #     * IPv4 validation (999.999.1.1 and 256.1.1.1 rejected, not just pattern-matched);
 #     * the table parser below, against captured real output of all three formats --
 #       `ip neigh` (Linux), `arp -an` (macOS, including its abbreviated `0:15:5d:...`
@@ -44,18 +44,30 @@
 #   Treat the first run on a real network as the test, and fix this file if it is wrong.
 #
 # USAGE
-#   ./ops/find-camera.sh                                  # defaults below
-#   ./ops/find-camera.sh --mac f8:20:97:6a:16:8f --subnet 192.168.1
-#   ./ops/find-camera.sh --subnet 192.168.137 --user admin
+#   ./ops/find-camera.sh                                  # list every device on the subnet
+#   ./ops/find-camera.sh --subnet 192.168.1               # list, on a different subnet
+#   ./ops/find-camera.sh --mac 0a:1b:2c:3d:4e:5f          # pick out one known camera
+#   ./ops/find-camera.sh --mac 0a:1b:2c:3d:4e:5f --subnet 192.168.1
+#
+# WITH NO --mac IT LISTS, IT DOES NOT PICK. Every address that answered is printed with
+# its MAC, which is what you want with more than one camera on the LAN, or with a camera
+# whose MAC you have not read off its label yet. Give --mac only when you know it and want
+# the one line. The MAC above is a made-up example; yours is on the camera's label.
 #
 # No password is asked for and none is needed: this finds an address, it does not open a
 # stream. ops/push-camera.sh is the one that needs credentials.
 
 set -euo pipefail
 
-# Dashes or colons, upper or lower case -- normalised before comparison, so the address
-# you copied off a Windows `arp -a` (which prints dashes) is accepted here unchanged.
-MAC="f8-20-97-6a-16-8f"
+# EMPTY BY DEFAULT, AND THAT IS THE FEATURE. Empty means "list everything that answered"
+# -- the useful behaviour on a LAN with several cameras, and the only possible behaviour
+# before anyone has read a MAC off a label. A default MAC here would be one site's camera
+# hard-coded into everyone else's tool, and would report "not found" for the whole rest of
+# the world.
+#
+# When set: dashes or colons, upper or lower case -- normalised before comparison, so the
+# address you copied off a Windows `arp -a` (which prints dashes) is accepted unchanged.
+MAC=""
 # Windows Internet Connection Sharing hands out 192.168.137.x. A router is usually
 # 192.168.0.x or 192.168.1.x. A camera on its factory static is 192.168.1.108.
 SUBNET="192.168.137"
@@ -125,10 +137,42 @@ have() { command -v "$1" >/dev/null 2>&1; }
 # is your mistake and a missing `ping` is the machine's, and being told about the second
 # one while the first is still there wastes a trip back to the terminal.
 # ---------------------------------------------------------------------------------
-# Normalise a MAC to twelve lowercase hex digits, so f8-20-97-6a-16-8f,
-# f8:20:97:6a:16:8f and F820976A168F all compare equal. Windows prints dashes, macOS
+# Normalise a MAC to twelve lowercase hex digits, so 0a-1b-2c-3d-4e-5f,
+# 0a:1b:2c:3d:4e:5f and 0A1B2C3D4E5F all compare equal. Windows prints dashes, macOS
 # and Linux print colons, and people write down whichever they saw.
-norm_mac() { printf '%s' "$1" | tr 'A-F' 'a-f' | tr -cd '0-9a-f'; }
+#
+# ZERO-PADS EACH OCTET, and that is the part that matters. BSD `arp` -- so macOS -- drops
+# leading zeros per octet: a Hyper-V address prints as `0:15:5d:1:2:3`, not
+# `00:15:5d:01:02:03`. Stripping the separators and nothing else turns that into the eight
+# digits `0155d123`, which then never equals any real twelve-digit MAC. The old version did
+# exactly that. In select mode it merely failed to match; the moment this script also LISTS
+# what it found, the same eight digits get printed back as `01:55:d1:23` -- a MAC that does
+# not exist, shown as fact. So each octet is padded before the digits are joined.
+#
+# A run of hex with no separators is passed through unchanged: that is the form people
+# paste off a label, and there are no octet boundaries in it to pad.
+norm_mac() {
+    local raw="$1" lower octets padded=""
+    lower="$(printf '%s' "$raw" | tr 'A-F' 'a-f')"
+    case "$lower" in
+        *:*|*-*)
+            octets="$(printf '%s' "$lower" | tr ':-' '  ')"
+            for o in $octets; do
+                # Strip anything that is not hex, then pad. An empty or over-long octet
+                # falls through as-is so the length check downstream rejects the whole MAC
+                # rather than this quietly inventing a digit.
+                o="$(printf '%s' "$o" | tr -cd '0-9a-f')"
+                case "${#o}" in
+                    1) padded="${padded}0${o}" ;;
+                    2) padded="${padded}${o}" ;;
+                    *) padded="${padded}${o}" ;;
+                esac
+            done
+            printf '%s' "$padded"
+            ;;
+        *) printf '%s' "$lower" | tr -cd '0-9a-f' ;;
+    esac
+}
 
 # Each octet checked against 255, because '^([0-9]{1,3}\.){3}[0-9]{1,3}$' happily accepts
 # 999.999.1.1 and then fails much later with a message about the network.
@@ -141,11 +185,18 @@ valid_ipv4() {
     return 0
 }
 
-WANT="$(norm_mac "$MAC")"
-if [ ${#WANT} -ne 12 ]; then
-    bad "'$MAC' is not a MAC address: it has ${#WANT} hex digits, not 12."
-    say "Expected something like f8:20:97:6a:16:8f (colons or dashes, either case)."
-    exit 1
+# No --mac is not an error: it selects list-everything mode. A --mac that is not a MAC IS
+# an error, and is caught here rather than after a 254-address sweep.
+WANT=""
+if [ -n "$MAC" ]; then
+    WANT="$(norm_mac "$MAC")"
+    if [ ${#WANT} -ne 12 ]; then
+        bad "'$MAC' is not a MAC address: it has ${#WANT} hex digits, not 12."
+        say "Expected something like 0a:1b:2c:3d:4e:5f (colons or dashes, either case)."
+        say "It is printed on the camera's own label, and on its web page under"
+        say "Setting > Network > TCP/IP. Or drop --mac and this lists every device found."
+        exit 1
+    fi
 fi
 
 # The subnet is the first three octets, so it is checked as an address ending .1
@@ -155,7 +206,22 @@ if ! valid_ipv4 "$SUBNET.1"; then
     exit 1
 fi
 
-if ! have ping; then
+# ---------------------------------------------------------------------------------
+# TEST HOOK. Set SACK_FAKE_ARP_TABLE to the text of an ARP table and this script parses
+# and reports on that instead of sweeping a real network. It exists because the parser and
+# the two output modes are the parts that can be wrong in a way nobody notices, and no CI
+# machine has a camera on its LAN -- backend/tests/test_find_camera_modes.py drives the
+# real script through it against captured real `ip neigh`, `arp -an` and `arp -a` output.
+#
+# It is loud on purpose, and a test asserts that with the variable unset the script still
+# demands ping and a real ARP reader, so this cannot quietly become the normal path.
+# ---------------------------------------------------------------------------------
+FAKE_TABLE="${SACK_FAKE_ARP_TABLE:-}"
+if [ -n "$FAKE_TABLE" ]; then
+    say "*** SACK_FAKE_ARP_TABLE is set: no network is being swept. Test mode. ***"
+fi
+
+if [ -z "$FAKE_TABLE" ] && ! have ping; then
     bad "ping is not installed, and the sweep needs it to populate the ARP table."
     say "macOS: ping ships with the system; if it is missing your PATH is wrong."
     say "Linux: sudo apt install iputils-ping"
@@ -165,7 +231,9 @@ fi
 # `ip neigh` on Linux, BSD `arp -an` on macOS. macOS has no `ip` at all, which is the
 # single most common reason a Linux-written script fails on a Mac.
 ARP_READER=""
-if have ip; then
+if [ -n "$FAKE_TABLE" ]; then
+    ARP_READER="fake"
+elif have ip; then
     ARP_READER="ip"
 elif have arp; then
     ARP_READER="arp"
@@ -175,23 +243,31 @@ else
     exit 1
 fi
 
-printf 'Sweeping %s.1-254 for %s ...\n' "$SUBNET" "$MAC"
+if [ -n "$WANT" ]; then
+    printf 'Sweeping %s.1-254 for %s ...\n' "$SUBNET" "$MAC"
+else
+    printf 'Sweeping %s.1-254 for anything that answers ...\n' "$SUBNET"
+fi
 say "(a camera needs ~90s from power-on: it boots first, asks for an address second)"
 
 # All 254 at once. Sequentially, even at a 300 ms timeout, this is over a minute of
 # standing in a mill waiting; in parallel it is about as long as the timeout.
-for n in $(seq 1 254); do
-    ping "${PING_WAIT_ARGS[@]}" "$SUBNET.$n" >/dev/null 2>&1 &
-done
-wait 2>/dev/null || true
+if [ "$ARP_READER" != "fake" ]; then
+    for n in $(seq 1 254); do
+        ping "${PING_WAIT_ARGS[@]}" "$SUBNET.$n" >/dev/null 2>&1 &
+    done
+    wait 2>/dev/null || true
+fi
 
 # ---------------------------------------------------------------------------------
 # Read the table. Both formats put the address and the MAC on one line, in different
 # orders, so each is parsed with its own expression rather than one clever shared one.
-#   Linux  `ip neigh`: 192.168.1.108 dev eth0 lladdr f8:20:97:6a:16:8f REACHABLE
-#   macOS  `arp -an` : ? (192.168.1.108) at f8:20:97:6a:16:8f on en5 ifscope [ethernet]
+#   Linux  `ip neigh`: 192.168.1.108 dev eth0 lladdr 0a:1b:2c:3d:4e:5f REACHABLE
+#   macOS  `arp -an` : ? (192.168.1.108) at 0a:1b:2c:3d:4e:5f on en5 ifscope [ethernet]
 # ---------------------------------------------------------------------------------
-if [ "$ARP_READER" = "ip" ]; then
+if [ "$ARP_READER" = "fake" ]; then
+    TABLE="$FAKE_TABLE"
+elif [ "$ARP_READER" = "ip" ]; then
     TABLE="$(ip neigh show 2>/dev/null || true)"
 else
     # -a numeric-ish on both BSD and net-tools; -n stops it trying to reverse-resolve
@@ -207,39 +283,15 @@ if [ -z "$TABLE" ]; then
     exit 1
 fi
 
-# Find the line whose MAC, once normalised, equals the one we want. Then take the first
-# dotted quad on that line as the address.
-#
-# Deliberately a two-step match rather than one regex. The PowerShell twin carries a note
-# about a one-liner version of itself that printed `http://1` -- it had indexed the first
-# CHARACTER of a string instead of the first element of a list, and produced a plausible
-# wrong answer instead of failing. A check that is confidently wrong is worse than one
-# that crashes, so this one extracts, then validates, then uses.
-IP=""
-while IFS= read -r line; do
-    [ -n "$line" ] || continue
-    line_macs="$(printf '%s' "$line" | grep -oE '([0-9a-fA-F]{1,2}[:-]){5}[0-9a-fA-F]{1,2}' || true)"
-    [ -n "$line_macs" ] || continue
-    while IFS= read -r m; do
-        [ -n "$m" ] || continue
-        if [ "$(norm_mac "$m")" = "$WANT" ]; then
-            IP="$(printf '%s' "$line" | grep -oE '([0-9]{1,3}\.){3}[0-9]{1,3}' | head -1 || true)"
-            break
-        fi
-    done <<EOF
-$line_macs
-EOF
-    [ -n "$IP" ] && break
-done <<EOF
-$TABLE
-EOF
-
-if [ -z "$IP" ]; then
-    printf '\n'
-    bad "Not found."
-    say "Is anything transmitting at all? Above zero means the camera is alive and asking"
+# ---------------------------------------------------------------------------------
+# What to do when the sweep found nothing (or not the thing you asked for). Both modes
+# print this, so the two cannot give different advice for the same situation.
+# ---------------------------------------------------------------------------------
+not_found_advice() {
+    say "Is anything transmitting at all? Above zero means something is alive and asking"
     say "for an address that nothing is handing out. Zero means it did not boot, so"
-    say "power-cycle the injector and wait two full minutes."
+    say "power-cycle it -- and the injector, if it is powered over Ethernet -- and wait"
+    say "two full minutes."
     printf '\n'
     if [ "$OS" = "Darwin" ]; then
         # UNVERIFIED (macOS). netstat -ib prints per-interface byte counters; column 7
@@ -258,30 +310,174 @@ if [ -z "$IP" ]; then
         say "'ip -brief link' names the interfaces."
     fi
     printf '\n'
-    say "Then widen the search. The camera may not be on $SUBNET at all:"
-    say "  ./ops/find-camera.sh --subnet 192.168.1     # factory static range"
-    exit 1
+    say "Then widen the search -- it may not be on $SUBNET at all. Common ranges:"
+    say "  ./ops/find-camera.sh --subnet 192.168.1     # most routers, and many factory statics"
+    say "  ./ops/find-camera.sh --subnet 192.168.0     # most other routers"
+    say "  ./ops/find-camera.sh --subnet 192.168.137   # Windows Internet Connection Sharing"
+    say "  ./ops/find-camera.sh --subnet 10.0.0        # some corporate LANs"
+    printf '\n'
+    say "If you do not know the subnet, read it off the machine the camera is plugged into:"
+    if [ "$OS" = "Darwin" ]; then
+        say "  ifconfig | grep 'inet '        # then sweep the first three octets of each"
+    else
+        say "  ip -brief addr                 # then sweep the first three octets of each"
+    fi
+}
+
+# Parse the table into "<ip> <normalised-mac>" rows FIRST, then either list them all or
+# pick the one asked for. Both modes read the same rows, so what --mac selects from is
+# exactly what no --mac shows you; a camera visible in the list and "not found" by --mac
+# would be a bug in the comparison, not a difference in what was scanned.
+#
+# Deliberately extract-then-validate rather than one clever regex. The PowerShell twin
+# carries a note about a one-liner version of itself that printed `http://1` -- it had
+# indexed the first CHARACTER of a string instead of the first element of a list, and
+# produced a plausible wrong answer instead of failing. A check that is confidently wrong
+# is worse than one that crashes.
+ROWS=""
+while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    # GREEDY, then counted. `([0-9a-fA-F]{1,2}[:-]){5}[0-9a-fA-F]{1,2}` matches the first
+    # SIX octets of a longer link address, so an InfiniBand interface --
+    # `lladdr 80:00:00:48:fe:80:00:00:...:10:39` in `ip neigh` -- came out as
+    # `80:00:00:48:fe:80`, a hardware address that does not exist, printed as fact beside a
+    # real IP. `+` takes the whole run instead, and the octet count below rejects it.
+    line_macs="$(printf '%s' "$line" | grep -oE '([0-9a-fA-F]{1,2}[:-])+[0-9a-fA-F]{1,2}' || true)"
+    [ -n "$line_macs" ] || continue
+    row_ip="$(printf '%s' "$line" | grep -oE '([0-9]{1,3}\.){3}[0-9]{1,3}' | head -1 || true)"
+    [ -n "$row_ip" ] || continue
+    valid_ipv4 "$row_ip" || continue
+    # An `(incomplete)` row on macOS carries an address and no usable MAC; the MAC regex
+    # above already rejected those, so anything here has both.
+    first_mac="$(printf '%s' "$line_macs" | head -1)"
+    # Exactly twelve hex digits, or the row is dropped. Because norm_mac pads each octet
+    # to two, the digit count IS the octet count doubled -- a three-octet fragment gives
+    # six, a twenty-octet InfiniBand address gives forty, and only a real six-octet MAC
+    # gives twelve. One check, not two.
+    #
+    # There was a separator count here as well. A mutation run removed it and every test
+    # still passed, which is the definition of a check that is not doing anything: it can
+    # never be the reason a row is dropped, because the length check gets there first. A
+    # guard that cannot fail is a guard nobody can test, so it went.
+    row_mac="$(norm_mac "$first_mac")"
+    [ ${#row_mac} -eq 12 ] || continue
+    # Broadcast and IPv4-multicast entries are not devices. Windows `arp -a` lists
+    # ff-ff-ff-ff-ff-ff and 01-00-5e-.. on every run, and counting them as "devices that
+    # answered" inflates the number an operator reads to work out which camera is missing.
+    #
+    # FILTERED BY MAC ONLY, NEVER BY ADDRESS. An earlier version of this also dropped any
+    # address ending .255, on the assumption that .255 is always a broadcast. It is not:
+    # on a /23 or a /16, x.x.1.255 is an ordinary host address, and a camera sitting on it
+    # was reported as "Nothing answered" -- the script hiding the very thing it exists to
+    # find. The broadcast MAC identifies a broadcast row on its own; the address does not.
+    case "$row_mac" in ffffffffffff|01005e*|3333*) continue ;; esac
+    ROWS="${ROWS}${row_ip} ${row_mac}
+"
+done <<EOF
+$TABLE
+EOF
+
+# The table can list the same address twice across interfaces, so collapse duplicates.
+ROWS="$(printf '%s' "$ROWS" | sed '/^$/d' | sort -u)"
+# `grep -c .`, not `wc -l`. Command substitution strips the trailing newline, so `wc -l`
+# reports one fewer line than there are rows -- it said "2 device(s)" above three of them
+# on the first run of this. A count that is confidently one short is the defect class this
+# file's own notes are about, so it is counted by non-empty line instead of by newline.
+ROW_COUNT="$(printf '%s\n' "$ROWS" | grep -c . || true)"
+
+# ---------------------------------------------------------------------------------
+# Print the "Web page / RTSP / Relay it" block for one address. Used by both modes so
+# that the single-camera and multi-camera outputs cannot drift apart.
+# ---------------------------------------------------------------------------------
+report_one() {
+    local ip="$1"
+    say "Web page   http://$ip"
+    say "RTSP       rtsp://${CAMERA_USER}:<password>@${ip}:554${STREAM_PATH}"
+    say "Relay it   ./ops/push-camera.sh --camera-ip $ip"
+}
+
+path_advice() {
+    printf '\n'
+    say "THE STREAM PATH ABOVE IS A GUESS AND YOURS MAY DIFFER. Every make spells it"
+    say "differently, and two cameras on one LAN can need two different paths:"
+    say "  Dahua / CP Plus OEM   /cam/realmonitor?channel=1&subtype=1"
+    say "                        /video/live?channel=1&subtype=1"
+    say "  Hikvision OEM         /Streaming/Channels/102"
+    say "  Axis                  /axis-media/media.amp"
+    say "  Reolink               /h264Preview_01_sub"
+    say "  ONVIF-generic         /onvif1  or  /stream1"
+    say ""
+    say "Do not sweep for it. Each camera prints its own correct format on its own web"
+    say "page -- usually Setting > Network > Port, sometimes under RTSP or Streaming."
+    say "On the first camera this project met, twelve paths were guessed by hand while"
+    say "that page sat there stating the right one. ops/camera-brands.md lists more."
+}
+
+# ---------------------------------------------------------------------------------
+# LIST MODE -- no --mac given.
+# ---------------------------------------------------------------------------------
+if [ -z "$WANT" ]; then
+    if [ "$ROW_COUNT" -eq 0 ]; then
+        printf '\n'
+        bad "Nothing answered on $SUBNET.1-254."
+        not_found_advice
+        exit 1
+    fi
+    printf '\n'
+    good "$ROW_COUNT device(s) answered on $SUBNET"
+    printf '\n'
+    say "Not all of these are cameras -- your own machine, the router and anything else on"
+    say "the LAN answer ARP too. A camera is the one whose http:// page shows a login for a"
+    say "camera, and whose MAC matches the label on its body."
+    printf '\n'
+    while IFS=' ' read -r ip mac; do
+        [ -n "$ip" ] || continue
+        # Print the MAC in the colon spelling people read off labels.
+        pretty="$(printf '%s' "$mac" | sed 's/../&:/g; s/:$//')"
+        printf '\n'
+        good "$ip   ($pretty)"
+        report_one "$ip"
+    done <<EOF
+$ROWS
+EOF
+    path_advice
+    printf '\n'
+    say "To follow one of these across reboots, pass its MAC:"
+    say "  ./ops/find-camera.sh --mac <the MAC printed above>"
+    say "Better: give the camera a static address -- Setting > Network > TCP/IP, Mode"
+    say "Static -- and this script is never needed for it again."
+    exit 0
 fi
 
-# Validate before printing. See the note above about confidently wrong answers.
-if ! valid_ipv4 "$IP"; then
-    bad "Found the MAC but could not read an address out of the ARP table."
+# ---------------------------------------------------------------------------------
+# SELECT MODE -- --mac given.
+# ---------------------------------------------------------------------------------
+IP=""
+while IFS=' ' read -r ip mac; do
+    [ -n "$ip" ] || continue
+    if [ "$mac" = "$WANT" ]; then IP="$ip"; break; fi
+done <<EOF
+$ROWS
+EOF
+
+if [ -z "$IP" ]; then
+    printf '\n'
+    bad "$MAC did not answer on $SUBNET.1-254."
+    if [ "$ROW_COUNT" -gt 0 ]; then
+        say "$ROW_COUNT other device(s) did answer, so the sweep itself worked. Either the"
+        say "MAC is wrong, or the camera is on a different subnet. Drop --mac to see them:"
+        say "  ./ops/find-camera.sh --subnet $SUBNET"
+    fi
+    not_found_advice
     exit 1
 fi
 
 printf '\n'
 good "Camera at $IP"
 printf '\n'
-say "Web page   http://$IP"
-say "RTSP       rtsp://${CAMERA_USER}:<password>@${IP}:554${STREAM_PATH}"
-printf '\n'
-say "The stream path above is the one MEASURED WORKING on the real CP Plus camera."
-say "The documented Dahua path -- /cam/realmonitor?channel=1&subtype=1 -- returned 404 on"
-say "it, as did eleven other candidates. Do not sweep paths: the camera prints its own"
-say "correct format on its web page under Setting > Network > Port. Read it off there."
-printf '\n'
-say "Relay it   ./ops/push-camera.sh --camera-ip $IP"
+report_one "$IP"
+path_advice
 printf '\n'
 say "Stop it moving: in the camera, Setting > Network > TCP/IP > Mode Static,"
-say "IP $SUBNET.50, mask 255.255.255.0, gateway $SUBNET.1. Then this script is"
-say "only ever needed once."
+say "an address on $SUBNET outside the DHCP pool, mask 255.255.255.0,"
+say "gateway $SUBNET.1. Then this script is only ever needed once."

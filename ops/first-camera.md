@@ -232,10 +232,22 @@ Power it and give it thirty seconds. Then, in rough order of how well each works
 | **The router's admin page** → *Connected devices* / *DHCP clients* | works when the camera got a lease. The quickest thing to try |
 | **The maker's own discovery tool** | finds cameras with **no lease at all**, because it discovers by broadcast rather than by address. Dahua/CP Plus ship *ConfigTool* / *IPC Config Tool* — **used, and it worked**; Hikvision *SADP*, Axis *AXIS IP Utility*, and the Reolink and Tapo phone apps are **from vendor documentation, not used here**. **Windows-only for most makes** |
 | **ONVIF discovery** | make-independent, and it can hand you the RTSP address as well as the IP — [`ops/camera-brands.md`](camera-brands.md). Multicast, so it does not cross routers |
-| **[`ops/find-camera.sh`](find-camera.sh)** (macOS/Linux) / **[`ops/find-camera.ps1`](find-camera.ps1)** (Windows) | searches the ARP table **by MAC address**, which is what you want, because the IP moves |
+| **[`ops/find-camera.sh`](find-camera.sh)** (macOS/Linux) / **[`ops/find-camera.ps1`](find-camera.ps1)** (Windows) | sweeps the subnet and reads the ARP table. With no `--mac` it **lists every device that answered**, each with its hardware address and its URLs; with `--mac` it picks out the one you name, which is what you want once a camera is mounted, because its IP moves and its MAC does not |
 
-**Search by MAC, not by address.** A camera on DHCP moves: one unit was observed on four
-different addresses in a single afternoon, because every DHCP server resets its lease
+**First list, then narrow.** With no MAC the script prints everything on the subnet, which
+is the only thing it can usefully do before you have read a label — and the only thing you
+want when there are four cameras up a wall and you do not yet know which is which:
+
+```
+./ops/find-camera.sh  --subnet 192.168.1
+.\ops\find-camera.ps1 -Subnet 192.168.1
+```
+
+Not everything it lists is a camera. Your own machine and the router answer ARP as well;
+open each `http://` address to see which ones show a camera login.
+
+**Then search by MAC, not by address.** A camera on DHCP moves: one unit was observed on
+four different addresses in a single afternoon, because every DHCP server resets its lease
 table when it restarts or a cable is unplugged, and both happen repeatedly while a camera
 is being mounted. A hardware address does not change.
 
@@ -243,6 +255,10 @@ is being mounted. A hardware address does not change.
 ./ops/find-camera.sh  --mac aa:bb:cc:dd:ee:ff --subnet 192.168.1
 .\ops\find-camera.ps1 -Mac aa-bb-cc-dd-ee-ff -Subnet 192.168.1
 ```
+
+Any spelling of the MAC works — colons, dashes, either case, or the twelve run-together
+digits printed on the label. macOS `arp` drops leading zeros (`0:15:5d:1:2:3`); that form
+is accepted too, and is printed back in full.
 
 The two are twins and print the same thing. **Then stop it moving:** set a static address
 in the camera — commonly *Network → TCP/IP → Mode Static* — and neither script is needed
@@ -332,7 +348,8 @@ Then ping the camera's address.
 2. **The ARP table**, about a minute after powering the camera. The command differs by
    platform — `arp -an` on macOS, `ip neigh` on Linux (which has no `arp` on a minimal
    install), `arp -a` on Windows. [`ops/find-camera.sh`](find-camera.sh) and
-   [`ops/find-camera.ps1`](find-camera.ps1) run the right one for you and match by MAC.
+   [`ops/find-camera.ps1`](find-camera.ps1) run the right one for you, list everything they
+   find, and narrow to one camera when you pass its MAC.
 3. **`nmap -sn 192.168.1.0/24`**, once the laptop is static on that range.
    `brew install nmap` on macOS, `sudo apt install nmap` on Linux. **Not verified — nmap
    is not installed on this host.**
@@ -1038,7 +1055,7 @@ cost, not a fault.
 | Running the stack on the camera's own network | [`docs/LOCAL-SETUP.md`](../docs/LOCAL-SETUP.md) §9a |
 | Every failure path in the product, audited | [`docs/failure-messages.md`](../docs/failure-messages.md) |
 | The relay scripts | [`ops/push-camera.sh`](push-camera.sh), [`ops/push-camera.ps1`](push-camera.ps1) |
-| Finding a camera by MAC | [`ops/find-camera.sh`](find-camera.sh), [`ops/find-camera.ps1`](find-camera.ps1) |
+| Listing every camera on a subnet, or finding one by MAC | [`ops/find-camera.sh`](find-camera.sh), [`ops/find-camera.ps1`](find-camera.ps1) |
 | A phone as a camera | [`ops/phone-over-internet.md`](phone-over-internet.md), [`ops/usb-camera.md`](usb-camera.md) |
 | Ingest paths and credentials | [`.env.example`](../.env.example), [`ops/phone-over-internet.md`](phone-over-internet.md) §1b |
 | Request shapes, and the deployment's rollback path | [`ops/DEPLOY.md`](DEPLOY.md) |

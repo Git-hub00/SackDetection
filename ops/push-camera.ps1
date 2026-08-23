@@ -49,7 +49,7 @@
     * finds the USB-Ethernet adapter by its hardware description, so a different USB port
       (which renames it Ethernet 3, Ethernet 4 …) cannot silently point everything at the
       wrong interface;
-    * URL-ENCODES the passwords. A camera password containing `@` — `Pass@12345` is a real
+    * URL-ENCODES the passwords. A raw `/`, `?` or `#` in a camera password is a real
       example — splits an RTSP URL at the wrong place, because `@` is the separator between
       credentials and host. The stream then fails for a reason that looks like a wrong
       password and is not. This is the single most common self-inflicted failure here;
@@ -217,7 +217,7 @@ $pubPassEnc = [System.Uri]::EscapeDataString((Plain $pubPassSecure))
 
 # ffprobe echoes the URL it was given -- credentials and all -- back into its OWN error
 # text. Verified in ops/push-camera.sh against the real line: a failed probe printed
-#     rtsp://admin:Pass%4012345@192.0.2.1:554/...: Connection refused
+#     rtsp://admin:<the encoded password>@192.0.2.1:554/...: Connection refused
 # Until this function existed, the .sh masked that and this file did not, so the Windows
 # twin printed a password to the terminal on every failed probe. Every line of ffprobe's
 # output now goes through this before it is displayed.
