@@ -306,3 +306,62 @@ Marked unaudited rather than assumed good.
   directly against the parse.
 * **The browser-level rows** (2o, 3j, 4n) were reasoned from the measured Chromium
   behaviour already recorded in `CameraPicture.tsx` and `live.py`, not re-measured.
+
+---
+
+## 10. Added 23 August 2026 — the operator scripts, which this document had never covered
+
+**Appended rather than folded into the sections above.** Everything before this line is one
+measurement pass with its own date and its own method statement (§"How this was measured"); a
+later finding edited into it would make that pass look like it had found something it did not.
+So this is a section, and it says when.
+
+**The gap it fills: §1 is called "The camera path" and stops at the API.** It never covered
+`ops/find-camera.*` or `ops/push-camera.*`, which are the first things an operator runs and the
+only things they run before anything works. A tool that says *"Nothing answered on
+192.168.137.1-254"* when the camera is fine is a wrong answer stated confidently — the exact
+standard §"The standard" sets — and it went unaudited because the audit's scope was drawn
+around the product rather than around what an operator meets.
+
+Every row below was **triggered**, on both twins where both have the path, and the text is what
+came back. The `.sh` was run under `bash`; the `.ps1` under PowerShell 7.4.6. Both accept a
+fixed ARP table through `SACK_FAKE_ARP_TABLE` and a fixed set of host addresses through
+`SACK_FAKE_HOST_IP`, and both announce loudly on **stdout and stderr** when either hook is set,
+so a run redirected to a file cannot hide that the numbers are not real.
+
+| | condition | what the operator sees | verdict |
+|---|---|---|---|
+| **10a** | this machine is on more than one range, and no `--subnet` given | `X  This machine is on 2 ranges, and only you know which one the camera is on.` then *"Nothing here can tell them apart — a counting server usually has one leg on the camera network and one on the office network"*, then one ready-to-run command per range | *measured, both twins.* Refuses rather than guessing. The alternative — deriving from the default route — would pick the office leg and report the camera missing |
+| **10b** | no sweepable address on this machine | `X  This machine has no ordinary IPv4 address, so there is no range to sweep.` then how to check, then how to name the range by hand | *measured, both twins.* Loopback, link-local, `0.x` and multicast are all excluded, so a DHCP failure reads as a DHCP failure |
+| **10c** | no way to *read* this machine's addresses | `X  None of 'ip', 'hostname' or 'ifconfig' is available, so this machine cannot` / `X  be asked which range it is on. That is not the same as having no address.` | *measured on the `.sh`* by running it with a `PATH` holding everything except the three readers. **This row exists because the first version reported it as 10b** — a claim the tool had no evidence for, on a host that has an address and no tool to read it with |
+| **10d** | `--subnet` / `-Subnet` given with an empty value | `X  --subnet was given an empty value.` / `Omit --subnet entirely to derive it from this machine.` | *measured, both twins.* `--subnet "$CAMERA_SUBNET"` with that variable unset is the shape this arrives in; deriving instead would sweep a range the operator never saw named |
+| **10e** | a typo in the MAC | `X  '0a:1b:2c:3d:4e:5G' is not a MAC address.` and the accepted spellings | *measured, both twins.* A typo is refused, never silently repaired — an earlier version stripped the bad character and found a **different device**, reporting it with exit 0 |
+| **10f** | one hardware address on two or more addresses, none marked current | `CAUTION: 3 addresses in the ARP table carry this hardware address, and` / `arp -a does not say which is current. The one above is a guess between:` then each address, then `arp -d *` | *measured on the `.ps1`* (Windows `arp -a` has no freshness column, so every duplicate is a tie there) and on the `.sh` with all rows STALE. The `.sh` stays **silent** when `ip neigh` marks one REACHABLE, because then it is not a guess |
+| **10g** | nothing answered, and the range was **derived** | `That range came from this machine's own address, so it is the right range and nothing on it answered.` | *measured.* Distinct from 10h on purpose |
+| **10h** | nothing answered, and the range was **named by the operator** | `You named that range. If the camera is on a different one, this sweep could not have seen it — omit --subnet and this machine's own range is used.` | *measured.* Two failures that look identical and have opposite remedies; sending the 10g operator to re-check a number they never typed wastes the trip |
+
+### The row that is a missing message rather than a wrong one
+
+| | condition | what the operator sees | verdict |
+|---|---|---|---|
+| **10i** | the `ingest` profile is started with `ops/mediamtx.yml` absent | **nothing.** `docker compose --profile ingest config -q` exits **0** | ***measured, and it is a defect — SAC-93.*** `${VAR:?}` fires only on unset-or-empty and `.env.example` ships non-empty placeholders, so the guard is inert on the documented path. Docker then creates a **directory** where the config should be and mediamtx boots on built-in defaults: **no publish password on port 1935.** A refusal belongs here and there is none |
+
+10i is the shape this document exists to find, arriving from the opposite direction: not a
+message that says the wrong thing, but a **silence where a refusal was believed to be**. It was
+recorded as a passing check in a separate audit precisely because the check exits 0.
+
+### What is still not covered
+
+* **`ops/push-camera.*` failure text is not audited.** The default-value refusals are tested,
+  but the relay's own failure paths — a rejected publish, a dropped connection mid-stream, a
+  wrong stream path — are not, and needing a real ingest server plus a real camera is why.
+* **Neither twin has run on the platform it is for.** The `.sh` has never run on macOS and the
+  `.ps1` has never run on Windows; PowerShell 7.4.6 on Linux exercises the parser and the
+  control flow, not `arp -a` or `Get-NetAdapterStatistics`. Every macOS branch is marked
+  `# UNVERIFIED (macOS)` at the line.
+* **The sweep itself.** This host has no `ping`, so no address was ever swept from it. What is
+  audited is the parsing of captured real output, not the commands that produce it.
+* **Two messages changed on branches still under review** and are deliberately absent here
+  rather than recorded as shipped: the camera-kind refusal on PR #22, and the troubleshooting
+  guide's Redis-outage tells on PR #24. A message that has not been merged has not shipped, and
+  this document records what an operator meets.
