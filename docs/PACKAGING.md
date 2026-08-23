@@ -36,9 +36,14 @@ files rather than adding any. `backend/tests/test_packaging.py` asserts the bund
 this table against a really-built bundle, so it cannot drift quietly either way.
 
 The bundle row counts **everything in the bundle**, `MANIFEST.txt` included. The script's
-own run prints `189 files, 203.1 MB` a line earlier, which is the same bundle measured
-without the manifest — see §3.1 for why that file is always one short of the total. Neither
-number is wrong; they count different things, and both are printed rather than remembered.
+own run prints `189 files, 203.2 MB` a line earlier, which is the same bundle measured
+without the manifest — see §3.1 for why that count is always one short of the total.
+
+This paragraph used to say the script printed `203.1 MB`, and explained the difference
+between that and the table's `203.2 MB`. There is no such difference: the manifest is a few
+kilobytes, which does not move a figure rounded to a tenth of a megabyte, and both lines
+print `203.2`. A reader who saw `203.2` twice was being told to expect something else. The
+**file count** differs by one, for the reason §3.1 gives, and that is the whole of it.
 
 | | files | size |
 |---|---:|---:|
@@ -246,8 +251,14 @@ One line per file — `sha256`, two spaces, path — sorted bytewise, LF line en
 total:
 
 ```
-TOTAL 189 files 212992692 bytes sha256=<64 hex characters>
+TOTAL 189 files <total bytes> bytes sha256=<64 hex characters>
 ```
+
+The byte total is written out in full by the script; it is a placeholder here for the same
+reason the digest is. A literal was printed in this document twice and was wrong both times
+— it moves whenever any shipped file changes, including whenever this document is edited —
+so it is not a number worth remembering, and pinning it would only produce a third wrong
+one. What is worth remembering is the count.
 
 **189, not 190.** The bundle holds 190 files; `MANIFEST.txt` lists 189 of them, because it
 cannot contain its own digest. That is the one number in the bundle that is deliberately
