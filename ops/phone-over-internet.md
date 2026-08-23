@@ -188,7 +188,18 @@ Two things about this are load-bearing, and neither is enforced for you.
 
 ### 2. On the VM — check the preconditions, then start the ingest service
 
-**macOS/Linux — run this first:**
+**Before you start the profile — one prerequisite.** The preflight below parses
+`ops/mediamtx.yml` with a real YAML parser, so it needs **python3 with PyYAML**. A check
+that cannot run must not report success, so a host without it is **refused (exit 3)**
+rather than waved through — which makes PyYAML a hard prerequisite for deploying the
+ingest profile, not a convenience:
+
+```bash
+python3 -c 'import yaml'          # silence = you have it
+sudo apt install python3-yaml     # Debian/Ubuntu;  or:  pip install PyYAML
+```
+
+**macOS/Linux — then run this first:**
 
 ```bash
 ./ops/preflight-ingest.sh      # exit 0 = safe to start; exit 3 = it says what to run
@@ -225,24 +236,57 @@ port 1935**: restrict the ingest rule to the publisher's address, and re-check i
 that address changes (§1).
 
 > **What the preflight does not tell you.** It reads the config **file**. MediaMTX also
-> takes configuration from its environment and the environment wins — measured against
-> `mediamtx:1.9.3`, **two** variables together
-> (`MTX_AUTHINTERNALUSERS_0_USER=any` *and*
-> `MTX_AUTHINTERNALUSERS_0_PERMISSIONS_0_ACTION=publish`) make an anonymous publish
-> succeed against an otherwise fully authenticated config. The user variable **alone**
-> does not: the environment form *appends* a list entry rather than replacing the list,
-> and an appended entry is inert until it carries a `publish` permission of its own — so
-> on its own it gives `authentication failed`, which is why the one-variable recipe this
-> paragraph used to publish read as a false alarm. No compose file in this repository
-> passes an `MTX_AUTH*` variable and a test asserts that for every file *and* for what
-> `docker compose` resolves for each documented invocation, the GPU overlay included. A
-> clean preflight is still a statement about the file on disk at that moment, not a
-> certificate for the running server.
+> takes configuration from its environment and the environment wins, and **one variable is
+> enough** — measured against `mediamtx:1.9.3`, with the verdict read from the server log
+> because `ffmpeg` exits 0 even on a publish the server refused:
+>
+> | environment | anonymous publish |
+> |---|---|
+> | *(none)* | `closed: authentication failed` |
+> | `MTX_AUTHINTERNALUSERS_0_PERMISSIONS_0_ACTION=publish` | **`is publishing to path 'phone/live'`** |
+> | `MTX_AUTHINTERNALUSERS_0_USER=any` | `closed: authentication failed` |
+>
+> So the **permission** variable is the whole recipe and the user variable is decoration.
+> This paragraph previously said it took **two** variables together; that understated the
+> exposure, which is the worse direction to be wrong in. The mechanism is that the
+> environment form *appends* a list entry rather than replacing the list — the file's own
+> credential keeps working alongside it — and an entry appended by the permission variable
+> alone has an **empty user and an empty password**, which authorises everyone: on that
+> container an anonymous publish and a publish with deliberately wrong credentials are both
+> accepted.
+>
+> No compose file in this repository passes an `MTX_AUTH*` variable, and tests assert that
+> for every compose filename `docker compose` loads (**both** `.yml` and `.yaml`), for what
+> `docker compose` resolves for each documented `-f` invocation with the GPU overlay
+> included, **and** for what a bare `docker compose --profile ingest config` resolves —
+> which is this section's own recipe, and the only one that reads
+> `docker-compose.override.y{a,}ml`. A clean preflight is still a statement about the file
+> on disk at that moment, not a certificate for the running server.
 
-**Windows:** there is no PowerShell twin of that script. Use `.\ops\check-ingest.ps1`
-(§6), which reports the same three states of `ops\mediamtx.yml` — missing, a directory,
-or empty. It is a diagnostic rather than a gate, so on Windows the thing that actually
-stops a bad start is `docker-compose.yml` itself: see the box below.
+**Windows:** there is no full PowerShell twin of that script, but the part that decides
+whether the port is safe now runs on its own:
+
+```powershell
+.\ops\check-ingest.ps1 -ConfigOnly      # exit 0 = safe, exit 3 = refused
+.\ops\check-ingest.ps1 -ConfigOnly -AllowAnonymous   # acknowledge an -Open render
+```
+
+Same exit codes as `preflight-ingest.sh`, and the same verdicts: missing, a directory,
+empty, **no `authInternalUsers` block at all**, a publish grant with no user name, a
+publish grant whose password is empty, anonymous publishing, and a declared path with no
+authenticated publisher. It refuses anything it cannot classify.
+
+Until round 4 of SAC-93 it did none of that: it read the **first** `- user:` line in the
+file and printed `[ OK ] publishing requires a password` for a config measured as
+*accepting* an anonymous publish, and printed **nothing at all** when the
+`authInternalUsers` block was missing — which is the breach itself. On Windows that was
+the only check an operator had.
+
+It is still weaker than `preflight-ingest.sh`, and the reason is stated rather than
+implied: PowerShell has no YAML parser in the box, so it is a line walk rather than a real
+parse. It refuses what it cannot read, so a **failure** from it is a failure; a **pass**
+from it is weaker than a pass from the shell script. What actually stops a bad start on
+Windows is still `docker-compose.yml` itself: see the box below.
 
 > **What happens if you skip this.** Nothing dangerous, now. `docker-compose.yml` passes
 > the config path to MediaMTX as an argument and mounts `./ops` as a directory, so

@@ -223,3 +223,108 @@ def preflight(
         env=run_env,
     )
     return Preflight(done.returncode, done.stdout + done.stderr, root)
+
+
+#: `ops/check-ingest.ps1 -ConfigOnly` uses the SAME exit codes as
+#: `ops/preflight-ingest.sh`, deliberately: the two scripts are the Windows and the
+#: macOS/Linux answer to one question, and a reader comparing them should not have to
+#: learn two numbering schemes. 0 = publishing needs a password on every declared path,
+#: 3 = refused.
+CHECK_INGEST_REFUSED = PREFLIGHT_REFUSED
+
+
+@dataclass(frozen=True)
+class PsCheck:
+    """One run of `ops/check-ingest.ps1 -ConfigOnly` against a throwaway config."""
+
+    returncode: int
+    output: str
+
+    @property
+    def refused(self) -> bool:
+        return self.returncode == CHECK_INGEST_REFUSED
+
+
+def require_pwsh() -> str:
+    """PowerShell is a HARD requirement of the tests that execute `check-ingest.ps1`.
+
+    They FAIL rather than skip, and the reason is the same one that makes the merged
+    compose sweep fail rather than skip: they are the ONLY coverage of that script's
+    publish verdict. Every other test on it is a string search, and a string search is
+    what let the script print "[ OK ] publishing requires a password" for a config
+    MEASURED as accepting an anonymous publish — the F1 breach, on the only path a Windows
+    operator has. A search cannot catch that, because the string it would look for is
+    exactly the string the script prints.
+
+    The project already runs `pwsh` as a review gate (the AST parse of `ops/*.ps1`), so
+    this is a tool the change is checked with rather than a new dependency invented here.
+    Install: `apt install powershell` / `brew install powershell`, or see
+    https://learn.microsoft.com/powershell/scripting/install/installing-powershell.
+
+    This is a deliberate trade against the suite's convention for optional BINARIES —
+    `test_live_stream_lag.py` skips without `mediamtx`/`ffmpeg`. Those tests measure
+    behaviour under load. This one decides whether a security verdict is true, and the
+    script's own rule, inherited from `ops/preflight-ingest.sh`, is that a check which
+    cannot run must not report success.
+    """
+    found = shutil.which("pwsh")
+    assert found is not None, (
+        "`pwsh` is not on PATH, so the tests that EXECUTE ops/check-ingest.ps1 cannot "
+        "run. They fail rather than skip: they are the only coverage of that script's "
+        "publish verdict — every other test on it is a string search, and a string search "
+        "is what allowed it to print '[ OK ] publishing requires a password' for a config "
+        "measured as accepting an anonymous publish. Install PowerShell 7 (apt install "
+        "powershell / brew install powershell); the project already runs pwsh as a review "
+        "gate over ops/*.ps1"
+    )
+    return found
+
+
+def check_ingest(
+    tmp_path: Path,
+    *args: str,
+    config: str | None = None,
+    config_kind: str = "file",
+) -> PsCheck:
+    r"""Run the SHIPPED `ops/check-ingest.ps1 -ConfigOnly` against one exact config state.
+
+    THE SHIPPED FILE, not a copy of its logic and not a search of its text. `-ConfigOnly`
+    exists so the one security-relevant section can be executed without the twenty-nine
+    Windows-only cmdlets and the thirty-second sleep around it; the function it calls is
+    the same function a real `.\ops\check-ingest.ps1` run calls.
+
+    `config_kind` matches `preflight()` above, for the same reason: the states that matter
+    are not all "contents of a file", and the directory case is the one an affected
+    operator is actually in.
+    """
+    pwsh = require_pwsh()
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    target = tmp_path / "mediamtx.yml"
+    if config_kind == "file":
+        assert config is not None, "config_kind='file' needs contents"
+        target.write_text(config, encoding="utf-8")
+    elif config_kind == "directory":
+        target.mkdir(parents=True)
+    elif config_kind == "empty":
+        target.write_bytes(b"")
+    elif config_kind != "absent":
+        raise AssertionError(f"unknown config_kind {config_kind!r}")
+
+    done = subprocess.run(  # noqa: S603
+        [
+            pwsh,
+            "-NoProfile",
+            "-File",
+            str(OPS / "check-ingest.ps1"),
+            "-ConfigOnly",
+            "-ConfigPath",
+            str(target),
+            *args,
+        ],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+        env={"PATH": "/usr/bin:/bin:/usr/local/bin", "NO_COLOR": "1", "HOME": str(tmp_path)},
+    )
+    return PsCheck(done.returncode, done.stdout + done.stderr)

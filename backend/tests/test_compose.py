@@ -14,6 +14,7 @@ from tests.ingestutil import (
     GOOD_PASS,
     PREFLIGHT_MISUSED,
     Render,
+    check_ingest,
     default_render,
     live_env,
     preflight,
@@ -40,6 +41,45 @@ def _compose() -> dict:
     return yaml.safe_load((REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8"))
 
 
+#: The filename patterns `docker compose` itself looks for in the working directory,
+#: as globs. BOTH EXTENSIONS, and both the `compose` and `docker-compose` stems.
+#:
+#: The version of this list that shipped was the single glob `docker-compose*.yml`, and a
+#: `docker-compose.override.yaml` carrying an anonymous-publish variable survived the
+#: whole suite green: `.yaml` is not `.yml`, and the override file is exactly the one a
+#: bare `docker compose --profile ingest up` — the documented invocation — loads by
+#: itself. A sweep that reads a NARROWER set of files than production does is the same
+#: defect this ticket exists for, one layer up.
+COMPOSE_FILE_GLOBS = (
+    "compose*.yml",
+    "compose*.yaml",
+    "docker-compose*.yml",
+    "docker-compose*.yaml",
+)
+
+
+def compose_files_in(root: Path) -> list[Path]:
+    """Every compose file in `root`, base first, then the rest by name.
+
+    Parameterised on `root` so the discovery itself is testable: pointed at a `tmp_path`
+    holding one overlay per spelling, it either finds them or it does not, and
+    `test_compose_file_discovery_covers_every_spelling_compose_loads` is that test. The
+    version of this that could only look at REPO_ROOT could not be shown to have the hole
+    it had.
+    """
+    base = root / "docker-compose.yml"
+    found: set[Path] = set()
+    for pattern in COMPOSE_FILE_GLOBS:
+        found.update(root.glob(pattern))
+    # `base` is prepended WITHOUT checking that it exists, deliberately: if it is ever
+    # renamed, every caller here fails loudly on FileNotFoundError instead of quietly
+    # sweeping one file fewer. So `base in compose_files()` is TRUE BY CONSTRUCTION and
+    # asserting it in a caller is a guard that cannot fire — one was removed from
+    # test_mediamtx_is_passed_no_auth_setting_in_its_environment for exactly that reason.
+    # Do not add it back.
+    return [base, *sorted(path for path in found if path != base)]
+
+
 def compose_files() -> list[Path]:
     """Every compose file in the repository root, base first, then overlays by name.
 
@@ -48,9 +88,7 @@ def compose_files() -> list[Path]:
     `docker-compose.gpu.yml` — is named in the README's own GPU instructions. A hard-coded
     list is a list that a new overlay is absent from on the day it is added.
     """
-    base = REPO_ROOT / "docker-compose.yml"
-    found = sorted(REPO_ROOT.glob("docker-compose*.yml"))
-    return [base, *(path for path in found if path != base)]
+    return compose_files_in(REPO_ROOT)
 
 
 def environment_keys(service: object) -> list[str]:
@@ -69,6 +107,47 @@ def environment_keys(service: object) -> list[str]:
     if isinstance(environment, list):
         return [str(entry).split("=", 1)[0].strip() for entry in environment]
     return []
+
+
+def unreadable_environment_entries(service: object) -> list[str]:
+    """List-form `environment:` entries whose VARIABLE NAME this file cannot read.
+
+    Compose's list form is one string per entry, `NAME=value`, and the whole string is
+    interpolated before it is split. So an entry whose text before the first `=` contains
+    a `$` has a name that is not in the file at all — it is in whatever env file compose
+    is invoked with. Both halves of the MTX_AUTH* control then read a name that is not the
+    one production gets:
+
+      - the per-file sweep sees the literal `${INJECT}`, which does not start with
+        `MTX_AUTH`, so it passes;
+      - the resolved sweep runs with `--env-file .env.example` (deliberately, so it never
+        reads a developer's real credentials), so `${INJECT}` resolves to nothing and it
+        passes too.
+
+    MEASURED against the shipped tree, `docker compose --profile ingest config`:
+
+        overlay entry                              production (.env)        sweep (.env.example)
+        - ${INJECT}                                MTX_AUTHINTERNALUSERS_   key `''`
+                                                   0_PERMISSIONS_0_ACTION
+        - ${PREFIX}_0_PERMISSIONS_0_ACTION=publish  the same variable        key `_0_PERM...`
+
+    So the answer is to REFUSE a name this file cannot resolve, rather than to read a
+    placeholder and report on it. Anything unreadable is a failure, not a pass — the same
+    property `ops/preflight-ingest.sh` uses on a config shape it cannot classify.
+
+    ONLY THE LIST FORM. In the mapping form compose does not interpolate keys at all:
+    measured, `${KEYONLY}: publish` resolves to the literal key `$${KEYONLY}` under both
+    the real `.env` and `.env.example`, so it can never become an `MTX_AUTH*` setting and
+    a check for it would be a guard that cannot fire. Interpolation in the VALUE
+    (`- MTX_AUTH...=${VAL}`) and a bare inherited `- MTX_AUTH...` both leave the name
+    legible, so the ordinary sweep already catches them; measured, it does.
+    """
+    if not isinstance(service, dict):
+        return []
+    environment = service.get("environment") or {}
+    if not isinstance(environment, list):
+        return []
+    return [str(entry) for entry in environment if "$" in str(entry).split("=", 1)[0]]
 
 
 def declared_profiles() -> set[str]:
@@ -133,9 +212,28 @@ def comment_spans(text: str) -> list[str]:
 def claims_the_guard_guards_the_file(span: str) -> bool:
     """Does this span credit the `${VAR:?}` guards with protecting the config file?
 
-    The property, not the wording: a span that talks about the variable guards AND about
-    protecting AND about the file or a directory is making the claim that caused this
-    ticket, whatever words it uses.
+    Three word groups that have to CO-OCCUR: the variable guards, a verb of protection,
+    and the file or a directory as the thing protected.
+
+    WHAT THIS DOES AND DOES NOT REACH, measured rather than asserted, because the version
+    of this docstring that said "the property, not the wording — whatever words it uses"
+    claimed more than it does. Measured by inserting each paraphrase into
+    `docker-compose.yml` and counting offenders at sentence, sentence-pair, triple and
+    paragraph width:
+
+      "The `:?` guard PREVENTS Docker fabricating a directory..."   caught (verb in list)
+      "The `:?` guard BLOCKS Docker from fabricating a directory"   SURVIVES at every width
+      "Interpolation PRECLUDES a fabricated mediamtx.yml directory" SURVIVES at every width
+
+    So the reach is bounded by `_PROTECT_WORDS`, not by the span width, and one sentence
+    with a verb outside those six defeats it. That is a real limit and it is stated rather
+    than papered over: enumerating the English verbs for "stops" is a game this check
+    cannot win, and widening the list is what makes it fire on correct prose. What it does
+    buy is the reword that actually got past the literal-string version of this check on
+    this ticket: the shipped claim "prevents Docker silently creating a DIRECTORY" became
+    "stops Docker fabricating a folder", and BOTH spellings use a verb in this list
+    (`prevent`, `stop`) while sharing no pinnable phrase. That is the case a two-phrase
+    check missed and this one catches.
     """
     lowered = " ".join(span.lower().split())
     return (
@@ -145,45 +243,85 @@ def claims_the_guard_guards_the_file(span: str) -> bool:
     )
 
 
-def resolve_compose(overlay: Path | None, profile: str | None) -> dict:
-    """`docker compose config` for one documented invocation, parsed.
+def require_docker() -> None:
+    """`docker compose config` is a hard requirement of the resolved sweeps, not a bonus.
 
-    The merge is done by COMPOSE, not by this file. Re-implementing overlay merging here
-    would put the test's idea of how `-f` composes between the reader and the answer, and
-    the whole reason this test exists is that a merged-in setting was missed.
+    It FAILS rather than skips, and the reason is narrower and stronger than "checked less
+    strongly": `env_file:` IS ONLY EVER COVERED HERE. The per-file sweep reads
+    `environment:` keys, and an `env_file: ./mtx-extra.env` naming a file that sets
+    `MTX_AUTHINTERNALUSERS_0_PERMISSIONS_0_ACTION=publish` is INVISIBLE to it — measured on
+    this tree: the per-file sweep reports nothing while `docker compose config` resolves
+    the variable onto the mediamtx service. So skipping these tests would not weaken the
+    `env_file:` coverage, it would remove all of it, on the one channel that carries a
+    setting no compose file spells out.
+
+    `docker compose config` needs the CLI only; it does not contact the daemon.
     """
     assert shutil.which("docker") is not None, (
-        "the `docker` CLI is not on PATH, so the merged-configuration sweep cannot run. "
-        "It FAILS rather than skips: this is the half of the MTX_AUTH* control that reads "
-        "what compose actually resolves for the documented GPU invocation, and a security "
-        "check that quietly does not run is the shape this ticket exists for. The "
-        "file-level sweep beside it still holds on such a host, so the property is not "
-        "unchecked — only checked less strongly. `docker compose config` needs the CLI "
-        "only; it does not contact the daemon."
+        "the `docker` CLI is not on PATH, so the merged-configuration sweeps cannot run. "
+        "They FAIL rather than skip: they are the only coverage of `env_file:`, which the "
+        "per-file `environment:` sweep cannot see at all, and they are the only checks "
+        "that read the files a bare `docker compose up` auto-discovers. A security check "
+        "that quietly does not run is the shape this ticket exists for. `docker compose "
+        "config` needs the CLI only; it does not contact the daemon."
     )
+
+
+def run_compose_config(root: Path, args: list[str], why: str) -> dict:
+    """`docker compose ... config --format json` in `root`, parsed. The merge is COMPOSE's.
+
+    Re-implementing overlay merging here would put the test's idea of how compose composes
+    between the reader and the answer, and the whole reason these tests exist is that a
+    merged-in setting was missed.
+    """
+    require_docker()
     command = ["docker", "compose", "--env-file", str(REPO_ROOT / ".env.example")]
-    command += ["-f", str(REPO_ROOT / "docker-compose.yml")]
-    if overlay is not None:
-        command += ["-f", str(overlay)]
-    if profile is not None:
-        command += ["--profile", profile]
-    command += ["config", "--format", "json"]
+    command += [*args, "config", "--format", "json"]
     done = subprocess.run(  # noqa: S603
         command,
-        cwd=REPO_ROOT,
+        cwd=root,
         capture_output=True,
         text=True,
         timeout=120,
         check=False,
     )
     assert done.returncode == 0, (
-        "`docker compose config` could not resolve "
-        f"{' '.join(command[3:])}, so the auth-setting sweep below could not run at all "
-        f"— a security check that cannot execute must fail, not skip:\n{done.stderr}"
+        f"`docker compose config` could not resolve {why}, so the auth-setting sweep "
+        f"could not run at all — a security check that cannot execute must fail, not "
+        f"skip:\n{done.stderr}"
     )
-    parsed = json.loads(done.stdout)
-    assert isinstance(parsed, dict), type(parsed)
-    return parsed
+    return json.loads(done.stdout)
+
+
+def resolve_compose(overlay: Path | None, profile: str | None) -> dict:
+    """One documented EXPLICIT-`-f` invocation, resolved: the GPU recipe's shape."""
+    args = ["-f", str(REPO_ROOT / "docker-compose.yml")]
+    if overlay is not None:
+        args += ["-f", str(overlay)]
+    if profile is not None:
+        args += ["--profile", profile]
+    return run_compose_config(REPO_ROOT, args, " ".join(args))
+
+
+def resolve_auto_discovered(root: Path, profile: str | None) -> dict:
+    """A BARE `docker compose` in `root` — NO `-f` — so compose discovers its own files.
+
+    This is the invocation the documentation actually publishes: `docker compose --profile
+    ingest up`. Every `-f` on a compose command line REPLACES automatic discovery, so the
+    explicit-`-f` sweep above — however many overlays it is handed — never reads
+    `docker-compose.override.y{a,}ml`, and that file is loaded by production and by
+    nothing else here. A `docker-compose.override.yaml` setting
+    `MTX_AUTHINTERNALUSERS_0_PERMISSIONS_0_ACTION: publish` passed the whole suite for
+    exactly that reason.
+
+    `--env-file .env.example` is still passed, and it does NOT disable discovery — only
+    `-f` does; measured, the override file is still picked up with it present. It is there
+    because the base file's `${VAR:?}` guards make a bare `config` exit 1 with no env
+    file at all, and because `.env.example` is committed, so this resolves on a fresh
+    checkout and can never read a developer's real credentials.
+    """
+    args = ["--profile", profile] if profile is not None else []
+    return run_compose_config(root, args, f"a bare `docker compose` in {root}")
 
 
 def is_gitignored(relative: str) -> bool:
@@ -1190,10 +1328,13 @@ class TestTheIngestConfigIsARealPrecondition:
         promise.
 
         MEASURED: a container running the fully authenticated `ops/mediamtx.yml`, started
-        with `MTX_AUTHINTERNALUSERS_0_USER=any` and
-        `MTX_AUTHINTERNALUSERS_0_PERMISSIONS_0_ACTION=publish` in its environment, accepts
-        an ANONYMOUS publish — `is publishing to path 'phone/live'`. MediaMTX takes
-        configuration from the environment as well as the file, and the environment wins.
+        with `MTX_AUTHINTERNALUSERS_0_PERMISSIONS_0_ACTION=publish` — that ONE variable,
+        nothing else — accepts an ANONYMOUS publish, `is publishing to path 'phone/live'`.
+        `MTX_AUTHINTERNALUSERS_0_USER=any` on its own does not: `authentication failed`.
+        The verdict is the server log in both cases because ffmpeg exits 0 either way.
+        MediaMTX takes configuration from the environment as well as the file, and the
+        environment wins. This docstring said the recipe was both variables together; one
+        is enough, and the two-variable form understated it.
 
         So `ops/preflight-ingest.sh` reading the config file can never certify the running
         server; it says so in its own pass message. This test covers the half the preflight
@@ -1205,9 +1346,21 @@ class TestTheIngestConfigIsARealPrecondition:
         `MTX_AUTHINTERNALUSERS_0_USER: any` in `docker-compose.gpu.yml` passed a green
         suite — while the documented GPU invocation is
         `-f docker-compose.yml -f docker-compose.gpu.yml`, so the hole sat exactly where
-        the documentation sends operators. The companion test below asserts the same
-        property against what `docker compose` actually RESOLVES for each documented
-        invocation; this one is the file-level sweep, and it needs no Docker.
+        the documentation sends operators. The companion tests below assert the same
+        property against what `docker compose` actually RESOLVES; this one is the
+        file-level sweep, and it needs no Docker.
+
+        EVERY SPELLING of "every compose file", too. The glob was `docker-compose*.yml`,
+        which is not `docker-compose*.yaml`, and a `docker-compose.override.yaml` carrying
+        an anonymous-publish variable survived this sweep and the whole suite. The patterns
+        are now `COMPOSE_FILE_GLOBS` and
+        `test_compose_file_discovery_covers_every_spelling_compose_loads` checks them
+        against a directory built to hold one file per spelling.
+
+        AND AN UNREADABLE VARIABLE NAME IS A FAILURE HERE, not a pass. A list-form entry
+        whose text before the `=` is interpolated (`- ${INJECT}`) does not contain the name
+        production sets, and both halves of this control read a different name than the
+        container gets. See `unreadable_environment_entries` for the measurement.
 
         THE FAMILY, not one member. Narrowing the prefix to `MTX_AUTHMETHOD` was itself a
         surviving mutation: `authInternalUsers`, `authHTTPAddress` and `authJWTJWKS` are
@@ -1219,9 +1372,7 @@ class TestTheIngestConfigIsARealPrecondition:
         starts normally with both set and ignores them. They are here as a compose-level
         `:?` precondition on `.env`, nothing more.
         """
-        files = compose_files()
-        assert REPO_ROOT / "docker-compose.yml" in files, files
-        for path in files:
+        for path in compose_files():
             parsed = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
             for name, service in (parsed.get("services") or {}).items():
                 for key in environment_keys(service):
@@ -1232,6 +1383,21 @@ class TestTheIngestConfigIsARealPrecondition:
                         "authentication that ops/preflight-ingest.sh just verified in "
                         "ops/mediamtx.yml"
                     )
+                if name != "mediamtx":
+                    continue
+                unreadable = unreadable_environment_entries(service)
+                assert not unreadable, (
+                    f"{path.name} gives the mediamtx service an `environment:` entry whose "
+                    f"VARIABLE NAME is interpolated, so this file does not contain the name "
+                    f"production will set: {unreadable}. Neither half of this control can "
+                    "read it — the per-file sweep sees the literal `${...}`, and the "
+                    "resolved sweep runs against .env.example while production resolves "
+                    "against .env — so an MTX_AUTH* setting hidden behind one is invisible "
+                    "to both. Measured: `- ${INJECT}` with INJECT set in a gitignored .env "
+                    "puts MTX_AUTHINTERNALUSERS_0_PERMISSIONS_0_ACTION=publish on the "
+                    "container while both sweeps pass. Spell the name out; interpolate the "
+                    "VALUE if something has to vary"
+                )
 
     def test_no_documented_invocation_resolves_to_a_mediamtx_auth_setting(self) -> None:
         """The same property asked of the merged result rather than of the files.
@@ -1304,6 +1470,125 @@ class TestTheIngestConfigIsARealPrecondition:
             "no resolution contained the mediamtx service, so this test passed without "
             "looking at the container the assertion is about"
         )
+
+    def test_a_bare_docker_compose_up_resolves_to_no_mediamtx_auth_setting(self) -> None:
+        """THE INVOCATION THE DOCUMENTATION ACTUALLY PUBLISHES, which the sweeps above
+        cannot see.
+
+        `ops/phone-over-internet.md` §2 and `docs/LOCAL-SETUP.md` both tell an operator to
+        run a bare `docker compose --profile ingest up`. Compose then discovers its own
+        files, and `docker-compose.override.yml` / `.yaml` is loaded by that path and by no
+        other. EVERY `-f` on a compose command line REPLACES that discovery, so the
+        explicit-`-f` sweep above never reads the override file no matter how many overlays
+        it is handed.
+
+        The two together were exactly enough to lose the port. MEASURED on this tree, a
+        `docker-compose.override.yaml` containing
+
+            services:
+              mediamtx:
+                environment:
+                  MTX_AUTHINTERNALUSERS_0_PERMISSIONS_0_ACTION: publish
+
+        resolved that variable onto the mediamtx service under a bare
+        `docker compose --profile ingest config`, resolved NOTHING under
+        `-f docker-compose.yml`, and passed the full suite at 2002 passed / 8 skipped,
+        exit 0 — the file-level sweep missing it because `.yaml` was outside its glob, and
+        the resolved sweep missing it because explicit `-f` had switched discovery off.
+        That is the same defect this PR criticises in the old base-file-only check: a
+        control that reads a narrower set of files than production does.
+
+        `test_the_bare_resolution_really_reads_an_auto_discovered_override` below proves
+        this assertion can fire, by running the same resolver against a directory that has
+        one.
+        """
+        profiles = declared_profiles()
+        assert "ingest" in profiles, (
+            f"docker-compose.yml declares no `ingest` profile ({sorted(profiles)}); the "
+            "mediamtx service is the whole subject of this test"
+        )
+        saw_mediamtx = False
+        for profile in [None, *sorted(profiles)]:
+            resolved = resolve_auto_discovered(REPO_ROOT, profile)
+            services = resolved.get("services") or {}
+            saw_mediamtx = saw_mediamtx or "mediamtx" in services
+            where = f"--profile {profile}" if profile else "no --profile"
+            for name, service in services.items():
+                for key in environment_keys(service):
+                    assert not key.upper().startswith("MTX_AUTH"), (
+                        f"a bare `docker compose {where} config` — no `-f`, so compose "
+                        f"discovers its own files — resolves {key} onto the {name} "
+                        "service. That is the invocation the guide publishes, and "
+                        "MediaMTX's environment OVERRIDES the config file that "
+                        "ops/preflight-ingest.sh just verified"
+                    )
+        assert saw_mediamtx, (
+            "no bare resolution contained the mediamtx service, so this test passed "
+            "without looking at the container the assertion is about"
+        )
+
+    def test_the_bare_resolution_really_reads_an_auto_discovered_override(
+        self, tmp_path: Path
+    ) -> None:
+        """Proof that the assertion above can fire — the guard this project has added dead
+        seven times.
+
+        A test that only ever runs against a clean tree cannot distinguish "compose
+        discovered the override and it was clean" from "compose never looked". So the same
+        resolver is pointed at a directory that holds the base file and a
+        `docker-compose.override.yaml`, and it has to come back with the variable. In
+        `tmp_path` rather than REPO_ROOT: a test that writes a compose file into the
+        repository root is a test that leaves one there when it fails.
+        """
+        shutil.copy(REPO_ROOT / "docker-compose.yml", tmp_path / "docker-compose.yml")
+        (tmp_path / "docker-compose.override.yaml").write_text(
+            "services:\n"
+            "  mediamtx:\n"
+            "    environment:\n"
+            "      MTX_AUTHINTERNALUSERS_0_PERMISSIONS_0_ACTION: publish\n",
+            encoding="utf-8",
+        )
+        resolved = resolve_auto_discovered(tmp_path, "ingest")
+        mediamtx = (resolved.get("services") or {}).get("mediamtx") or {}
+        keys = [key for key in environment_keys(mediamtx) if key.upper().startswith("MTX_AUTH")]
+        assert keys == ["MTX_AUTHINTERNALUSERS_0_PERMISSIONS_0_ACTION"], (
+            "a bare `docker compose config` in a directory containing "
+            "docker-compose.override.yaml did NOT resolve the variable that file sets "
+            f"(found {keys}). Either automatic discovery is not being exercised — some "
+            "`-f` crept back into resolve_auto_discovered, which switches it off — or the "
+            "override filename compose loads has changed. Until this passes, the sweep "
+            "above is asserting nothing about auto-discovered files"
+        )
+
+    def test_compose_file_discovery_covers_every_spelling_compose_loads(
+        self, tmp_path: Path
+    ) -> None:
+        """`docker-compose*.yml` was the glob, and `.yaml` is not `.yml`.
+
+        A `docker-compose.override.yaml` setting an anonymous-publish variable survived the
+        file sweep for that one reason. Asked of a directory built to contain one file per
+        spelling compose looks for, so the answer is a count and not a reading of the
+        pattern string.
+        """
+        spellings = [
+            "docker-compose.yml",
+            "docker-compose.override.yml",
+            "docker-compose.override.yaml",
+            "docker-compose.gpu.yaml",
+            "compose.yaml",
+            "compose.override.yml",
+        ]
+        for name in spellings:
+            (tmp_path / name).write_text("services: {}\n", encoding="utf-8")
+        (tmp_path / "notcompose.yml").write_text("services: {}\n", encoding="utf-8")
+        found = {path.name for path in compose_files_in(tmp_path)}
+        missing = sorted(set(spellings) - found)
+        assert not missing, (
+            f"compose file discovery misses {missing}. `docker compose` loads those names "
+            "on its own, so a file the sweep cannot see is a file production reads and "
+            "this control does not"
+        )
+        assert "notcompose.yml" not in found, sorted(found)
 
     def test_the_generator_still_writes_the_file_compose_reads(self, tmp_path: Path) -> None:
         """The two halves have to agree. A fix that moved the mount without moving the
@@ -1385,58 +1670,43 @@ class TestTheIngestConfigIsARealPrecondition:
         )
 
     def test_neither_shipped_script_says_an_empty_config_allows_anonymous_publishing(
-        self,
+        self, tmp_path: Path
     ) -> None:
-        """The two messages F3 named, pinned in both scripts.
+        """The two messages F3 named, pinned in both scripts — by RUNNING both.
 
         `ops/preflight-ingest.sh` and `ops/check-ingest.ps1` each told the operator that an
         empty `ops/mediamtx.yml` would leave MediaMTX "running on defaults which allow
-        anonymous publishing". Measured across five config shapes: an empty config refuses
-        every publish. These wrong in the frightening direction rather than the
-        comfortable one, which is why they survived review — but a security tool whose
-        stated cause is wrong cannot be calibrated against, and the next person to read it
-        goes hunting for a breach that is not there.
+        anonymous publishing". Measured across five config shapes: an empty config declares
+        no paths and MediaMTX refuses EVERY publish, anonymous and credentialled alike,
+        with `closed: path 'phone/live' is not configured`. Those messages were wrong in
+        the frightening direction rather than the comfortable one, which is why they
+        survived review — but a security tool whose stated cause is wrong cannot be
+        calibrated against, and the next person to read it goes hunting for a breach that
+        is not there.
 
-        The shell script's half is covered behaviourally by
-        `test_an_empty_config_is_refused`, which RUNS it and reads the message it prints.
-        This covers `ops/check-ingest.ps1`, which cannot be run here, by extracting the
-        one branch in question rather than scanning the whole file — the file legitimately
-        discusses anonymous publishing elsewhere, and the header legitimately says
-        `empty IP list` about MediaMTX's defaults, so a whole-file keyword scan reports
-        both as violations.
+        THIS TEST USED TO EXTRACT THE POWERSHELL BRANCH AS TEXT, because its docstring said
+        the script "cannot be run here". That was false — pwsh 7 runs here — and the
+        extraction was pinned to a `}` in column zero, so it silently widened to the whole
+        file the moment the branch moved inside a function, and the whole file legitimately
+        discusses anonymous publishing. Both scripts are now RUN and their real output read,
+        which is what the shell half always did.
         """
-        script = (REPO_ROOT / "ops" / "check-ingest.ps1").read_text(encoding="utf-8")
-        marker = ".Length -eq 0"
-        start = script.find(marker)
-        assert start != -1, (
-            "ops/check-ingest.ps1 no longer has a zero-length branch for "
-            "ops\\mediamtx.yml; if that check was removed on purpose this test needs "
-            "rewriting, and if it was removed by accident the empty case is now silent"
-        )
-        # The branch runs to the next `} else`/`} elseif` at the same level.
-        rest = script[start:]
-        end = len(rest)
-        for terminator in ("\n} else", "\n} elseif"):
-            found = rest.find(terminator)
-            if found != -1:
-                end = min(end, found)
-        # Comments excluded, for the same reason as in the shell script: the corrected
-        # comment quotes the sentence it replaced, and recording "this used to claim X,
-        # and X is false" is the most useful thing it can say. What must not come back is
-        # the message the OPERATOR is shown.
-        branch = "\n".join(
-            line for line in rest[:end].splitlines() if not line.strip().startswith("#")
-        )
-        assert "anonymous" not in branch.lower(), (
-            "the EMPTY-config branch of ops/check-ingest.ps1 still tells the operator "
-            "anonymous publishing. Measured against mediamtx:1.9.3: an empty config "
-            "declares no paths and every publish is refused with 'path ... is not "
-            f"configured'.\n{branch}"
-        )
-        assert "not configured" in branch.lower(), (
-            "the EMPTY-config branch does not tell the operator what actually happens "
-            f"(every publish refused as an unconfigured path):\n{branch}"
-        )
+        empty_sh = preflight(tmp_path / "sh", config_kind="empty", env=live_env())
+        empty_ps = check_ingest(tmp_path / "ps", config_kind="empty")
+        for label, output in (
+            ("ops/preflight-ingest.sh", empty_sh.output),
+            ("ops/check-ingest.ps1", empty_ps.output),
+        ):
+            lowered = output.lower()
+            assert "anonymous" not in lowered, (
+                f"{label} tells the operator an EMPTY config allows anonymous publishing. "
+                "Measured against mediamtx:1.9.3: an empty config declares no paths and "
+                f"every publish is refused with 'path ... is not configured'.\n{output}"
+            )
+            assert "not configured" in lowered, (
+                f"{label} does not tell the operator what actually happens to an empty "
+                f"config (every publish refused as an unconfigured path):\n{output}"
+            )
 
     def test_an_unrendered_template_is_refused(self, tmp_path: Path) -> None:
         """A file copied from the template rather than rendered from it makes the
@@ -1988,10 +2258,13 @@ class TestTheIngestConfigIsARealPrecondition:
         )
 
     def test_the_pass_message_states_what_it_did_not_verify(self, tmp_path: Path) -> None:
-        """MEASURED: adding MTX_AUTHINTERNALUSERS_0_USER=any to a container running the
-        fully authenticated config makes an anonymous publish succeed. So a clean pass here
-        is a statement about a FILE, and it has to say so — an operator who reads it as a
-        statement about the running server has been misled by a security gate.
+        """MEASURED: adding MTX_AUTHINTERNALUSERS_0_PERMISSIONS_0_ACTION=publish — one
+        variable — to a container running the fully authenticated config makes an anonymous
+        publish succeed, `is publishing to path`. (MTX_AUTHINTERNALUSERS_0_USER=any alone
+        does not; this docstring used to name that one, which is the variable that does
+        nothing by itself.) So a clean pass here is a statement about a FILE, and it has to
+        say so — an operator who reads it as a statement about the running server has been
+        misled by a security gate.
         """
         good = default_render(tmp_path / "render")
         result = preflight(tmp_path / "check", config=good.text, env=live_env())
@@ -2104,13 +2377,33 @@ class TestTheIngestConfigIsARealPrecondition:
         paragraph with the `#` markers and the wrapping removed, plus each pair of
         ADJACENT sentences, which is where a claim split across a full stop lands.
 
-        Sentence-and-pair rather than the whole paragraph on purpose. A paragraph here
-        runs to five or six sentences and this file legitimately explains at length what
-        the guards do NOT do — "file existence is ops/preflight-ingest.sh and the
-        `command:` above" sits four sentences away from the `:?` that it is contrasted
-        with. At paragraph width that true sentence and the guard co-occur, so the check
-        would fail on the very text that fixed the defect, and a check that fires on the
-        correct wording is a check somebody deletes.
+        Sentence-and-pair rather than the whole paragraph, and the reason is a MARGIN
+        rather than a present failure. MEASURED on the shipped text, offenders at every
+        width: sentence-and-pair 0, three-sentence 0, whole-paragraph 0. So the earlier
+        claim here — that at paragraph width the file's true sentence "co-occurs with the
+        `:?` it is contrasted with" and the check "would fail on the very text that fixed
+        the defect" — DOES NOT REPRODUCE. It does not fail today. What is true, and is why
+        the width stays where it is:
+
+          add ANY ONE of the six `_PROTECT_WORDS` to the `:?` paragraph in
+          `docker-compose.yml` and paragraph width goes to 1 offender while
+          sentence-and-pair stays at 0. Measured for all six words, individually.
+
+        That paragraph is four sentences and 64 words of deliberate explanation of what
+        the guards CANNOT do, and the two ideas are already in it: sentence 1 carries the
+        guard (```:?` fires on UNSET OR EMPTY`) and sentence 3 carries the object ("file
+        existence is ops/preflight-ingest.sh and the `command:` above"). Only a verb of
+        protection is missing. So paragraph width is one ordinary word of prose away from
+        firing on the very text that fixed the defect, and a check that fires on correct
+        wording is a check somebody deletes. A margin of one word is not a margin.
+
+        A THREE-SENTENCE paraphrase does survive sentence-and-pair width, and that is
+        expected rather than a hole: pairs are ADJACENT, so splitting one claim across
+        three sentences puts no two of the three ideas in the same span. Measured — it is
+        caught at triple and paragraph width and not below. The trade is deliberate in the
+        direction stated above: a claim spread thin enough to evade this is a claim
+        somebody wrote around a known check, whereas paragraph width fails on prose
+        somebody wrote correctly.
 
         Every compose file, for the same reason the auth-setting sweep above reads every
         compose file: an overlay is a place a comment can live too.
@@ -2168,6 +2461,86 @@ class TestTheIngestConfigIsARealPrecondition:
             "release-notes.md does not record the exit code measured for the refused "
             "directory mount"
         )
+
+    def test_the_pyyaml_prerequisite_is_stated_where_an_operator_meets_it(self) -> None:
+        """`ops/preflight-ingest.sh` says PyYAML "is stated where an operator meets it:
+        ops/phone-over-internet.md §2 and docs/LOCAL-SETUP.md". For one round that was
+        ASPIRATIONAL — neither document mentioned PyYAML at all, and the script was
+        claiming its own prerequisite was documented while it was not.
+
+        It matters more than a doc nit because of how the script FAILS without it: a host
+        with no PyYAML is REFUSED, exit 3. So an operator hits a hard stop on a
+        prerequisite that appears nowhere in the runbook they were following, on the step
+        that opens a public port.
+
+        Both documents, because the script names both and an operator reads one of them.
+        """
+        for relative in ("ops/phone-over-internet.md", "docs/LOCAL-SETUP.md"):
+            doc = (REPO_ROOT / relative).read_text(encoding="utf-8")
+            assert "PyYAML" in doc, (
+                f"{relative} does not mention PyYAML, and ops/preflight-ingest.sh's header "
+                "says the prerequisite is stated there. A host without it is refused with "
+                "exit 3, so an undocumented prerequisite is a hard stop the runbook does "
+                "not prepare anyone for"
+            )
+            assert "python3" in doc, (
+                f"{relative} names PyYAML but not python3; the requirement is both"
+            )
+
+        script = (REPO_ROOT / "ops" / "preflight-ingest.sh").read_text(encoding="utf-8")
+        assert "phone-over-internet.md" in script and "LOCAL-SETUP.md" in script, (
+            "preflight-ingest.sh no longer names the documents that carry its "
+            "prerequisite, so nothing keeps those two in step with it"
+        )
+
+    def test_no_shipped_file_understates_the_environment_override_recipe(self) -> None:
+        """The recipe is ONE variable, and three shipped files said two.
+
+        MEASURED against bluenviron/mediamtx:1.9.3, verdict from the SERVER LOG in every
+        case because ffmpeg exits 0 even on a publish the server refused:
+
+            (no variables)                                    authentication failed
+            MTX_AUTHINTERNALUSERS_0_PERMISSIONS_0_ACTION=publish   IS PUBLISHING TO PATH
+            MTX_AUTHINTERNALUSERS_0_USER=any                   authentication failed
+            both together                                      is publishing to path
+
+        So the permission variable alone is sufficient and the user variable is inert on
+        its own — the opposite of the inference these files had drawn. The mechanism they
+        described was right: the environment form APPENDS an entry rather than replacing
+        the list (measured — with only `_0_USER=probeuser` set, the file's own credential
+        still published and `probeuser` could not). What was missed is that an entry
+        appended by the permission variable alone carries an EMPTY user and an EMPTY
+        password, which is the very shape `ops/preflight-ingest.sh` check 3 refuses, and
+        that shape authorises everyone: on that container an anonymous publish and a
+        publish with deliberately wrong credentials were both accepted.
+
+        Pinned as a POSITIVE property — each file names the sufficient variable and says
+        one is enough — and deliberately NOT as a search for "two variables". Correcting a
+        claim leaves prose that reports the old version of it ("an earlier draft said
+        both"), and a check that fires on the sentence recording the fix is a check
+        somebody deletes. That failure mode is the whole subject of the comment-claim test
+        above.
+
+        Understating an exposure is the worse direction to be wrong in: an operator who is
+        told the door needs two turns of the key does not check the one-turn case.
+        """
+        sufficient = "MTX_AUTHINTERNALUSERS_0_PERMISSIONS_0_ACTION"
+        for relative in (
+            "ops/preflight-ingest.sh",
+            "ops/phone-over-internet.md",
+            "docs/release-notes.md",
+        ):
+            text = (REPO_ROOT / relative).read_text(encoding="utf-8")
+            assert sufficient in text, (
+                f"{relative} discusses the environment override without naming "
+                f"{sufficient}, which is the one variable that is sufficient on its own"
+            )
+            assert "one variable" in text.lower(), (
+                f"{relative} does not state that ONE variable is enough to make an "
+                "anonymous publish succeed against a fully authenticated config. Measured: "
+                f"{sufficient}=publish alone gives `is publishing to path`. Saying it takes "
+                "two understates the exposure"
+            )
 
     def test_local_setup_does_not_present_compose_validation_as_readiness(self) -> None:
         """`docs/LOCAL-SETUP.md` listed `docker compose --profile ingest config --quiet
@@ -2400,10 +2773,17 @@ class TestTheIngestSelfCheck:
     command, in the order that eliminates the most, and so the *next* person does
     not repeat the sequence.
 
-    PowerShell cannot run here, so these assertions are about drift: the script
-    prints the URLs an operator types, and if those ever disagree with the template
-    the script becomes a confident source of the wrong answer — worse than no
-    script at all.
+    Most of these assertions are about DRIFT: the script prints the URLs an operator
+    types, and if those ever disagree with the template the script becomes a confident
+    source of the wrong answer — worse than no script at all.
+
+    THIS DOCSTRING USED TO SAY "PowerShell cannot run here", AND THAT WAS FALSE. pwsh 7
+    runs on Linux and macOS, this project already uses it as a review gate over
+    `ops/*.ps1`, and the sentence was doing real damage: it justified checking a security
+    verdict by searching for the string the script prints. Which is how
+    `[ OK ] publishing requires a password` came to be printed for a config MEASURED as
+    accepting an anonymous publish — a search for that string finds it either way.
+    `TestTheIngestSelfCheckActuallyRuns` below EXECUTES the script.
     """
 
     @staticmethod
@@ -2460,6 +2840,184 @@ class TestTheIngestSelfCheck:
         script = self._script()
         assert "exit 1" in script
         assert script.index("$fail -gt 0") < script.index("6. Now the phone")
+
+
+class TestTheIngestSelfCheckActuallyRuns:
+    r"""SAC-93 round 4. `ops/check-ingest.ps1` EXECUTED, not searched.
+
+    THE DEFECT THESE EXIST FOR. The script decided whether publishing needed a password by
+    reading the FIRST `- user:` line in the file and nothing else:
+
+        $publisher = ($lines | Select-String -Pattern '^\s+- user:' |
+                      Select-Object -First 1).Line
+        if     ($publisher -match 'user:\s*any') { Ok "publishing is ANONYMOUS ..." }
+        elseif ($publisher)                       { Ok "publishing requires a password" }
+
+    So a config whose publisher entry is `user: ""` / `pass: ""` did not match `any`, fell
+    to the `elseif`, and printed **[ OK ] publishing requires a password** — for a config
+    MEASURED against bluenviron/mediamtx:1.9.3, verdict from the server log, as ACCEPTING
+    an anonymous publish (`is publishing to path 'phone/live', 1 track (H264)`). And a
+    config with NO `authInternalUsers` block at all left `$publisher` null, so neither
+    branch ran and the script said NOTHING — on the config whose absent key makes MediaMTX
+    fall back to its built-in `user: any` + `publish` default, also measured as ACCEPTED.
+    That is F1's exact shape, on the only path a Windows operator has, in a file this PR
+    edited.
+
+    Every other test on this script is a string search, and no string search can catch it:
+    the string a search would look for is the string the script prints.
+
+    ffmpeg exited 0 on all five configs measured, including the two the server refused, so
+    every verdict quoted here is read from the server log and none from an exit code.
+    """
+
+    @staticmethod
+    def _good(tmp_path: Path) -> str:
+        """The real generator's output, so the pass case is the shipped artifact."""
+        return default_render(tmp_path / "render").text
+
+    def test_a_real_render_passes(self, tmp_path: Path) -> None:
+        result = check_ingest(tmp_path, config=self._good(tmp_path))
+        assert result.returncode == 0, result.output
+        assert "requires a password" in result.output, result.output
+
+    def test_a_nameless_passwordless_publisher_is_refused_not_called_protected(
+        self, tmp_path: Path
+    ) -> None:
+        """The false pass itself. MEASURED: this config accepts an anonymous publish."""
+        config = self._good(tmp_path).replace(
+            f"- user: phone\n    pass: {GOOD_PASS}", '- user: ""\n    pass: ""'
+        )
+        assert '- user: ""' in config, config
+        result = check_ingest(tmp_path / "check", config=config)
+        assert result.refused, (
+            'ops/check-ingest.ps1 did not refuse a config with `user: ""` / `pass: ""` '
+            "holding the publish grant. Measured against mediamtx:1.9.3 that config "
+            f"ACCEPTS an anonymous publish:\n{result.output}"
+        )
+        assert "requires a password" not in result.output, (
+            "ops/check-ingest.ps1 still says publishing requires a password for a config "
+            f"that requires none — the original defect verbatim:\n{result.output}"
+        )
+        assert "NO USER NAME AND NO PASSWORD" in result.output, result.output
+
+    def test_a_config_with_no_auth_block_is_named_rather_than_passed_over(
+        self, tmp_path: Path
+    ) -> None:
+        """The other half: the script used to say NOTHING for the F1 breach."""
+        good = self._good(tmp_path)
+        start = good.index("authInternalUsers:")
+        end = good.index("pathDefaults:")
+        config = good[:start] + good[end:]
+        # The KEY, not the word: `authInternalUsers` is also named in the template's
+        # header comment, which the render carries through.
+        assert not any(line.startswith("authInternalUsers:") for line in config.splitlines()), (
+            config
+        )
+        assert "phone/live:" in config, config
+        result = check_ingest(tmp_path / "check", config=config)
+        assert result.refused, (
+            "a config with no authInternalUsers block was not refused. With that key "
+            "absent MediaMTX uses its built-in `user: any` + `publish` default; measured "
+            f"against mediamtx:1.9.3 an anonymous publish is ACCEPTED:\n{result.output}"
+        )
+        assert "authInternalUsers" in result.output, (
+            "the refusal does not name the missing block, so an operator cannot tell this "
+            f"apart from any other failure:\n{result.output}"
+        )
+        assert "requires a password" not in result.output, result.output
+
+    def test_a_named_publisher_with_an_empty_password_is_refused(self, tmp_path: Path) -> None:
+        """A user name is not a secret — this script PRINTS it. MEASURED: with the password
+        empty, a publish as that known name succeeds (`is publishing to path`), so the
+        name is the whole credential."""
+        config = self._good(tmp_path).replace(f"pass: {GOOD_PASS}", 'pass: ""')
+        result = check_ingest(tmp_path / "check", config=config)
+        assert result.refused, result.output
+        assert "EMPTY" in result.output, result.output
+        assert "requires a password" not in result.output, result.output
+
+    def test_an_open_render_is_named_and_refused_until_acknowledged(self, tmp_path: Path) -> None:
+        """`-Open` is supported, and it is also what a lost credential looks like. The
+        script may not decide that for the operator, so it refuses until told."""
+        opened = render_ok(tmp_path / "render", live_env(), "--open")
+        silent = check_ingest(tmp_path / "silent", config=opened.text)
+        assert silent.refused, (
+            f"an anonymous-publish config was accepted with no acknowledgement:\n{silent.output}"
+        )
+        assert "ANONYMOUS" in silent.output, silent.output
+        assert "requires a password" not in silent.output, (
+            f"an --open render was described as requiring a password:\n{silent.output}"
+        )
+        told = check_ingest(tmp_path / "told", "-AllowAnonymous", config=opened.text)
+        assert told.returncode == 0, told.output
+        assert "ANONYMOUS" in told.output, (
+            "the acknowledged pass does not restate that publishing is anonymous. An "
+            f"acknowledgement that goes silent is one nobody notices is still set:\n{told.output}"
+        )
+
+    def test_the_directory_and_empty_states_keep_their_own_verdicts(self, tmp_path: Path) -> None:
+        """Both were already right, and both are now proved by running rather than by
+        finding `-PathType Container` in the source."""
+        as_dir = check_ingest(tmp_path / "dir", config_kind="directory")
+        assert as_dir.refused, as_dir.output
+        assert "DIRECTORY" in as_dir.output, as_dir.output
+
+        as_empty = check_ingest(tmp_path / "empty", config_kind="empty")
+        assert as_empty.refused, as_empty.output
+        assert "EMPTY" in as_empty.output, as_empty.output
+        assert "anonymous" not in as_empty.output.lower(), (
+            "the empty-config message is back to claiming anonymous publishing. Measured: "
+            f"an empty config declares no paths and refuses EVERY publish:\n{as_empty.output}"
+        )
+
+        missing = check_ingest(tmp_path / "gone", config_kind="absent")
+        assert missing.refused, missing.output
+        assert "does not exist" in missing.output, missing.output
+
+    def test_a_shape_it_cannot_classify_is_refused_rather_than_passed(self, tmp_path: Path) -> None:
+        """The property that keeps a text parse honest. PowerShell has no YAML parser in
+        the box, so this check is a line walk — and a line walk that GUESSES is how this
+        repository got here. An entry it cannot read is a refusal."""
+        config = self._good(tmp_path).replace(
+            "  - user: phone", "  - unexpected-key: phone\n  - user: phone"
+        )
+        result = check_ingest(tmp_path / "check", config=config)
+        assert result.refused, (
+            "an authInternalUsers block containing a line this check cannot classify was "
+            f"accepted. It must refuse what it cannot read:\n{result.output}"
+        )
+        assert "cannot classify" in result.output, result.output
+
+    def test_the_two_platforms_agree_on_every_shape(self, tmp_path: Path) -> None:
+        """The Windows and the macOS/Linux answer to one question, so they must not give
+        different answers. `ops/preflight-ingest.sh` is authoritative — it uses a real YAML
+        parser — and this pins the PowerShell twin to it by EXIT CODE rather than by
+        wording, on the shapes that decide whether the port is open.
+
+        The reason to care: the guide sends Windows operators to `check-ingest.ps1` and
+        everyone else to `preflight-ingest.sh`. Two scripts that disagree mean the platform
+        an operator happens to be on decides whether they are warned.
+        """
+        good = self._good(tmp_path)
+        cases = {
+            "a real render": good,
+            "no auth block": good[: good.index("authInternalUsers:")]
+            + good[good.index("pathDefaults:") :],
+            "nameless, passwordless publisher": good.replace(
+                f"- user: phone\n    pass: {GOOD_PASS}", '- user: ""\n    pass: ""'
+            ),
+            "named publisher, empty password": good.replace(f"pass: {GOOD_PASS}", 'pass: ""'),
+            "an --open render": render_ok(tmp_path / "open", live_env(), "--open").text,
+        }
+        for label, config in cases.items():
+            sh = preflight(tmp_path / f"sh-{abs(hash(label))}", config=config, env=live_env())
+            ps = check_ingest(tmp_path / f"ps-{abs(hash(label))}", config=config)
+            assert (sh.returncode == 0) == (ps.returncode == 0), (
+                f"for [{label}] ops/preflight-ingest.sh exits {sh.returncode} and "
+                f"ops/check-ingest.ps1 -ConfigOnly exits {ps.returncode}. A Windows "
+                "operator and a Linux operator would be told different things about the "
+                f"same file.\n--- sh ---\n{sh.output}\n--- ps ---\n{ps.output}"
+            )
 
 
 class TestPhoneOverUsbToTheCloud:

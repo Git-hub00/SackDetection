@@ -501,7 +501,17 @@ $ docker compose -f docker-compose.yml -f docker-compose.gpu.yml config --quiet 
 >
 > The check that *does* test the host is `./ops/preflight-ingest.sh` (exit 0 pass, exit 3
 > refuse). `ops/deploy.sh` runs it whenever a run deploys the ingest profile; run it by
-> hand before a raw `docker compose --profile ingest up`. And since a check nobody runs
+> hand before a raw `docker compose --profile ingest up`.
+>
+> **It needs python3 with PyYAML** — it parses `ops/mediamtx.yml` with a real parser to
+> decide whether publishing needs a password, and a check that cannot run must not report
+> success, so a host without PyYAML is **refused (exit 3)** rather than passed. That makes
+> it a hard prerequisite for the ingest profile:
+>
+> ```
+> $ python3 -c 'import yaml'          # silence = you have it
+> $ sudo apt install python3-yaml     # Debian/Ubuntu;  or:  pip install PyYAML
+> ``` And since a check nobody runs
 > protects nobody, `docker-compose.yml` now hands MediaMTX the config path as an argument
 > and mounts `./ops` as a directory, so a missing or non-regular `ops/mediamtx.yml` makes
 > the container **exit 1** instead of starting on MediaMTX's built-in defaults — which

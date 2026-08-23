@@ -80,53 +80,98 @@
 # and a check that cannot run must not report success — so a host that has neither is
 # REFUSED (exit 3) rather than waved through. That makes PyYAML a HARD PREREQUISITE for
 # deploying the ingest profile, so it is stated where an operator meets it:
-# ops/phone-over-internet.md §2 and docs/LOCAL-SETUP.md.
+# ops/phone-over-internet.md §2 ("Before you start the profile") and the ingest section of
+# docs/LOCAL-SETUP.md. Both are pinned by
+# test_the_pyyaml_prerequisite_is_stated_where_an_operator_meets_it — this comment claimed
+# it for a round while neither document mentioned PyYAML at all.
 #
 #   Debian/Ubuntu:  apt install python3-yaml        pip:  pip install PyYAML
 #
 # WHAT THIS SCRIPT CANNOT ESTABLISH, stated because the last version of it over-claimed:
 #
 #   1. It reads the CONFIG FILE. MediaMTX also takes configuration from the environment,
-#      and the environment WINS over the file. The recipe that reproduces that is TWO
-#      variables, not one — measured against bluenviron/mediamtx:1.9.3 running the fully
-#      authenticated config above:
+#      and the environment WINS over the file. ONE VARIABLE IS ENOUGH — measured against
+#      bluenviron/mediamtx:1.9.3 running the fully authenticated config above, verdict
+#      taken from the SERVER LOG in every row because ffmpeg exited 0 in all of them,
+#      including the publishes the server refused:
+#
+#        (no variables)
+#            closed: authentication failed        <- the file's protection, working
+#
+#        -e MTX_AUTHINTERNALUSERS_0_PERMISSIONS_0_ACTION=publish
+#            INF [RTMP] [conn 172.17.0.1:48288] is publishing to path 'phone/live',
+#            1 track (H264)                      <- ANONYMOUS PUBLISH ACCEPTED, one var
 #
 #        -e MTX_AUTHINTERNALUSERS_0_USER=any
-#            closed: authentication failed        <- the user variable ALONE does nothing
+#            closed: authentication failed        <- the USER variable alone does nothing
 #
 #        -e MTX_AUTHINTERNALUSERS_0_USER=any \
 #        -e MTX_AUTHINTERNALUSERS_0_PERMISSIONS_0_ACTION=publish
-#            INF [RTMP] [conn 172.17.0.1:54110] is publishing to path 'phone/live',
-#            1 track (H264)                      <- anonymous publish ACCEPTED
+#            is publishing to path 'phone/live'   <- accepted, but the first var was
+#                                                   already sufficient on its own
 #
-#      MECHANISM: for a list setting like authInternalUsers the environment form APPENDS
-#      an entry rather than replacing the list. Proved two ways: the file's own credential
-#      still worked alongside the injected one, and an injected `probeuser` could not
-#      publish. An appended entry is inert until it carries a `publish` permission of its
-#      own, which is why the second variable is the load-bearing one. Publishing the
-#      one-variable recipe is worse than publishing nothing: an operator tries it, sees
-#      `authentication failed`, and concludes the warning is false.
+#      THIS FILE USED TO SAY THE RECIPE WAS TWO VARIABLES. It is one, and the correction
+#      matters in the direction it moves: the two-variable form UNDERSTATES the exposure,
+#      and every place that repeated it told an operator the door needed two turns of the
+#      key when it needed one. Overstating a breach costs credibility; understating one
+#      costs the port.
+#
+#      MECHANISM, measured, because the previous version got the mechanism right and then
+#      drew the wrong conclusion from it. The environment form APPENDS an entry to
+#      authInternalUsers rather than replacing the list — with only
+#      MTX_AUTHINTERNALUSERS_0_USER=probeuser set, the file's own `phone` credential still
+#      published and `probeuser` could not, so the file's entries survive and the appended
+#      one is inert while it has no permissions. What the old note then inferred is that
+#      the USER variable must therefore be half the recipe. It is not: an entry appended by
+#      the PERMISSION variable alone has an EMPTY user and an EMPTY password, which is
+#      precisely the `user: ""` / `pass: ""` shape check 3 refuses above — and that shape
+#      authorises everyone. Measured on that one-variable container: an anonymous publish
+#      is accepted, and so is a publish with deliberately wrong credentials
+#      (`?user=bogus&pass=bogus`). The permission variable is the whole recipe; the user
+#      variable is decoration.
+#
+#      The index is read from 0 upward: MTX_AUTHINTERNALUSERS_1_... and _9_... on their own
+#      changed nothing (`authentication failed`), so a non-zero index alone is inert.
 #
 #      So check 3 cannot certify the running server, only the file.
-#      `backend/tests/test_compose.py` covers the other half, twice: once as a sweep of
-#      every `docker-compose*.yml` in the repository, and once against what
-#      `docker compose config` RESOLVES for each documented invocation — which is the one
-#      that matters, because the documented GPU invocation is
-#      `-f docker-compose.yml -f docker-compose.gpu.yml` and a control that reads only the
-#      base file is a control the documentation routes operators around.
+#      `backend/tests/test_compose.py` covers the other half, three ways:
 #
-#      WHAT THAT RESOLVED SWEEP ACTUALLY COVERS, since the count is easy to inflate: the
+#        a. a per-file sweep of every compose filename `docker compose` itself loads —
+#           BOTH extensions and both stems (`compose*.y{a,}ml`, `docker-compose*.y{a,}ml`).
+#           The glob was `docker-compose*.yml` and a `docker-compose.override.yaml`
+#           carrying the one-variable recipe survived the whole suite.
+#        b. what `docker compose config` RESOLVES for each documented EXPLICIT-`-f`
+#           invocation, because the documented GPU recipe is
+#           `-f docker-compose.yml -f docker-compose.gpu.yml` and a control that reads only
+#           the base file is a control the documentation routes operators around.
+#        c. what a BARE `docker compose --profile ingest config` resolves — no `-f` at all.
+#           This is the invocation §2 of ops/phone-over-internet.md publishes, and it is
+#           the only one that loads docker-compose.override.y{a,}ml: every `-f` REPLACES
+#           compose's automatic discovery, so (b) cannot see that file however many
+#           overlays it is handed. (a) and (b) both missed it, and it was enough.
+#
+#      Sweeps (b) and (c) are also the ONLY coverage of `env_file:` — a compose file that
+#      names an env file instead of spelling the variable out is invisible to (a), measured.
+#      An `environment:` entry whose VARIABLE NAME is interpolated (`- ${INJECT}`, with
+#      INJECT set in a gitignored .env) is refused outright by (a) rather than read,
+#      because the name is not in the file and neither sweep resolves the real .env.
+#
+#      WHAT THE RESOLVED SWEEPS ACTUALLY COVER, since the count is easy to inflate: the
 #      overlays are discovered, and the profiles are the ones docker-compose.yml declares
 #      plus the default of naming none. Today that is ONE overlay and ONE declared profile
-#      (`ingest`, on `mediamtx`), so FOUR resolutions, two of which contain mediamtx at
-#      all. It is not eight: `gpu` is an overlay FILE, not a compose profile, so
-#      `COMPOSE_PROFILES=gpu` and `gpu,ingest` resolve identically to `` and `ingest`.
-#      Counting those spellings separately is how a four-case check gets reported as an
-#      eight-case one.
+#      (`ingest`, on `mediamtx`), so FOUR resolutions in (b), two of which contain mediamtx
+#      at all, plus TWO in (c). It is not eight: `gpu` is an overlay FILE, not a compose
+#      profile, so `COMPOSE_PROFILES=gpu` and `gpu,ingest` resolve identically to `` and
+#      `ingest`. Counting those spellings separately is how a four-case check gets reported
+#      as an eight-case one.
 #   2. It does not judge the password. Length, reuse and rotation are the generator's
 #      rules, not this script's.
-#   3. It does not test `ips:` allow-lists, so it neither credits nor faults a config
-#      whose real control is the network. No test covers them either.
+#   3. It does not read `ips:` allow-lists, and that CANNOT PRODUCE A FALSE PASS here:
+#      an `ips:` list only ever NARROWS who may use an entry it is attached to, so
+#      ignoring it can make this script refuse a config that the network would in fact
+#      have protected, never pass one it would not. The uncovered direction is therefore
+#      the safe one — a config whose real control is the network gets no credit for it and
+#      has to satisfy the password rule anyway. No test covers them, for the same reason.
 #   4. It reads the file that is on disk NOW. Nothing stops that file changing between
 #      this exit and the container start; that window is uncovered.
 #

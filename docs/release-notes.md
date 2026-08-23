@@ -159,23 +159,77 @@ its credentials** — so the script refuses both and only the operator can say w
 with `INGEST_ALLOW_ANONYMOUS=1`. Turning a silent state into a stated one is the point.
 
 **What it still cannot tell you, now said out loud in the passing message.** MediaMTX also
-takes configuration from its environment, and the environment wins: measured against
-`mediamtx:1.9.3`, adding **both** `MTX_AUTHINTERNALUSERS_0_USER=any` **and**
-`MTX_AUTHINTERNALUSERS_0_PERMISSIONS_0_ACTION=publish` to a container running the fully
-authenticated config makes an anonymous publish succeed. The user variable alone does
-not — the environment form appends a list entry instead of replacing the list, so it
-gives `authentication failed` — and the one-variable recipe printed here before was a true
-warning stated wrongly, which is a warning that gets dismissed. The preflight reads a
-**file**. Tests assert that **no** compose file in the repository passes an `MTX_AUTH*`
-variable, and that nothing `docker compose` resolves for a documented invocation does
-either — the base file alone was the earlier check, and the documented GPU invocation is
-`-f docker-compose.yml -f docker-compose.gpu.yml`, so an overlay was the way past it.
-Nothing covers a change made between that exit and the container start.
+takes configuration from its environment, and the environment wins. **One variable is
+enough**: measured against `mediamtx:1.9.3`, with the verdict read from the server log
+because `ffmpeg` exits 0 even on a publish the server refused, adding
+`MTX_AUTHINTERNALUSERS_0_PERMISSIONS_0_ACTION=publish` alone to a container running the fully
+authenticated config makes an anonymous publish succeed — `is publishing to path
+'phone/live'`. `MTX_AUTHINTERNALUSERS_0_USER=any` alone does **not**; it gives
+`authentication failed`. An earlier draft of this note said the recipe was **both**
+variables together. It is one, and the correction moves in the direction that matters:
+the two-variable form understated the exposure. The mechanism is that the environment form
+appends a list entry instead of replacing the list, so the file's own credential keeps
+working — and an entry appended by the permission variable alone carries an empty user and
+an empty password, which authorises everyone, anonymous and wrong-credentialled alike.
+
+The preflight reads a **file**. Tests assert that **no** compose file in the repository
+passes an `MTX_AUTH*` variable, across every filename `docker compose` loads (both `.yml`
+and `.yaml`, both the `compose` and `docker-compose` stems); that nothing `docker compose`
+resolves for a documented `-f` invocation does either — the base file alone was the
+earlier check, and the documented GPU invocation is
+`-f docker-compose.yml -f docker-compose.gpu.yml`, so an overlay was the way past it; and
+that nothing a **bare** `docker compose --profile ingest config` resolves does either.
+That last one is the documented invocation, and it is the only one that reads
+`docker-compose.override.y{a,}ml`: every `-f` replaces compose's automatic discovery, so a
+`docker-compose.override.yaml` carrying the one-variable recipe passed both of the other
+sweeps. Nothing covers a change made between that exit and the container start.
 
 The check parses the config with a real YAML parser and **refuses anything it cannot read
 as authenticated** — including a host with no PyYAML, where the answer is unknown rather
-than fine. It does not enumerate bad configs, it requires a good one, which is what stops
-the next unanticipated shape becoming the third round of this.
+than fine. PyYAML is therefore a **hard prerequisite** for deploying the ingest profile,
+and it is now written down where an operator meets it: `ops/phone-over-internet.md` §2 and
+the ingest note in `docs/LOCAL-SETUP.md`. It does not enumerate bad configs, it requires a
+good one, which is what stops the next unanticipated shape becoming the third round of
+this.
+
+### `ops/check-ingest.ps1` was reporting the breach as a pass
+
+The Windows self-check decided whether publishing needed a password by reading the
+**first** `- user:` line in the config and nothing else. So it printed
+
+```
+[ OK ] publishing requires a password
+```
+
+for a config whose publisher entry is `user: ""` / `pass: ""` — measured against
+`mediamtx:1.9.3`, verdict from the server log, that config **accepts an anonymous
+publish**. And with no `authInternalUsers` block at all it said **nothing whatsoever**
+about authentication, which is the breach itself. On Windows this was the only check an
+operator had.
+
+It now computes the verdict from every entry, per declared path, refuses anything it
+cannot classify, and exits with the same codes as `ops/preflight-ingest.sh` (0 pass,
+3 refused) so the two platforms cannot disagree about the same file. It is executed by
+tests rather than searched: every previous test on it was a string search, and no string
+search can catch a script printing the string a search would look for.
+
+### The compose sweep read fewer files than production does
+
+`docker compose` loads `docker-compose.override.yml` **and** `.yaml` by itself, and every
+`-f` on the command line **replaces** that automatic discovery. The sweeps had a
+`docker-compose*.yml` glob and always passed explicit `-f`, so a
+`docker-compose.override.yaml` setting `MTX_AUTHINTERNALUSERS_0_PERMISSIONS_0_ACTION:
+publish` was invisible to both while a bare `docker compose --profile ingest up` — the
+documented command — loaded it. Fixed in both directions: the discovery patterns now cover
+both extensions and both stems, and a third sweep resolves a **bare** `docker compose
+config` with no `-f` at all. A test proves that sweep really reads an auto-discovered
+override rather than passing because there was nothing to find.
+
+An `environment:` entry whose **variable name** is interpolated (`- ${INJECT}`, with
+`INJECT` set in a gitignored `.env`) is now **refused** rather than read: the name is not
+in the file, and the resolved sweeps run against `.env.example` while production resolves
+`.env`, so neither could see it. Interpolation in the *value* is unaffected — the name
+stays legible there.
 
 ### If your tree already has the directory
 
