@@ -25,7 +25,13 @@ frontend/dist/
 *.tsbuildinfo
 
 # Environment & secrets
+# Both patterns, because `.env` alone leaves `backend/.env.production` and
+# `.env.staging` completely untracked-but-not-ignored: `git check-ignore` exits 1 on
+# them and a plain `git add -A` sweeps them in with no `-f` and no warning. That is how
+# a live credential reaches `git ls-files`, and from there ops/package.sh's file list.
+# A pattern with no slash matches at every depth, which is what is wanted here.
 .env
+.env.*
 !.env.example
 
 # Model artifacts & media (never in git)

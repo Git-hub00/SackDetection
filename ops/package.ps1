@@ -179,24 +179,59 @@ function SortOrdinal($items) {
     return $array
 }
 
+# ── The one way a path is compared in this file ─────────────────────────────────
+#
+# Every sort here was already Ordinal. The COMPARISONS were not, and selection is what
+# decides which files ship. PowerShell's `-eq` is case-insensitive AND culture-sensitive,
+# `-ceq` is case-sensitive but STILL culture-sensitive, and a bare `String.StartsWith`
+# is CurrentCulture. Measured on this host, with U+00AD SOFT HYPHEN in front of the path:
+#
+#   $p.StartsWith("training/")                              -> True   (culture)
+#   $p.StartsWith("training/", [StringComparison]::Ordinal) -> False
+#   $p -ceq ".env"   with a soft hyphen in front of $p      -> True   (!)
+#   [string]::Equals($p, ".env", ::Ordinal)                 -> False
+#   bash: case "$p" in ".env")                              -> no match
+#
+# A linguistic comparison treats an ignorable character as absent, so a tracked path
+# carrying one is excluded — or refused — by this twin and shipped by the shell twin.
+# Two manifests from one tree. `git` hands out bytes, the shell compares bytes, so this
+# script compares bytes: OrdEq and OrdStarts are used for every path decision below.
+function OrdEq($a, $b) {
+    return [string]::Equals([string]$a, [string]$b, [System.StringComparison]::Ordinal)
+}
+function OrdStarts($s, $prefix) {
+    return ([string]$s).StartsWith([string]$prefix, [System.StringComparison]::Ordinal)
+}
+
 ###############################################################################
 # -Verify: check an extracted bundle and stop
 ###############################################################################
 # Defined before anything is built, because the person running it is at the far end of
 # the transfer and has no repository — they have an extracted directory and this script,
 # which ships inside that directory under ops/.
-# The paths this script REFUSES to put in a bundle — the same rule Deny-Secrets applies,
-# kept beside it so there is one list. A file matching it cannot have arrived inside a
-# bundle, so when the bundle-side sweep below finds one it is a local edit and not a
-# damaged transfer: `Copy-Item .env.example .env` is step 4.3 of docs/PACKAGING.md, and
+# ── The one list of paths that must never be inside a bundle ────────────────────
+#
+# `Get-SecretKind` IS that list, mirroring `secret_kind` in the shell twin one-for-one.
+# It is a function rather than a comment claiming two blocks agree, because on the shell
+# side that claim was false: the --verify list carried `*/.env.*` and the build list did
+# not, so `backend/.env.production` was refused here and PACKAGED there, manifested, and
+# then blessed by `--verify`. Both callers read this and nothing else — `Deny-Secrets` on
+# the build side, `Test-LocalEdit` on the -Verify side, where a match means a file that
+# cannot have arrived inside a bundle and is therefore a local edit rather than a damaged
+# transfer: `Copy-Item .env.example .env` is step 4.3 of docs/PACKAGING.md, and
 # ops/mediamtx.yml is rendered on the target.
-function Test-LocalEdit($path) {
-    if ($path -ceq ".env.example") { return $false }
-    $leaf = $path.Split("/")[-1]
-    if ($leaf -eq ".env" -or $leaf.StartsWith(".env.")) { return $true }
-    if ($path -ceq "ops/mediamtx.yml") { return $true }
-    return $false
+#
+# The last segment, compared with Ordinal, is what the shell twin's `${1##*/}` and `case`
+# do to the byte. Returns the kind, or an empty string.
+function Get-SecretKind($path) {
+    if (OrdEq $path ".env.example") { return "" }
+    $leaf = ([string]$path).Split("/")[-1]
+    if ((OrdEq $leaf ".env") -or (OrdStarts $leaf ".env.")) { return "env" }
+    if (OrdEq $path "ops/mediamtx.yml") { return "ingest" }
+    return ""
 }
+
+function Test-LocalEdit($path) { return -not (OrdEq (Get-SecretKind $path) "") }
 
 function Verify-Bundle($root) {
     $manifest = Join-Path $root "MANIFEST.txt"
@@ -209,7 +244,7 @@ function Verify-Bundle($root) {
     $entries = @()
     $listed = [System.Collections.Generic.HashSet[string]]::new()
     foreach ($line in [System.IO.File]::ReadAllLines($manifest)) {
-        if ($line -eq "" -or $line.StartsWith("#") -or $line.StartsWith("TOTAL ")) { continue }
+        if ($line -eq "" -or (OrdStarts $line "#") -or (OrdStarts $line "TOTAL ")) { continue }
         $entries += $line
         $want = $line.Substring(0, $line.IndexOf(" "))
         $path = $line.Substring($line.IndexOf("  ") + 2)
@@ -234,9 +269,27 @@ function Verify-Bundle($root) {
     # -Force here for the same reason as everywhere else: without it the sweep is blind
     # to exactly the files the manifest was missing, and the check would agree with the
     # bug instead of catching it.
+    # TrimEnd, because every relative path below is cut with Substring($rootFull.Length + 1)
+    # and Resolve-Path keeps a trailing separator if the caller typed one. `-Verify dist/bundle/`
+    # then shifted every path left by one character and reported all 189 of them UNLISTED —
+    # exit 1, "do not deploy this copy", on a bundle that was perfectly intact. The shell
+    # twin takes the trailing slash without complaint, so this was also a twin disagreement
+    # about the same directory, and the failure lands on the stranger at the far end who
+    # would re-transfer 169 MB and get the identical answer.
     $rootFull = (Resolve-Path -LiteralPath $root).Path
-    foreach ($item in Get-ChildItem -LiteralPath $rootFull -File -Recurse -Force) {
-        if ($item.Name -eq "MANIFEST.txt") { continue }
+    if ($rootFull.Length -gt 1) {
+        $rootFull = $rootFull.TrimEnd([System.IO.Path]::DirectorySeparatorChar, [char]'/')
+    }
+    foreach ($item in Get-ChildItem -LiteralPath $rootFull -Recurse -Force) {
+        # NOT -File. That switch drops a symlink to a DIRECTORY, which the shell twin's
+        # `find \( -type f -o -type l \)` reports, and the twins have to reach the same
+        # verdict about the same directory or this check is worth nothing at the far end.
+        # So every entry is walked and only a REAL directory is skipped: a symlink of
+        # either kind is an entry the manifest does not name, which is exactly what this
+        # sweep exists to find. -Recurse does not follow a symlinked directory (measured
+        # on this host), so nothing here walks out of the bundle or around a cycle.
+        if ($item.PSIsContainer -and -not $item.LinkType) { continue }
+        if (OrdEq $item.Name "MANIFEST.txt") { continue }
         $rel = $item.FullName.Substring($rootFull.Length + 1).Replace("\", "/")
         if ($listed.Contains($rel)) { continue }
         if (Test-LocalEdit $rel) { continue }
@@ -248,7 +301,7 @@ function Verify-Bundle($root) {
     # notices the ones that are gone.
     $wantTotal = ""
     foreach ($line in [System.IO.File]::ReadAllLines($manifest)) {
-        if ($line.StartsWith("TOTAL ")) { $wantTotal = ($line -split "sha256=")[-1] }
+        if (OrdStarts $line "TOTAL ") { $wantTotal = ($line -split "sha256=")[-1] }
     }
     $gotTotal = Sha256Text (($entries -join "`n") + "`n")
     if ($wantTotal -ne $gotTotal) {
@@ -300,7 +353,7 @@ if ($Version -ne "") {
     if ($LASTEXITCODE -ne 0 -or $bundleVersion -eq "") { $bundleVersion = "unknown" }
     $commit = (& git rev-parse HEAD) -join ""
     if ($LASTEXITCODE -ne 0 -or $commit -eq "") { $commit = "unknown" }
-    if ($bundleVersion.EndsWith("-dirty")) {
+    if ($bundleVersion.EndsWith("-dirty", [System.StringComparison]::Ordinal)) {
         Warn "the working tree has uncommitted changes; this bundle cannot be rebuilt from $commit"
     }
 } else {
@@ -351,14 +404,14 @@ if ($LASTEXITCODE -ne 0) { Die "git ls-files failed" }
 # a control character, a double quote or a backslash in its name — every one of which this
 # script would otherwise use verbatim as a path and fail on.
 foreach ($p in $allPaths) {
-    if ($p.StartsWith('"')) {
+    if (OrdStarts $p '"') {
         Die "a tracked path contains a newline, or another character git ls-files has to escape; it came back as $p. Rename it: the manifest is line-oriented, and this script cannot read such a path at all, so the two twins would disagree"
     }
 }
 
 function Test-Excluded($path) {
-    foreach ($prefix in $ExcludeDirs) { if ($path.StartsWith($prefix)) { return $true } }
-    foreach ($file in $ExcludeFiles) { if ($path -ceq $file) { return $true } }
+    foreach ($prefix in $ExcludeDirs) { if (OrdStarts $path $prefix) { return $true } }
+    foreach ($file in $ExcludeFiles) { if (OrdEq $path $file) { return $true } }
     return $false
 }
 
@@ -385,7 +438,7 @@ $skipBytes = Bytes-Of $skip
 # from the tree in front of us, so it is wrong loudly instead of quietly.
 Info ("ship  {0,5} files  {1,8} MB" -f $shipSorted.Count, (Mb $shipBytes))
 Info ("skip  {0,5} files  {1,8} MB   (excluded, see the header)" -f $skip.Count, (Mb $skipBytes))
-$trainingPaths = @($skip | Where-Object { $_.StartsWith("training/") })
+$trainingPaths = @($skip | Where-Object { OrdStarts $_ "training/" })
 $trainingBytes = if ($trainingPaths.Count -gt 0) { Bytes-Of $trainingPaths } else { 0 }
 Info ("  of which training/  {0,5} files  {1,8} MB" -f $trainingPaths.Count, (Mb $trainingBytes))
 
@@ -397,13 +450,15 @@ Info ("  of which training/  {0,5} files  {1,8} MB" -f $trainingPaths.Count, (Mb
 # of this script that walks the filesystem instead, and the bundle leaves with a working
 # password in it. This system has no login of its own, so that password is the whole of
 # its security.
+# The list itself is `Get-SecretKind`, defined once beside `Test-LocalEdit` above. This
+# function only decides what to SAY about a match; it does not decide what a match is.
 function Deny-Secrets($paths) {
     foreach ($path in $paths) {
-        $leaf = $path.Split("/")[-1]
-        if ($leaf -eq ".env" -or ($leaf.StartsWith(".env.") -and $path -cne ".env.example")) {
+        $kind = Get-SecretKind $path
+        if (OrdEq $kind "env") {
             Die "refusing to package ${path}: it is an environment file and may hold live credentials"
         }
-        if ($path -ceq "ops/mediamtx.yml") {
+        if (OrdEq $kind "ingest") {
             Die "refusing to package ops/mediamtx.yml: it is the RENDERED ingest config and contains the publish password. Ship ops/mediamtx.template.yml, which is what is in the list"
         }
     }
@@ -577,7 +632,7 @@ if ($WithImages) {
     Write-Host "  build. ``./ops/deploy.sh --no-git`` does the build. It will fetch:"
     Write-Host ""
     foreach ($image in $BundledImages) {
-        if ($image.StartsWith("sackcount-")) { continue }
+        if (OrdStarts $image "sackcount-") { continue }
         Write-Host "    $image          (pulled)"
     }
     # From the Dockerfiles rather than a second hand-written list, so a changed base

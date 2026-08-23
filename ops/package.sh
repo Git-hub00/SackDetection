@@ -53,10 +53,13 @@
 #
 # WHAT IS NOT IN HERE
 #
-# No secret, and no default for one. `.env` is gitignored so `git ls-files` cannot
-# reach it, and this script refuses to build a bundle that contains one anyway (see
-# `refuse_secrets`). What ships is `.env.example`, whose every credential is a
-# REPLACE_ME. The stack has no login of its own (BRD C6, risk R-06); the credentials
+# No secret, and no default for one. `.env` and `.env.*` are gitignored at every depth
+# so `git ls-files` cannot reach them, and this script refuses to build a bundle that
+# contains one anyway (see `secret_kind`, which is the whole of that list and is read by
+# both the build side and `--verify`). Both halves of that sentence were needed: until
+# this round `.gitignore` said only `.env`, so `backend/.env.production` was neither
+# ignored nor refused, and it shipped. What ships is `.env.example`, whose every
+# credential is a REPLACE_ME. The stack has no login of its own (BRD C6, risk R-06); the credentials
 # in `.env` are the only ones that exist anywhere in it, and a bundle that arrived
 # with working ones would be a breach in a tarball.
 
@@ -266,19 +269,41 @@ trap 'cleanup; exit 143' TERM
 # Lives here, before anything is built, because the person running it is at the far
 # end of the transfer and has no repository — they have an extracted directory and
 # this script, which ships inside that directory under ops/.
-# The paths this script REFUSES to put in a bundle — the same rule `refuse_secrets`
-# applies, kept beside it so there is one list. A file matching it cannot have arrived
-# inside a bundle, so when the bundle-side sweep below finds one it is a local edit and
-# not a damaged transfer: `cp .env.example .env` is step 4.3 of docs/PACKAGING.md, and
-# ops/mediamtx.yml is rendered on the target by ops/deploy.sh.
-is_local_edit() {
-    case "$1" in
-        .env.example)                  return 1 ;;
-        .env|*/.env|.env.*|*/.env.*)   return 0 ;;
-        ops/mediamtx.yml)              return 0 ;;
+# ── The one list of paths that must never be inside a bundle ────────────────────
+#
+# `secret_kind` IS that list. It is a function and not a comment asserting that two
+# `case` statements agree, because that assertion has now been false twice. The previous
+# version of this file wrote the list out here AND again inside `refuse_secrets` thirty
+# lines below, under a comment claiming they were "one list". They were not: this copy
+# carried `*/.env.*` and that one did not. `.gitignore` said only `.env`, so
+# `backend/.env.production` was not ignored either — `git check-ignore` exits 1 on it and
+# a plain `git add -A` sweeps it in with no `-f`. The result was a file the PowerShell
+# twin refused and this one packaged, wrote into MANIFEST.txt, and then blessed through
+# `--verify`: a live credential in a tarball whose own verifier called it complete.
+#
+# Both callers now read this function and nothing else:
+#   * `refuse_secrets`, on the build side, turns a non-empty kind into a refusal;
+#   * `is_local_edit`, on the --verify side, reads one as a file that cannot have arrived
+#     inside a bundle, so finding it is a local edit rather than a damaged transfer:
+#     `cp .env.example .env` is step 4.3 of docs/PACKAGING.md, and ops/mediamtx.yml is
+#     rendered on the target by ops/deploy.sh.
+#
+# Matched on the LAST SEGMENT rather than with a path glob. `.env.*` as a glob also
+# swallows `.env.d/anything`, because a `case` `*` crosses `/`, while the PowerShell twin
+# compares the last segment only — and the two have to select the same files from the
+# same tree, or the byte-identical-manifest guarantee is quietly conditional on the tree
+# containing no env file. Prints the kind or nothing, and never fails, so it is safe to
+# call under `set -e`.
+secret_kind() {
+    if [ "$1" = ".env.example" ]; then return 0; fi
+    case "${1##*/}" in
+        .env|.env.*) printf 'env'; return 0 ;;
     esac
-    return 1
+    if [ "$1" = "ops/mediamtx.yml" ]; then printf 'ingest'; fi
+    return 0
 }
+
+is_local_edit() { [ -n "$(secret_kind "$1")" ]; }
 
 verify_bundle() {
     local root="$1" manifest="$1/MANIFEST.txt"
@@ -315,7 +340,14 @@ verify_bundle() {
     #
     # It also closes the other direction of `--verify`: a file ADDED to an extracted
     # bundle used to pass silently.
-    ( cd "$root" && find . -type f ! -name MANIFEST.txt -print | sed 's|^\./||' ) \
+    # `-type f` alone walked past every symlink in the bundle, and a symlink is a file
+    # the manifest does not name: `ln -s /etc/hostname leaked-pointer` inside an extracted
+    # bundle passed this check with "verified" and exit 0, while the PowerShell twin
+    # reported UNLISTED and exited 1 on the same directory. So both types are listed. No
+    # `-L`: find must report the link itself rather than descend through it, both because
+    # a symlinked directory is itself the unaccounted entry and because following one out
+    # of the bundle is how this loop would hang on a cycle.
+    ( cd "$root" && find . \( -type f -o -type l \) ! -name MANIFEST.txt -print | sed 's|^\./||' ) \
         | LC_ALL=C sort > "$present"
     LC_ALL=C sort -o "$listed" "$listed"
     while IFS= read -r path; do
@@ -463,14 +495,16 @@ info "  of which training/  $(printf '%5d' "$TRAINING_N") files  $(printf '%8s' 
 # of this script that walks the filesystem instead, and the bundle leaves with a
 # working password in it. This system has no login of its own, so that password is the
 # whole of its security.
+# The list itself is `secret_kind`, defined once beside `is_local_edit` above. This
+# function only decides what to SAY about a match; it does not decide what a match is.
 refuse_secrets() {
-    local path
+    local path kind
     while IFS= read -r path; do
-        case "$path" in
-            .env|*/.env|.env.*)
-                [ "$path" = ".env.example" ] && continue
+        kind="$(secret_kind "$path")"
+        case "$kind" in
+            env)
                 die "refusing to package ${path}: it is an environment file and may hold live credentials" ;;
-            ops/mediamtx.yml)
+            ingest)
                 die "refusing to package ops/mediamtx.yml: it is the RENDERED ingest config and contains the publish password. Ship ops/mediamtx.template.yml, which is what is in the list" ;;
         esac
     done < "$1"
