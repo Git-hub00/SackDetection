@@ -124,6 +124,25 @@ breach in a tarball.
 
 ---
 
+### 1.1 The paths the shipped documents mention and the bundle does not contain
+
+`docs/` ships entire (see above), and those documents were written for somebody with the
+repository. So they refer, in backticks, to paths a deployer does not have: `training/evaluate.py`,
+`GATES.md`, `backend/tests/test_compose.py`, `programs/sack-detection/brd.md`, and about sixty
+more across fifteen files.
+
+That is deliberate and it is checked rather than remembered. **Every one of those references
+names a path on this script's deny list** — the seven directory prefixes and four files §1
+lists above — and `test_every_bare_path_reference_points_at_something_deliberately_left_out`
+asserts exactly that. The distinction it holds is the one a reader cannot make alone: a
+document pointing at a repository artefact you were never meant to have is fine, and a
+document pointing at a file that was *supposed* to ship and did not is a broken bundle. If
+that ever happens the test fails and names the file.
+
+So when a shipped document names a path you do not have, it is telling you about the
+repository, not about a missing piece of your install. `--verify` is what tells you whether
+anything is actually missing.
+
 ## 2. Building the bundle
 
 From a git checkout of this repository. Git is required: the file list comes from
@@ -267,11 +286,31 @@ extracted directory and no repository.
 
 ```
 == Verifying /opt/sackcount/sackcount-38e8316 ==
-  189 files verified against MANIFEST.txt, and the manifest against itself
+  189 files verified against MANIFEST.txt, the manifest against itself, and the bundle against the manifest
 ```
 
-Exit status is 0 on success and 1 on any mismatch, so a script can branch on it. A `CHANGED`
-or `MISSING` line means the transfer was damaged: **transfer it again, do not deploy it.**
+Exit status is 0 on success and 1 on any mismatch, so a script can branch on it.
+
+It checks **both directions**, and the second one is not decoration. A per-line loop over the
+manifest can only prove that what the manifest *names* is intact — it cannot see a file the
+manifest does not name. `ops/package.ps1` once wrote a manifest two lines short of the bundle
+it had just staged, and the verifier printed success over it; `.env.example` was in the bundle,
+absent from the manifest, and therefore permanently unverifiable at the far end. So the bundle
+is walked as well:
+
+| Line | What it means |
+|---|---|
+| `CHANGED path` | the file arrived with different bytes. **Transfer it again. Do not deploy it.** |
+| `MISSING path` | the manifest names it and it is not there. Same answer. |
+| `UNLISTED path` | the file is there and no manifest line names it. Either the bundle was built by something short of a manifest, or something was added in transit. |
+| `TOTAL line does not match` | the manifest itself was edited. |
+
+`UNLISTED` is not raised for a file the packager refuses to package in the first place — a
+`.env` (§4.3) or a rendered `ops/mediamtx.yml`. Those cannot have arrived in a bundle, so
+their presence is your own work and not a damaged transfer. **Run `--verify` before §4.3**,
+which is the order §4 puts it in; after the stack has run, anything the deployment itself
+created inside the bundle directory (a `./data` media root, for instance) will be reported
+`UNLISTED` and is not damage either.
 
 You can also check the archive before unpacking, if you noted the digest the packaging run
 printed:
@@ -797,7 +836,7 @@ repository. What that run establishes:
 
 | Step | Result |
 |---|---|
-| §4.1 extract, §4.2 `--verify .` | `189 files verified against MANIFEST.txt, and the manifest against itself`, exit 0 |
+| §4.1 extract, §4.2 `--verify .` | `189 files verified against MANIFEST.txt, and the manifest against itself`, exit 0 — the wording of that line has since changed, see §3.3 |
 | §4.5 the override file **as it was previously written** | Compose refused it: `mapping key "frontend" already defined`. Fixed in §4.5, and the corrected file validates `config -q` exit 0 |
 | §4.6 steps 1–5 | all exit 0; eight services `Up`, `api` and `frontend` `healthy` |
 | Migration order | **`RestartCount=0` on all five backend services.** With §4.6 followed in order there is no crash-loop at all — the positive control for the split described in §4.6 |
@@ -809,13 +848,31 @@ capacity measurement made elsewhere on 4 vCPU without a GPU, not re-measured dur
 install — no camera was connected on this run. Treat it as the sizing input it is and
 re-measure on your own host, which is what §4.8 tells you to do.
 
-**Not executed:** `ops/package.ps1`. No PowerShell exists on the machine this was written
-on. It is held to `ops/package.sh` by `backend/tests/test_packaging.py`, which extracts each
-script's deny lists, image list, manifest line format, sort order and line endings and
-asserts they are equal — the same method
-`backend/tests/test_push_camera_twins.py` uses for the camera scripts, and for the same
-reason. That is inspection, not execution: **run `ops\package.ps1` once and compare its
-`MANIFEST.txt` against a `ops/package.sh` build of the same commit before relying on it.**
-They should be byte-identical; that is the whole design.
+**Executed, and this replaces an earlier claim that it could not be:** `ops/package.ps1`.
+PowerShell 7 runs on Linux, so `backend/tests/test_packaging.py` now builds the bundle twice —
+once with each twin — and asserts the two `MANIFEST.txt` files are **byte-identical**. On any
+host with `pwsh` on `PATH` that is a gate, not an instruction to the reader.
+
+What that caught the first time it ran is the reason inspection was never enough:
+
+| | files staged | manifest lines | TOTAL sha256 |
+|---|---:|---:|---|
+| `ops/package.sh` | 190 | 189 | `19ac3eb2…` |
+| `ops/package.ps1`, before | 190 | **187** | `b70c4a54…` |
+| `ops/package.ps1`, after | 190 | 189 | identical to the `.sh` |
+
+`Get-ChildItem -File -Recurse` had no `-Force`, and .NET treats a dot-prefixed name as hidden
+on Unix, so the manifest silently omitted `.env.example` and `frontend/.dockerignore` — and
+`Verify-Bundle` printed *"187 files verified"* over it. Every inspection test in the suite was
+green. Two further defects came out of the same first run: `Get-Item` **throws** on a
+dot-prefixed path without `-Force` (the script died at step 2 on `.env.example`), and the
+newline-in-a-tracked-path guard could never fire, because PowerShell splits a native command's
+output on newlines before the script can compare the two element counts.
+
+**Still inspection, and named as such:** three assertions in
+`TestTheTwinsAgreeWhereItCannotBeRun`. `Set-Content` and `Out-File` only add a BOM and CRLF
+**on Windows** — on Linux they behave correctly, so the executed comparison cannot see them —
+and a culture-dependent sort only reorders in a locale whose collation is not C, which this
+host does not have. Those need a Windows runner and a non-C locale respectively.
 
 **Not executed:** a real camera, a GPU host, and `--profile ingest`.

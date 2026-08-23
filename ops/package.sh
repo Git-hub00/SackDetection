@@ -11,7 +11,7 @@
 #
 # Somebody who has never seen this repository has to take ONE file to ONE machine,
 # follow ONE document, and end up with a stack they can paste an RTSP URL into. A
-# `git clone` is not that: it is 551.6 MB across 9,118 files, and 346.4 MB of it —
+# `git clone` is not that: it is 551.7 MB across 9,122 files, and 346.4 MB of it —
 # 8,818 files, 63% of the bytes — is `training/`, the model training pipeline. A
 # deployer never runs it. Nothing under `backend/app/` imports it; the detector the
 # stack loads is the `.onnx` file in `models/`, and `training/` is how that file was
@@ -62,12 +62,73 @@
 
 set -Eeuo pipefail
 
+# ── Output ──────────────────────────────────────────────────────────────────────
+# Defined first, because the very next thing this script does is resolve its own path
+# and it has to be able to say so out loud when it cannot.
+if [ -t 1 ]; then
+    C_GRN=$'\033[32m'; C_YEL=$'\033[33m'; C_RED=$'\033[31m'; C_DIM=$'\033[2m'; C_OFF=$'\033[0m'
+else
+    C_GRN=""; C_YEL=""; C_RED=""; C_DIM=""; C_OFF=""
+fi
+step() { printf '\n%s== %s ==%s\n' "$C_DIM" "$*" "$C_OFF"; }
+info() { printf '  %s\n' "$*"; }
+ok()   { printf '  %s%s%s\n' "$C_GRN" "$*" "$C_OFF"; }
+warn() { printf '  %sWARNING %s%s\n' "$C_YEL" "$*" "$C_OFF" >&2; }
+die()  { printf '\n%sFAILED  %s%s\n' "$C_RED" "$*" "$C_OFF" >&2; exit 1; }
+
 # ── Where we are ────────────────────────────────────────────────────────────────
 # From the script's own path, not $PWD: this gets run from the repo root, from cron
 # and from an editor's terminal, and `git ls-files` answers about the working
 # directory.
-SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+#
+# `readlink -f` IS NOT PORTABLE. It is GNU coreutils; the BSD readlink on macOS before
+# 12.3 has no -f at all — it prints a usage line to stderr and NOTHING to stdout. That
+# empty string used to flow straight through `dirname ""` -> `.` and `cd . && pwd` ->
+# $PWD, so REPO_ROOT silently became the PARENT of wherever the operator was standing.
+# If that parent is itself a git checkout, this script packaged the WRONG REPOSITORY
+# and exited 0: somebody else's files in the bundle, somebody else's commit in VERSION,
+# and a MANIFEST.txt that verified perfectly. `set -e` never fired, because the failure
+# was three command substitutions deep and every one of them "succeeded".
+#
+# So it is probed, exactly the way sha256sum and stat are probed below, there is a
+# pure-POSIX fallback that works with a BSD readlink, and if NOTHING on this host can
+# resolve a path the script refuses instead of guessing.
+if [ -n "$(readlink -f "$0" 2>/dev/null || true)" ]; then
+    resolve_path() { readlink -f "$1"; }
+elif [ -n "$(realpath "$0" 2>/dev/null || true)" ]; then
+    resolve_path() { realpath "$1"; }
+else
+    # POSIX only: follow symlinks by hand, then let `cd`+`pwd` absolutise the directory.
+    # `readlink` with no flags is on every BSD and on macOS.
+    resolve_path() {
+        local p="$1" d b n=0
+        while [ -L "$p" ]; do
+            n=$((n + 1))
+            [ "$n" -le 40 ] || return 1      # a symlink loop
+            d="$(dirname "$p")"
+            b="$(readlink "$p")" || return 1
+            case "$b" in /*) p="$b" ;; *) p="${d}/${b}" ;; esac
+        done
+        d="$(cd "$(dirname "$p")" 2>/dev/null && pwd)" || return 1
+        printf '%s/%s' "$d" "$(basename "$p")"
+    }
+fi
+
+SCRIPT_PATH="$(resolve_path "$0" 2>/dev/null || true)"
+if [ -z "$SCRIPT_PATH" ] || [ ! -f "$SCRIPT_PATH" ]; then
+    die "cannot resolve this script's own path from '$0'. Without it the repository root is a guess, and a guess here packages whatever tree happens to be one directory up, with a VERSION naming its commit and a manifest that verifies. Install GNU coreutils (readlink -f) or realpath, or run it from a shell whose readlink follows POSIX"
+fi
+
+SCRIPT_DIR="$(cd "$(dirname "$SCRIPT_PATH")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+
+# Second lock, independent of HOW the path was resolved: the repository about to be read
+# must be the one this script lives in. If some future resolution failure lands
+# REPO_ROOT somewhere else, this is what refuses — the check is on the relationship, not
+# on the mechanism, so it holds against the next variant of the same bug.
+if [ "$SCRIPT_PATH" != "${REPO_ROOT}/ops/$(basename "$SCRIPT_PATH")" ]; then
+    die "resolved this script to ${SCRIPT_PATH} but derived a repository root of ${REPO_ROOT}, and those two disagree. Refusing to package a tree this script was not pointed at"
+fi
 
 # ── What ships ──────────────────────────────────────────────────────────────────
 #
@@ -126,7 +187,7 @@ VERIFY_DIR=""
 VERSION_OVERRIDE=""
 
 usage() {
-    sed -n '2,/^[^#]/p' "$(readlink -f "$0")" | sed '$d' | sed 's/^#\{1,2\} \{0,1\}//;s/^#$//'
+    sed -n '2,/^[^#]/p' "$SCRIPT_PATH" | sed '$d' | sed 's/^#\{1,2\} \{0,1\}//;s/^#$//'
     cat <<'USAGE'
 
 Options:
@@ -155,18 +216,6 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-# ── Output ──────────────────────────────────────────────────────────────────────
-if [ -t 1 ]; then
-    C_GRN=$'\033[32m'; C_YEL=$'\033[33m'; C_RED=$'\033[31m'; C_DIM=$'\033[2m'; C_OFF=$'\033[0m'
-else
-    C_GRN=""; C_YEL=""; C_RED=""; C_DIM=""; C_OFF=""
-fi
-step() { printf '\n%s== %s ==%s\n' "$C_DIM" "$*" "$C_OFF"; }
-info() { printf '  %s\n' "$*"; }
-ok()   { printf '  %s%s%s\n' "$C_GRN" "$*" "$C_OFF"; }
-warn() { printf '  %sWARNING %s%s\n' "$C_YEL" "$*" "$C_OFF" >&2; }
-die()  { printf '\n%sFAILED  %s%s\n' "$C_RED" "$*" "$C_OFF" >&2; exit 1; }
-
 # ── sha256, wherever we are ─────────────────────────────────────────────────────
 # `sha256sum` is coreutils and is not on macOS; `shasum -a 256` is Perl and is not on a
 # minimal Linux image. Resolved once rather than at every file.
@@ -188,21 +237,61 @@ else
     size_of() { stat -f '%z' "$1"; }
 fi
 
+# ── One temp directory, one trap ────────────────────────────────────────────────
+# Created here, before --verify rather than inside the build, because --verify needs a
+# scratch file too and a second mktemp is a second thing to leak. Three separate
+# mktemps and an `rm -f` at the end of each block leaks a file every time the script
+# dies in the middle, which is exactly when nobody is watching.
+TMPD="$(mktemp -d)"
+
+# The half-written tarball. `tar` stopped by a full disk (ENOSPC) or by a signal exits
+# non-zero having ALREADY written most of a file, and if that file is sitting at the
+# canonical dist/sackcount-<version>.tar.gz then the next person finds a tarball of the
+# right name, the wrong length and no reason to doubt it. So tar writes to a .partial,
+# the rename is the commit, and this trap removes the .partial on every path out —
+# failure, Ctrl-C, or the SIGTERM of a CI job being cancelled.
+ARCHIVE_PARTIAL=""
+cleanup() {
+    rm -rf "$TMPD"
+    if [ -n "${ARCHIVE_PARTIAL:-}" ]; then rm -f "$ARCHIVE_PARTIAL"; fi
+    :
+}
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
+
 ###############################################################################
 # --verify: check an extracted bundle and stop
 ###############################################################################
 # Lives here, before anything is built, because the person running it is at the far
 # end of the transfer and has no repository — they have an extracted directory and
 # this script, which ships inside that directory under ops/.
+# The paths this script REFUSES to put in a bundle — the same rule `refuse_secrets`
+# applies, kept beside it so there is one list. A file matching it cannot have arrived
+# inside a bundle, so when the bundle-side sweep below finds one it is a local edit and
+# not a damaged transfer: `cp .env.example .env` is step 4.3 of docs/PACKAGING.md, and
+# ops/mediamtx.yml is rendered on the target by ops/deploy.sh.
+is_local_edit() {
+    case "$1" in
+        .env.example)                  return 1 ;;
+        .env|*/.env|.env.*|*/.env.*)   return 0 ;;
+        ops/mediamtx.yml)              return 0 ;;
+    esac
+    return 1
+}
+
 verify_bundle() {
     local root="$1" manifest="$1/MANIFEST.txt"
     [ -f "$manifest" ] || die "$manifest does not exist; that directory is not an extracted bundle"
 
     local bad=0 checked=0 path want got
+    local listed="${TMPD}/verify-listed" present="${TMPD}/verify-present"
+    : > "$listed"
     while IFS= read -r line; do
         case "$line" in ''|'#'*|'TOTAL '*) continue ;; esac
         want="${line%% *}"
         path="${line#*  }"
+        printf '%s\n' "$path" >> "$listed"
         if [ ! -f "${root}/${path}" ]; then
             printf '  MISSING  %s\n' "$path" >&2; bad=$((bad + 1)); continue
         fi
@@ -212,6 +301,28 @@ verify_bundle() {
         fi
         checked=$((checked + 1))
     done < "$manifest"
+
+    # ── The other direction, and this is the half that was missing ──────────────
+    #
+    # A loop over the manifest can only ever prove that what the manifest NAMES is
+    # intact. It cannot see a file the manifest does not name, and that is not a
+    # hypothetical: ops/package.ps1 skipped every dot-prefixed file for want of a
+    # `-Force`, wrote a manifest two lines short of the bundle it had just staged, and
+    # this function declared it good — 187 files verified, exit 0, with .env.example
+    # unmanifested and therefore permanently unverifiable at the far end. A short
+    # bundle whose own verifier says it is complete is the worst outcome this check can
+    # have, so the bundle is walked as well and compared back.
+    #
+    # It also closes the other direction of `--verify`: a file ADDED to an extracted
+    # bundle used to pass silently.
+    ( cd "$root" && find . -type f ! -name MANIFEST.txt -print | sed 's|^\./||' ) \
+        | LC_ALL=C sort > "$present"
+    LC_ALL=C sort -o "$listed" "$listed"
+    while IFS= read -r path; do
+        [ -n "$path" ] || continue
+        if is_local_edit "$path"; then continue; fi
+        printf '  UNLISTED %s\n' "$path" >&2; bad=$((bad + 1))
+    done < <(LC_ALL=C comm -13 "$listed" "$present")
 
     # The TOTAL line is re-derived, not trusted. A manifest with lines deleted from it
     # would otherwise verify perfectly: every remaining line matches, and nothing
@@ -227,7 +338,7 @@ verify_bundle() {
     if [ "$bad" -ne 0 ]; then
         die "$bad problem(s); ${checked} file(s) verified. Do not deploy this copy — transfer it again"
     fi
-    ok "${checked} files verified against MANIFEST.txt, and the manifest against itself"
+    ok "${checked} files verified against MANIFEST.txt, the manifest against itself, and the bundle against the manifest"
 }
 
 if [ -n "$VERIFY_DIR" ]; then
@@ -282,11 +393,6 @@ step "2/6  Choosing files"
 command -v git >/dev/null 2>&1 || die "git is not on PATH; the file list comes from git ls-files"
 git rev-parse --git-dir >/dev/null 2>&1 || die "${REPO_ROOT} is not a git checkout; run this from the repository"
 
-# One temp directory and one trap. Three separate mktemps and an `rm -f` at the end of
-# each block leaks a file every time the script dies in the middle, which is exactly
-# when nobody is watching.
-TMPD="$(mktemp -d)"
-trap 'rm -rf "$TMPD"' EXIT
 ALL_LIST="${TMPD}/all"; SHIP_LIST="${TMPD}/ship"; SKIP_LIST="${TMPD}/skip"
 : > "$ALL_LIST"; : > "$SHIP_LIST"; : > "$SKIP_LIST"
 
@@ -478,9 +584,20 @@ ARCHIVE=""
 if [ "$DO_ARCHIVE" -eq 1 ]; then
     ARCHIVE="${OUT_DIR}/${NAME}.tar.gz"
     rm -f "$ARCHIVE"
+    # Written to a .partial and renamed only once tar has exited 0. `tar` stopped by a
+    # full disk exits 2 with most of a file already on disk; leaving that at the
+    # canonical name hands the next person a tarball that looks finished. The rename is
+    # the commit, and the EXIT trap removes the .partial on every other path out.
+    #
     # -C so the tarball holds `sackcount-<version>/...` and never the absolute path of
-    # whoever built it.
-    tar -czf "$ARCHIVE" -C "$OUT_DIR" "$NAME"
+    # whoever built it. No --owner/--numeric-owner: those are GNU-only and bsdtar on
+    # macOS and Windows would reject them.
+    ARCHIVE_PARTIAL="${ARCHIVE}.partial"
+    rm -f "$ARCHIVE_PARTIAL"
+    tar -czf "$ARCHIVE_PARTIAL" -C "$OUT_DIR" "$NAME" \
+        || die "tar failed writing $(basename "$ARCHIVE_PARTIAL") (a full disk is the usual reason). ${ARCHIVE} was NOT created, so there is no half-written tarball wearing the real name"
+    mv "$ARCHIVE_PARTIAL" "$ARCHIVE"
+    ARCHIVE_PARTIAL=""
     ok "$ARCHIVE  ($(mb "$(size_of "$ARCHIVE")") MB)"
     ARCHIVE_SHA="$(sha256_of "$ARCHIVE")"
     info "sha256 ${ARCHIVE_SHA}"

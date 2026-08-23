@@ -56,7 +56,34 @@ set -Eeuo pipefail
 # Resolved from the script's own path, not from $PWD: this is run from cron, from an
 # SSH one-liner and by hand, and `docker compose` picks its file out of the working
 # directory. Getting that wrong deploys nothing and says it succeeded.
-SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+# `readlink -f` is GNU. The BSD readlink on macOS before 12.3 has no -f: it prints a usage
+# line to stderr and NOTHING to stdout, and that empty string flows through `dirname ""` ->
+# `.` and `cd . && pwd` -> $PWD, so the line below silently resolves to the PARENT of
+# wherever the operator was standing. `set -e` never fires, because every command
+# substitution in the chain "succeeds". So it is probed, with a POSIX fallback, and it
+# refuses rather than guessing. ops/package.sh carries the same probe and the reason why.
+if [ -n "$(readlink -f "$0" 2>/dev/null || true)" ]; then
+    resolve_path() { readlink -f "$1"; }
+elif [ -n "$(realpath "$0" 2>/dev/null || true)" ]; then
+    resolve_path() { realpath "$1"; }
+else
+    resolve_path() {
+        local p="$1" d b n=0
+        while [ -L "$p" ]; do
+            n=$((n + 1)); [ "$n" -le 40 ] || return 1
+            d="$(dirname "$p")"; b="$(readlink "$p")" || return 1
+            case "$b" in /*) p="$b" ;; *) p="${d}/${b}" ;; esac
+        done
+        d="$(cd "$(dirname "$p")" 2>/dev/null && pwd)" || return 1
+        printf '%s/%s' "$d" "$(basename "$p")"
+    }
+fi
+SCRIPT_PATH="$(resolve_path "$0" 2>/dev/null || true)"
+if [ -z "$SCRIPT_PATH" ] || [ ! -f "$SCRIPT_PATH" ]; then
+    printf 'FAILED  cannot resolve this script'"'"'s own path from %s; refusing to guess the repository root\n' "$0" >&2
+    exit 1
+fi
+SCRIPT_DIR="$(cd "$(dirname "$SCRIPT_PATH")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 cd "${REPO_ROOT}"
 
@@ -83,7 +110,7 @@ usage() {
     # Print the leading comment block and stop at the first line that is not a
     # comment, rather than at a hard-coded line number: a fixed range printed the
     # top of the code as soon as the header grew.
-    sed -n '2,/^[^#]/p' "$(readlink -f "$0")" | sed '$d' \
+    sed -n '2,/^[^#]/p' "$SCRIPT_PATH" | sed '$d' \
         | sed 's/^#\{1,2\} \{0,1\}//;s/^#$//'
     cat <<'USAGE'
 
@@ -272,7 +299,12 @@ case "$MEDIA_ROOT_HOST" in /*) ;; *) MEDIA_ROOT_HOST="${REPO_ROOT}/${MEDIA_ROOT_
 if [ ! -d "$MEDIA_ROOT_HOST" ]; then
     die_preflight "the media root ${MEDIA_ROOT_HOST} does not exist. Create it owned by the service user: sudo mkdir -p '${MEDIA_ROOT_HOST}' && sudo chown 10001:10001 '${MEDIA_ROOT_HOST}'"
 fi
-MEDIA_OWNER="$(stat -c '%u' "$MEDIA_ROOT_HOST" 2>/dev/null || echo unknown)"
+# `stat -c` is GNU and `stat -f` is BSD. Without the second form this reads `unknown` on
+# every macOS run and then warns that the media root is owned by uid `unknown`, which is a
+# false alarm about the one thing whose failure mode is silent.
+MEDIA_OWNER="$(stat -c '%u' "$MEDIA_ROOT_HOST" 2>/dev/null \
+    || stat -f '%u' "$MEDIA_ROOT_HOST" 2>/dev/null \
+    || echo unknown)"
 if [ "$MEDIA_OWNER" != "10001" ]; then
     warn "the media root ${MEDIA_ROOT_HOST} is owned by uid ${MEDIA_OWNER}, not 10001. The containers run as 10001 and will not be able to write clips or archives: sudo chown -R 10001:10001 '${MEDIA_ROOT_HOST}'"
 fi

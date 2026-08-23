@@ -25,13 +25,19 @@ differs from a shell by default:
   * Paths come back with backslashes. The manifest uses forward slashes.
   * "{0:N1}" formats with the CURRENT culture, so a French-locale host would print
     "203,1". Console only, but it is fixed the same way: InvariantCulture.
+  * ON UNIX, .NET TREATS A DOT-PREFIXED NAME AS HIDDEN. `Get-Item` on `.env.example`
+    THROWS, and `Get-ChildItem -File -Recurse` silently SKIPS it. That second one is
+    the worse of the two: it produced a MANIFEST.txt two lines shorter than the bundle
+    beside it — no .env.example, no frontend/.dockerignore — which Verify-Bundle then
+    declared good, so a `.ps1`-built bundle could never detect that the one file
+    holding every credential name had arrived damaged. Every Get-Item and every
+    Get-ChildItem below passes -Force, and Verify-Bundle now walks the bundle as well
+    as the manifest so a short manifest cannot pass anywhere.
 
-PowerShell cannot be executed on the machine this was written on, so nothing here has
-been run. backend/tests/test_packaging.py is what holds the two scripts together: it
-extracts the deny lists, the image list, the manifest line format, the sort comparer,
-the encoding and the git command out of BOTH files and asserts they are equal. Read
-docs/PACKAGING.md §8 before relying on this script: run it once, and compare its
-MANIFEST.txt against an ops/package.sh build of the same commit.
+This script IS run by backend/tests/test_packaging.py, on any host with pwsh on PATH:
+TestTheTwoPackagersAgree builds a bundle with each twin and asserts the two MANIFEST.txt
+files are byte-identical, rather than reading either script's source and hoping. What
+remains source-inspection is named there, with the reason it cannot be executed here.
 
 WHAT IS NOT IN HERE
 
@@ -151,6 +157,14 @@ function Sha256Text($text) {
     } finally { $sha.Dispose() }
 }
 
+# -Force on every single file lookup. On Unix, .NET's FileSystemProvider marks a
+# dot-prefixed name hidden, and Get-Item WITHOUT -Force throws "Could not find item" for
+# a file that is sitting right there — `.env.example`, 10,961 bytes of it. Routed through
+# one helper so a future call site cannot reintroduce the omission by hand.
+function FileLength($path) {
+    return (Get-Item -Force -LiteralPath $path).Length
+}
+
 # UTF-8 with NO BOM and LF line endings. Set-Content would add both a BOM and CRLF on
 # Windows, and either one alone breaks byte-identity with the .sh twin.
 $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
@@ -171,6 +185,19 @@ function SortOrdinal($items) {
 # Defined before anything is built, because the person running it is at the far end of
 # the transfer and has no repository — they have an extracted directory and this script,
 # which ships inside that directory under ops/.
+# The paths this script REFUSES to put in a bundle — the same rule Deny-Secrets applies,
+# kept beside it so there is one list. A file matching it cannot have arrived inside a
+# bundle, so when the bundle-side sweep below finds one it is a local edit and not a
+# damaged transfer: `Copy-Item .env.example .env` is step 4.3 of docs/PACKAGING.md, and
+# ops/mediamtx.yml is rendered on the target.
+function Test-LocalEdit($path) {
+    if ($path -ceq ".env.example") { return $false }
+    $leaf = $path.Split("/")[-1]
+    if ($leaf -eq ".env" -or $leaf.StartsWith(".env.")) { return $true }
+    if ($path -ceq "ops/mediamtx.yml") { return $true }
+    return $false
+}
+
 function Verify-Bundle($root) {
     $manifest = Join-Path $root "MANIFEST.txt"
     if (-not (Test-Path -LiteralPath $manifest -PathType Leaf)) {
@@ -180,11 +207,13 @@ function Verify-Bundle($root) {
     $bad = 0
     $checked = 0
     $entries = @()
+    $listed = [System.Collections.Generic.HashSet[string]]::new()
     foreach ($line in [System.IO.File]::ReadAllLines($manifest)) {
         if ($line -eq "" -or $line.StartsWith("#") -or $line.StartsWith("TOTAL ")) { continue }
         $entries += $line
         $want = $line.Substring(0, $line.IndexOf(" "))
         $path = $line.Substring($line.IndexOf("  ") + 2)
+        [void]$listed.Add($path)
         $full = Join-Path $root $path
         if (-not (Test-Path -LiteralPath $full -PathType Leaf)) {
             Write-Host "  MISSING  $path" -ForegroundColor Red ; $bad++ ; continue
@@ -193,6 +222,25 @@ function Verify-Bundle($root) {
             Write-Host "  CHANGED  $path" -ForegroundColor Red ; $bad++ ; continue
         }
         $checked++
+    }
+
+    # ── The other direction, and this is the half that was missing ──────────────
+    #
+    # A loop over the manifest can only ever prove that what the manifest NAMES is
+    # intact. It cannot see a file the manifest does not name — and that is precisely
+    # how this script shipped a bundle of 190 files with a 187-line manifest and then
+    # printed "187 files verified" over it. A short bundle whose own verifier says it is
+    # complete is the worst outcome this check can have, so the bundle is walked too.
+    # -Force here for the same reason as everywhere else: without it the sweep is blind
+    # to exactly the files the manifest was missing, and the check would agree with the
+    # bug instead of catching it.
+    $rootFull = (Resolve-Path -LiteralPath $root).Path
+    foreach ($item in Get-ChildItem -LiteralPath $rootFull -File -Recurse -Force) {
+        if ($item.Name -eq "MANIFEST.txt") { continue }
+        $rel = $item.FullName.Substring($rootFull.Length + 1).Replace("\", "/")
+        if ($listed.Contains($rel)) { continue }
+        if (Test-LocalEdit $rel) { continue }
+        Write-Host "  UNLISTED $rel" -ForegroundColor Red ; $bad++
     }
 
     # The TOTAL line is re-derived, not trusted. A manifest with lines deleted from it
@@ -211,7 +259,7 @@ function Verify-Bundle($root) {
     if ($bad -ne 0) {
         Die "$bad problem(s); $checked file(s) verified. Do not deploy this copy — transfer it again"
     }
-    Good "$checked files verified against MANIFEST.txt, and the manifest against itself"
+    Good "$checked files verified against MANIFEST.txt, the manifest against itself, and the bundle against the manifest"
 }
 
 if ($Verify -ne "") {
@@ -286,9 +334,26 @@ if ($LASTEXITCODE -ne 0) { Die "git ls-files failed" }
 # git's line-oriented output and would split the path in two — so the same tree would
 # produce two different manifests and the byte-identity guarantee would be quietly
 # false. Refused here, on both platforms, rather than left to differ.
-$nulCount = @(& git ls-files -z) -join "" | ForEach-Object { ($_ -split "`0").Count - 1 }
-if ($nulCount -ne $allPaths.Count) {
-    Die "a tracked path contains a newline. Rename it: the manifest is line-oriented, and this script cannot read such a path at all, so the two twins would disagree"
+# `git ls-files` QUOTES any path it has to escape: a name containing a newline comes back
+# as the literal characters "we\nird.txt" — double quotes and a backslash-n — and not as a
+# path. A leading double quote is therefore the signal, and it is the only signal available
+# here.
+#
+# What used to be here compared the element count of `git ls-files -z` against the element
+# count of `git ls-files`, mirroring the .sh. It could never fire: PowerShell splits a
+# native command's output on newlines before the script gets to look at it, so both
+# commands come back with the same element count whether or not a path contains a newline.
+# The guard was dead for the whole life of this file, and the script instead crashed three
+# steps later in Get-Item on the literal string `"we\nird.txt"`. Running this script from
+# backend/tests/test_packaging.py is what found that; reading it did not.
+#
+# With core.quotepath=off a non-ASCII name is NOT quoted, so anything that reaches here has
+# a control character, a double quote or a backslash in its name — every one of which this
+# script would otherwise use verbatim as a path and fail on.
+foreach ($p in $allPaths) {
+    if ($p.StartsWith('"')) {
+        Die "a tracked path contains a newline, or another character git ls-files has to escape; it came back as $p. Rename it: the manifest is line-oriented, and this script cannot read such a path at all, so the two twins would disagree"
+    }
 }
 
 function Test-Excluded($path) {
@@ -310,7 +375,7 @@ if ($shipSorted.Count -eq 0) { Die "the file list is empty; nothing would be pac
 
 function Bytes-Of($paths) {
     $total = [long]0
-    foreach ($p in $paths) { $total += (Get-Item -LiteralPath $p).Length }
+    foreach ($p in $paths) { $total += (FileLength $p) }
     return $total
 }
 $shipBytes = Bytes-Of $shipSorted
@@ -392,7 +457,7 @@ if ($WithImages) {
     Info "saving $($BundledImages.Count) images (this takes a while and is mostly disk)"
     & docker save -o $imagesTar @BundledImages
     if ($LASTEXITCODE -ne 0) { Die "docker save failed" }
-    Good "$(Mb (Get-Item -LiteralPath $imagesTar).Length) MB of images saved"
+    Good "$(Mb (FileLength $imagesTar)) MB of images saved"
     Warn "docker save is not reproducible: its tar carries metadata that changes between runs, so THIS file's digest will differ from a second run of the same script on the same host. Every other digest in MANIFEST.txt is stable."
 } else {
     Info "no images saved (the default). The target builds them."
@@ -415,8 +480,12 @@ WriteLf (Join-Path $stage "VERSION") (
 # Every file now in the staging directory, including VERSION and any image tar, and
 # excluding only MANIFEST.txt itself — which cannot contain its own digest.
 $stageFull = (Resolve-Path -LiteralPath $stage).Path
+# -Force, and it is load-bearing. Without it this enumeration silently omits every
+# dot-prefixed file on Unix — .env.example and frontend/.dockerignore in this tree — and
+# the manifest ships two lines short of the bundle beside it. The .sh twin's `find` has
+# no such notion of hidden, which is exactly how the two manifests came to differ.
 $staged = SortOrdinal @(
-    Get-ChildItem -LiteralPath $stageFull -File -Recurse |
+    Get-ChildItem -LiteralPath $stageFull -File -Recurse -Force |
         Where-Object { $_.Name -ne "MANIFEST.txt" } |
         ForEach-Object { $_.FullName.Substring($stageFull.Length + 1).Replace("\", "/") }
 )
@@ -426,7 +495,7 @@ $totalBytes = [long]0
 foreach ($path in $staged) {
     $full = Join-Path $stageFull $path
     $lines.Add("$(Sha256File $full)  $path")
-    $totalBytes += (Get-Item -LiteralPath $full).Length
+    $totalBytes += (FileLength $full)
 }
 # The total digest is over the LINES, not over a concatenation of the files: that way a
 # file renamed but not changed moves the total, which a content-only digest would not
@@ -458,11 +527,23 @@ $archive = ""
 if (-not $NoArchive) {
     $archive = Join-Path $Out "$name.tar.gz"
     if (Test-Path -LiteralPath $archive) { Remove-Item -LiteralPath $archive -Force }
+    # Written to a .partial and renamed only once tar has exited 0. tar stopped by a full
+    # disk exits non-zero with most of a file already written, and leaving that at the
+    # canonical name hands the next person a tarball that looks finished. The rename is
+    # the commit; the .partial is removed on failure so nothing plausible is left behind.
+    #
     # bsdtar ships with Windows 10 1803 and later. -C so the tarball holds
-    # `sackcount-<version>/...` and never the absolute path of whoever built it.
-    & tar -czf $archive -C $Out $name
-    if ($LASTEXITCODE -ne 0) { Die "tar failed. Windows 10 1803+ has tar.exe; on an older host use 7-Zip and pass -NoArchive here" }
-    Good "$archive  ($(Mb (Get-Item -LiteralPath $archive).Length) MB)"
+    # `sackcount-<version>/...` and never the absolute path of whoever built it. No
+    # --owner/--numeric-owner: GNU-only, and bsdtar would reject them.
+    $partial = "$archive.partial"
+    if (Test-Path -LiteralPath $partial) { Remove-Item -LiteralPath $partial -Force }
+    & tar -czf $partial -C $Out $name
+    if ($LASTEXITCODE -ne 0) {
+        if (Test-Path -LiteralPath $partial) { Remove-Item -LiteralPath $partial -Force }
+        Die "tar failed (a full disk is the usual reason); $archive was NOT created, so there is no half-written tarball wearing the real name. Windows 10 1803+ has tar.exe; on an older host use 7-Zip and pass -NoArchive here"
+    }
+    Move-Item -LiteralPath $partial -Destination $archive
+    Good "$archive  ($(Mb (FileLength $archive)) MB)"
     Info "sha256 $(Sha256File $archive)"
 } else {
     Info "-NoArchive: the staging directory is the bundle"
