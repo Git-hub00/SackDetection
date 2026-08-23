@@ -389,33 +389,14 @@ def create_camera(
     and **stores the URL that answered**, because those endpoints differ between builds of
     the app and a hard-coded guess fails as a blank screen rather than as an error.
     """
-    from app.vision.sources import AddressError, resolve_source
-
     if db.get(LoadingArea, body.area_id) is None:
         raise HTTPException(status_code=422, detail="area_id does not exist")
-    try:
-        resolution = resolve_source(body.kind, body.stream_url)
-    except AddressError as exc:
-        # The address cannot even be turned into an endpoint — a missing host, a port that
-        # is not a number, credentials on a phone that cannot carry them. A 422 naming
-        # which, rather than a probe of something that was never a URL.
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-    if not resolution.ok:
-        raise HTTPException(
-            status_code=422,
-            detail={
-                "error": "the stream could not be opened",
-                # SAC-68 · FS-101. Every candidate that was tried and how each one failed,
-                # with the fix named first. `ops/usb-to-cloud.md` records "cannot reach the
-                # camera" with no detail as the message that wasted hours.
-                "detail": resolution.detail,
-                "attempts": [attempt.as_dict() for attempt in resolution.attempts],
-                # Kept in the payload — empty when nothing decoded — because clients read
-                # this key to show what the probe saw, and dropping it would be a silent
-                # change to a response shape that is already in use.
-                "probe": resolution.probe,
-            },
-        )
+    # `_resolve_or_422`, not a second copy of it. This route had its own inline
+    # resolve-and-422 — byte-identical in behaviour to the helper written to stop exactly
+    # that — and the copy is how the two would come to refuse the same camera in different
+    # words. The helper carries the same 422 body (`error`, `detail`, `attempts`, `probe`,
+    # all four of which clients read) and the same reasoning for it.
+    resolution = _resolve_or_422(body.kind, body.stream_url)
     probe = resolution.probe
     row = Camera(
         name=body.name,
@@ -747,6 +728,49 @@ def set_calibration(
     return _one_camera_out(row, settings, db)
 
 
+def unusable_address_detail(kind: str, address: str, exc: Exception) -> str:
+    """What to tell an operator whose address cannot be turned into an endpoint at all.
+
+    **The one place that decision is made, for all three routes that make it.** `create`
+    and `update` come here through `_resolve_or_422` and `POST /cameras/{id}/test` calls it
+    directly, because the three used to answer the same camera three different ways: create
+    and update named the field that was wrong, and `/test` still said *"clear Login and
+    Password in the app and type the address on its own"* about a CCTV URL whose only fault
+    was the dropdown beside it. Reachable from the browser, too — the kind selector on the
+    camera page writes `kind` without re-probing, so a camera can be stored as a phone with
+    an RTSP URL and **Check this camera now** is the next thing anybody presses.
+
+    `wrong_kind_advice` first, for the same reason `failure_detail` consults it first:
+    `str(exc)` is a sentence about the address, and the address is not what is wrong when
+    this exact string is a well-formed address for the *other* kind. A full
+    `rtsp://user:pass@cam/1` chosen as a phone is refused for carrying a password, which is
+    true of a phone and useless as advice — the operator picked the wrong option in one
+    dropdown (FS-106).
+
+    Not private, and tested through each route rather than here: the mutation that deletes
+    the consult from one caller survived a full suite once already, because the only test in
+    that direction called the helper instead of the route.
+
+    **The `str(exc)` fallback is redacted, and that is SAC-96's fifth surface.** An
+    `AddressError` quotes the address it refused, and this function is the only thing
+    between that string and an HTTP 422 body on a stack with no authentication of its own
+    (R-06). The path that reaches it with a credential still attached is a port typo —
+    `rtsp://admin:s3cretpw@10.0.0.5:abc/ch1` — because `wrong_kind_advice` returns `None`
+    for an unusable port (it is unusable for every kind), so the fallback is what shows.
+    Measured before the fix: that exact body, HTTP 422, password included.
+
+    Redacted here as well as at the raise, deliberately. `parse_endpoint` no longer echoes
+    the address raw, but this is the chokepoint every route reaches and `AddressError` is
+    raised in more than one place; a redaction that lives only at each raise site is one
+    new raise away from leaking again. `without_credentials` also *checks its own output*
+    for the credential and withholds the sentence if any of it survived — the check on the
+    thing, not on whether the code that should have removed it was called.
+    """
+    from app.vision.sources import without_credentials, wrong_kind_advice
+
+    return wrong_kind_advice(kind, address) or without_credentials(str(exc), address)
+
+
 def _resolve_or_422(kind: str, address: str) -> Resolution:
     """Resolve a camera source, or raise the 422 that names what was tried.
 
@@ -761,8 +785,11 @@ def _resolve_or_422(kind: str, address: str) -> Resolution:
     except AddressError as exc:
         # Raised rather than silently dropped for credentials on an IP Webcam address:
         # the app cannot carry a password on the stream, so dropping them would produce a
-        # 401 further down with nothing to connect it to.
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
+        # 401 further down with nothing to connect it to. Which sentence to give is
+        # `unusable_address_detail`'s decision, shared with `/test`.
+        raise HTTPException(
+            status_code=422, detail=unusable_address_detail(kind, address, exc)
+        ) from exc
     if not resolution.ok:
         raise HTTPException(
             status_code=422,
@@ -814,9 +841,16 @@ def test_camera(
         # The stored address cannot be turned into an endpoint at all. Reported as a failed
         # probe rather than a 422, because that is what it is from the operator's side —
         # they pressed Test on a camera and this is what is wrong with it.
+        #
+        # The SENTENCE is `unusable_address_detail`'s, the same one create and update use.
+        # This branch said `str(exc)` — advice about the address — for a camera whose
+        # address was right and whose kind was not, which is the defect the other two
+        # routes were fixed for and this one was left with.
         row.status = "UNREACHABLE"
         db.commit()
-        return CameraProbeOut(ok=False, detail=str(exc))
+        return CameraProbeOut(
+            ok=False, detail=unusable_address_detail(row.kind, row.stream_url, exc)
+        )
     if resolution.ok:
         row.stream_url = resolution.url or row.stream_url
         row.probe = resolution.probe

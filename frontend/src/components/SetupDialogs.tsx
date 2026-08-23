@@ -8,9 +8,10 @@
  */
 
 import { useState } from 'react'
-import type { Area, Camera } from '../api/client'
+import type { Area, Camera, CameraKind } from '../api/client'
 import { watching, type CategoryKey } from '../categories'
 import { useNow } from '../hooks/useNow'
+import { KIND_CANDIDATES, KIND_WORDS } from '../yard'
 import { Btn, Field, Modal, Note } from './ui'
 import { NOTHING_TICKED, WhatToCount } from './WhatToCount'
 
@@ -18,6 +19,19 @@ export interface CameraDraft {
   name: string
   area_id: number | null
   address: string
+  /**
+   * SAC-65/SAC-68. Which kind of source this is, and therefore what the server does with
+   * `address`: take it as typed, or try the IP Webcam app's endpoints and keep the one
+   * that answers.
+   *
+   * This dialog used to send no kind at all, so every camera took the server's `RTSP`
+   * default — and a phone typed the way the help text below asks for it
+   * (`192.168.1.42:8080`) was refused with "that address has no host in it to dial",
+   * because a bare host:port is not an RTSP URL. The backend had supported phones since
+   * SAC-68; the only thing missing was a way to say so from here, so the whole IPWEBCAM
+   * path was unreachable from the browser while the screen advertised it.
+   */
+  kind: CameraKind
   categories: CategoryKey[]
 }
 
@@ -39,16 +53,97 @@ export interface CameraDraft {
 export const PROBE_DECODE_TIMEOUT_S = 8
 export const PROBE_CONNECT_TIMEOUT_S = 3
 /**
- * How many addresses one camera costs. This dialog sends no `kind`, so the server takes
- * its `RTSP` default and there is exactly one address to try. An IP Webcam phone has three
- * and would wait three times as long — which is why the bound is a function of the count
- * rather than a single hard-coded number.
+ * How many addresses one camera costs lives in `KIND_CANDIDATES` in `yard.ts`, per kind,
+ * beside that kind's own wording — an `RTSP` camera has one address to try and an IP Webcam
+ * phone has three, so the chosen kind decides the wait this screen states.
+ *
+ * There is deliberately no `RTSP_CANDIDATES` constant here any more. While the dialog sent
+ * no kind there was only ever one answer and a single number was honest; now that the kind
+ * is a field, a per-screen copy of the RTSP figure is exactly how a phone would come to be
+ * shown a third of the wait it really spends.
  */
-export const RTSP_CANDIDATES = 1
+
+/**
+ * The address the form starts with, per kind — an example, not a default that works.
+ *
+ * Two shapes because the two kinds genuinely differ: RTSP needs the whole URL, a phone
+ * needs only host and port. Showing the RTSP example while `IPWEBCAM` is chosen would be
+ * showing the operator the one thing that kind refuses.
+ */
+export const EXAMPLE_ADDRESS: Record<CameraKind, string> = {
+  RTSP: 'rtsp://192.168.1.70/stream1',
+  IPWEBCAM: '192.168.1.42:8080',
+}
+
+/**
+ * What to type in the address field, one sentence per kind, each quoting its own example.
+ *
+ * A table rather than a ternary in the markup, and each sentence built around
+ * `EXAMPLE_ADDRESS[kind]` rather than repeating the address as prose, so the example and the
+ * advice cannot come apart: swapping these two sentences swaps the examples with them and a
+ * test sees it. The bug this dialog exists to fix was one kind being described by the other
+ * kind's wording, so that swap is the mutation worth being immune to.
+ *
+ * **RTSP is deliberately wider than "a CCTV camera".** `backend/app/vision/sources.py` calls
+ * this kind "an ordinary CCTV camera, **or the ingest server a phone pushes to**", and it is
+ * the server's own advice for the pilot's most likely failure: the counting stack is in
+ * Azure, the camera is on the mill's cable, and no address on that cable is reachable from
+ * here however correct it is — so the stream gets pushed to an ingest server and THAT URL is
+ * what goes in this field (`ops/first-camera.md §0b`). A help sentence that says only "the
+ * CCTV camera" tells the operator meeting that failure that this field is not for them.
+ */
+export const KIND_HELP: Record<CameraKind, string> = {
+  RTSP:
+    `The RTSP address in full — e.g. ${EXAMPLE_ADDRESS.RTSP}. Either the CCTV camera ` +
+    'itself, or the ingest server the stream is pushed to when this server cannot reach ' +
+    'the camera directly.',
+  IPWEBCAM:
+    `The phone's address and port, as the IP Webcam app shows them at the bottom of its ` +
+    `screen — e.g. ${EXAMPLE_ADDRESS.IPWEBCAM}. The addresses that app uses are tried in ` +
+    'turn and the one that answers is kept.',
+}
 
 /** The worst case the operator waits: one probe per candidate, both stages of each. */
 export function probeBudgetS(candidates: number): number {
   return candidates * (PROBE_DECODE_TIMEOUT_S + PROBE_CONNECT_TIMEOUT_S)
+}
+
+/**
+ * The wait, and the phases that make it up — **derived from the count, never typed out.**
+ *
+ * The sentence this replaces said, for a phone: *"up to about 33s: 8s to read a picture out
+ * of it, then 3s more to work out why if none came"*. Two things wrong with it, and the
+ * second is the one that matters:
+ *
+ * 1. **8 + 3 ≠ 33.** The total moved with the kind and the breakdown did not, so the
+ *    numbers on screen did not add up — which is how an operator decides the screen is
+ *    guessing and stops reading it.
+ * 2. **Those phases are the RTSP flow.** For a phone the classify pass never runs at all:
+ *    `resolve_source` inspects each candidate BEFORE decoding it (an IP Webcam endpoint that
+ *    answered 401 must not be handed to a decoder), so a phone's wait is *per address* —
+ *    answer, then give up a picture — three times over. Describing it as one decode followed
+ *    by one why-did-it-fail check was a description of a different code path.
+ *
+ * So the shape of the sentence follows the candidate count, and every number in it comes out
+ * of the same two constants the total does. A test parses the seconds back out and checks
+ * they reconcile with `probeBudgetS`, because a breakdown that does not add up to the total
+ * is the defect and only arithmetic catches it.
+ */
+export function probeWords(candidates: number): string {
+  const budget = probeBudgetS(candidates)
+  if (candidates === 1) {
+    // One address, and the second phase happens only after the first has failed — the
+    // decode, then the dial that works out why nothing came back (`connect_only`).
+    return (
+      `up to about ${budget}s: ${PROBE_DECODE_TIMEOUT_S}s to read a picture out of it, ` +
+      `then ${PROBE_CONNECT_TIMEOUT_S}s more to work out why if none came`
+    )
+  }
+  return (
+    `up to about ${budget}s: ${candidates} addresses are tried one after another, and each ` +
+    `can take ${PROBE_CONNECT_TIMEOUT_S}s to answer and ${PROBE_DECODE_TIMEOUT_S}s more ` +
+    `to give up a picture`
+  )
 }
 
 /**
@@ -59,7 +154,7 @@ export function probeBudgetS(candidates: number): number {
  * stopped?" and only a number that moves answers it. The worst case is stated beside it so
  * a wait that is merely long is not read as a wait that is over.
  */
-function WhileProbing({ address }: { address: string }) {
+function WhileProbing({ address, kind }: { address: string; kind: CameraKind }) {
   // Captured on mount. The component mounts when the request starts and unmounts when it
   // finishes, so this is the moment the operator pressed the button.
   const [startedAt] = useState(() => Date.now())
@@ -68,10 +163,8 @@ function WhileProbing({ address }: { address: string }) {
     <Note>
       Trying {/* As typed, and already on screen in the field above — this is the same
                  value two lines up, not a second place it is published. */}
-      <b>{address.trim() || 'that address'}</b> — {elapsed}s so far. Opening a camera takes
-      up to about {probeBudgetS(RTSP_CANDIDATES)}s: {PROBE_DECODE_TIMEOUT_S}s to read a
-      picture out of it, then {PROBE_CONNECT_TIMEOUT_S}s more to work out why if none came.
-      It has not stopped.
+      <b>{address.trim() || 'that address'}</b> — {elapsed}s so far. Opening this camera takes{' '}
+      {probeWords(KIND_CANDIDATES[kind])}. It has not stopped.
     </Note>
   )
 }
@@ -95,7 +188,10 @@ export function AddCameraDialog({
   const [draft, setDraft] = useState<CameraDraft>({
     name: '',
     area_id: areas[0]?.id ?? null,
-    address: 'rtsp://192.168.1.70/stream1',
+    address: EXAMPLE_ADDRESS.RTSP,
+    // CCTV is what nearly every camera at a mill is, and it is what the prefilled address
+    // above is an example of, so it stays the default.
+    kind: 'RTSP',
     categories: watching(null),
   })
   const [addingPoint, setAddingPoint] = useState(false)
@@ -160,6 +256,31 @@ export function AddCameraDialog({
           ))}
         </select>
       </Field>
+      <Field label="What kind of camera" htmlFor="cKind" className="mt3">
+        <select
+          className="select"
+          id="cKind"
+          value={draft.kind}
+          onChange={(e) => {
+            const kind = e.target.value as CameraKind
+            setDraft((was) => ({
+              ...was,
+              kind,
+              // Swap the example only while the address is still an untouched example of
+              // the OTHER kind. A phone's address typed into an RTSP form and then
+              // corrected here must survive the correction — that round trip is the whole
+              // reason this field exists.
+              address: was.address === EXAMPLE_ADDRESS[was.kind] ? EXAMPLE_ADDRESS[kind] : was.address,
+            }))
+          }}
+        >
+          {(Object.keys(KIND_CANDIDATES) as CameraKind[]).map((kind) => (
+            <option key={kind} value={kind}>
+              {KIND_WORDS[kind]}
+            </option>
+          ))}
+        </select>
+      </Field>
       <Field label="Camera address" htmlFor="cAddr" className="mt3">
         <input
           className="input"
@@ -169,11 +290,11 @@ export function AddCameraDialog({
         />
       </Field>
       {/* The one place the two kinds of camera differ is this field, so this is where the
-          difference is explained — not in a setting the operator has to understand first. */}
-      <p className="sub">
-        An RTSP address from a CCTV camera, or a phone's address and port for the IP Webcam
-        app. The addresses that app uses are tried in turn and the one that answers is kept.
-      </p>
+          difference is explained — not in a setting the operator has to understand first.
+          Which sentence applies is decided by the field above rather than left for the
+          operator to work out, because the two are not interchangeable: a bare host:port
+          is not an RTSP URL, and typing one under the wrong kind is refused. */}
+      <p className="sub">{KIND_HELP[draft.kind]}</p>
       <div style={{ marginTop: 'var(--s3)' }}>
         <span className="field-label">What should it count?</span>
         <div style={{ marginTop: 'var(--s2)' }}>
@@ -191,7 +312,7 @@ export function AddCameraDialog({
       {draft.categories.length === 0 && <Note>{NOTHING_TICKED}</Note>}
       {/* Mounted only while the request is out, so its clock starts when the button was
           pressed and stops existing when the answer arrives. */}
-      {busy && <WhileProbing address={draft.address} />}
+      {busy && <WhileProbing address={draft.address} kind={draft.kind} />}
       {error && <Note>{error}</Note>}
     </Modal>
   )

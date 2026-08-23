@@ -10,7 +10,7 @@
  * single camera, and the functions below return lists where the answer is a list.
  */
 
-import type { Camera, SessionSummary } from './api/client'
+import type { Camera, CameraKind, SessionSummary } from './api/client'
 import { isConnected } from './components/CameraPicture'
 
 export const pointName = (areas: { id: number; name: string }[], id: number | null): string =>
@@ -79,3 +79,36 @@ export const isOpen = (load: SessionSummary): boolean =>
 
 export const runningAt = <T extends SessionSummary>(loads: T[], areaId: number): T | undefined =>
   loads.find((load) => load.area_id === areaId)
+
+/**
+ * What each kind of camera is called on screen, and how many addresses it costs to probe.
+ *
+ * SAC-65/SAC-68 gave the API two camera kinds. `RTSP` is one address that works or does
+ * not; `IPWEBCAM` is a phone whose working endpoint is DISCOVERED by trying the IP Webcam
+ * app's candidates in turn. Which kind a camera is therefore decides both the words the
+ * screen uses and how long adding it can take, so both live here rather than being
+ * decided per screen.
+ *
+ * The candidate counts mirror `candidate_urls` in `backend/app/vision/sources.py`: one for
+ * RTSP, and three for a phone (`/video`, `/videofeed`, then the RTSP endpoint). A count
+ * that drifts from that list only makes the wait on screen wrong, never the request.
+ */
+/**
+ * Keyed by `CameraKind` and not by `string`, so a kind added to the API and not to this
+ * table is a compile error rather than a dropdown quietly one option short. It moved here
+ * from `CameraDetail` typed `Record<string, string>`, which is what let the dialog offer
+ * fewer kinds than the server accepts without anything failing.
+ *
+ * The same strings live in `KIND_WORDS` in `backend/app/vision/sources.py`, because a
+ * refusal that says "change the kind of camera to X" has to name the option the operator is
+ * looking at. `backend/tests/test_camera_sources.py` fails if the two stop matching.
+ */
+export const KIND_WORDS: Record<CameraKind, string> = {
+  RTSP: 'CCTV camera over RTSP',
+  IPWEBCAM: 'Phone running the IP Webcam app',
+}
+
+export const KIND_CANDIDATES: Record<CameraKind, number> = {
+  RTSP: 1,
+  IPWEBCAM: 3,
+}
