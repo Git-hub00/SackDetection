@@ -322,6 +322,39 @@ Marked unaudited rather than assumed good.
 in place destroys the evidence that justified the work, and a reader six months from now
 cannot tell an audit finding from a later edit.
 
+### 23 August 2026 (later) — a lost presence sighting turns a load's sack figure into a floor
+
+Recorded because it is user-visible, it is not what any row above describes, and nobody had
+written it down. **It is not a defect and is deliberately not fixed** — the direction is the
+conservative one — but the wording it produces says more than the reader will take it to mean.
+
+`count_integrity`'s sentence is about **sacks**. The alert row it reads is written by
+`EventCommitter._raise_system_alert` for *any* count-write failure, and that includes the
+HUMAN/VEHICLE/ANIMAL presence events of row 2k's surface, which go through the same committer.
+A presence sighting has no truck behind it, so `CameraPipeline._presence_draft` passes no
+`vehicle_key` and the alert row carries `extra["vehicle_key"] = None`. That row still names a
+sack-shaped identity, but one that cannot be told apart from another crossing of the same
+track — so it is counted, and it makes the whole answer a floor:
+
+| Rows outstanding on the load | `Outstanding` | The sentence every surface prints |
+|---|---|---|
+| one lost sack, identity written | `sacks=1, exact=True` | *"A sack counted on this load could not be saved, so this total may be lower than what was counted."* |
+| that sack **plus a failed presence write** | `sacks=2, exact=False` | *"At least 2 sacks counted on this load could not be saved, and the record does not say how many."* |
+
+Measured, not argued: the presence row's identity is
+`(1, 'HUMAN', 9, None, '2026-08-14T10:00:00+00:00')` and `is_discriminating` is `False`.
+
+So one lost sack and one lost person read as *"At least 2 sacks"*. The figure is a floor and a
+floor never understates a shortfall, which is why it stands: forcing it back to an exact count
+is review Mo1's defect reintroduced, and the surfaces that print it are the ones that go to the
+weighbridge. What it is not is precise about *what* was lost. The honest reading of that
+sentence today is "at least two counted things on this load were not saved, and at least one of
+them was a sack".
+
+Not fixed here, and not by widening this sentence either — separating the two counts is
+reconciliation work and belongs with SAC-94, which already owns the FS-604 row that this
+channel and the queue can disagree about.
+
 ### 23 August 2026 — row 2j is closed, and §1.2 and §5 are superseded
 
 **Row 2j (P1, the single worst thing left): closed.** *"A count event cannot be written"* — the

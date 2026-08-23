@@ -1664,6 +1664,144 @@ class TestTwoCrossingsSharingATrackAndATruckAreTwoSacks:
         assert len(rows) == 1, "the episode stays in the FS-604 queue"
         assert said is None, "the count is durable, so no load sentence"
 
+    def test_the_durable_check_says_no_for_a_different_crossing_of_one_truck(
+        self, factory: Any
+    ) -> None:
+        """The crossing half of `_durable_row_is_this_sack`, pinned on its own.
+
+        The mirror of `TestTheIdentityIsPerTruckAndNotPerSession`'s instant test, and it
+        exists for the same measured reason with the halves swapped: a mutation replacing
+        the crossing comparison in `_durable_row_is_this_sack` with ``return True``
+        SURVIVED the whole suite. Every other test that expects that predicate to say "not
+        this sack" gives its two drafts two different TRUCKS — so the truck comparison
+        answered, and the crossing comparison was never the thing under test.
+
+        Each half was covering for the other, which is why a single mutation to either
+        survived. Here the two drafts share a truck and a track and differ ONLY in the
+        crossing, so nothing but the crossing comparison can answer.
+        """
+        camera_id, session_id = _seed(factory, loaded=0)
+        committer = EventCommitter(factory, SpyPublisher())
+        first = _draft(session_id, camera_id, track=11, vehicle_key="veh-A", at=TS)
+        second = _draft(session_id, camera_id, track=11, vehicle_key="veh-A", at=TS2)
+        assert first.vehicle_key == second.vehicle_key, (
+            "one truck, so only the crossing can tell these two apart"
+        )
+        assert first.track_id == second.track_id, "one track"
+        assert first.ts != second.ts, "two crossings"
+
+        assert committer.commit(first).status == "committed"
+        assert committer._durable_row_is_this_sack(first) is True, "the stored row IS this crossing"
+        assert committer._durable_row_is_this_sack(second) is False, (
+            "the stored row is a DIFFERENT crossing of the same truck"
+        )
+
+    def test_a_second_crossing_refused_as_a_duplicate_is_still_its_own_lost_sack(
+        self, factory: Any
+    ) -> None:
+        """The same hole end to end, so its cost is stated in sacks and not in booleans.
+
+        Crossing one lands. Crossing two hits the table's FS-304 key — which names the
+        track and the type and not the crossing — and comes back ``duplicate``. That answer
+        is not durability for THIS crossing, and reading it as durability is a decided
+        count that no surface ever mentions again.
+        """
+        camera_id, session_id = _seed(factory, loaded=0)
+        committer = EventCommitter(factory, SpyPublisher())
+        first = _draft(session_id, camera_id, track=13, vehicle_key="veh-A", at=TS)
+        second = _draft(session_id, camera_id, track=13, vehicle_key="veh-A", at=TS2)
+
+        assert committer.commit(first).status == "committed"
+        assert committer.commit(second).status == "duplicate"
+
+        with factory() as db:
+            rows = list(db.execute(select(Alert)).scalars())
+            said = count_integrity.sentence(rows)
+        outstanding = count_integrity.outstanding_sack_keys(rows)
+        assert len(outstanding) == 1, (
+            "the second crossing was decided and never stored — one outstanding sack, "
+            f"got {outstanding}"
+        )
+        assert said is not None, "a crossing was dropped and nothing said so"
+        assert said.startswith("A sack counted on this load could not be saved"), said
+
+
+class TestALoadAndARemoveAreNotTheSameSack:
+    """The fifth identity component, pinned on its own — the one that was not.
+
+    The sack identity is ``(camera, event_type, track, vehicle_key, crossing_ts)``. Four of
+    those five had a test that failed when that component alone stopped discriminating.
+    ``event_type`` did not: a mutation making the identity blind to it — carrying the
+    literal ``"LOAD"`` every existing assertion spells out, so nothing was killed by tuple
+    shape — passed the whole suite. So did the same mutation applied to the alert row's
+    coalescing key, and to the row lookup inside `_durable_row_is_this_sack`.
+
+    It survived for one reason: of the sixty-odd tests in this file exactly one ever
+    produced a ``REMOVE``, and it asserts the value the writer put in ``extra`` rather than
+    anything the key does with it. Nothing anywhere put a LOAD and a REMOVE in collision.
+
+    Reachable, and not obscurely: `counting_fsm` keys ``(vehicle_key, kind)`` per track, so
+    one truck on one track is exactly where a LOAD and a REMOVE both come from, and
+    ``draft.ts`` is ``frame.ts`` — two decisions inside one tick of a coarse clock carry the
+    same instant. Then camera, track, truck and crossing all match and only the type
+    differs, and a sack put on and a sack taken off are one row, one identity, one sack.
+    Which is the wrong number, in the one colour reserved for saying a number is wrong.
+    """
+
+    def test_a_load_and_a_remove_on_one_track_at_one_instant_are_two_sacks(
+        self, factory: Any
+    ) -> None:
+        """Everything but the type is identical — asserted, not assumed."""
+        camera_id, session_id = _seed(factory, loaded=0)
+        committer = EventCommitter(factory, SpyPublisher())
+        put_on = _draft(session_id, camera_id, track=8, type_="LOAD", vehicle_key="veh-A", at=TS)
+        taken_off = _draft(
+            session_id, camera_id, track=8, type_="REMOVE", vehicle_key="veh-A", at=TS
+        )
+        assert put_on.camera_id == taken_off.camera_id, "one camera"
+        assert put_on.track_id == taken_off.track_id, "one track"
+        assert put_on.vehicle_key == taken_off.vehicle_key, "one truck"
+        assert put_on.ts == taken_off.ts, "one instant"
+        assert put_on.type != taken_off.type, "the type is the only thing left to tell them apart"
+
+        _refuse_count_events(factory)
+        assert committer.commit(put_on).status == "failed"
+        assert committer.commit(taken_off).status == "failed"
+        _allow_count_events(factory)
+
+        with factory() as db:
+            rows = list(db.execute(select(Alert)).scalars())
+            said = count_integrity.sentence(rows)
+            keys = {count_integrity.sack_key(row) for row in rows}
+        assert len(rows) == 2, (
+            "a lost LOAD and a lost REMOVE are two episodes, not one row saying 'attempts: 2'"
+        )
+        assert len(keys) == 2, f"two sacks, two sack identities, got {keys}"
+        assert said is not None and said.startswith("2 sacks"), said
+
+    def test_the_durable_check_will_not_let_a_stored_load_vouch_for_a_remove(
+        self, factory: Any
+    ) -> None:
+        """The same component inside `_durable_row_is_this_sack`, whose lookup also names it.
+
+        The stored row is a LOAD. The draft asking is a REMOVE on the same camera, track,
+        truck and instant. Without the type in the lookup that LOAD answers for the REMOVE,
+        the duplicate reads as durability, and the taken-off sack is cleared by the put-on
+        sack's row.
+        """
+        camera_id, session_id = _seed(factory, loaded=0)
+        committer = EventCommitter(factory, SpyPublisher())
+        put_on = _draft(session_id, camera_id, track=10, type_="LOAD", vehicle_key="veh-A", at=TS)
+        taken_off = _draft(
+            session_id, camera_id, track=10, type_="REMOVE", vehicle_key="veh-A", at=TS
+        )
+        assert committer.commit(put_on).status == "committed"
+
+        assert committer._durable_row_is_this_sack(put_on) is True, "the stored row IS this sack"
+        assert committer._durable_row_is_this_sack(taken_off) is False, (
+            "the stored row is a LOAD — this REMOVE was never stored"
+        )
+
 
 class TestAMalformedExtraStillMakesTheLoadSayItIsShort:
     """Round three's M-B: a non-object JSONB ``extra`` took the loads page down.

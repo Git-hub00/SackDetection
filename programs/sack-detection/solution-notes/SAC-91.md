@@ -267,3 +267,224 @@ log above was checked for both, and for `ERROR` lines, and all nine came back ze
 | `backend/app/api/routers/sessions.py` | `_durable_sacks` builds the 5-tuple from `count_events` |
 | `backend/tests/test_alert_surface.py` | `_draft` goes through `CameraPipeline._draft`; `_lost_sack` writes the new shape; +27 tests |
 | `backend/alembic/versions/a2c9e15b7d34_…py` | M1's worst case and the three-way measurement disagreement |
+
+## Round five
+
+Four residuals. Three of them are holes in the **evidence** rather than in the behaviour —
+mutations that should have died and did not — and one is two guards that could not fire. The
+only production change is the removal of those two guards; everything else is tests and this
+note.
+
+Mutations this round were applied to the working tree and restored from an **in-memory copy of
+the original bytes in a `finally` block**, never with `git checkout --`, and the harness
+re-reads `git status --porcelain` afterwards and refuses to report a verdict if the path is
+not back to where it started. Round four used `git checkout --`; a live mutation was found
+still applied in a killed agent's worktree on 23 August, so the restore has to be the thing
+that cannot be skipped.
+
+### 1 · The identity had four of its five components pinned, not five
+
+`SackKey` is `(camera, event_type, track, vehicle_key, crossing_ts)`. Each component was
+blinded **on both sides of the durable join** — `count_integrity.sack_key` (the alert side)
+and `sessions._durable_sacks` (the `count_events` side) — because changing one side alone
+breaks the join rather than removing a discriminator, and is then killed by the two
+join-consistency tests, which proves nothing about identity. That mistake was made first and
+is recorded here: substituting `"SACK"` on the alert side only died on
+`test_the_join_runs_over_the_named_sacks_and_not_a_loads_event_log`, whose expected tuple is a
+literal.
+
+Each blinded component was also given the value the existing literal assertions spell out
+(`"LOAD"`, `"veh-1"`, the `TS` stamp), so a kill could only come from a test that genuinely
+varies that one component, never from tuple shape.
+
+| Component | Blinded on `dcf7179` | The single test that pins it |
+|---|---|---|
+| `camera` | KILLED | `test_the_same_track_on_two_cameras_is_two_sacks` |
+| `event_type` | **SURVIVED** | **nothing pinned it** — closed here by `test_a_load_and_a_remove_on_one_track_at_one_instant_are_two_sacks` |
+| `track` | KILLED | `test_two_lost_sacks_are_two_and_not_a_count_of_attempts` |
+| `vehicle_key` | KILLED | `test_two_sacks_lost_on_one_track_are_two_sacks` |
+| `crossing_ts` | KILLED | `test_two_crossings_of_one_track_on_one_truck_are_two_rows` |
+
+`event_type` survived the **full** suite — 2026 passed, 8 skipped, exit 0 — and it survived in
+**all three** places the type is compared: the identity above, the alert row's coalescing key
+in `_outstanding_alert_query`, and the row lookup inside `_durable_row_is_this_sack`. One gap,
+three symptoms.
+
+It survived for one reason: of the sixty-seven tests in `test_alert_surface.py` exactly **one**
+ever produced a `REMOVE`, and it asserts the value the writer put in `extra` rather than
+anything a key does with it. Nothing anywhere put a LOAD and a REMOVE in collision.
+
+Reachable, and not obscurely. `counting_fsm` keys `(vehicle_key, kind)` per track, so one
+truck on one track is exactly where a LOAD and a REMOVE both come from, and `draft.ts` is
+`frame.ts` — two decisions inside one tick of a coarse clock carry the same instant. Then
+camera, track, truck and crossing all match, only the type differs, and a sack put on and a
+sack taken off are one row, one identity, **one sack**. Which is the wrong number, in the one
+colour reserved for saying a number is wrong.
+
+### 2 · `_durable_row_is_this_sack` — the third pair-covering hole in one function
+
+Round four found that deleting the **truck** comparison survived, because every test that
+expects that predicate to say "not this sack" gave its two drafts two different crossings. It
+fixed that with `test_two_trucks_on_one_track_at_one_INSTANT_are_still_two_sacks` and left the
+mirror image standing: replacing the **crossing** comparison with `return True` survived the
+full suite, because every such test now gives its two drafts two different *trucks*.
+
+Each half was covering for the other, so a single mutation to either survived. Measured on
+`dcf7179`: `durable-drop-truck` KILLED (round four's test), `durable-drop-crossing` SURVIVED
+at 2026 passed / 8 skipped / exit 0.
+
+Two tests close it, mirroring round four's pair: the predicate called directly over two drafts
+that share a truck and a track and differ only in the crossing, and the same situation end to
+end so the cost is stated in sacks rather than in booleans.
+
+**The rule, since this is the third hole of this shape in this one function:** an identity of N
+components needs N mutations, each varying exactly one component, and no existing test may
+vary two. A test that varies two components cannot tell you which comparison answered.
+
+### 3 · Two dead guards, removed
+
+Round four added `if stored_ts is None: return False` to `_durable_row_is_this_sack` and
+`… if event_ts is not None else None` to `_durable_sacks`. `count_events.ts` is **NOT NULL** in
+all four places it is stated, verified for this note rather than taken on trust:
+
+| Where | Evidence |
+|---|---|
+| Model | `backend/app/models/tables.py:399` — `mapped_column(DateTime(timezone=True), nullable=False)` |
+| DDL | `docs/tdd.md:203` — `ts TIMESTAMPTZ NOT NULL` |
+| Migrations | `9da8f9030fd9_initial_schema_tdd_s5.py:187` creates it `nullable=False`; it is the only migration that mentions the column, and no migration alters it |
+| The live database | `information_schema.columns` → `ts | NO` |
+
+So neither guard can ever be the reason anything is rejected. Both were also empirically dead:
+deleting each one survived. Their comments describe the line **above** them — the `vehicle_key`
+comparison, and `_durable_sacks`' note that a stored event with no `vehicle_key` yields `None`
+in that position — which is what made them read as though they belonged.
+
+A dead guard has now been found six times on this project, and once the commit that removed one
+introduced another, so each removal leaves a note saying why there is no check, and **no guard
+was added anywhere in this round's diff**: the only non-comment production line added is the
+now-unconditional `count_integrity.crossing_stamp(event_ts)`.
+
+### 4 · A failed presence write degrades a load's sack count from exact to a floor
+
+Not a defect, and deliberately not fixed — recorded because it is user-visible and nobody had
+written it down.
+
+`_presence_draft` (`pipeline.py:1310`) builds HUMAN/VEHICLE/ANIMAL events and passes **no**
+`vehicle_key`, because there is no truck behind a presence sighting. When such a write fails,
+`_raise_system_alert` writes `extra["vehicle_key"] = None`, so `sack_key` returns an identity
+that `is_discriminating` rejects. `outstanding` then counts that row among the identified sacks
+**and** sets `blurred`, so the load's sentence changes form. Measured:
+
+| Rows outstanding on the load | `Outstanding` | Sentence |
+|---|---|---|
+| one lost sack, identity written | `sacks=1, exact=True` | *"A sack counted on this load could not be saved…"* |
+| that sack **+ a failed presence write** | `sacks=2, exact=False` | *"At least 2 sacks counted on this load could not be saved, and the record does not say how many…"* |
+
+The presence row's key is `(1, 'HUMAN', 9, None, '2026-08-14T10:00:00+00:00')` and
+`is_discriminating` is `False`.
+
+Two things are true about that and both matter. It is the **conservative** direction — the
+floor never understates the shortfall, and `max(identified, 1)` still stops an identity-less row
+adding to a floor already established — so it is not a defect to fix, and forcing it back to
+`exact` would be review Mo1 reintroduced. But a lost *human* sighting does raise a *sack* floor
+by one and does turn an exact sentence into a floor, and an operator reading *"At least 2
+sacks"* over one lost sack and one lost person is reading a number the record does not support
+in the way the words suggest. Left as it is, stated here, and left to SAC-94's reconciliation
+rather than patched in the sentence.
+
+### Mutations
+
+Fourteen, all on this session's own database and redis db 7. Every log was grepped for
+**seven** false-result markers — `UndefinedTable`, `DeadlockDetected`, `model_versions`,
+`FileNotFoundError`, `pytest-of-root`, `Connection refused`, `OperationalError` — and every one
+came back zero, so no verdict below rests on an environment signature. "Before" verdicts were
+measured with this round's tests reverted, so a hole is measured against the tree as it
+actually was.
+
+| # | Mutation | Before | After | Killed by | Failure |
+|---|---|---|---|---|---|
+| r5-1 | `event_type` blinded in the identity, both sides | **SURVIVED** (full suite) | KILLED | `test_a_load_and_a_remove_on_one_track_at_one_instant_are_two_sacks` | `two sacks, two sack identities, got {(1, 'LOAD', 8, 'veh-A', …)}` · `assert 1 == 2` |
+| r5-2 | the coalescing key drops `event_type` | **SURVIVED** | KILLED | same test | `a lost LOAD and a lost REMOVE are two episodes, not one row saying 'attempts: 2'` · `assert 1 == 2` |
+| r5-3 | the durable row lookup drops `event_type` | **SURVIVED** | KILLED | `test_the_durable_check_will_not_let_a_stored_load_vouch_for_a_remove` | `the stored row is a LOAD — this REMOVE was never stored` · `assert True is False` |
+| r5-4 | the durable check drops the crossing (`return True`) | **SURVIVED** (full suite) | KILLED | `test_the_durable_check_says_no_for_a_different_crossing_of_one_truck` + `test_a_second_crossing_refused_as_a_duplicate_is_still_its_own_lost_sack` | `the stored row is a DIFFERENT crossing of the same truck` · `assert True is False`; and `assert 0 == 1` |
+| r5-5 | the durable check drops the truck | KILLED | KILLED | `test_two_trucks_on_one_track_at_one_INSTANT_are_still_two_sacks` | round four's test, re-derived |
+| r5-6 | the coalescing key drops the crossing | KILLED | KILLED | `test_two_crossings_of_one_track_on_one_truck_are_two_rows` | `two crossings, two rows…` · `assert 1 == 2` |
+| r5-7…10 | `camera` / `track` / `vehicle_key` / `crossing_ts` blinded in the identity | KILLED | KILLED | see the table in §1 | — |
+| r5-11 | `if stored_ts is None` deleted | **SURVIVED** | n/a — guard removed | — | dead, see §3 |
+| r5-12 | `event_ts is not None` deleted | **SURVIVED** | n/a — guard removed | — | dead, see §3 |
+
+The two guard mutations have no "after" column because the guards no longer exist; that the
+full suite passes without them **is** the deadness result.
+
+### Gates
+
+Exit codes read directly with `echo $?`, never through a pipe or `tail`.
+`--basetemp=/tmp/pytest-pr23r5b`, `PYTHONDONTWRITEBYTECODE=1`, `app` asserted to resolve inside
+the worktree before every run.
+
+| Gate | Round four | Now | Exit |
+|---|---|---|---|
+| `python3 -m pytest -q` | 2026 passed, 8 skipped | **2030 passed, 8 skipped** | **0** |
+| `python3 -m mypy app` | 68 files | **68 source files** | **0** |
+| `ruff check backend` | All checks passed | **All checks passed** | **0** |
+| `ruff format --check backend` | 151 files | **151 files already formatted** | **0** |
+
++4 tests. Frontend not re-run: round four did not change it and neither did round five, and a
+reviewer has it at `tsc --noEmit` exit 0 and `vitest run` 338 passed / 10 files.
+
+### A third false-result signature, and it is the dangerous one
+
+The two in round four's note give exit 1 for reasons unrelated to a mutation, so a surviving
+mutant reads as killed. There is now a third, and it does not announce itself in the error
+count: **four agents were given the same `DATABASE_URL`, and `fresh_migrated_engine` drops the
+schema of whatever database it names.** A concurrent suite therefore rebuilds the schema under
+a running one.
+
+It was hit on the first baseline run of this round: 8 failures, all in `tests/test_session_store.py`,
+all `psycopg.errors.UndefinedTable: relation "sessions" / "loading_areas" / "alerts" does not
+exist` — on a tree with **no changes at all**. The module passed on its own seconds later.
+`pg_stat_activity` and a second database named for another agent's ticket confirmed the shared
+instance. Every measurement in this round was taken after moving to this session's own database,
+and the corrupted baseline was discarded rather than reconciled.
+
+**Read the error text, never the count.** 8 failures looks like a small real regression; 401 and
+663 look like catastrophes. All three are the environment. The markers to grep are
+`UndefinedTable` and `DeadlockDetected` on tables the change does not touch,
+`FileNotFoundError: /tmp/pytest-of-root/pytest-N`, and `OperationalError: Connection refused`.
+
+**And a fourth, which is a wall clock rather than a database.** One full run came back `2
+failed, 2028 passed`: `NFR-101` measured *"worst commit+publish was 514.7 ms"* against a 250 ms
+budget, which then failed `test_nothing_is_reported_as_not_met` as well. Nothing in this round's
+diff can affect commit latency — two comment-only production edits, four tests and two
+documents — and the same suite had already passed at 2030 twice on this tree. `tests/test_acceptance.py`
+re-run on its own: **23 passed**, and the full suite re-run: **2030 passed, exit 0**. The box has
+four cores and was running three other agents' suites; `/proc/loadavg` was 1.69 over fifteen
+minutes. A performance budget measured in wall-clock milliseconds on a shared box is a
+**flaky-fail**, not a flaky-pass, so it cannot manufacture a false mutation kill the way the
+other three can — but it will happily fail a gate, and the honest reading is the error text
+(`514.7 < 250.0`) rather than the failure count.
+
+**Round four's editable-install hazard reproduced exactly**, and it is worth restating because
+it fails loudly only by luck. A script run as `python3 /path/to/script.py` puts the script's own
+directory on `sys.path[0]`, so `import app` resolved to `/home/user/SackDetection/backend/app`
+— the main checkout — and `from app.services import count_integrity` raised `ImportError`
+*because that module does not exist on `main`*. Had the module existed on both, the script would
+have silently measured `main`. Running the same file as `python3 - < script` from the backend
+directory resolved it to the worktree.
+
+### Files changed in round five
+
+| File | Why |
+|---|---|
+| `backend/app/services/events.py` | the dead `stored_ts is None` guard removed, with a note saying why there is no check |
+| `backend/app/api/routers/sessions.py` | the dead `event_ts is not None` conditional removed, likewise |
+| `backend/tests/test_alert_surface.py` | +4 tests: `event_type` pinned on its own in two places, and the crossing half of `_durable_row_is_this_sack` pinned in two |
+
+### Still not done
+
+* **SAC-94 untouched**, and its ticket text still misstates the identity. Round four's
+  reasoning stands: this note is the correction of record.
+* **No fourth M1 measurement.** The three that disagree are round four's and are left alone.
+* **Row 2k** and **2o, 3h, 5a, 5c, 5d** — unchanged.
+* **CI** — the pre-existing failure on every branch including `main` (jobs created, never
+  executed, `get_job_logs` 404, zero billable ms) is SAC-77 and was not investigated here.

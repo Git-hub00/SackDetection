@@ -572,8 +572,10 @@ class EventCommitter(CommitSink):
         # missing rather than assert a durability the record does not establish.
         if stored_key != draft.vehicle_key:
             return False
-        if stored_ts is None:
-            return False
+        # `stored_ts` is not checked for None: `count_events.ts` is NOT NULL in the model, in
+        # the DDL and in every migration, so a row that exists has an instant. A guard here
+        # could never be the reason a count was called unproven, and one that can never fire
+        # reads as though this comparison had a third case that needed handling.
         return count_integrity.crossing_stamp(stored_ts) == count_integrity.crossing_stamp(draft.ts)
 
     def _raise_system_alert(self, draft: EventDraft, exc: Exception) -> None:

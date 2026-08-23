@@ -373,7 +373,10 @@ def _durable_sacks(
                 str(event_type),
                 int(track_id),
                 vehicle_key,
-                count_integrity.crossing_stamp(event_ts) if event_ts is not None else None,
+                # Unconditional: unlike ``extra["vehicle_key"]`` above, `count_events.ts` is
+                # NOT NULL in the model, the DDL and every migration, so there is no
+                # unrecorded-crossing case for a stored event to fall into.
+                count_integrity.crossing_stamp(event_ts),
             )
         )
     return {
