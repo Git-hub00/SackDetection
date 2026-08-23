@@ -109,10 +109,13 @@ function NormMac($value) {
     # on Linux and was told "not a MAC address" on Windows. Six kept octets or nothing.
     $kept = @()
     foreach ($p in ($lower -split '[:-]')) {
-      $hex = ($p -replace '[^0-9a-f]', '')
-      if ($hex.Length -eq 0) { continue }
-      if ($hex.Length -gt 2) { return "" }
-      $kept += $hex
+      # REJECT a non-hex character; do NOT strip it. Deleting the bad digit turned
+      # `0a:1b:2c:3d:4e:5G` into `...4e:5`, which then padded to `...4e:05` -- a DIFFERENT
+      # device, reported as the camera with exit 0 while the script echoed back what the
+      # operator had typed. A typo has to be a refusal, never a redirection.
+      if ($p.Length -eq 0) { continue }
+      if ($p -notmatch '^[0-9a-f]{1,2}$') { return "" }
+      $kept += $p
     }
     if ($kept.Count -ne 6) { return "" }
     $out = ""
@@ -138,6 +141,21 @@ function NormMac($value) {
 function SweepArpCache($subnet) {
   $ErrorActionPreference = "Continue"
   1..254 | ForEach-Object { ping -n 1 -w 80 "$subnet.$_" 2>&1 | Out-Null }
+}
+
+# THE READ MUST ALSO BE ALLOWED TO FAIL. Windows `arp -a` exits NON-ZERO when the cache is
+# empty -- which is precisely the state the "table came back empty" branch below exists to
+# report. Left at top level under $ErrorActionPreference = "Stop", that exit terminated the
+# script before the branch could run, so the one situation with a written explanation was
+# the one that could never reach it. Same trap as the ping sweep, one line further down,
+# and the round-one fix only covered the sweep.
+function ReadArpTable {
+  $ErrorActionPreference = "Continue"
+  $out = arp -a 2>&1
+  # A non-zero exit with no rows is "nothing resolved yet", not a crash. Return what came
+  # back and let the caller decide; $LASTEXITCODE is deliberately not consulted, because
+  # an empty cache and a broken command are told apart by the CONTENT, not the status.
+  return $out
 }
 
 function PrettyMac($norm) {
@@ -199,12 +217,22 @@ if ($table) {
   $lines = $table -split "`r?`n"
 } else {
   SweepArpCache $Subnet
-  $lines = arp -a
+  $lines = ReadArpTable
 }
 
 if (-not $lines) {
-  Bad "The ARP table came back empty, which means the read itself failed."
-  Say "Run it by hand and see what it says:  arp -a"
+  # NOT proof the read failed. `arp -a` prints nothing at all on an interface that has only
+  # just come up, which is exactly where somebody is sixty seconds after connecting a
+  # camera. Asserting "the read failed" there sends them to debug their own tooling instead
+  # of waiting. The .sh twin was corrected first and this side was left behind.
+  Bad "The ARP table is empty: nothing on $Subnet has been resolved yet."
+  Say "That is the normal state on an interface that has only just come up. Either the"
+  Say "sweep reached nothing, or the read itself failed, and these tell them apart:"
+  Say "  arp -a                 # empty here too means nothing has answered"
+  Say "  Get-NetAdapter         # is the adapter actually Up?"
+  Write-Host ""
+  Say "A camera needs about 90 seconds from power-on. If it has had that, widen the sweep:"
+  Say "  .\ops\find-camera.ps1 -Subnet 192.168.1"
   exit 1
 }
 

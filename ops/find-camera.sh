@@ -191,8 +191,14 @@ norm_mac() {
     # loop below drops.
     IFS=':-' read -ra parts <<<"$lower"
     for o in "${parts[@]}"; do
-        o="$(printf '%s' "$o" | tr -cd '0-9a-f')"
-        [ -n "$o" ] || continue
+        # REJECT a non-hex character; do NOT strip it. `tr -cd '0-9a-f'` deleted the bad
+        # digit, so `--mac 0a:1b:2c:3d:4e:5G` became `...4e:5` and then padded to `...4e:05`
+        # -- a DIFFERENT device, reported with exit 0 while the script echoed back the
+        # string the operator had typed. A typo has to be a refusal, never a redirection.
+        case "$o" in
+            *[!0-9a-f]*) return 0 ;;
+            "") continue ;;
+        esac
         # EVERY EXIT FROM HERE IS `return 0`, printing nothing on rejection. A bare
         # `return` returns the PREVIOUS command's status, so a rejection returned 1 -- and
         # under `set -e` the caller's `WANT="$(norm_mac "$MAC")"` then killed the whole
@@ -419,6 +425,23 @@ while IFS= read -r line; do
     # guard that cannot fail is a guard nobody can test, so it went.
     row_mac="$(norm_mac "$first_mac")"
     [ ${#row_mac} -eq 12 ] || continue
+    # Broadcast and IPv4-multicast entries are not devices. Windows `arp -a` lists
+    # ff-ff-ff-ff-ff-ff and 01-00-5e-.. on every run, and counting them as "devices that
+    # answered" inflates the number an operator reads to work out which camera is missing.
+    #
+    # FILTERED BY MAC ONLY, NEVER BY ADDRESS. An earlier version of this also dropped any
+    # address ending .255, on the assumption that .255 is always a broadcast. It is not:
+    # on a /23 or a /16, x.x.1.255 is an ordinary host address, and a camera sitting on it
+    # was reported as "Nothing answered" -- the script hiding the very thing it exists to
+    # find. The broadcast MAC identifies a broadcast row on its own; the address does not.
+    case "$row_mac" in ffffffffffff|01005e*|3333*) continue ;; esac
+    # ORDER MATTERS, and getting it wrong was a defect this fix introduced rather than one
+    # it inherited. With the non-device filter AFTER the subnet split, a broadcast row on
+    # 255.255.255.255 and a multicast row on 224.0.0.251 were not dropped -- they were
+    # counted as "other ranges" and printed back as
+    #     ./ops/find-camera.sh --subnet 255.255.255
+    # which is advice to sweep a range that cannot hold a camera. The .ps1 twin had the
+    # order right and this side did not, which is also how the twins came to diverge.
     # ONLY ROWS ON THE SWEPT SUBNET. The ARP table is the whole machine's, not this
     # sweep's: a Docker bridge on 172.17.x, a Wi-Fi interface on another range, and a VPN
     # are all in it. Reporting those under the heading "N device(s) answered on $SUBNET"
@@ -438,24 +461,47 @@ while IFS= read -r line; do
 "
            continue ;;
     esac
-    # Broadcast and IPv4-multicast entries are not devices. Windows `arp -a` lists
-    # ff-ff-ff-ff-ff-ff and 01-00-5e-.. on every run, and counting them as "devices that
-    # answered" inflates the number an operator reads to work out which camera is missing.
+    # THE STATE FIELD IS NOT NOISE. `ip neigh` and `arp` both say whether an entry is
+    # current, and an earlier version parsed that off and threw it away -- so a camera that
+    # had moved left a STALE row beside its live REACHABLE one, and which of the two got
+    # reported was decided by `sort` collation. Measured: `OK Camera at 192.168.1.196`
+    # naming the STALE address with exit 0, and list mode saying "2 device(s)" for one
+    # camera. That is the DHCP churn this script's own header cites as its reason to exist,
+    # answered with the wrong address.
     #
-    # FILTERED BY MAC ONLY, NEVER BY ADDRESS. An earlier version of this also dropped any
-    # address ending .255, on the assumption that .255 is always a broadcast. It is not:
-    # on a /23 or a /16, x.x.1.255 is an ordinary host address, and a camera sitting on it
-    # was reported as "Nothing answered" -- the script hiding the very thing it exists to
-    # find. The broadcast MAC identifies a broadcast row on its own; the address does not.
-    case "$row_mac" in ffffffffffff|01005e*|3333*) continue ;; esac
-    ROWS="${ROWS}${row_ip} ${row_mac}
+    # Sorted so that current entries win: the freshness rank is the first field, dropped
+    # again before anything is printed.
+    # TWO RANKS, not three. A first version had "fresh" (0), "unknown" (1) and "stale" (2),
+    # and a mutation showed the 0-versus-1 distinction could be deleted with every test
+    # still green. It is unreachable: every `ip neigh` row carries a state keyword, and no
+    # `arp -a` or `arp -an` row carries one, so a table never mixes the two -- rank 0 and
+    # rank 1 cannot both appear for the same MAC. A level no input can reach is a level no
+    # test can pin, which is the third dead guard this file has produced. Collapsed, so
+    # both values are reachable and both are tested.
+    #
+    # On Windows and macOS nothing is ranked stale, so two rows for one MAC tie and the
+    # caution fires -- which is right: those tables genuinely do not say which is current.
+    case "$line" in
+        *STALE*|*stale*|*FAILED*|*INCOMPLETE*) row_rank=1 ;;
+        *)                                     row_rank=0 ;;
+    esac
+    ROWS="${ROWS}${row_rank} ${row_ip} ${row_mac}
 "
 done <<EOF
 $TABLE
 EOF
 
 # The table can list the same address twice across interfaces, so collapse duplicates.
-ROWS="$(printf '%s' "$ROWS" | sed '/^$/d' | sort -u)"
+# TWO tables, and the second is not redundant. ALL_ROWS keeps every distinct address, so
+# select mode can tell an operator that one hardware address appeared twice; ROWS keeps one
+# row per MAC for the listing and the count.
+#
+# The first version of this kept only ROWS and then tried to warn about duplicates from it,
+# which is a guard that can never fire -- the same dead-check shape a mutation run caught
+# twice already in this file. Sorted by MAC, then freshness, then address, so the first row
+# per MAC is the current one.
+ALL_ROWS="$(printf '%s' "$ROWS" | sed '/^$/d' | sort -k3,3 -k1,1n -k2,2)"
+ROWS="$(printf '%s\n' "$ALL_ROWS" | awk 'NF && !seen[$3]++ { print $2, $3 }')"
 # `grep -c .`, not `wc -l`. Command substitution strips the trailing newline, so `wc -l`
 # reports one fewer line than there are rows -- it said "2 device(s)" above three of them
 # on the first run of this. A count that is confidently one short is the defect class this
@@ -550,13 +596,29 @@ fi
 # ---------------------------------------------------------------------------------
 # SELECT MODE -- --mac given.
 # ---------------------------------------------------------------------------------
+# Read from ALL_ROWS, not ROWS: the whole point is to notice when one MAC carried two
+# addresses. Fields are `rank ip mac`.
 IP=""
-while IFS=' ' read -r ip mac; do
-    [ -n "$ip" ] || continue
-    if [ "$mac" = "$WANT" ]; then IP="$ip"; break; fi
+BEST_RANK=""
+TIED_ADDRESSES=""
+while IFS=' ' read -r row_rank ip mac; do
+    [ -n "$mac" ] || continue
+    [ "$mac" = "$WANT" ] || continue
+    if [ -z "$IP" ]; then
+        # First match is the freshest -- ALL_ROWS is sorted by MAC, then rank, then address.
+        IP="$ip"; BEST_RANK="$row_rank"
+    fi
+    # Only rows AT THE BEST RANK are a genuine tie. A stale row beside a live one is not
+    # ambiguous: freshness resolved it, and warning there would cry wolf on the ordinary
+    # case of a camera that moved once. Warning only on a tie is also what makes this
+    # guard testable -- there are now two fixtures with opposite expectations.
+    [ "$row_rank" = "$BEST_RANK" ] || continue
+    TIED_ADDRESSES="${TIED_ADDRESSES}${ip}
+"
 done <<EOF
-$ROWS
+$ALL_ROWS
 EOF
+TIED_ADDRESSES="$(printf '%s' "$TIED_ADDRESSES" | sed '/^$/d' | sort -u)"
 
 if [ -z "$IP" ]; then
     printf '\n'
@@ -573,6 +635,21 @@ fi
 
 printf '\n'
 good "Camera at $IP"
+# TWO ADDRESSES FOR ONE MAC, both equally fresh, is a guess -- and a guess printed as a
+# fact is the failure this script keeps producing. Freshness resolves it when the table
+# says which row is current; when it does not, say so rather than picking quietly.
+DUPES="$(printf '%s\n' "$TIED_ADDRESSES" | grep -c . || true)"
+if [ "${DUPES:-0}" -gt 1 ]; then
+    printf '\n'
+    say "CAUTION: $DUPES addresses in the ARP table carry this hardware address, and the"
+    say "table does not say which is current. The one above is a guess between:"
+    while IFS= read -r a; do [ -n "$a" ] && say "  $a"; done <<EOF
+$TIED_ADDRESSES
+EOF
+    say "A camera that has just moved leaves its old address behind. Clear the stale entry"
+    if [ "$ARP_READER" = "ip" ]; then say "  sudo ip neigh flush all"; else say "  sudo arp -d -a"; fi
+    say "then run this again. Or give the camera a static address and never do this twice."
+fi
 printf '\n'
 report_one "$IP"
 path_advice

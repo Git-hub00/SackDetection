@@ -165,9 +165,22 @@ class TestNeitherScriptShipsSomebodyElsesCamera:
             stripped = line.strip()
             if stripped.startswith("#") or stripped.startswith("<#"):
                 continue
-            for m in re.finditer(
-                r"""['"]([0-9a-fA-F]{1,2}(?:[:-][0-9a-fA-F]{1,2}){5})['"]""", line
-            ):
+            # THE RULE IS ABOUT ASSIGNMENT, and three spellings of it.
+            #
+            # Three spellings because a reviewer got the defect back past a rule that knew
+            # one: colon/dash separated is what a table prints, TWELVE RUN-TOGETHER hex
+            # digits is what a label prints and what this project's own documentation tells
+            # people to type, and a dot-separated form is what some vendor tools emit. The
+            # first version required five separators, so `$Mac = "f820976a168f"` reinstated
+            # the exact defect with the suite green.
+            #
+            # Assignment because widening the spellings without narrowing the context
+            # flagged `if ($nm -eq 'ffffffffffff')` — the broadcast comparison, which is a
+            # constant this code must contain. A default is something ASSIGNED; a
+            # comparison against a well-known address is not. `=` immediately before the
+            # literal is what separates them, and `-eq` / `==` / `in` are not that.
+            mac_body = r"[0-9a-fA-F]{1,2}(?:[:.-][0-9a-fA-F]{1,2}){5}|[0-9a-fA-F]{12}"
+            for m in re.finditer(rf"""(?<![=!<>-])=\s*['"]({mac_body})['"]""", line):
                 offenders.append(f"{path.name}:{lineno}: {m.group(1)}")
         assert not offenders, (
             "A MAC-address literal appears in executable code:\n  "
@@ -384,8 +397,11 @@ def ps1_norm_mac(value: str) -> str:
     # Pin the operations this transliteration stands in for. If the script starts doing
     # something else, these fail rather than the transliteration silently diverging.
     assert "-split '[:-]'" in src
-    assert "$hex.Length -eq 0) { continue }" in src, "empty fields must be dropped, not rejected"
-    assert '$hex.Length -gt 2) { return "" }' in src
+    assert "$p.Length -eq 0) { continue }" in src, "empty fields must be dropped, not rejected"
+    assert "$p -notmatch '^[0-9a-f]{1,2}$'" in src, (
+        "a non-hex digit must be REJECTED, not stripped -- stripping turned "
+        "0a:1b:2c:3d:4e:5G into a different device's address and reported it as the camera"
+    )
     assert "$kept.Count -ne 6" in src
     assert "-replace '[^0-9a-f]', ''" in src
     assert ".PadLeft(2, '0')" in src
@@ -397,12 +413,11 @@ def ps1_norm_mac(value: str) -> str:
     if re.search(r"[:-]", lower):
         kept = []
         for part in re.split(r"[:-]", lower):
-            hexpart = re.sub(r"[^0-9a-f]", "", part)
-            if len(hexpart) == 0:
+            if len(part) == 0:
                 continue
-            if len(hexpart) > 2:
+            if not re.fullmatch(r"[0-9a-f]{1,2}", part):
                 return ""
-            kept.append(hexpart)
+            kept.append(part)
         if len(kept) != 6:
             return ""
         return "".join(k.rjust(2, "0") for k in kept)
@@ -915,7 +930,11 @@ class TestFailuresReachStderrOnBothPlatforms:
         showed the failure and hid the fact that the numbers were fabricated."""
         src = text()
         assert "SACK_FAKE_ARP_TABLE is set" in src
-        marker = ">&2" if src is sh_text() else "[Console]::Error.WriteLine"
+        # `src is sh_text()` was an IDENTITY test against a freshly-read string, so it was
+        # always False and this always took the .ps1 branch -- including for the .sh, where
+        # the marker it then looked for does not exist. It passed only because the fallback
+        # clause below happened to match. Compare the CALLABLE, not the string.
+        marker = ">&2" if text is sh_text else "[Console]::Error.WriteLine"
         banner_region = src[src.index("SACK_FAKE_ARP_TABLE is set") - 400 :][:1200]
         assert marker in banner_region or "test mode, no network swept" in banner_region
 
@@ -1116,8 +1135,14 @@ class TestThisFileDoesNotItselfCarryARealAddress:
         "00:15:5d:01:02:03",
         "1:0:5e:0:0:fb",
         "01-00-5e-00-00-16",
+        "01:00:5e:00:00:fb",
         "zz:zz:zz:zz:zz:zz",
         "80:00:00:48:fe:80",  # the InfiniBand slice this file exists to keep out
+        # Typo fixtures, and the fragments the scanner extracts from them: a trailing
+        # non-hex character ends the match, so `0a:1b:2c:3d:4e:5G` yields `0a:1b:2c:3d:4e:5`.
+        "0a:1b:2c:3d:4e:5z",
+        "0a:1b:2c:3d:4e:g5",
+        "0a:1b:2c:3d:4e:5",
     }
 
     def test_no_unlisted_mac_shaped_string_appears_in_this_file(self) -> None:
@@ -1149,3 +1174,240 @@ class TestThisFileDoesNotItselfCarryARealAddress:
             "device's address, remove it -- including from any sentence explaining why real "
             "addresses must not appear here, which is how the last three got in."
         )
+
+
+# ======================================================================================
+# 5. ROUND-THREE TESTS
+#
+# The second review of this branch found six more things, two of them wrong answers on the
+# case the script exists to handle. Every test here names the finding it came from.
+# ======================================================================================
+
+#: A camera that moved leaves its old address behind. `ip neigh` says which row is current
+#: and an earlier version parsed that field off and discarded it, so which address got
+#: reported was decided by `sort` collation — and the STALE one won.
+LINUX_IP_NEIGH_STALE_AND_LIVE = """\
+192.168.1.196 dev eth0 lladdr 0a:1b:2c:3d:4e:5f STALE
+192.168.1.50 dev eth0 lladdr 0a:1b:2c:3d:4e:5f REACHABLE"""
+
+#: The same MAC on two interfaces, both current. Here freshness cannot resolve it and a
+#: single answer is a guess, which has to be said rather than printed as a fact.
+LINUX_IP_NEIGH_TWO_LIVE_ROWS = """\
+192.168.1.196 dev eth0 lladdr 0a:1b:2c:3d:4e:5f REACHABLE
+192.168.1.50 dev eth1 lladdr 0a:1b:2c:3d:4e:5f REACHABLE"""
+
+#: Rows that are not on any usable range at all, mixed with one that is.
+LINUX_IP_NEIGH_BROADCAST_AND_MULTICAST = """\
+192.168.1.108 dev eth0 lladdr 0a:1b:2c:3d:4e:5f REACHABLE
+224.0.0.251 dev eth0 lladdr 01:00:5e:00:00:fb REACHABLE
+255.255.255.255 dev eth0 lladdr ff:ff:ff:ff:ff:ff REACHABLE"""
+
+
+class TestAStaleEntryMustNotOutrankALiveOne:
+    """The severest finding of round two, and it lands on the exact case the script's own
+    header cites as its reason to exist: a camera on DHCP that keeps moving."""
+
+    def test_the_current_address_is_reported_not_the_stale_one(self) -> None:
+        r = run_sh(LINUX_IP_NEIGH_STALE_AND_LIVE, "--subnet", "192.168.1", "--mac", CAMERA_MAC)
+        assert r.returncode == 0, both(r)
+        assert "Camera at 192.168.1.50" in r.stdout, (
+            f"reported the STALE address, or picked by sort collation:\n{r.stdout}"
+        )
+        assert "192.168.1.196" not in r.stdout
+
+    def test_a_camera_that_moved_counts_once_not_twice(self) -> None:
+        """List mode said "2 device(s)" for one camera, which is a wrong number in the
+        direction that makes somebody hunt for a camera they do not have."""
+        r = run_sh(LINUX_IP_NEIGH_STALE_AND_LIVE, "--subnet", "192.168.1")
+        assert r.returncode == 0, both(r)
+        count = re.search(r"^  OK (\d+) device\(s\) answered", r.stdout, re.MULTILINE)
+        assert count and int(count.group(1)) == 1, r.stdout
+        listed = re.findall(r"^  OK (\d{1,3}(?:\.\d{1,3}){3})\s", r.stdout, re.MULTILINE)
+        assert listed == ["192.168.1.50"], r.stdout
+
+    def test_freshness_resolving_it_does_not_raise_a_caution(self) -> None:
+        """Crying wolf on the ordinary case — a camera that moved once — would train an
+        operator to ignore the warning that matters."""
+        r = run_sh(LINUX_IP_NEIGH_STALE_AND_LIVE, "--subnet", "192.168.1", "--mac", CAMERA_MAC)
+        assert "CAUTION" not in both(r), both(r)
+
+    def test_two_equally_current_rows_are_admitted_as_a_guess(self) -> None:
+        """When the table cannot say which is current, one address printed alone is a guess
+        stated as a fact. Both are named, with the command that clears the stale entry."""
+        r = run_sh(LINUX_IP_NEIGH_TWO_LIVE_ROWS, "--subnet", "192.168.1", "--mac", CAMERA_MAC)
+        assert r.returncode == 0, both(r)
+        out = both(r)
+        assert "CAUTION: 2 addresses" in out, out
+        assert "192.168.1.196" in out and "192.168.1.50" in out
+        assert "ip neigh flush all" in out or "arp -d -a" in out, "no way out is offered"
+
+    def test_a_single_row_never_raises_a_caution(self) -> None:
+        r = run_sh(LINUX_IP_NEIGH, "--subnet", "192.168.1", "--mac", CAMERA_MAC)
+        assert "CAUTION" not in both(r)
+
+
+class TestATypoInAMacIsRefusedNotRedirected:
+    """`--mac 0a:1b:2c:3d:4e:5G` had its bad digit STRIPPED, leaving `...4e:5`, which then
+    padded to `...4e:05` — a different device, reported as the camera with exit 0 while the
+    script echoed back the string the operator typed. The worst shape available: a wrong
+    answer that quotes your own input back at you as confirmation."""
+
+    @pytest.mark.parametrize(
+        "typo", ["0a:1b:2c:3d:4e:5G", "0a:1b:2c:3d:4e:5z", "0a:1b:2c:3d:4e:g5", "0a:1b:2c:3d:4e:5!"]
+    )
+    def test_a_non_hex_digit_is_refused(self, typo: str) -> None:
+        r = run_sh(LINUX_IP_NEIGH_SHARED_OUI, "--subnet", "192.168.1", "--mac", typo)
+        assert r.returncode == 1, both(r)
+        assert "is not a MAC address" in both(r)
+        assert "Camera at" not in r.stdout, "a typo was resolved to a device"
+
+    def test_both_normalisers_refuse_the_same_typos(self) -> None:
+        for typo in ("0a:1b:2c:3d:4e:5G", "0a:1b:2c:3d:4e:5z", "0a:1b:2c:3d:4e:g5"):
+            assert sh_norm_mac(typo) == "", typo
+            assert ps1_norm_mac(typo) == "", typo
+
+
+class TestNonDevicesAreDroppedBeforeTheSubnetSplit:
+    """Order-of-operations, and getting it wrong was a defect the round-two fix introduced
+    rather than inherited: with the non-device filter after the subnet split, a broadcast row
+    was not dropped, it was promoted to an "other range" and printed back as
+    `./ops/find-camera.sh --subnet 255.255.255` — advice to sweep a range that cannot hold a
+    camera."""
+
+    def test_broadcast_and_multicast_never_appear_as_another_range(self) -> None:
+        r = run_sh(LINUX_IP_NEIGH_BROADCAST_AND_MULTICAST, "--subnet", "192.168.1")
+        assert r.returncode == 0, both(r)
+        out = both(r)
+        assert "other range" not in out, out
+        for impossible in ("--subnet 255.255.255", "--subnet 224.0.0", "--subnet 239.255.255"):
+            assert impossible not in out, impossible
+
+    def test_the_one_real_device_is_still_reported(self) -> None:
+        r = run_sh(LINUX_IP_NEIGH_BROADCAST_AND_MULTICAST, "--subnet", "192.168.1")
+        listed = re.findall(r"^  OK (\d{1,3}(?:\.\d{1,3}){3})\s", r.stdout, re.MULTILINE)
+        assert listed == [CAMERA_IP], r.stdout
+
+    def test_both_twins_filter_non_devices_before_splitting_by_subnet(self) -> None:
+        """Read-only for the .ps1, which had the order right all along — this is what stops
+        the two diverging on it again."""
+        sh = sh_text()
+        assert sh.index("ffffffffffff|01005e*") < sh.index("# ONLY ROWS ON THE SWEPT SUBNET"), (
+            "the .sh splits by subnet before dropping non-devices"
+        )
+        ps1 = ps1_text()
+        assert ps1.index("$nm -eq 'ffffffffffff'") < ps1.index('$ip.StartsWith("$Subnet.")'), (
+            "the .ps1 splits by subnet before dropping non-devices"
+        )
+
+
+class TestThePs1ReadsTheTableWithTheErrorPreferenceRelaxed:
+    """Round two's F1 fix was half a fix. `SweepArpCache` scoped the pings, and `arp -a` two
+    lines later was still at top level under `Stop`. Windows `arp -a` exits NON-ZERO on an
+    empty cache — precisely the state the "table came back empty" branch exists to report —
+    so the one situation with a written explanation could never reach it.
+
+    Source-checked; no PowerShell here."""
+
+    def test_the_read_is_inside_a_scoped_function(self) -> None:
+        body = re.search(
+            r"^function ReadArpTable \{\n(.*?)^\}$", ps1_text(), re.DOTALL | re.MULTILINE
+        )
+        assert body, "ops/find-camera.ps1 has no ReadArpTable function"
+        assert '$ErrorActionPreference = "Continue"' in body.group(1)
+        assert "arp -a" in body.group(1)
+
+    def test_nothing_calls_arp_outside_that_function(self) -> None:
+        """The point of the function is that no bare `arp -a` remains under Stop."""
+        offenders = []
+        inside_func = False
+        # The file opens with a `<# … #>` help block, and its PROSE mentions `arp -a`
+        # repeatedly. Those lines do not begin with `#`, so a per-line comment test misses
+        # them and this check failed on the documentation rather than on any code — a check
+        # firing on a description of the thing instead of the thing.
+        inside_block_comment = False
+        for lineno, line in enumerate(ps1_text().splitlines(), 1):
+            stripped = line.strip()
+            if stripped.startswith("<#"):
+                inside_block_comment = True
+                continue
+            if inside_block_comment:
+                if stripped.endswith("#>"):
+                    inside_block_comment = False
+                continue
+            if line.startswith("function ReadArpTable"):
+                inside_func = True
+                continue
+            if inside_func and line.startswith("}"):
+                inside_func = False
+                continue
+            if inside_func or stripped.startswith("#") or stripped.startswith("Say "):
+                continue
+            if re.search(r"(?<![\w-])arp -a(?![\w-])", line):
+                offenders.append(f"{lineno}: {stripped}")
+        assert not offenders, "a bare `arp -a` survives outside ReadArpTable:\n  " + "\n  ".join(
+            offenders
+        )
+
+    def test_the_empty_table_message_matches_the_sh_twin(self) -> None:
+        """Round two's F10 fix landed on the .sh only; the .ps1 still asserted the read had
+        failed, which is false on an interface that has just come up."""
+        assert "which means the read itself failed" not in ps1_text()
+        assert "has been resolved yet" in ps1_text()
+        assert "has been resolved yet" in sh_text()
+
+
+class TestTheDefaultRulesCatchEverySpellingTheyClaimTo:
+    """A mutation narrowed the MAC rule back to separator-only and the suite stayed green:
+    nothing asserted the rule *itself* catches a run-together literal, only that no script
+    currently contains one. So the rule was tested by the absence of the defect rather than
+    by its own behaviour — and the run-together form is the one this project's own
+    documentation tells people to type.
+
+    These feed synthetic lines through the rule's pattern instead of scanning the scripts.
+    """
+
+    #: Every spelling a default could be written in. All invented addresses.
+    SPELLINGS = [
+        '$Mac = "0a:1b:2c:3d:4e:5f"',
+        "$Mac = '0a:1b:2c:3d:4e:5f'",
+        '$Mac = "0a-1b-2c-3d-4e-5f"',
+        "$Mac = '0a-1b-2c-3d-4e-5f'",
+        '$Mac = "0a1b2c3d4e5f"',
+        "$Mac = '0a1b2c3d4e5f'",
+        'MAC="0a1b2c3d4e5f"',
+        "MAC='0a-1b-2c-3d-4e-5f'",
+    ]
+
+    #: Things that are NOT defaults and must not be flagged. The broadcast comparison is
+    #: the one that matters: widening the spellings without narrowing to assignment flagged
+    #: `if ($nm -eq 'ffffffffffff')`, a constant this code has to contain.
+    NOT_DEFAULTS = [
+        "if ($nm -eq 'ffffffffffff') { continue }",
+        'if ($nm -eq "0a1b2c3d4e5f") { continue }',
+        'case "$row_mac" in ffffffffffff|01005e*) continue ;; esac',
+        '--mac) MAC="$2"; shift 2 ;;',
+        '  [string]$Mac = "",',
+        "# a comment mentioning 0a:1b:2c:3d:4e:5f",
+    ]
+
+    @staticmethod
+    def _rule_flags(line: str) -> bool:
+        """Run the rule's own pattern, lifted from the test that enforces it, so the two
+        cannot drift apart."""
+        source = Path(__file__).read_text()
+        m = re.search(r'mac_body = r"([^"]+)"', source)
+        assert m, "the MAC rule no longer defines mac_body"
+        mac_body = m.group(1)
+        assert re.search(
+            r'for m in re\.finditer\(rf"""\(\?<!\[=!<>-\]\)=\\s\*\[\'"\]\(\{mac_body\}\)\[\'"\]"""',
+            source,
+        ), "the MAC rule's assignment pattern changed shape; update this transliteration"
+        return bool(re.search(rf"""(?<![=!<>-])=\s*['"]({mac_body})['"]""", line))
+
+    @pytest.mark.parametrize("line", SPELLINGS)
+    def test_every_spelling_of_a_default_is_caught(self, line: str) -> None:
+        assert self._rule_flags(line), f"the rule does not catch {line!r}"
+
+    @pytest.mark.parametrize("line", NOT_DEFAULTS)
+    def test_a_comparison_or_a_parameter_is_not_a_default(self, line: str) -> None:
+        assert not self._rule_flags(line), f"the rule wrongly flags {line!r}"
