@@ -507,6 +507,56 @@ class TestNoFailureMessageEchoesACredential:
         # to tell which one failed, and the path is how they tell two channels apart.
         assert "10.0.0.5:554/ch1" in detail
 
+    def test_a_port_typo_beside_a_password_does_not_publish_the_password(self) -> None:
+        """SAC-96's fifth surface, and the one the redaction helper itself choked on.
+
+        A port typo is the only address fault that can coexist with a *correct* password:
+        the credential parses, the port does not. `parse_endpoint` quoted the whole string
+        into its `AddressError`, and `unusable_address_detail` put that into a 422 body —
+        `wrong_kind_advice` returns `None` for an unusable port, because an unusable port is
+        unusable for every kind, so the fallback is what an operator sees.
+
+        Worse, `redacted()` **raised `ValueError`** on this same input: it reads
+        `parsed.port` outside its own `try`, and `.port` throws for a port that is not a
+        number. The one helper written to make this safe threw on the one input class that
+        needed it, so no amount of calling it would have helped.
+
+        The assertion is on the absence of the secret itself, not on the presence of a
+        marker: a test that asserts `"…"` is in the output passes just as happily when the
+        password is sitting next to it.
+        """
+        with pytest.raises(AddressError) as raised:
+            parse_endpoint("rtsp://admin:s3cretpw@10.0.0.5:abc/ch1")
+
+        message = str(raised.value)
+        assert "s3cretpw" not in message, f"the password survived: {message!r}"
+        assert "admin" not in message
+        # Still diagnostic: which address, and what was wrong with it.
+        assert "10.0.0.5:abc" in message
+        assert "usable port" in message
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "rtsp://admin:s3cretpw@10.0.0.5:abc/ch1",
+            "rtsp://admin:s3cretpw@[2001:db8::1]:abc/ch1",
+            "rtsp://admin:s3cretpw@10.0.0.5:99999/ch1",
+        ],
+    )
+    def test_redacted_never_raises_on_an_address_whose_port_is_unreadable(self, url: str) -> None:
+        """A redaction helper that throws on the address it is handed is not one.
+
+        `redacted()` claims in its own docstring to be "safe to apply everywhere", and it
+        was not: every caller wrapping it in a `try` would have been the sane response, and
+        no caller had one. Both classes of unreadable port are here — not a number, and a
+        number too large — because `.port` raises `ValueError` for each.
+        """
+        out = redacted(url)
+
+        assert "s3cretpw" not in out, f"the password survived: {out!r}"
+        assert "admin" not in out
+        assert "2001:db8::1" in out or "10.0.0.5" in out, "and the host still identifies it"
+
     def test_a_password_holding_both_delimiters_is_redacted(self) -> None:
         """The case a substring removal leaks."""
         url = "rtsp://admin:p$s@w:rd@10.0.0.5:554/Streaming/101"

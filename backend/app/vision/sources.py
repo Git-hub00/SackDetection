@@ -375,7 +375,14 @@ def parse_endpoint(address: str, *, default_port: int = DEFAULT_IPWEBCAM_PORT) -
     try:
         port = parsed.port
     except ValueError as exc:
-        raise AddressError(f"{text!r} does not have a usable port: {exc}") from exc
+        # SAC-96. `redacted(text)` and NOT `text!r`: an RTSP URL legitimately carries
+        # `user:pass@`, and a *port* typo is the one address fault that can coexist with a
+        # correct password — `rtsp://admin:s3cretpw@10.0.0.5:abc/ch1` was echoed whole into
+        # an HTTP 422 body and into structlog, on a stack with no authentication of its own
+        # (R-06). This is the message that reaches an operator through
+        # `unusable_address_detail`, because `wrong_kind_advice` returns `None` for an
+        # unusable port (it is unusable for every kind), so the fallback is what shows.
+        raise AddressError(f"{redacted(text)!r} does not have a usable port: {exc}") from exc
     host = parsed.hostname
     if not host:
         raise AddressError(
@@ -400,6 +407,28 @@ def parse_endpoint(address: str, *, default_port: int = DEFAULT_IPWEBCAM_PORT) -
     return Endpoint(host=host, port=port or default_port)
 
 
+def _authority(parsed: SplitResult) -> str:
+    """The host and port of a parse, with any userinfo gone, and **without raising**.
+
+    `SplitResult.port` raises `ValueError` for a port that is not a number — and that is
+    precisely the address SAC-96 turns on: `rtsp://admin:s3cretpw@10.0.0.5:abc/ch1`, a port
+    typo alongside a real password. Both redaction helpers read `.port` outside their own
+    `try`, so **both raised on the one input class they exist to make safe**, and the
+    unredacted string went out through the handler above them instead. A redaction helper
+    that throws on the address it is handed is not a redaction helper.
+
+    So the port is taken as the **text** it was written as. That cannot be a credential:
+    userinfo ends at the `@` and this reads only what follows it — the bracket case first,
+    because a `:` inside `[2001:db8::1]` is not a port separator.
+    """
+    host = parsed.hostname or ""
+    authority = f"[{host}]" if ":" in host else host
+    after_userinfo = parsed.netloc.rpartition("@")[2]
+    tail = after_userinfo.rpartition("]")[2] if "]" in after_userinfo else after_userinfo
+    port = tail.rpartition(":")[2] if ":" in tail else ""
+    return f"{authority}:{port}" if port else authority
+
+
 def _without_credentials(parsed: SplitResult) -> str:
     """The address as typed, with any userinfo replaced by a fixed marker.
 
@@ -407,12 +436,8 @@ def _without_credentials(parsed: SplitResult) -> str:
     that happens to contain an `@` or a `:` cannot survive a substring removal — which is
     exactly the shape of redaction bug that leaks the thing it was written to hide.
     """
-    host = parsed.hostname or ""
-    authority = f"[{host}]" if ":" in host else host
-    if parsed.port is not None:
-        authority = f"{authority}:{parsed.port}"
     scheme = f"{parsed.scheme}://" if parsed.scheme else ""
-    return f"{scheme}\u2026@{authority}"
+    return f"{scheme}\u2026@{_authority(parsed)}"
 
 
 def redacted(url: str) -> str:
@@ -442,10 +467,11 @@ def redacted(url: str) -> str:
         return "<unreadable address>"
     if not (parsed.username or parsed.password):
         return url
-    host = parsed.hostname or ""
-    authority = f"[{host}]" if ":" in host else host
-    if parsed.port is not None:
-        authority = f"{authority}:{parsed.port}"
+    # `_authority` and not a `.port` read of its own: `.port` raises for a port that is not
+    # a number, and that raise escaped this function — past its own `except ValueError`,
+    # which only wraps `urlsplit` — on `rtsp://admin:s3cretpw@10.0.0.5:abc/ch1`. The caller
+    # then reported the address unredacted. See `_authority` (SAC-96).
+    authority = _authority(parsed)
     rest = url.split(f"@{authority}", 1)[-1] if f"@{authority}" in url else ""
     scheme = f"{parsed.scheme}://" if parsed.scheme else ""
     return f"{scheme}\u2026@{authority}{rest}"

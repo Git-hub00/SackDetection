@@ -749,10 +749,25 @@ def unusable_address_detail(kind: str, address: str, exc: Exception) -> str:
     Not private, and tested through each route rather than here: the mutation that deletes
     the consult from one caller survived a full suite once already, because the only test in
     that direction called the helper instead of the route.
-    """
-    from app.vision.sources import wrong_kind_advice
 
-    return wrong_kind_advice(kind, address) or str(exc)
+    **The `str(exc)` fallback is redacted, and that is SAC-96's fifth surface.** An
+    `AddressError` quotes the address it refused, and this function is the only thing
+    between that string and an HTTP 422 body on a stack with no authentication of its own
+    (R-06). The path that reaches it with a credential still attached is a port typo —
+    `rtsp://admin:s3cretpw@10.0.0.5:abc/ch1` — because `wrong_kind_advice` returns `None`
+    for an unusable port (it is unusable for every kind), so the fallback is what shows.
+    Measured before the fix: that exact body, HTTP 422, password included.
+
+    Redacted here as well as at the raise, deliberately. `parse_endpoint` no longer echoes
+    the address raw, but this is the chokepoint every route reaches and `AddressError` is
+    raised in more than one place; a redaction that lives only at each raise site is one
+    new raise away from leaking again. `without_credentials` also *checks its own output*
+    for the credential and withholds the sentence if any of it survived — the check on the
+    thing, not on whether the code that should have removed it was called.
+    """
+    from app.vision.sources import without_credentials, wrong_kind_advice
+
+    return wrong_kind_advice(kind, address) or without_credentials(str(exc), address)
 
 
 def _resolve_or_422(kind: str, address: str) -> Resolution:

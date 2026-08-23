@@ -984,6 +984,44 @@ class TestNoCredentialReachesAnHttpResponse:
         # several cameras was refused.
         assert "10.0.0.5:554/ch1" in body
 
+    @pytest.mark.parametrize("kind", ["RTSP", "IPWEBCAM"])
+    def test_a_port_typo_beside_a_password_does_not_publish_the_password(
+        self, client: Any, kind: str
+    ) -> None:
+        """SAC-96's fifth surface, through the route that shows it.
+
+        Measured on the API before this fix, `POST /api/cameras` with
+        `rtsp://admin:s3cretpw@10.0.0.5:abc/ch1` answered 422 with that string verbatim,
+        password included. The path is `unusable_address_detail`'s `str(exc)` fallback:
+        `wrong_kind_advice` returns `None` for an unusable port, because an unusable port is
+        unusable for *every* kind, so no wrong-kind sentence is available to displace it.
+
+        Both kinds, because the fallback is reached from both and the chokepoint is shared.
+
+        Asserted on the absence of `s3cretpw` — the secret itself — and deliberately not on
+        the presence of any marker. "Contains an ellipsis" is satisfied by a body that
+        contains the ellipsis *and* the password; only the secret's absence is the property
+        anybody cares about.
+        """
+        area_id = client.post("/api/areas", json={"name": f"C {uuid4().hex[:6]}"}).json()["id"]
+        response = client.post(
+            "/api/cameras",
+            json={
+                "name": "Bad port",
+                "area_id": area_id,
+                "kind": kind,
+                "stream_url": "rtsp://admin:s3cretpw@10.0.0.5:abc/ch1",
+            },
+        )
+
+        assert response.status_code == 422
+        body = response.text
+        assert "s3cretpw" not in body, f"the password reached the response body: {body}"
+        assert "admin" not in body, "the account name reached the response body"
+        # And it is still a usable refusal: which address, and what is wrong with it.
+        assert "10.0.0.5" in body
+        assert "port" in body
+
     def test_the_same_holds_for_an_ip_webcam_probe(self, client: Any) -> None:
         area_id = client.post("/api/areas", json={"name": f"C {uuid4().hex[:6]}"}).json()["id"]
         response = client.post(
