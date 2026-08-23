@@ -85,7 +85,14 @@ from app.vision.sources import (
     without_credentials,
     wrong_kind_advice,
 )
-from app.vision.stream import RtspSource, Sampler, is_mjpeg_url, probe_mjpeg, probe_stream
+from app.vision.stream import (
+    ALLOWED_STREAM_SCHEMES,
+    RtspSource,
+    Sampler,
+    is_mjpeg_url,
+    probe_mjpeg,
+    probe_stream,
+)
 
 #: The synthetic frames are encoded at this size, and the assertions read it back out of
 #: the decoder. A different number here must make the tests fail.
@@ -556,6 +563,117 @@ class TestNoFailureMessageEchoesACredential:
         assert "s3cretpw" not in out, f"the password survived: {out!r}"
         assert "admin" not in out
         assert "2001:db8::1" in out or "10.0.0.5" in out, "and the host still identifies it"
+
+    #: Every credential shape redaction has to survive, as a **grid** rather than a list:
+    #: each scheme RTSP is dialled over, crossed with each authority form — and crucially
+    #: with an explicit port *and* without one.
+    #:
+    #: The portless half is the half that was missing, and its absence hid a live leak.
+    #: `_authority` finds the port by reading the text after the `@`. Drop the step that
+    #: strips the userinfo first and `rpartition(":")` still lands on the real port whenever
+    #: one was typed — so every *ported* row here keeps redacting perfectly, while
+    #:
+    #:     rtsp://admin:s3cretpw@10.0.0.5/ch1  ->  rtsp://\u2026@10.0.0.5:s3cretpw@10.0.0.5
+    #:
+    #: publishes the password in clear **with the `\u2026@` marker still sitting in front of
+    #: it**. That is why not one assertion below looks for a marker and every one of them
+    #: looks for the absence of the secret: a marker-presence assertion passes, happily and
+    #: silently, on that exact string. The same class of gap shipped SAC-96.
+    #:
+    #: Portless is not the exotic half. It is the commonest way a CCTV URL is written, and
+    #: it is the shape the setup dialog itself hands the operator: `EXAMPLE_ADDRESS.RTSP` is
+    #: `rtsp://192.168.1.70/stream1`, which is the `rtsp-portless-dialog-example` row.
+    #:
+    #: Each row is (id, url, the secret that must not appear, the diagnostic that must).
+    CREDENTIAL_SHAPES = [
+        ("rtsp-ported", "rtsp://admin:s3cretpw@10.0.0.5:554/ch1", "s3cretpw", "10.0.0.5:554/ch1"),
+        ("rtsp-portless", "rtsp://admin:s3cretpw@10.0.0.5/ch1", "s3cretpw", "10.0.0.5/ch1"),
+        (
+            "rtsp-portless-dialog-example",
+            "rtsp://admin:s3cretpw@192.168.1.70/stream1",
+            "s3cretpw",
+            "192.168.1.70/stream1",
+        ),
+        ("rtsps-ported", "rtsps://admin:s3cretpw@10.0.0.5:322/ch1", "s3cretpw", "10.0.0.5:322/ch1"),
+        ("rtsps-portless", "rtsps://admin:s3cretpw@10.0.0.5/ch1", "s3cretpw", "10.0.0.5/ch1"),
+        (
+            "ipv6-ported",
+            "rtsp://admin:s3cretpw@[2001:db8::1]:554/ch1",
+            "s3cretpw",
+            "[2001:db8::1]:554/ch1",
+        ),
+        (
+            "ipv6-portless",
+            "rtsp://admin:s3cretpw@[2001:db8::1]/ch1",
+            "s3cretpw",
+            "[2001:db8::1]/ch1",
+        ),
+        ("username-only-portless", "rtsp://operator@10.0.0.5/ch1", "operator", "10.0.0.5/ch1"),
+    ]
+
+    #: The grid, ready for `parametrize`, with the id carried as the test id.
+    SHAPES = pytest.mark.parametrize(
+        ("url", "secret", "diagnostic"),
+        [pytest.param(u, s, d, id=i) for i, u, s, d in CREDENTIAL_SHAPES],
+    )
+
+    @SHAPES
+    def test_redacted_publishes_no_part_of_the_credential(
+        self, url: str, secret: str, diagnostic: str
+    ) -> None:
+        """`redacted()` itself, over the whole grid — ported and portless alike.
+
+        The portless rows are the ones that were never asked. They are also the ones a
+        userinfo-stripping slip leaves leaking, because a typed port accidentally covers for
+        the missing strip.
+        """
+        out = redacted(url)
+
+        assert secret not in out, f"the credential survived redaction: {out!r}"
+        assert "admin" not in out, f"the account name survived redaction: {out!r}"
+        # Still diagnostic: an operator with several cameras must be able to tell which one.
+        assert diagnostic in out, f"{diagnostic!r} was lost, so the message names no camera"
+
+    @SHAPES
+    def test_no_failure_detail_publishes_any_part_of_the_credential(
+        self, url: str, secret: str, diagnostic: str
+    ) -> None:
+        """The same grid through the sentence an operator actually reads.
+
+        `redacted()` being correct is not the claim that matters; the claim that matters is
+        that nothing reaches an HTTP body or a log line with the password in it. So the
+        grid is asked of the caller too, not only of the helper.
+        """
+        detail = failure_detail(
+            KIND_RTSP,
+            url,
+            (
+                Attempt(
+                    url=url,
+                    ok=False,
+                    failure="unopenable",
+                    detail="the stream could not be opened",
+                ),
+            ),
+        )
+
+        assert secret not in detail, f"the credential reached the operator: {detail!r}"
+        assert "admin" not in detail
+        assert diagnostic in detail, f"{diagnostic!r} was lost from the failure detail"
+
+    @SHAPES
+    def test_a_decoder_sentence_quoting_the_url_carries_no_credential(
+        self, url: str, secret: str, diagnostic: str
+    ) -> None:
+        """And the third path: FFmpeg's own words, which quote the address as given.
+
+        `without_credentials` substitutes `redacted(url)` for the URL, so it inherits
+        `_authority` exactly and inherits the portless gap with it.
+        """
+        cleaned = without_credentials(f"Could not open {url}: 401 Unauthorized", url)
+
+        assert secret not in cleaned, f"the credential survived the decoder sentence: {cleaned!r}"
+        assert "admin" not in cleaned
 
     def test_a_password_holding_both_delimiters_is_redacted(self) -> None:
         """The case a substring removal leaks."""
@@ -1771,6 +1889,49 @@ class TestAMistypedAddressIsReportedAsMistyped:
             "and it is well formed for a phone, which is why the sentence is true"
         )
 
+    def test_the_residual_class_is_pinned_to_the_schemes_rather_than_to_itself(self) -> None:
+        """`KNOWN_RESIDUAL` cannot be its own oracle, so it is pinned to `KIND_SCHEMES`.
+
+        Both tests around this one are parametrised over `KNOWN_RESIDUAL` or loop across it,
+        which means the tuple decides how much of itself gets checked. Measured: shrinking
+        it to `("rtsp",)` leaves every one of them green — fewer parametrisations, fewer
+        loop iterations, no failure. A fixture that is its own oracle asserts nothing.
+
+        So the membership is derived instead. The residual is documented as *a class, not a
+        case*, and the class has a definition: the single-label words that are also schemes
+        this module knows, because those are exactly the words where a truncated URL and an
+        honest hostname are indistinguishable. That definition lives in `KIND_SCHEMES`, so
+        widening a scheme list without extending the residual paragraph now fails here.
+
+        And the non-scheme witness is required separately: `myphone` is what makes the
+        paragraph's argument, since without it the list reads as a scheme blacklist waiting
+        to be written rather than as a class that cannot be told apart.
+        """
+        scheme_words = {s for schemes in KIND_SCHEMES.values() for s in schemes if s}
+        residual = set(self.KNOWN_RESIDUAL)
+
+        assert scheme_words <= residual, (
+            f"{sorted(scheme_words - residual)} are schemes this module knows and are "
+            "missing from the residual class. Either they no longer behave this way — in "
+            "which case a scheme-word blacklist has crept in and the paragraph is wrong — "
+            "or the class was trimmed without the behaviour changing."
+        )
+        honest_hosts = residual - scheme_words
+        assert honest_hosts, (
+            "the residual class has lost its non-scheme member, so it now reads as a list "
+            "of schemes; the point of the paragraph is that an honest single-label host is "
+            "indistinguishable from a truncated scheme, and nothing here shows that"
+        )
+        # And every member of the derived class really does behave alike, so the derivation
+        # is a claim about behaviour and not a claim about a spelling.
+        for word in scheme_words | honest_hosts:
+            assert wrong_kind_advice(KIND_RTSP, word) is not None, (
+                f"{word!r} is in the residual class but no longer gets the phone sentence"
+            )
+            assert well_formed(KIND_IPWEBCAM, word) is True, (
+                f"{word!r} is in the residual class but is not well formed for a phone"
+            )
+
     def test_the_residual_is_documented_where_a_maintainer_will_meet_it(self) -> None:
         """The claim that the residual is disclosed, checked instead of asserted in prose.
 
@@ -2002,6 +2163,40 @@ class TestAMistypedAddressIsReportedAsMistyped:
         assert _typed_scheme("RTSP://10.0.0.5:554/ch1") == "rtsp", "and case is not a typo"
         assert well_formed(KIND_RTSP, "RTSP://10.0.0.5:554/ch1") is True
 
+    def test_surrounding_whitespace_is_not_a_typo_either(self) -> None:
+        """A pasted address arrives with whitespace on it, and that is not a mistake.
+
+        `_typed_scheme` strips before it splits, and dropping that `.strip()` leaves the
+        whole suite green — while one leading space turns the scheme into `" http"`, which
+        is in no kind's scheme set, so `well_formed` returns False and the operator is told
+        the address they pasted is mistyped. The address in question is the dialog's own
+        example: a space in front of `192.168.1.42:8080` is the single likeliest artefact of
+        copying it off a phone screen or out of a chat message.
+
+        Both ends and both kinds, because a trailing newline off a paste is as common as a
+        leading space, and `_typed_parts` strips too — so the two have to agree.
+        """
+        from app.vision.sources import _typed_scheme
+
+        assert _typed_scheme(" http://192.168.1.42:8080/video") == "http", (
+            "a leading space made the scheme unrecognisable"
+        )
+        assert _typed_scheme("rtsp://10.0.0.5:554/ch1\n") == "rtsp"
+        assert _typed_scheme("  RTSP://10.0.0.5:554/ch1  ") == "rtsp"
+        # And the consequence, which is what the operator actually meets.
+        for padded in (
+            " 192.168.1.42:8080",
+            "192.168.1.42:8080 ",
+            " http://192.168.1.42:8080/video",
+            "\thttp://192.168.1.42:8080/video\n",
+        ):
+            assert well_formed(KIND_IPWEBCAM, padded) is True, (
+                f"{padded!r} is the dialog's own example with whitespace on it, and it is "
+                "being called mistyped"
+            )
+        for padded in (" rtsp://10.0.0.5:554/ch1", "rtsp://10.0.0.5:554/ch1\n"):
+            assert well_formed(KIND_RTSP, padded) is True, f"{padded!r} called mistyped"
+
     def test_the_evidence_survives_the_advice_being_withheld(self) -> None:
         """`attempts` is what an on-call engineer reads, and it is untouched by any of this."""
         resolution = resolve_source(
@@ -2066,6 +2261,82 @@ class TestEveryCopyOfTheKindListIsPinnedToTheOthers:
         for kind, schemes in KIND_SCHEMES.items():
             assert schemes, f"{kind} has no scheme it can be written with, so nothing fits it"
             assert all(s == s.lower() for s in schemes), f"{kind}: compared lower-cased"
+
+    def test_a_phone_address_written_with_a_scheme_no_phone_serves_is_refused(self) -> None:
+        """The IPWEBCAM half of `KIND_SCHEMES`, asked behaviourally rather than structurally.
+
+        `test_every_kind_says_which_schemes...` checks that the entry exists, is non-empty
+        and is lower-cased. All three stay true when the set is *widened*: adding `gopher`
+        to the IPWEBCAM entry leaves the whole suite green, because nothing anywhere asks
+        this kind to refuse a scheme.
+
+        That is the vacuity the scheme gate was added to close, in the mirror image. The
+        docstring on `KIND_SCHEMES` names `gopher://192.168.1.42:8080/video` as the exact
+        string that used to pass — `IPWEBCAM` rebuilds its candidates through
+        `parse_endpoint`, which throws the typed scheme away and yields three clean
+        `http`/`rtsp` URLs — so that string is the one asked here.
+
+        The entry admits `""` on purpose (the help text asks for a bare `host:port`), so the
+        positive rows are here too: a gate that refuses everything would pass the negative
+        row on its own.
+        """
+        assert well_formed(KIND_IPWEBCAM, "gopher://192.168.1.42:8080/video") is False, (
+            "a scheme no phone serves is being called a complete phone address — the same "
+            "vacuity the scheme gate exists to close, on the other kind"
+        )
+        assert accepts(KIND_IPWEBCAM, "gopher://192.168.1.42:8080/video") is True, (
+            "and `accepts` still says yes, which is why `well_formed` has to say no"
+        )
+        for admitted in (
+            "192.168.1.42:8080",
+            "http://192.168.1.42:8080/video",
+            "https://192.168.1.42:8080/video",
+        ):
+            assert well_formed(KIND_IPWEBCAM, admitted) is True, (
+                f"{admitted!r} is a shape the app itself serves and it is being refused"
+            )
+
+    def test_the_rtsp_scheme_list_and_the_decoders_allowlist_cannot_drift_apart(self) -> None:
+        """The two scheme lists that must agree, pinned to each other across two files.
+
+        `KIND_SCHEMES[RTSP]` decides what `well_formed` calls an RTSP address.
+        `ALLOWED_STREAM_SCHEMES` in `app/vision/stream.py` decides what the decoder will
+        actually open. They are byte-identical today and neither file mentions the other,
+        which is the whole problem: they can drift apart one file at a time and no gate
+        notices.
+
+        Measured, on this commit: adding `rtmp` to `ALLOWED_STREAM_SCHEMES` alone leaves the
+        entire suite green. `well_formed(RTSP, "rtmp://...")` keeps returning False — the
+        advice layer still calls it a mistyped address — while `probe_stream` would happily
+        hand `rtmp://...` to the decoder. An address the product refuses to describe and
+        agrees to open is precisely this PR's own bug class, walked back in from the file
+        next door.
+
+        So the invariant is stated as equality rather than as either direction of
+        containment. A scheme the decoder gains has to be a scheme the advice layer admits,
+        and a scheme the advice layer admits has to be one the decoder will open; either
+        gap is a defect, so neither is allowed.
+        """
+        assert KIND_SCHEMES[KIND_RTSP] == ALLOWED_STREAM_SCHEMES, (
+            "the RTSP scheme lists have drifted: `well_formed` admits "
+            f"{sorted(KIND_SCHEMES[KIND_RTSP])} and the decoder opens "
+            f"{sorted(ALLOWED_STREAM_SCHEMES)}. Whichever moved, the other has to move "
+            "with it — a scheme that is opened but not described, or described but not "
+            "opened, is the defect this PR exists to remove."
+        )
+
+    def test_a_scheme_neither_list_holds_is_refused_by_both(self) -> None:
+        """The equality above with behaviour under it, so it cannot pass vacuously.
+
+        Equality of two empty sets is also equality. This asks the question the equality is
+        a proxy for, of a scheme that is a plausible mistake rather than an absurd one:
+        `rtmp` is a real streaming scheme, and the one a reader would reach for first when
+        widening either list.
+        """
+        assert "rtmp" not in ALLOWED_STREAM_SCHEMES, "the decoder would open it"
+        assert well_formed(KIND_RTSP, "rtmp://10.0.0.5:1935/ch1") is False, (
+            "and the advice layer would call it a complete address"
+        )
 
     def test_each_kinds_own_correct_address_is_well_formed_for_it(self) -> None:
         """The other direction, and the one that catches a scheme set trimmed too far.

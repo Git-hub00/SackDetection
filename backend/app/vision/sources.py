@@ -595,6 +595,18 @@ def _dials_the_port_it_names(url: str) -> bool:
     dials `10.0.0.5:554`. Nothing listens on port 0 by definition (to `bind` it means "pick
     one for me"), so an operator who typed it has typed a mistake, and a substitution they
     did not ask for must not be reported back to them as an address that needs no changing.
+
+    **This guard cannot fire for `IPWEBCAM`, structurally — and that is not a defect.**
+    `well_formed` asks it of the *candidates*, and `IPWEBCAM` builds its candidates through
+    `parse_endpoint`, which computes `port or default_port` and so has already substituted
+    `8080` before any candidate exists. Measured: `192.168.1.42:0` yields three candidates
+    all naming `:8080`, and every one of them satisfies this function. What refuses that
+    address is the **authority** check one step further down — typed `192.168.1.42:0`
+    against dialled `192.168.1.42:8080`, which `_same_authority` rejects because the
+    substitution changed a port the operator actually wrote. So the shape is caught, by a
+    different gate than a reader of this docstring would expect. Written down because the
+    warning about exactly this shape sits a screen above, and a reader who finds it here is
+    entitled to know which of the two guards is the one doing the work.
     """
     try:
         return urlsplit(url).port != 0
@@ -659,6 +671,28 @@ def well_formed(kind: str, address: str) -> bool:
     rebuilds its candidates through `parse_endpoint` and throws the typed scheme away, so
     `gopher://192.168.1.42:8080/video` would rebuild into three `http`/`rtsp` URLs and pass.
     One rule, asked once, of the string in front of the operator.
+
+    **Not all four gates are live on both paths, and a reader should not assume they are.**
+    Measured over a spread of correct and mistyped addresses, which gate rejects what:
+
+        gate                RTSP    IPWEBCAM
+        scheme              yes     yes
+        port-0              yes     never (see `_dials_the_port_it_names`)
+        authority           never   yes
+        path                never   yes
+
+    The two `never`s are structural, not accidents of the sample. `candidate_urls(RTSP, x)`
+    is `[x]`, so for `RTSP` the authority and path checks compare the typed string against
+    itself — `_same_authority(a, a)` is True by its first line and `p in {p}` is True. That
+    is the same tautology this function shipped with, still present in those two clauses;
+    what changed is that it is no longer the *whole* rule, because the scheme and port-0
+    gates read the typed string instead of the candidates and so are non-vacuous for `RTSP`.
+    And `IPWEBCAM` cannot reach the port-0 gate for the reason that function documents.
+
+    So `KIND_SCHEMES` is the only gate firing for both kinds, which is why it carries the
+    weight it does and why both halves of it are pinned behaviourally in the tests. Keeping
+    the two vacuous clauses is deliberate: they cost nothing, they are correct, and they
+    become live the day a kind is added whose `candidate_urls` rewrites what it was given.
     """
     if not accepts(kind, address):
         return False
