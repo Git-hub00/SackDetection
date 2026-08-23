@@ -479,12 +479,18 @@ def candidate_urls(kind: str, address: str) -> list[str]:
 
 
 def accepts(kind: str, address: str) -> bool:
-    """Whether `address` is a **complete** address for `kind` — one this server can dial.
+    """Whether `address` is a **dialable** address for `kind` — one this server can dial.
 
     Not "does it look plausible": every candidate this kind would build has to come out
     with a host and a port to dial. That is the same question `connect_only` asks, asked
     without dialling anything, so a `True` here and a refusal later cannot disagree about
     the shape of the address.
+
+    Dialable is a weaker claim than *well formed*, and the difference is a defect this
+    module shipped: `parse_endpoint` is deliberately lenient, so `rtsp:/10.0.0.5:554/ch1`
+    — one slash short of a scheme — is dialable as a phone at host `rtsp`, port 8080.
+    Nothing about that address is right, so nothing may be said about it on the strength of
+    this function alone. `well_formed` is the question to ask before *advising* anybody.
 
     An unknown kind is `False` rather than an exception, because the only caller is working
     out what to *suggest* and a suggestion is not worth a 500.
@@ -496,14 +502,85 @@ def accepts(kind: str, address: str) -> bool:
     return bool(urls) and all(_dial_target(url)[2] is None for url in urls)
 
 
-def kind_that_accepts(address: str, *, other_than: str) -> str | None:
-    """The kind whose address shape this string actually fits, if it fits another one.
+def _typed_parts(address: str) -> tuple[str, str]:
+    """The authority and the path the operator actually wrote, split where they wrote it.
 
-    Driven off `KINDS`, so a kind added to this module is considered here the day it is
-    added rather than the day somebody remembers this function exists.
+    Deliberately **not** `urlsplit`: the strings this exists to tell apart are exactly the
+    ones a URL parser normalises away. `rtsp:/10.0.0.5:554/ch1` has to come back as the
+    authority `rtsp:` and the path `/10.0.0.5:554/ch1`, because that is what
+    `parse_endpoint` really reads it as — a host called `rtsp` — and not as anything
+    containing `10.0.0.5`.
+    """
+    text = address.strip()
+    body = text.split("://", 1)[1] if "://" in text else text
+    authority, slash, rest = body.partition("/")
+    return authority, f"{slash}{rest}"
+
+
+def _same_authority(typed: str, dialled: str) -> bool:
+    """Whether `dialled` is the authority `typed` names, with at most a port filled in.
+
+    A defaulted port is allowed because it is documented and intended: an operator who
+    types only an IP means IP Webcam's own 8080 (`parse_endpoint`). Anything else — a
+    different host, or a host taken from a fragment of a mistyped scheme — is the parser
+    reading a machine the operator did not name, and no advice may be built on it.
+    """
+    if typed == dialled:
+        return True
+    host, colon, port = dialled.rpartition(":")
+    return bool(colon and port) and typed == host
+
+
+def well_formed(kind: str, address: str) -> bool:
+    """Whether `address` is an address for `kind` **as typed** — the question advice needs.
+
+    `accepts` asks whether a host and port can be got out of the string. That is the wrong
+    question to build a sentence on, because `parse_endpoint` gets a host and port out of
+    strings that are simply mistyped: it reads `//{text before the first slash}`, so a
+    scheme one character short leaves a bare word in front and that word becomes the host.
+    Measured on this module before this check existed, every one of these was "a complete
+    address for a phone", and the first two do not contain the operator's host at all:
+
+        rtsp:/10.0.0.5:554/ch1   -> host 'rtsp',     port 8080
+        rtsp//10.0.0.5:554/ch1   -> host 'rtsp',     port 8080
+        10.0.0.5:554/ch1         -> host '10.0.0.5', port 554, '/ch1' discarded
+
+    So `well_formed` asks the whole question, of every candidate the kind would build:
+
+    * the authority every candidate dials must be the authority the operator **wrote**,
+      with nothing but a defaulted port added (`_same_authority`); and
+    * a path they wrote must be one this kind actually dials — for a phone the app's own
+      endpoints, which is why `192.168.1.42:8080/video` is well formed and
+      `10.0.0.5:554/ch1` is not.
+
+    Both halves are read off `candidate_urls`, so neither is a fact about a named kind.
+    `RTSP` passes trivially and *provably* rather than by exemption: its one candidate is
+    the string as typed, so the two comparisons are the string against itself, which is the
+    module's "used exactly as typed" promise expressed as an assertion.
+    """
+    if not accepts(kind, address):
+        return False
+    try:
+        candidates = candidate_urls(kind, address)
+    except AddressError:  # pragma: no cover - `accepts` was True, so this parsed already
+        return False
+    typed_authority, typed_path = _typed_parts(address)
+    dialled = [_typed_parts(url) for url in candidates]
+    if not all(_same_authority(typed_authority, authority) for authority, _ in dialled):
+        return False
+    return typed_path in ("", "/") or typed_path in {path for _, path in dialled}
+
+
+def kind_that_fits(address: str, *, other_than: str) -> str | None:
+    """The kind this string is a well-formed address for, if it fits another one.
+
+    `well_formed` and not `accepts`: a kind that can merely squeeze an endpoint out of a
+    typo must not be offered as the fix for it. Driven off `KINDS`, so a kind added to this
+    module is considered here the day it is added rather than the day somebody remembers
+    this function exists.
     """
     return next(
-        (kind for kind in KINDS if kind != other_than and accepts(kind, address)),
+        (kind for kind in KINDS if kind != other_than and well_formed(kind, address)),
         None,
     )
 
@@ -524,29 +601,49 @@ def wrong_kind_advice(kind: str, address: str) -> str | None:
     the field that was actually wrong was never mentioned. A refusal must never blame the
     address when the address is valid for a kind this system supports.
 
-    `None` when no other kind accepts it either — then the address really is the problem
-    and whatever the caller was going to say is the honest thing to say.
+    `None` when the string is not a well-formed address for another kind either — then the
+    address really is the problem and whatever the caller was going to say is the honest
+    thing to say.
 
-    The wording is deliberately conditional ("if that is what this camera is"). A bare
+    **The rule is `well_formed`, not `accepts`, and the difference is the whole of the
+    second defect this function has had.** Asking only "would the other kind dial it?"
+    turned every mistyped scheme into a claim that the address was fine: a dropped slash
+    leaves a bare word in front, `parse_endpoint` reads that word as the host, and
+
+        rtsp:/10.0.0.5:554/ch1 is not an address this server can dial as "CCTV camera over
+        RTSP", but it is a complete address for "Phone running the IP Webcam app" … the
+        address itself does not need changing.
+
+    is a wrong answer stated as a fact — the address is a typo, it names no host called
+    `10.0.0.5` to anything, and the operator was sent to change the one field that was
+    right. A string that is malformed is reported as malformed whatever kind is selected;
+    only a well-formed address for another kind buys this sentence.
+
+    The wording stays deliberately conditional ("if that is what this camera is"). A bare
     `host:port` is *also* what an RTSP URL with its `rtsp://` dropped looks like, and this
-    cannot tell those apart; what it can do is name the kind that would accept it and stop
-    claiming the address is wrong. Every candidate and its own failure still rides in
-    `attempts`, so nothing is hidden — only the advice changes.
+    cannot tell those apart; what it can do is name the kind whose address shape this
+    genuinely is and stop claiming the address is wrong. Every candidate and its own
+    failure still rides in `attempts`, so nothing is hidden — only the advice changes.
     """
-    # The kind that was tried gets asked FIRST, and a `True` here ends it. `rtsp://cam/1`
-    # is also a complete IP Webcam address (host `cam`, port 8080 assumed), so a version of
-    # this that only asked "would another kind take it?" would answer an unreachable CCTV
-    # camera with "that is a phone address" — replacing the push-route advice, which is the
-    # pilot's most likely failure, with a sentence that is simply untrue. The address is
-    # only the wrong SHAPE when the kind that was chosen cannot dial it at all.
-    if accepts(kind, address):
+    # The kind that was tried gets asked FIRST, and a well-formed address for it ends this.
+    # `rtsp://cam/1` is also dialable as an IP Webcam address (host `cam`, port 8080
+    # assumed), so a version of this that only asked "would another kind take it?" would
+    # answer an unreachable CCTV camera with "that is a phone address" — replacing the
+    # push-route advice, which is the pilot's most likely failure, with a sentence that is
+    # simply untrue.
+    if well_formed(kind, address):
         return None
-    other = kind_that_accepts(address, other_than=kind)
+    other = kind_that_fits(address, other_than=kind)
     if other is None or kind not in KIND_WORDS:
         return None
     tried, suggested = KIND_WORDS[kind], KIND_WORDS[other]
+    # "is not an address for" and NOT "is not an address this server can dial as", which is
+    # what this said while the rule was `accepts`. Under `well_formed` the sentence is also
+    # reached by an address the chosen kind CAN dial and should not — `rtsp://10.0.0.5:554/ch1`
+    # chosen as a phone is dialled three times before it fails — so "cannot dial" would have
+    # become a second false clause the moment the first one was fixed.
     return (
-        f'{redacted(address.strip())} is not an address this server can dial as "{tried}", '
+        f'{redacted(address.strip())} is not an address for "{tried}", '
         f'but it is a complete address for "{suggested}". If that is what this camera is, '
         f'change "What kind of camera" to "{suggested}" and add it again — the address '
         "itself does not need changing."
@@ -1052,15 +1149,17 @@ def failure_detail(kind: str, address: str, attempts: tuple[Attempt, ...]) -> st
 
     **Every one of those fixes is advice about the address, so none of them may be given
     when the address is not what is wrong.** `wrong_kind_advice` is consulted first and
-    names the kind that would have accepted this exact string; only if no kind would does
-    the address get blamed. See that function for the measurement.
+    names the kind this exact string is a *well-formed* address for; only if it is not one
+    for any other kind does the address get blamed. See that function for the measurement,
+    and for why "would another kind dial it?" is not the same question.
     """
     if not attempts:
         return f"No address could be built for {address!r}."
     # Before any of the per-failure advice, because all of it is advice about the ADDRESS
     # and this is the case where the address is not what is wrong. `wrong_kind_advice`
-    # returns `None` unless another kind would accept this exact string, so a genuinely
-    # broken address still gets the sentences below (FS-106).
+    # returns `None` unless another kind takes this exact string as a well-formed address,
+    # so a genuinely broken address — a mistyped scheme included — still gets the sentences
+    # below (FS-106).
     misdirected = wrong_kind_advice(kind, address)
     if misdirected is not None:
         return misdirected

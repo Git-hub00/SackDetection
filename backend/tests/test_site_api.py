@@ -600,6 +600,141 @@ class TestProbingACameraNow:
         assert client.post("/api/cameras/999999/test").status_code == 404
 
 
+# ── The field that was wrong, named by every route that refuses ────────────
+
+
+class TestTheKindThatWasWrongIsNamedByEveryRouteAndNotOnlyByTheHelper:
+    """FS-106, through the routes. Three routes refuse a camera; all three must say it.
+
+    **Driven through the HTTP endpoints on purpose, and that is the finding these tests
+    exist for.** The advice itself is `wrong_kind_advice`, and it was covered by calling
+    that function — so deleting the call from `_resolve_or_422` left the whole suite green
+    at 1,953 passed, and `POST /api/cameras/{id}/test` shipped without the consult at all:
+    it answered a CCTV URL stored under the phone option with *"clear Login and Password in
+    the app and type the address on its own"*, advice about an address whose only fault was
+    the dropdown beside it. A test that calls the helper proves the helper works; only a
+    test that goes through the route proves the route asks it.
+
+    The address below is the one that reaches this branch: `parse_endpoint` refuses
+    credentials because IP Webcam cannot carry them on the stream, which is true of a phone
+    and useless to an operator who has typed a CCTV URL under the wrong option.
+    """
+
+    CCTV_URL = "rtsp://cctv:s3cret@10.0.0.5:554/ch1"
+
+    @staticmethod
+    def _kind_advice() -> str:
+        """The sentence the module produces, so these assert the routes' words are ITS."""
+        from app.vision.sources import KIND_IPWEBCAM, wrong_kind_advice
+
+        advice = wrong_kind_advice(
+            KIND_IPWEBCAM,
+            TestTheKindThatWasWrongIsNamedByEveryRouteAndNotOnlyByTheHelper.CCTV_URL,
+        )
+        assert advice is not None, "the module itself no longer gives this advice"
+        return advice
+
+    def test_create_names_the_dropdown_and_not_the_password(self, client: Any) -> None:
+        area = _area(client)
+        response = client.post(
+            "/api/cameras",
+            json={
+                "name": "CCTV under the phone option",
+                "area_id": area["id"],
+                "stream_url": self.CCTV_URL,
+                "kind": "IPWEBCAM",
+            },
+        )
+
+        assert response.status_code == 422, response.text
+        assert response.json()["detail"] == self._kind_advice()
+        assert "clear Login and Password" not in response.text
+        assert "s3cret" not in response.text, "a refusal must never echo a credential"
+
+    def test_update_names_the_dropdown_and_not_the_password(
+        self, client: Any, monkeypatch: Any
+    ) -> None:
+        _allow_probe(monkeypatch)
+        area = _area(client)
+        camera_id = client.post(
+            "/api/cameras",
+            json={"name": "Was CCTV", "area_id": area["id"], "stream_url": "rtsp://probe-ok/1"},
+        ).json()["id"]
+
+        response = client.put(
+            f"/api/cameras/{camera_id}",
+            json={"stream_url": self.CCTV_URL, "kind": "IPWEBCAM"},
+        )
+
+        assert response.status_code == 422, response.text
+        assert response.json()["detail"] == self._kind_advice()
+        assert "clear Login and Password" not in response.text
+
+    def test_check_this_camera_now_names_the_dropdown_and_not_the_password(
+        self, client: Any, factory: Any
+    ) -> None:
+        """The route the browser can actually reach: the kind selector on the camera page
+        writes `kind` without re-probing, so a row like this one exists and **Check this
+        camera now** is the next thing anybody presses."""
+        area = _area(client)
+        with factory() as db:
+            camera = Camera(
+                name="Phone that is really a CCTV camera",
+                area_id=area["id"],
+                stream_url=self.CCTV_URL,
+                kind="IPWEBCAM",
+                status="OK",
+            )
+            db.add(camera)
+            db.commit()
+            camera_id = int(camera.id)
+
+        response = client.post(f"/api/cameras/{camera_id}/test")
+
+        assert response.status_code == 200, response.text
+        payload = response.json()
+        assert payload["ok"] is False
+        assert payload["detail"] == self._kind_advice()
+        assert "clear Login and Password" not in payload["detail"]
+        assert "s3cret" not in response.text, "a refusal must never echo a credential"
+        with factory() as db:
+            assert db.get(Camera, camera_id).status == "UNREACHABLE"
+
+    def test_a_mistyped_address_is_still_the_addresss_fault_through_the_route(
+        self, client: Any, monkeypatch: Any
+    ) -> None:
+        """The other half, and the defect the previous round introduced: a typo must not be
+        answered "the address itself does not need changing".
+
+        `rtsp:/…` — one slash short — is dialable as a phone at host `rtsp`, port 8080, so
+        the version of this check that asked only "would the other kind take it?" told an
+        operator who dropped a slash that their address was right and their dropdown wrong.
+        """
+        from app.vision import stream
+
+        monkeypatch.setattr(
+            stream,
+            "probe_stream",
+            lambda url, **kwargs: {"ok": False, "reason": "the stream could not be opened"},
+        )
+        area = _area(client)
+        response = client.post(
+            "/api/cameras",
+            json={
+                "name": "One slash short",
+                "area_id": area["id"],
+                "stream_url": "rtsp:/10.0.0.5:554/ch1",
+                "kind": "RTSP",
+            },
+        )
+
+        assert response.status_code == 422, response.text
+        detail = response.json()["detail"]["detail"]
+        assert "does not need changing" not in detail
+        assert "Phone running the IP Webcam app" not in detail
+        assert "Check the address as typed" in detail
+
+
 # ── Deleting a camera that has counted ─────────────────────────────────────
 
 

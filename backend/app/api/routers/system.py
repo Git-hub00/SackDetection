@@ -727,6 +727,34 @@ def set_calibration(
     return _one_camera_out(row, settings, db)
 
 
+def unusable_address_detail(kind: str, address: str, exc: Exception) -> str:
+    """What to tell an operator whose address cannot be turned into an endpoint at all.
+
+    **The one place that decision is made, for all three routes that make it.** `create`
+    and `update` come here through `_resolve_or_422` and `POST /cameras/{id}/test` calls it
+    directly, because the three used to answer the same camera three different ways: create
+    and update named the field that was wrong, and `/test` still said *"clear Login and
+    Password in the app and type the address on its own"* about a CCTV URL whose only fault
+    was the dropdown beside it. Reachable from the browser, too — the kind selector on the
+    camera page writes `kind` without re-probing, so a camera can be stored as a phone with
+    an RTSP URL and **Check this camera now** is the next thing anybody presses.
+
+    `wrong_kind_advice` first, for the same reason `failure_detail` consults it first:
+    `str(exc)` is a sentence about the address, and the address is not what is wrong when
+    this exact string is a well-formed address for the *other* kind. A full
+    `rtsp://user:pass@cam/1` chosen as a phone is refused for carrying a password, which is
+    true of a phone and useless as advice — the operator picked the wrong option in one
+    dropdown (FS-106).
+
+    Not private, and tested through each route rather than here: the mutation that deletes
+    the consult from one caller survived a full suite once already, because the only test in
+    that direction called the helper instead of the route.
+    """
+    from app.vision.sources import wrong_kind_advice
+
+    return wrong_kind_advice(kind, address) or str(exc)
+
+
 def _resolve_or_422(kind: str, address: str) -> Resolution:
     """Resolve a camera source, or raise the 422 that names what was tried.
 
@@ -734,23 +762,17 @@ def _resolve_or_422(kind: str, address: str) -> Resolution:
     reasons and say so in the same words. Three copies of this would drift, and the one
     that drifted would be the one an operator meets while a phone is switched off.
     """
-    from app.vision.sources import AddressError, resolve_source, wrong_kind_advice
+    from app.vision.sources import AddressError, resolve_source
 
     try:
         resolution = resolve_source(kind, address)
     except AddressError as exc:
         # Raised rather than silently dropped for credentials on an IP Webcam address:
         # the app cannot carry a password on the stream, so dropping them would produce a
-        # 401 further down with nothing to connect it to.
-        #
-        # `wrong_kind_advice` first, for the same reason `failure_detail` consults it
-        # first: `str(exc)` is a sentence about the address, and the address is not what is
-        # wrong when the *other* kind would have taken it as typed. A full
-        # `rtsp://user:pass@cam/1` chosen as a phone is refused here for carrying a
-        # password, which is true of a phone and useless as advice — the operator picked
-        # the wrong option in one dropdown (FS-106).
+        # 401 further down with nothing to connect it to. Which sentence to give is
+        # `unusable_address_detail`'s decision, shared with `/test`.
         raise HTTPException(
-            status_code=422, detail=wrong_kind_advice(kind, address) or str(exc)
+            status_code=422, detail=unusable_address_detail(kind, address, exc)
         ) from exc
     if not resolution.ok:
         raise HTTPException(
@@ -803,9 +825,16 @@ def test_camera(
         # The stored address cannot be turned into an endpoint at all. Reported as a failed
         # probe rather than a 422, because that is what it is from the operator's side —
         # they pressed Test on a camera and this is what is wrong with it.
+        #
+        # The SENTENCE is `unusable_address_detail`'s, the same one create and update use.
+        # This branch said `str(exc)` — advice about the address — for a camera whose
+        # address was right and whose kind was not, which is the defect the other two
+        # routes were fixed for and this one was left with.
         row.status = "UNREACHABLE"
         db.commit()
-        return CameraProbeOut(ok=False, detail=str(exc))
+        return CameraProbeOut(
+            ok=False, detail=unusable_address_detail(row.kind, row.stream_url, exc)
+        )
     if resolution.ok:
         row.stream_url = resolution.url or row.stream_url
         row.probe = resolution.probe

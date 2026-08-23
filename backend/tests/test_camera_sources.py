@@ -76,10 +76,11 @@ from app.vision.sources import (
     candidate_urls,
     connect_only,
     failure_detail,
-    kind_that_accepts,
+    kind_that_fits,
     parse_endpoint,
     redacted,
     resolve_source,
+    well_formed,
     without_credentials,
     wrong_kind_advice,
 )
@@ -1525,7 +1526,7 @@ class TestAnAddressThatIsRightForTheOtherKind:
         # in this sentence — one as what was tried, one as what to pick — so an assertion
         # that only looked for the name would pass with the two swapped, which is a refusal
         # sending the operator to the option they already had.
-        assert f'dial as "{KIND_WORDS[KIND_RTSP]}"' in detail
+        assert f'is not an address for "{KIND_WORDS[KIND_RTSP]}"' in detail
         assert f'change "What kind of camera" to "{KIND_WORDS[KIND_IPWEBCAM]}"' in detail
         assert "127.0.0.1:8081" in detail, "and the address quoted so they know which one"
 
@@ -1579,12 +1580,12 @@ class TestAnAddressThatIsRightForTheOtherKind:
         advice = wrong_kind_advice(KIND_IPWEBCAM, "rtsp://cctv:s3cret@10.0.0.5:554/ch1")
 
         assert advice is not None
-        assert f'dial as "{KIND_WORDS[KIND_IPWEBCAM]}"' in advice
+        assert f'is not an address for "{KIND_WORDS[KIND_IPWEBCAM]}"' in advice
         assert f'change "What kind of camera" to "{KIND_WORDS[KIND_RTSP]}"' in advice
         assert "s3cret" not in advice, "a refusal must never echo a credential"
 
     def test_it_is_driven_off_the_kinds_the_module_has(self) -> None:
-        """`accepts` and `kind_that_accepts` are the whole mechanism, and both read `KINDS`.
+        """`well_formed` and `kind_that_fits` are the whole mechanism, and both read `KINDS`.
 
         A kind added to `KINDS` is considered by the suggestion the day it is added. A
         hard-coded pair here would have to be remembered, and the thing being fixed is
@@ -1594,15 +1595,226 @@ class TestAnAddressThatIsRightForTheOtherKind:
         assert accepts(KIND_RTSP, "192.168.1.42:8080") is False
         assert accepts(KIND_IPWEBCAM, "192.168.1.42:8080") is True
         assert accepts("NOT_A_KIND", "192.168.1.42:8080") is False, "unknown kind, not a 500"
-        assert kind_that_accepts("192.168.1.42:8080", other_than=KIND_RTSP) == KIND_IPWEBCAM
+        assert kind_that_fits("192.168.1.42:8080", other_than=KIND_RTSP) == KIND_IPWEBCAM
+        assert kind_that_fits("rtsp:/10.0.0.5:554/ch1", other_than=KIND_RTSP) is None, (
+            "dialable as a phone at host 'rtsp' — and no kind's address"
+        )
         # Every kind is reachable as a suggestion — otherwise a kind exists that nobody can
         # ever be told to pick.
         suggestable = {
-            kind_that_accepts(address, other_than=other)
+            kind_that_fits(address, other_than=other)
             for other in KINDS
             for address in ("192.168.1.42:8080", "rtsp://cctv:s3cret@10.0.0.5:554/ch1")
         }
         assert set(KINDS) <= suggestable | {None}
+
+
+class TestAMistypedAddressIsReportedAsMistyped:
+    """The defect the first fix introduced: a typo answered "your address is fine".
+
+    `wrong_kind_advice` asked `accepts` — "could the other kind dial this?" — and
+    `parse_endpoint` is deliberately lenient: it reads `//{everything before the first
+    slash}`, so a scheme one character short leaves a bare word in front and that word
+    becomes the host. Measured on the running server at 2aa2855, kind=RTSP:
+
+        rtsp:/10.0.0.5:554/ch1   -> "… is a complete address for "Phone running the IP
+        rtsp//10.0.0.5:554/ch1      Webcam app" … the address itself does not need
+        10.0.0.5:554/ch1            changing."
+
+    None of those three names a host called `10.0.0.5` to anything — the first two are
+    dialled at host `rtsp`, port 8080 — so the sentence was a wrong answer stated as a
+    fact, and it sent an operator who dropped a slash to change the one field that was
+    right. It was test-blind because the suite's only negative case was
+    `file:///etc/hostname`, where `accepts` is False for **both** kinds: the fixture so
+    minimal that the right rule and the wrong one coincide on it.
+
+    The rule now is `well_formed`, and these are its boundary in both directions.
+    """
+
+    #: The review's three, then `rtsp://` typos of this round's own devising: a colon with
+    #: no port, a scheme with the colon lost, one with the slashes lost, a fragment of a
+    #: scheme and nothing else, a phone path behind a broken scheme (the address a lenient
+    #: parser is most likely to like), and a space in the scheme.
+    MISTYPED = (
+        "rtsp:/10.0.0.5:554/ch1",
+        "rtsp//10.0.0.5:554/ch1",
+        "10.0.0.5:554/ch1",
+        "rtsp:10.0.0.5:554/ch1",
+        "rtsp:/10.0.0.5",
+        "rtsp//10.0.0.5",
+        "rtsp:/",
+        "rtsp//",
+        "rtsp:/10.0.0.5:554/video",
+        "rtsp//192.168.1.42:8080/video",
+        "rtsp:/192.168.1.42:8080",
+        "10.0.0.5:",
+        "rtsp ://10.0.0.5:554/ch1",
+    )
+
+    #: Well-formed addresses for the other kind, which must KEEP the advice: the ticket's
+    #: own address, the one the dialog's help text asks for, the app's own URL and the two
+    #: shapes `parse_endpoint` documents as the same phone.
+    WELL_FORMED_ELSEWHERE = (
+        "127.0.0.1:8081",
+        "192.168.1.42:8080",
+        "192.168.1.42",
+        "192.168.1.42:8080/video",
+        "[fe80::1]:8080",
+    )
+
+    def _refusal(self, kind: str, address: str) -> str:
+        resolution = resolve_source(
+            kind, address, connect_timeout_s=QUICK_CONNECT_S, decode=_undecodable()
+        )
+        assert resolution.ok is False
+        return resolution.detail
+
+    @pytest.mark.parametrize("typed", MISTYPED)
+    def test_the_refusal_blames_the_address_and_not_the_dropdown(self, typed: str) -> None:
+        detail = self._refusal(KIND_RTSP, typed)
+
+        assert "does not need changing" not in detail, (
+            f"{typed!r} is a typo, and this told the operator it was correct"
+        )
+        assert KIND_WORDS[KIND_IPWEBCAM] not in detail
+        assert "Check the address as typed" in detail, "the honest sentence, kept"
+
+    @pytest.mark.parametrize("typed", MISTYPED)
+    def test_no_kind_is_offered_one_of_these_as_its_own_address(self, typed: str) -> None:
+        """The rule, stated where the mutation that swaps it back has to die.
+
+        `accepts` is True for most of these as a phone, which is exactly why it cannot be
+        the question; `well_formed` is False for every one of them, for both kinds.
+        """
+        assert wrong_kind_advice(KIND_RTSP, typed) is None
+        for kind in KINDS:
+            assert well_formed(kind, typed) is False, kind
+
+    @pytest.mark.parametrize("typed", MISTYPED[:3])
+    def test_the_parse_it_was_trusting_did_not_name_the_operators_host(self, typed: str) -> None:
+        """Why "the other kind would dial it" was never evidence of anything.
+
+        Two of these are dialled at a host called `rtsp`; the third throws the path away.
+        This is the measurement, in the suite, rather than in a commit message.
+        """
+        assert accepts(KIND_IPWEBCAM, typed) is True, "lenient — that is the whole problem"
+        assert str(parse_endpoint(typed)) in ("rtsp:8080", "10.0.0.5:554")
+
+    @pytest.mark.parametrize("typed", WELL_FORMED_ELSEWHERE)
+    def test_an_address_that_really_is_the_other_kinds_still_says_so(self, typed: str) -> None:
+        advice = wrong_kind_advice(KIND_RTSP, typed)
+
+        assert advice is not None, f"{typed!r} is a well-formed phone address"
+        assert f'change "What kind of camera" to "{KIND_WORDS[KIND_IPWEBCAM]}"' in advice
+        assert "does not need changing" in advice
+
+    def test_a_cctv_url_chosen_as_a_phone_is_now_reached_too(self) -> None:
+        """A gain from asking the whole question rather than "can it be dialled?".
+
+        `rtsp://10.0.0.5:554/ch1` under the phone option IS dialable as a phone — three
+        candidates get built and dialled — so the old rule returned early and the operator
+        got "press Start server" about a CCTV camera. `/ch1` is not an endpoint IP Webcam
+        serves, so the string is not a phone address, and the sentence now says which
+        dropdown to change.
+        """
+        advice = wrong_kind_advice(KIND_IPWEBCAM, "rtsp://10.0.0.5:554/ch1")
+
+        assert accepts(KIND_IPWEBCAM, "rtsp://10.0.0.5:554/ch1") is True
+        assert advice is not None
+        assert f'change "What kind of camera" to "{KIND_WORDS[KIND_RTSP]}"' in advice
+        # And the sentence does not claim the server could not dial it, because it could.
+        assert "this server can dial" not in advice
+
+    def test_the_evidence_survives_the_advice_being_withheld(self) -> None:
+        """`attempts` is what an on-call engineer reads, and it is untouched by any of this."""
+        resolution = resolve_source(
+            KIND_RTSP,
+            "rtsp:/10.0.0.5:554/ch1",
+            connect_timeout_s=QUICK_CONNECT_S,
+            decode=_undecodable(),
+        )
+
+        assert [attempt.url for attempt in resolution.attempts] == ["rtsp:/10.0.0.5:554/ch1"]
+        assert resolution.attempts[0].failure == UNRESOLVED
+
+
+class TestEveryCopyOfTheKindListIsPinnedToTheOthers:
+    """One list of kinds, written down five times, and every copy tied to `KINDS`.
+
+    The measurement this exists for: a third kind added everywhere a gate looks — `KINDS`,
+    `KIND_WORDS`, `candidate_urls`, both tables in `yard.ts`, the `CameraKind` union,
+    `EXAMPLE_ADDRESS`, `KIND_HELP` and the `SAMPLE` in this file — and left out of
+    `CameraKindName` in `app/schemas/api.py` passed **pytest 0, mypy 0, tsc 0, vitest 0**
+    while `POST /api/cameras {"kind": "ONVIF"}` answered
+
+        422 Input should be 'RTSP' or 'IPWEBCAM'
+
+    A dropdown offering an option the API refuses is not a smaller defect than a wrong
+    sentence; it is the same one, made of two files that disagree. So the wire schema is
+    pinned here too, and so is the TypeScript union every `Record<CameraKind, …>` on the
+    screens is checked against — which makes `python3 -m pytest` on its own sufficient to
+    catch a kind added in one place and not the rest, rather than three gates that each see
+    part of it.
+
+    Regex rather than a parser, for the reason `test_palette_parity.py` gives: the
+    alternative is running node inside the backend suite. Each reader asserts it found
+    something first, so a shape that stops being recognisable fails loudly instead of
+    passing against an empty set.
+    """
+
+    FRONTEND = Path(__file__).resolve().parents[2] / "frontend" / "src"
+    CLIENT = FRONTEND / "api" / "client.ts"
+    DIALOGS = FRONTEND / "components" / "SetupDialogs.tsx"
+
+    @staticmethod
+    def _record_keys(path: Path, name: str) -> set[str]:
+        """The keys of a `NAME: Record<CameraKind, …> = { … }` object literal."""
+        text = path.read_text(encoding="utf-8")
+        block = re.search(rf"{name}: Record<CameraKind, [^>]+> = \{{(.*?)\n\}}", text, re.S)
+        assert block is not None, f"no recognisable {name} in {path.name}"
+        return set(re.findall(r"^\s*([A-Z][A-Z0-9_]*):", block.group(1), re.M))
+
+    def test_the_wire_schema_offers_exactly_the_kinds_the_resolver_has(self) -> None:
+        """`CameraKindName` is what turns a kind into a 422, and it is the copy that was
+        missed. Both directions: a kind the API takes and the resolver cannot build
+        candidates for is a stored row no probe knows what to do with."""
+        from app.schemas.api import CameraKindName
+
+        assert set(get_args(CameraKindName)) == set(KINDS), (
+            f"app/schemas/api.py accepts {sorted(get_args(CameraKindName))}; the resolver "
+            f"has {sorted(KINDS)}. Whichever is longer is a promise the other cannot keep."
+        )
+
+    def test_every_request_and_response_body_uses_that_one_literal(self) -> None:
+        """So the pin above covers all of them. A second literal spelled out in a body
+        schema would be a sixth copy, and this is the gate that would not have caught it."""
+        schemas = Path(__file__).resolve().parents[1] / "app" / "schemas" / "api.py"
+        text = schemas.read_text(encoding="utf-8")
+        declared = re.findall(r"^CameraKindName = Literal\[([^\]]*)\]", text, re.M)
+        assert len(declared) == 1, f"expected one CameraKindName, found {declared}"
+        others = [
+            line
+            for line in text.splitlines()
+            if re.search(r'Literal\[[^\]]*"(RTSP|IPWEBCAM)"', line)
+            and not line.startswith("CameraKindName")
+        ]
+        assert others == [], f"a second copy of the kind list: {others}"
+
+    def test_the_typescript_union_is_the_same_list(self) -> None:
+        """Every `Record<CameraKind, …>` on the screens is checked against this union, so
+        pinning it pins the dropdown, the examples and the help text with it."""
+        text = self.CLIENT.read_text(encoding="utf-8")
+        line = re.search(r"^export type CameraKind = (.+)$", text, re.M)
+        assert line is not None, f"no CameraKind union in {self.CLIENT.name}"
+        union = set(re.findall(r"'([A-Z][A-Z0-9_]*)'", line.group(1)))
+        assert union == set(KINDS), f"{self.CLIENT.name} says {sorted(union)}"
+
+    def test_the_dialog_has_an_example_and_a_help_sentence_for_each_kind(self) -> None:
+        """`tsc` catches these through `Record<CameraKind, string>`, and this catches them
+        in the same gate as everything else: a dropdown offering a kind with the other
+        kind's example is the defect this dialog was rewritten to fix."""
+        for name in ("EXAMPLE_ADDRESS", "KIND_HELP"):
+            assert self._record_keys(self.DIALOGS, name) == set(KINDS), name
 
 
 class TestTheScreenPromisesTheWaitTheProbeSpends:

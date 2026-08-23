@@ -11,7 +11,7 @@
 import { act, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { CameraKind } from '../api/client'
+import { FIELD_WORDS, type CameraKind } from '../api/client'
 import { CameraTile } from '../components/CameraTile'
 import { PerCameraPane } from '../components/PerCamera'
 import { EXAMPLE_ADDRESS, probeBudgetS, probeWords } from '../components/SetupDialogs'
@@ -375,6 +375,47 @@ describe('adding a camera says what it is waiting for, and then what went wrong'
     await userEvent.click(screen.getByRole('button', { name: 'Add camera' }))
   }
 
+  /**
+   * The words a refusal names a field by are the words on the field.
+   *
+   * `FIELD_WORDS` exists because FastAPI names the schema's field — an operator was shown
+   * `stream_url: String should have at least 1 character` beside a box labelled "Camera
+   * address". A table of screen words is only worth having if it stays the screen's, so
+   * every entry is looked up here as a rendered LABEL rather than compared to a string
+   * written out twice.
+   */
+  it('names each field the way the form labels it', async () => {
+    api = fakeApi({
+      '/api/areas': [area()],
+      '/api/cameras': [camera()],
+      '/api/sessions': sessionsRoute([]),
+    })
+    mount(<Cameras />)
+    await userEvent.click(await screen.findByRole('button', { name: '+ Add a camera' }))
+
+    for (const [field, words] of Object.entries(FIELD_WORDS)) {
+      expect(screen.getByLabelText(words), `${field} → ${words}`).toBeInTheDocument()
+    }
+  })
+
+  it('shows a refused field by its label and not by its column name', async () => {
+    api = fakeApi({
+      '/api/areas': [area()],
+      '/api/cameras': [camera()],
+      '/api/sessions': sessionsRoute([]),
+      // The array shape FastAPI's own validation refusals arrive in.
+      'POST /api/cameras': new Refuse(422, [
+        { loc: ['body', 'stream_url'], msg: 'String should have at least 1 character' },
+      ]),
+    })
+    await openTheForm('x')
+
+    expect(
+      await screen.findByText('Camera address: String should have at least 1 character'),
+    ).toBeInTheDocument()
+    expect(screen.queryByText(/stream_url/)).toBeNull()
+  })
+
   /** The figure the screen is showing, read back out of it. */
   const secondsShown = () => {
     const text = screen.getByText(/s so far/).textContent ?? ''
@@ -450,12 +491,29 @@ describe('adding a camera says what it is waiting for, and then what went wrong'
   })
 
   /**
-   * The breakdown reconciles with the total, for every count — checked as arithmetic.
+   * How many addresses the sentence ITSELF says are tried, read back out of its words.
+   *
+   * `NaN` when neither phrasing is recognisable, so a rewrite that says nothing about the
+   * count fails the assertions below rather than slipping past them.
+   */
+  const addressesStated = (words: string): number => {
+    const several = words.match(/(\d+) addresses are tried one after another/)
+    if (several) return Number(several[1])
+    return /to read a picture out of it, then/.test(words) ? 1 : NaN
+  }
+
+  /**
+   * The breakdown reconciles with the total, for every count — as arithmetic on the count
+   * the sentence STATES, not the count it was built from.
    *
    * The defect was numbers that did not add up, so the assertion is the sum and not the
-   * string: the seconds are parsed back out of the sentence and have to come to the bound
-   * `probeBudgetS` states. A sentence that quotes one kind's phases beside another kind's
-   * total cannot survive this, however it is worded.
+   * string. But `phases × candidates === probeBudgetS(candidates)` is an identity —
+   * 33 = (8 + 3) × 3 — so the version of this test that multiplied by `candidates` passed
+   * for **either** phrasing at **every** count: the single-address wording quoted to a
+   * phone satisfied it exactly as well as the right one, which is a reconciliation that
+   * cannot fail. Reading the count back out of the sentence is what makes the arithmetic
+   * discriminating: it is the sentence being checked against itself, and the phrasings
+   * disagree about the multiplier.
    */
   it.each([1, 2, 3])('states a wait its own phases add up to (%i addresses)', (candidates) => {
     const words = probeWords(candidates)
@@ -463,8 +521,31 @@ describe('adding a camera says what it is waiting for, and then what went wrong'
 
     expect(stated).toBe(probeBudgetS(candidates))
     expect(phases.length).toBeGreaterThan(0)
-    // Each address costs the phases once, and there are `candidates` of them.
-    expect(phases.reduce((a, b) => a + b, 0) * candidates).toBe(stated)
+    // The sentence has to say how many addresses it is talking about, and it has to be
+    // this many — one address described as three, or three as one, stops here.
+    expect(addressesStated(words)).toBe(candidates)
+    expect(phases.reduce((a, b) => a + b, 0) * addressesStated(words)).toBe(stated)
+  })
+
+  /**
+   * And the phases described are the phases that kind really spends.
+   *
+   * One address is decoded and then, only if that failed, dialled to find out why —
+   * `resolve_source`'s RTSP flow. Several addresses are each answered and then decoded, in
+   * turn, and the classify pass never runs. Those are different sentences about different
+   * code paths, and quoting the first beside a phone's total is the defect this pair of
+   * tests exists for.
+   */
+  it.each([1, 2, 3])('describes the phases that count really spends (%i)', (candidates) => {
+    const words = probeWords(candidates)
+
+    if (candidates === 1) {
+      expect(words).toContain('to read a picture out of it, then')
+      expect(words).not.toContain('addresses are tried')
+    } else {
+      expect(words).toContain(`${candidates} addresses are tried one after another`)
+      expect(words).not.toContain('read a picture out of it')
+    }
   })
 
   it('shows the sentence that says WHICH failure it was, not the one that fits all of them', async () => {

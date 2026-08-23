@@ -439,7 +439,9 @@ describe('a refused FIELD says which field and what it should be', () => {
           input: 'WEBCAM',
         },
       ]),
-    ).toBe("kind: Input should be 'RTSP' or 'IPWEBCAM'")
+      // In the words on the screen, not the schema's: the dropdown is labelled
+      // "What kind of camera" and there is no field called `kind` anywhere on it.
+    ).toBe("What kind of camera: Input should be 'RTSP' or 'IPWEBCAM'")
   })
 
   it('names every field that was refused, rather than the first one', () => {
@@ -449,8 +451,8 @@ describe('a refused FIELD says which field and what it should be', () => {
         { loc: ['body', 'stream_url'], msg: 'String should have at least 1 character' },
       ]),
     ).toBe(
-      "kind: Input should be 'RTSP' or 'IPWEBCAM'; " +
-        'stream_url: String should have at least 1 character',
+      "What kind of camera: Input should be 'RTSP' or 'IPWEBCAM'; " +
+        'Camera address: String should have at least 1 character',
     )
   })
 
@@ -459,6 +461,24 @@ describe('a refused FIELD says which field and what it should be', () => {
     // worse than a status code, because it reads as success.
     expect(refusalMessage([])).toBeNull()
     expect(refusalMessage([{ type: 'literal_error' }])).toBeNull()
+  })
+
+  it('names a field nobody has words for by its API name rather than not at all', () => {
+    // Honest rather than tidy: an unmapped field keeps `loc`'s own name, because a refusal
+    // that drops the field name is the "which input?" defect this branch exists to fix.
+    expect(refusalMessage([{ loc: ['body', 'below_floor'], msg: 'Input should be a boolean' }])).toBe(
+      'below_floor: Input should be a boolean',
+    )
+  })
+
+  it('does not put a column name on the screen for a field the screen labels', () => {
+    // Measured on the running server: an empty address answered `stream_url: String should
+    // have at least 1 character` beside a box labelled "Camera address".
+    const said = refusalMessage([
+      { loc: ['body', 'stream_url'], msg: 'String should have at least 1 character' },
+    ])
+    expect(said).toBe('Camera address: String should have at least 1 character')
+    expect(said).not.toContain('stream_url')
   })
 
   it('reaches a caller as the message and not as 422 Unprocessable Entity', async () => {

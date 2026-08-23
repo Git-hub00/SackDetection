@@ -233,10 +233,19 @@ provable with no inference runtime installed at all.
 > before migrating. Never point it at a database another process is using — including
 > your own dev database. Failures that move around between runs are the symptom.
 
-[`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs four jobs — backend
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs **five** jobs — backend
 (ruff, format, mypy, tests, plus a **100 % branch coverage gate on the counting
 engine**), security (bandit, `pip-audit` over both the shipped closure and the full
-environment), compose validation including the GPU overlay, and frontend.
+environment), compose validation including the GPU overlay, ops-scripts, and frontend
+(`npm ci`, `npm test -- --run`, `npm run build`, `npm audit`, lines 239-257). This said
+"four jobs" and listed four of the five; `ops-scripts` has been in the file since it was
+written. Counted from the file rather than from memory, because a stale count here is
+what a claim that a job does not exist at all gets built on.
+
+None of it has ever executed: every run of every job completes `failure` in 1-3 seconds
+with no steps and `runner_id: 0` (**SAC-77**), so these are the gates a contributor has
+to run locally — the workflow file is a description of what should happen, not evidence
+that it did.
 
 ## Repository layout
 

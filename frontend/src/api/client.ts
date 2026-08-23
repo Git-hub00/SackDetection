@@ -440,8 +440,38 @@ export const NO_RESPONSE_MESSAGE =
  * |---|---|
  * | `422 Unprocessable Entity` | `Input should be 'RTSP' or 'IPWEBCAM'` |
  *
- * The array is checked BEFORE the object branch, because it would otherwise match it.
+ * The array is checked before the object branch because `typeof [] === 'object'` would
+ * otherwise send it there. **That ordering is defensive rather than load-bearing, and this
+ * comment used to overstate it**: measured by moving the block below the object branch,
+ * behaviour is identical (tsc 0, vitest 0), because an array carries neither `detail` nor
+ * `error`, so the object branch falls through and returns `null`. Deleting the block is
+ * what breaks (vitest 1). So it is the BRANCH that is load-bearing; the position keeps it
+ * true of any future object branch that reads a key an array could have — `length`, say —
+ * rather than of this one.
  */
+/**
+ * What each body field is CALLED on the screen the operator is looking at.
+ *
+ * The same reason `KIND_WORDS` exists, one level down: a refusal has to name something the
+ * operator can see. FastAPI names the field from the schema, so a camera added with the
+ * address cleared said
+ *
+ *     stream_url: String should have at least 1 character
+ *
+ * beside a box labelled **Camera address** — a column name and a Python type in a sentence
+ * meant for a mill. A field with no entry here keeps its API name, which is honest: an
+ * unrecognised field is better named badly than named wrongly.
+ *
+ * `cameras.test.tsx` renders the dialog and looks each of these words up as a LABEL, so a
+ * relabelled field cannot leave this table pointing at words that are no longer on screen.
+ */
+export const FIELD_WORDS: Record<string, string> = {
+  name: 'Give it a name',
+  area_id: 'Which loading point',
+  kind: 'What kind of camera',
+  stream_url: 'Camera address',
+}
+
 export function refusalMessage(detail: unknown): string | null {
   // The API's refusal messages are written for operators (the exact FS-802 upload strings,
   // for instance), so they are surfaced verbatim instead of being replaced by a generic
@@ -450,13 +480,17 @@ export function refusalMessage(detail: unknown): string | null {
   if (Array.isArray(detail)) {
     // FastAPI: `[{loc: ['body','kind'], msg: "Input should be 'RTSP' or 'IPWEBCAM'", …}]`.
     // The field is named from `loc` because "Input should be …" alone does not say WHICH
-    // input, and a body with several bad fields is several sentences.
+    // input, and a body with several bad fields is several sentences — in the screen's
+    // words, via `FIELD_WORDS`, because `loc` carries the schema's.
     const lines = detail
       .map((item) => {
         const entry = item as { loc?: unknown; msg?: unknown }
         if (typeof entry?.msg !== 'string' || !entry.msg) return null
         const where = Array.isArray(entry.loc)
-          ? entry.loc.filter((part) => part !== 'body' && typeof part !== 'number').join('.')
+          ? entry.loc
+              .filter((part) => part !== 'body' && typeof part !== 'number')
+              .map((part) => FIELD_WORDS[String(part)] ?? String(part))
+              .join('.')
           : ''
         return where ? `${where}: ${entry.msg}` : entry.msg
       })
