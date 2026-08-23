@@ -26,8 +26,8 @@ time, because it already cost one.
 
 | Asking from | The camera's address | What happens |
 |---|---|---|
-| **the deployed Azure VM**, in a data centre | `rtsp://192.168.137.50/…` | **fails.** Measured from inside the deployed api container: 8.0 s, then `ok=False`, `failure=not_decodable`, `Stream timeout triggered after 8012.8 ms` |
-| **a laptop or mill PC on the same LAN** as the camera | `rtsp://192.168.137.50/…` — the same URL | **connects.** *Add a camera* → paste the link → save |
+| **the deployed Azure VM**, in a data centre | `rtsp://192.168.137.42/…` | **fails.** Measured from inside the deployed api container: 8.0 s, then `ok=False`, `failure=not_decodable`, `Stream timeout triggered after 8012.8 ms` |
+| **a laptop or mill PC on the same LAN** as the camera | `rtsp://192.168.137.42/…` — the same URL | **connects.** *Add a camera* → paste the link → save |
 
 `192.168.x.x` means "on the network of whoever is asking". Nothing was wrong with the
 camera in the first row. The packets had nowhere to go.
@@ -1083,22 +1083,35 @@ worth doing.
 **Your stack is on the camera's network, so it can open the camera itself.** Add a
 camera, paste the RTSP link, save. No relay, no `ffmpeg`, no ingest credentials, no
 `--profile ingest`. Everything in this section assumes only that the machine running the
-stack and the camera are on the same LAN.
+stack and the camera are on the same LAN. **Any make of camera, and any number of them.**
 
 Six steps, in the order that wastes the least time. §9a.7 is the fallback for when the
-stack cannot reach the camera at all, and most readers will not need it.
+stack cannot reach the camera at all, which most readers will not need, and §9a.8 is what
+changes when you add a second camera.
+
+> **This section is the local-install path only.** The camera guide proper is
+> [`ops/first-camera.md`](../ops/first-camera.md) — RTSP addresses by make, everything that
+> can go wrong and what to do about it, and how to run several cameras at once. The steps
+> below are the local shortcuts through it, and they say where they hand over rather than
+> repeating it. Where the two disagree, the camera guide is the one that was rewritten
+> last.
 
 ### 9a.1 Find the camera
 
-A camera on DHCP **moves**. One CP Plus unit was observed on four addresses in a single
-afternoon — `.3`, `.196`, `.126`, `.50` — because every DHCP server resets its lease
-table when it restarts or the cable is unplugged, and both happen repeatedly while a
+A camera on DHCP **moves**, whatever make it is. One unit was observed on four addresses
+in a single afternoon — `.3`, `.196`, `.126`, `.50` — because every DHCP server resets its
+lease table when it restarts or the cable is unplugged, and both happen repeatedly while a
 camera is being mounted. So find it by MAC, which does not change.
+
+Replace the MAC below with your camera's own. Your make may also ship a discovery tool
+that finds a camera with no DHCP lease at all — the ones per make are listed in
+[`ops/first-camera.md`](../ops/first-camera.md) §2, along with ONVIF discovery, which is
+make-independent.
 
 | Platform | Command |
 |---|---|
-| **macOS / Linux** | `./ops/find-camera.sh --mac f8:20:97:6a:16:8f --subnet 192.168.1` |
-| **Windows** | `.\ops\find-camera.ps1 -Mac f8-20-97-6a-16-8f -Subnet 192.168.1` |
+| **macOS / Linux** | `./ops/find-camera.sh --mac aa:bb:cc:dd:ee:ff --subnet 192.168.1` |
+| **Windows** | `.\ops\find-camera.ps1 -Mac aa-bb-cc-dd-ee-ff -Subnet 192.168.1` |
 
 The two are twins and print the same thing. The split exists because macOS has no `ip`
 command, Windows `arp -a` prints MAC addresses with dashes where macOS and Linux use
@@ -1107,80 +1120,66 @@ colons, and macOS `ping -W` counts **milliseconds** where Linux `ping -W` counts
 handles all three; each macOS-specific line in it is marked `# UNVERIFIED (macOS)`
 because it was written from the man pages, not from a Mac.
 
-**Then stop it moving.** In the camera: *Setting → Network → TCP/IP → Mode Static*. After
-that, neither script is needed again.
+**Then stop it moving.** Set a static address in the camera — commonly *Network → TCP/IP
+→ Mode Static*, and the menu differs by make. After that, neither script is needed again.
 
-### 9a.2 Read the stream path off the camera's own page — do not guess it
+### 9a.2 Get the RTSP address — read it off the camera, do not guess it
 
-**This is the single biggest time-saver in this document.**
+**Not duplicated here.** [`ops/first-camera.md`](../ops/first-camera.md) §3 is the whole
+method, for any make of camera, in the order that wastes the least time: read the format
+off the camera's own web page, then ask it over ONVIF, then look up the make in
+[`ops/camera-brands.md`](../ops/camera-brands.md), then sweep candidates. Almost everybody
+stops at the first step.
 
-The documented Dahua path for CP Plus is
-`/cam/realmonitor?channel=1&subtype=1`. On the first real camera it returned **404**. So
-did eleven other documented candidates — twelve paths tried, twelve 404s.
+The one thing worth repeating here, because it is the largest single time-saver in either
+document: **the camera prints its own correct RTSP format on its own web page**, beside
+the RTSP port number. On the first real camera connected to this system the *documented*
+path for its make returned 404, along with eleven other documented candidates — and that
+page had the right answer on it the whole time.
 
-The path that worked was:
+Use the camera's **second (smaller) stream**, not its main one. Looking at the picture is
+the slow part, not carrying it; a 1080p main stream buys nothing and costs frame rate you
+will notice.
 
-```
-/video/live?channel=1&subtype=1
-```
+### 9a.3 Camera settings that make a correct URL fail
 
-**The camera prints its own correct format.** It is on the camera's web page under
-**Setting → Network → Port**, beside the RTSP port. Open `http://<camera-ip>`, log in,
-read it off that page, and use it. Sweeping candidate paths is an hour that page saves.
+**Not duplicated here** — [`ops/first-camera.md`](../ops/first-camera.md) §3c covers all of
+them with what each error looks like: transport-layer encryption on the RTSP port
+(factory-enabled on some firmware, and it resets the connection with no reply at all),
+H.265 as a factory default, non-standard RTSP ports, digest-versus-basic authentication,
+and concurrent-connection limits.
 
-Use **`subtype=1`**, the sub-stream, not `subtype=0`. Analysis is the bottleneck, not
-bandwidth; a 1080p main stream buys nothing and costs frame rate you will notice.
-
-### 9a.3 Two camera settings that make a correct URL fail
-
-Both were hit on the first real camera. Both produce errors that point nowhere near the
-cause.
-
-**`RTSP over TLS` — *Setting → System → Safety → System Service*.** **Factory-enabled on
-at least some CP Plus firmware.** With it on, the camera accepts the TCP connection on
-554 and then **resets it the instant a plaintext RTSP request arrives** — no `401`, no
-`404`, no response line at all.
-
-**Untick it.** This is not a workaround: `ffmpeg`, `mediamtx` and the OpenCV reader in the
-counting workers all speak plain RTSP, and **`rtsps://` is not a supported transport
-anywhere in this product.**
-
-> The tell that distinguishes it from a wrong password: a wrong password gets you a
-> `401`. **No reply at all** means the conversation never started.
-
-**H.265 on the sub-stream — *Setting → Camera → Video*.** **H.265 is a common factory
-default, and it cannot be stream-copied into FLV.** Set the sub-stream to **H.264**.
-
-This one matters less on a local stack than on the relay — the FLV container is the
-relay's problem — but a mixed H.265/H.264 camera is worth normalising while you are in
-the settings anyway, and `ops/push-camera.sh` refuses to relay H.265 without
-`--reencode` for exactly this reason.
+**One of them is different on a local stack, and in your favour:** the **H.265**
+constraint is the *relay's*, not the counting stack's. A local stack reads the RTSP stream
+directly and H.265 is not in its way. Normalise the second stream to H.264 anyway while
+you are in the camera's settings — it costs nothing and it keeps the relay available as a
+fallback — but it is not a blocker here.
 
 ### 9a.4 Prove the URL before touching the dashboard
 
 This separates a camera fault from a stack fault, and one of them is not ours.
 
 ```bash
-# macOS / Linux — a password containing @ must be written %40 here
+# macOS / Linux — percent-encode punctuation in the password; / ? # break the URL outright
 ffprobe -v error -rtsp_transport tcp -timeout 8000000 \
   -select_streams v:0 -show_entries stream=codec_name,width,height -of default=nw=1 \
-  "rtsp://admin:PASSWORD@192.168.1.108:554/video/live?channel=1&subtype=1"
+  "rtsp://admin:PASSWORD@192.168.1.108:554/<stream-path>"
 ```
 
 ```powershell
 # Windows — same command; PowerShell needs no change beyond the quoting
 ffprobe -v error -rtsp_transport tcp -timeout 8000000 `
   -select_streams v:0 -show_entries stream=codec_name,width,height -of default=nw=1 `
-  "rtsp://admin:PASSWORD@192.168.1.108:554/video/live?channel=1&subtype=1"
+  "rtsp://admin:PASSWORD@192.168.1.108:554/<stream-path>"
 ```
 
 *The flags above were executed here* against an unreachable address, which confirms this
 ffmpeg build accepts them and exits non-zero rather than hanging:
 
 ```
-$ ffprobe ... "rtsp://admin:Pass%4012345@192.0.2.1:554/video/live?channel=1&subtype=1"
+$ ffprobe ... "rtsp://admin:EXAMPLE%40pass@192.0.2.1:554/Streaming/Channels/102"
 [tcp @ 0x…] Connection to tcp://192.0.2.1:554?timeout=3000000 failed: Connection refused
-rtsp://admin:Pass%4012345@192.0.2.1:554/video/live?channel=1&subtype=1: Connection refused
+rtsp://admin:EXAMPLE%40pass@192.0.2.1:554/Streaming/Channels/102: Connection refused
 $ echo $?
 1
 ```
@@ -1190,34 +1189,35 @@ own error text.** Do not paste that line into a chat or a ticket without deletin
 credential. `ops/push-camera.sh` masks it before printing; a command you type yourself
 does not.
 
-VLC does the same job with no terminal — *Media → Open Network Stream*, paste the URL. If
-VLC shows a picture, the URL is right and any later failure belongs to this system.
+VLC does the same job with no terminal — *Media → Open Network Stream*, paste the URL. **Run
+it on the machine that runs the stack**, not on your own laptop: that is what makes it a
+test of the stack's route rather than of yours. If VLC shows a picture there, the URL is
+right and any later failure belongs to this system.
 
-> ### ⚠ A `@` in the password splits the URL at the wrong place
->
-> `@` is the separator between credentials and host, so
-> `rtsp://admin:Pass@12345@10.0.0.5:554/…` parses with a host of `12345@10.0.0.5`. The
-> stream then fails **in a way that looks exactly like a wrong password, and is not one.**
->
-> Percent-encode it: `@` → `%40`, so `Pass@12345` → `Pass%4012345`. The full set that
-> needs encoding inside a URL is `: / ? # @ %` — the same table `.env.example` gives for
-> `DATABASE_URL`, for the same reason.
->
-> `ops/push-camera.sh` and `ops/push-camera.ps1` do this for you. Verified here:
-> `Pass@12345` → `Pass%4012345`, round-tripped through a URL parser back to host
-> `192.168.137.50`, username `admin`, password `Pass@12345`.
+> **Punctuation in the password.** `/`, `?` and `#` destroy an RTSP URL outright —
+> measured, with the transcripts, in [`ops/first-camera.md`](../ops/first-camera.md) §3d,
+> which also corrects what this document used to claim about `@`. Encode `: / ? # @ %`, or
+> simplest of all, use a long password with no punctuation in it. The full encoding table
+> is the same one `.env.example` gives for `DATABASE_URL`.
 
 ### 9a.5 Read the errors in the order they arrive
 
-Each line is **progress** over the one above it. Nothing in the messages says so, which is
-why staring at one feels like getting nowhere.
+Each line is **progress** over the one above it, and nothing in the messages says so,
+which is why staring at one feels like getting nowhere. The full ladder — nine rows, from
+a URL that never parsed through to a moving frame counter — is
+[`ops/first-camera.md`](../ops/first-camera.md) §3e.
+
+The three that matter most on a local stack:
 
 | What you see | What it means | What to do |
 |---|---|---|
-| connection reset, **no RTSP reply at all** (`Failed reading RTSP data`, `-10054` on Windows) | RTSP is not serving plaintext | untick **RTSP over TLS** — §9a.3 |
-| **`401 Unauthorized`** | RTSP works, the password did not | check it. A `@` must be `%40` |
-| **`404 Not Found`** | RTSP works, the password worked, the **path** is wrong | read the path off *Setting → Network → Port* — §9a.2. Do not sweep |
-| a moving **`frame=`** counter, or ffprobe printing `codec_name`/`width`/`height` | **it works** | go to §9a.6 |
+| connection reset, **no RTSP reply at all** (`Failed reading RTSP data`, `-10054` on Windows) | RTSP is not serving plaintext | untick the camera's RTSP encryption setting — §9a.3 |
+| **`401 Unauthorized`** | RTSP works, the password did not | check it, and encode its punctuation |
+| **`404 Not Found`** | RTSP works, the password worked, the **path** is wrong | read the path off the camera's own page — §9a.2. Do not sweep |
+
+**"Nothing at all until the timeout" should not happen on a local stack.** That is the
+data-centre case from the top of this document, and if you are seeing it, the machine
+running the stack is not on the camera's network after all.
 
 ### 9a.6 Add it in the dashboard
 
@@ -1259,6 +1259,26 @@ and a relay fault cannot be confused, and restart the relay if it drops.
 
 `ops/first-camera.md` §0b is the full runbook for that path, including the ingest
 credentials and the one open port it needs.
+
+### 9a.8 More than one camera
+
+A local stack has no relay and therefore no ingest paths to configure, so adding a second
+camera is the same six steps again with two flags to get right — and one cost to know
+about before you mount anything.
+
+* **`counts_sacks` is per camera and any number may have it set.** Two cameras over one
+  truck bed is a deliberate cross-check: each keeps its own tally, the load's figure is
+  the **higher** of the two and never their sum, and the gap is shown underneath.
+* **`is_primary` is per loading point and exactly one camera can hold it.** It decides
+  whose picture is the main view and nothing about counting. Setting it on the second
+  camera **silently demotes the first**, so leave it alone when adding to a bed that
+  already has a camera.
+* **The cost is frame rate, and it is not linear.** More cameras on the same box means
+  fewer looks at each sack, and below about four analysed frames a second the count drifts
+  down — the dashboard says so per camera rather than leaving you to work it out.
+
+[`ops/first-camera.md`](../ops/first-camera.md) §7 is the whole picture, with the measured
+throughput figures and how to buy the frame rate back.
 
 ---
 
@@ -1451,7 +1471,10 @@ Stated so nothing in this document is mistaken for something it is not:
 - **No camera was connected.** Everything about counting — calibration, the bed
   outline, live overlay — is [`ops/first-camera.md`](../ops/first-camera.md), and
   nothing in this document has exercised it. §9a's camera *settings* and *error ladder*
-  are measured on a real CP Plus camera; §9a.6, adding it in the dashboard, is not.
+  are measured on **one** real camera, a CP Plus Dahua OEM; §9a.6, adding it in the
+  dashboard, is not. **No camera of any other make has been connected** — the addresses
+  in [`ops/camera-brands.md`](../ops/camera-brands.md) are transcribed from vendor
+  documentation and that table marks every row.
 - **Nothing was run on macOS or on Windows.** The whole of §1a for those two platforms,
   the `chown` advice in §4.1, the WSL2 route, and every macOS branch inside
   `ops/find-camera.sh` and `ops/push-camera.sh` are written from published documentation
@@ -1475,7 +1498,10 @@ Stated so nothing in this document is mistaken for something it is not:
 | For | Read |
 |---|---|
 | **A camera on the same network as your local stack** | **§9a above** — the direct path, no relay |
-| Connecting a camera and actually getting a count | [`ops/first-camera.md`](../ops/first-camera.md) |
+| Connecting a camera of any make, and actually getting a count | [`ops/first-camera.md`](../ops/first-camera.md) |
+| The RTSP address for a particular make, and ONVIF discovery | [`ops/camera-brands.md`](../ops/camera-brands.md) |
+| Running several cameras at once, and what it costs | [`ops/first-camera.md`](../ops/first-camera.md) §7, and §9a.8 above |
+| Every way a camera can fail, and what to do about each | [`ops/first-camera.md`](../ops/first-camera.md) §8, [`docs/failure-messages.md`](failure-messages.md) |
 | Finding a camera whose address keeps moving | [`ops/find-camera.sh`](../ops/find-camera.sh) (macOS/Linux), [`ops/find-camera.ps1`](../ops/find-camera.ps1) (Windows) |
 | Host prep on a new machine, firewall, backups | [`ops/install.md`](../ops/install.md) |
 | Deploying to a server, verification, rollback | [`ops/DEPLOY.md`](../ops/DEPLOY.md) |

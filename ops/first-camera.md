@@ -1,200 +1,195 @@
-# Connecting the first camera
+# Connecting cameras
 
 Written for somebody standing in front of a mill with a camera in one hand and no
-knowledge of this repository. Everything here has been measured on this system or read
-off its deployed code; where something is a guess it says so.
+knowledge of this repository. **Any make, any number of them.**
 
-The order matters. **The step that decides whether you get a count at all is step 5,
-tracing the truck bed** — not the wiring, not the URL. A camera can be perfectly
-connected, streaming a sharp picture, and count zero forever because the bed was never
-traced. That was the single largest defect found in this product, and it is now at least
-*reported* rather than silent — but it is still a zero.
+Everything here has been measured on this system or read off its deployed code. Where
+something comes from a manufacturer's documentation rather than from a run, it says so at
+the point of use — that marking is not decoration, and this document has already been
+wrong once in a way it now records rather than hides.
+
+**Two things decide whether you get a count at all**, and neither is the camera:
+
+1. **§0 — where the counting stack runs relative to the camera.** Get this wrong and a
+   perfectly good address fails with an error that reads like a wrong password. It cost a
+   day.
+2. **§5 — tracing the truck bed.** A camera can be perfectly connected, streaming a sharp
+   picture, and count zero for ever because the bed was never traced. That was the single
+   largest defect found in this product, and it is now at least *reported* rather than
+   silent — but it is still a zero.
+
+Everything between those two is easier than it looks.
+
+| If you want | Go to |
+|---|---|
+| To know which of two completely different setups you are doing | **§0** |
+| The RTSP address for a camera of any make | **§3**, then [`ops/camera-brands.md`](camera-brands.md) |
+| To add a second, third or fourth camera | **§7** |
+| Something is broken and you want the fix, not the theory | **§8** |
+| The specific camera this guide was learned on | **§9** |
 
 ---
 
-## 0. Before anything: can the VM even reach your camera?
+## 0. First: can the stack reach the camera?
 
-**Read this first. It decides which of two completely different setups you are doing.**
+**Read this before buying anything. It decides which of two completely different setups
+you are doing, and almost everything else in this document follows from it.**
 
-The counting stack runs on a VM in Azure. Your camera will be on the mill's own network.
-A cable and an IP address only reach the things they physically touch, so:
+An address like `192.168.x.x` means *"on the network of whoever is asking"*. So the same
+URL, unchanged, works or fails depending only on where the asking happens:
 
-> **A camera on your mill LAN is not reachable from Azure.** `rtsp://192.168.x.x/...`
-> means "on the network of whoever is asking", and the VM is asking from a data centre.
-> The probe will refuse it with a 422 and it will be right to.
+| Asking from | The camera's address | What happens |
+|---|---|---|
+| **a laptop or mill PC on the camera's own network** | `rtsp://192.168.x.x/…` | **connects.** Add the camera, paste the link, save. No relay, no extra parts |
+| **a server in a data centre** (the deployed Azure VM) | `rtsp://192.168.x.x/…` — the same URL | **fails.** Measured from inside the deployed api container: 8.0 s, then `ok=False`, `failure=not_decodable`, `Stream timeout triggered after 8012.8 ms` |
 
-Three ways out. Pick one before you buy anything.
+Nothing was wrong with the camera in the second row. The packets had nowhere to go.
 
-| option | what it means | when it is right |
+**So:**
+
+| Where your stack runs | What you need |
+|---|---|
+| **On the camera's network** — a laptop or mill PC on the mill LAN | **nothing extra.** Skip §0b entirely. Go §1 → §2 → §3 → §4 → §5 → §6 |
+| **In a data centre**, or on any network with no route to the camera | **the relay in §0b.** Something on the mill LAN pulls from the camera and pushes out to the stack |
+
+Three ways to close the gap, if your stack cannot reach the camera. Pick one before you
+buy anything.
+
+| Option | What it means | When it is right |
 | --- | --- | --- |
-| **Run the stack on the LAN** | the stack runs on a laptop or mill PC that is on the camera's own network, so it reaches the camera directly | **the simplest by a wide margin, and the one to try first.** No relay, no ffmpeg, no ingest credentials, no open ports. [`docs/LOCAL-SETUP.md`](../docs/LOCAL-SETUP.md) §9a is the whole path |
-| **Push to the VM** | something on the mill LAN pushes the stream *out* to the VM's RTMP port 1935. Nothing inbound needs opening | when the stack has to stay in Azure. This is what the VM is already set up for |
-| **Port-forward** | your router forwards a port to the camera, and the camera's RTSP is exposed to the internet | fastest to try, worst to keep — it puts a camera with a default-ish password on the public internet |
+| **Run the stack on the LAN** | the stack runs on a laptop or mill PC on the camera's own network, so it reaches the camera directly | **the simplest by a wide margin, and the one to try first.** No relay, no ffmpeg, no ingest credentials, no open ports. [`docs/LOCAL-SETUP.md`](../docs/LOCAL-SETUP.md) §9a is the whole path |
+| **Push to the stack** | something on the mill LAN pushes the stream *out* to the stack's RTMP port 1935. Nothing inbound needs opening | when the stack has to stay in a data centre. **§0b** |
+| **Port-forward** | your router forwards a port to the camera, and the camera's RTSP is exposed to the internet | fastest to try, worst to keep — it puts a camera with a default-ish password on the public internet. Not recommended and not documented further here |
 
-> **The first row used to say "out of scope".** It is not, and it is now the recommended
-> route for a pilot: the stack runs on macOS, Windows or Linux, and a stack on the
-> camera's LAN can simply open `rtsp://192.168.x.x/…` the way VLC does. Everything in
-> §0b below — the relay, the ingest credentials, the FLV codec constraint — exists **only**
-> because the VM cannot. If you are running locally, skip §0b entirely.
+> **This is the distinction that cost a day.** A camera on a mill LAN reported *"the
+> stream could not be opened"*, which reads exactly like a mistyped password, and sent
+> somebody to check a password that was never wrong. The dashboard now names the three
+> cases apart (§4), and this section exists so you never meet them.
 
-**For the push option, one thing is already wired and one is not.** `ops/mediamtx.yml`
-today defines **one** path — `phone/live` — with two internal credentials scoped to it and
-no anonymous access. That is no longer a ceiling: the path list is `MTX_INGEST_PATHS` in
-`.env`, comma-separated, and a second camera is a line of config rather than a change of
-code. Each entry is `app/stream`, each gets its own credential pair, and the generator
-refuses a repeated path or a shared publish user — two publishers on one path is a wrong
-count that nothing reports.
-
-```
-MTX_INGEST_PATHS=phone/live,cam2/live
-MTX_PUBLISH_USER=phone                 # entry 1
-MTX_PUBLISH_PASS=<24+ random characters>
-MTX_PUBLISH_USER_2=yardcam             # entry 2
-MTX_PUBLISH_PASS_2=<24+ different random characters>
-```
-
-Then `./ops/make-ingest-config.sh` to render it. Two things about that are worth knowing
-before you type it, because neither is checked for you:
-
-* **The list is positional.** Entry 1 takes `MTX_PUBLISH_USER` / `MTX_PUBLISH_PASS`, entry
-  *N* takes `MTX_PUBLISH_USER_N` / `MTX_PUBLISH_PASS_N`, so **reordering the list moves the
-  credentials between paths**. Swap two entries and both cameras still authenticate and
-  both still publish — into each other's streams. The generator **prints which credential
-  went to which path on every run** precisely because it cannot validate what you meant.
-  That printout is the check. Read it.
-* **Applying it drops whatever is publishing.** `docker compose --profile ingest up -d
-  --force-recreate mediamtx` recreates the container, so any publisher streaming at that
-  moment is disconnected and has to reconnect, and its camera tile reads Offline until it
-  does. Nothing else in the stack restarts. Do it deliberately, not mid-load.
-
-Full detail in [`ops/phone-over-internet.md`](phone-over-internet.md) §1b.
-
-The phone route in step 1 sidesteps all of this, which is the other reason to start there.
+> **If you have read §0b, or [`ops/push-camera.sh`](push-camera.sh), and concluded that
+> relaying is part of connecting a camera — it is not.** It is for one case only: the
+> stack cannot reach the camera.
 
 ---
 
-## 0b. The actual command, if the camera is on the mill LAN *and the stack is in Azure*
+## 0b. Pushing a camera to a stack that cannot reach it — the relay
 
-> **Skip this whole section if you are running the stack locally.** A local stack on the
-> camera's network opens the camera directly — [`docs/LOCAL-SETUP.md`](../docs/LOCAL-SETUP.md)
-> §9a. The relay below is for the Azure VM only.
+> **Skip this whole section if the stack is on the camera's network.** A local stack opens
+> the camera directly — [`docs/LOCAL-SETUP.md`](../docs/LOCAL-SETUP.md) §9a. Everything
+> below exists **only** because a data-centre server cannot.
 
-Step 0 said a camera on your LAN is not reachable from Azure and gave three options. This is
-the **push** option — written out, because it is the only one that needs no router change and
-it is what the VM is already set up for. Everything below was **measured on the pilot VM**, not
-assumed.
+A machine that is on **both** networks bridges them **in the application** — no IP
+forwarding, no router change, no port forwarding, no kernel routing. `ffmpeg` reads from
+one network and writes to the other.
 
 ```
-  CP Plus camera            laptop on the same LAN              Azure VM
+  any camera, any make          a laptop on the same LAN            the counting stack
   192.168.x.x  ──RTSP──►    ffmpeg (pulls, then pushes) ──RTMP──►  :1935
                                                                      │
                                                         the stack reads it back
                                                         internally at
-                                                        rtsp://mediamtx:8554/phone/live
+                                                        rtsp://mediamtx:8554/<path>
 ```
 
-**What is already in place on the VM** — checked, so you are not setting it up:
+### Use the wrapper, not the raw command
 
-| | |
-| --- | --- |
-| RTMP ingest running | `mediamtx` container **up**, port **1935 published** on all interfaces |
-| Firewall | the network security group **allows inbound 1935** |
-| Ingest path | **`phone/live`**, with one publish account and one read account. More paths are a line in `.env` — `MTX_INGEST_PATHS`, see §0 |
-| Camera record | camera **`id 2`** already points at `rtsp://mediamtx:8554/phone/live` |
+| Platform | Script |
+|---|---|
+| **macOS / Linux** | [`ops/push-camera.sh`](push-camera.sh) |
+| **Windows** | [`ops/push-camera.ps1`](push-camera.ps1) |
 
-So you do not need to add a camera in the dashboard at all for a first test. Publish to the
-path and camera 2 becomes live.
+They do five things a hand-typed `ffmpeg` line does not:
 
-### The command to run on the laptop
+* **percent-encode the password** — a `/` in it destroys the URL outright (§3d, measured);
+* **prove the camera with `ffprobe` first**, so a camera fault and a relay fault cannot be
+  confused;
+* **detect H.265 and say so**, instead of dying halfway through with a codec message that
+  names nothing you can act on;
+* **sweep the twelve known stream paths** when the configured one returns `404`, print
+  which answered, and tell you to pass it as `--stream-path` / `-StreamPath` next time;
+* **restart the relay when it drops** — a mounted camera gets knocked, and a silently
+  stopped relay reads as a counting fault.
 
-Replace only the camera's own address and password. The publish user and password are **not
-written here on purpose** — read them from `.env` on the VM (`MTX_PUBLISH_USER`,
-`MTX_PUBLISH_PASS`), or from `/opt/sackcount/SackDetection/ops/mediamtx.yml`.
+They **prompt** for credentials rather than taking them as arguments, and refuse
+`--camera-pass` explicitly: a password in `argv` is readable by every process on the
+machine and lands in shell history.
+
+### The raw command, for when you need to understand what the wrapper does
 
 ```bash
 ffmpeg -rtsp_transport tcp \
-  -i "rtsp://admin:CAMERA_PASS@192.168.1.108:554/cam/realmonitor?channel=1&subtype=1" \
+  -i "rtsp://admin:CAMERA_PASS@<camera-ip>:554/<stream-path>" \
   -an -c:v copy \
-  -f flv "rtmp://20.219.133.103:1935/phone/live?user=PUBLISH_USER&pass=PUBLISH_PASS"
+  -f flv "rtmp://<stack-host>:1935/<ingest-path>?user=PUBLISH_USER&pass=PUBLISH_PASS"
 ```
 
 * `-rtsp_transport tcp` — UDP loses packets over Wi-Fi and you get a smeared picture that
   looks like a detector fault and is not one.
-* `-an` — drop audio. Nothing here uses it, and several camera audio codecs cannot go into FLV
-  at all, which makes ffmpeg fail for a reason that has nothing to do with video.
+* `-an` — drop audio. Nothing here uses it, and several camera audio codecs cannot go into
+  FLV at all, which makes ffmpeg fail for a reason that has nothing to do with video.
 * `-c:v copy` — no re-encoding, so an ordinary laptop can do this.
 
-**If it exits complaining about the codec, your camera is sending H.265.** FLV cannot carry it,
-and H.265 is a common factory default. Either switch the camera's **sub-stream** to H.264 in
-its own web page (**Setting → Camera → Video**), which is better, or re-encode on the laptop,
-which costs CPU:
+The publish credentials are **not written here on purpose** — read them from `.env`
+(`MTX_PUBLISH_USER`, `MTX_PUBLISH_PASS`) or from `ops/mediamtx.yml` on the stack's host.
+
+**If it exits complaining about the codec, the camera is sending H.265.** FLV cannot carry
+it. §3c is the fix, and switching the camera to H.264 is better than the re-encode
+alternative:
 
 ```bash
   -an -c:v libx264 -preset veryfast -tune zerolatency -b:v 1500k
 ```
 
-> **Do not run the raw command above by hand if you can avoid it.** Use the wrapper for your
-> platform — [`ops/push-camera.sh`](push-camera.sh) on macOS and Linux,
-> [`ops/push-camera.ps1`](push-camera.ps1) on Windows. They do four things this command does
-> not: percent-encode the password (an `@` in it splits the URL at the wrong place and fails
-> looking exactly like a wrong password), prove the camera with `ffprobe` before relaying so a
-> camera fault and a relay fault cannot be confused, detect H.265 and say so instead of dying
-> mid-stream, and restart the relay when it drops — because a mounted camera gets knocked, and
-> a silently stopped relay reads as a counting fault. They prompt for credentials rather than
-> taking them as arguments, so nothing lands in shell history.
+Leave the command running. Closing that terminal stops the stream and the tile goes
+Offline within seconds — which is the system telling the truth, not a fault.
 
-Leave the command running. Closing that terminal stops the stream, and the tile goes Offline
-within seconds — which is the system telling the truth, not a fault.
+### One ingest path per camera
 
-### Then two things, or it will count nothing
+`MTX_INGEST_PATHS` in `.env` is a comma-separated list, one entry per camera, each
+`app/stream` — **both** segments, because MediaMTX builds the path from the whole RTMP
+URL. Then `./ops/make-ingest-config.sh` renders it. §7 covers several cameras properly;
+three things about the list matter whatever the count:
 
-Both are the traps from §4 and §5, and camera 2 is currently in both:
+* **It is positional.** Entry 1 takes `MTX_PUBLISH_USER` / `MTX_PUBLISH_PASS`, entry *N*
+  takes `MTX_PUBLISH_USER_N` / `MTX_PUBLISH_PASS_N`, so **reordering the list moves the
+  credentials between paths**. Swap two entries and both cameras still authenticate and
+  both still publish — into each other's streams. The generator **prints which credential
+  went to which path on every run** precisely because it cannot validate what you meant.
+  That printout is the check. Read it.
+* **Never two cameras on one path.** MediaMTX accepts the second publisher, the worker
+  reads whichever frames arrive, both cameras go on looking healthy, and the count is
+  wrong with nothing reporting it. The generator refuses a repeated path and a shared
+  publish user for exactly this.
+* **The publish password cannot be percent-encoded.** It travels as `?user=&pass=` on the
+  RTMP URL, which has no other way to carry one, so `: # & = ?` and spaces are **refused**
+  rather than escaped. Letters, digits and `-_` only, twelve characters or more.
 
-1. **`counts_sacks` is `false`** on camera 2. Tick **Sacks** on the camera before starting a
-   load, or it streams a perfect picture and contributes nothing to any count.
-2. **Its truck bed is a whole-frame placeholder.** Clear it (`fixed_bed_zone: null`) or trace a
-   real one. A whole-frame bed is worse than none — see §5 — and it also silently disables
-   one of the accuracy rules, because that rule measures a sack against the width of the
-   traced bed.
+Applying a change recreates the container, so **anything publishing at that moment is
+dropped** and its tile reads Offline until it reconnects. Nothing else in the stack
+restarts. Do it deliberately, not mid-load.
+
+Full detail in [`ops/phone-over-internet.md`](phone-over-internet.md) §1b and
+[`.env.example`](../.env.example).
 
 ### One thing to know about port 1935
 
-It is open to **the whole internet**, not just to your mill. It is password-protected, so
-publishing needs the credential — but anyone may try. Restricting it to your own outbound IP is
-a one-line firewall change and it needs an address only you know; the same is true of port 80,
-which has no login at all. See `ops/DEPLOY.md` §7. This is recorded rather than changed,
-because narrowing a firewall rule on a machine somebody is about to test from is a good way to
-lock them out of it.
+On the deployed VM it is open to **the whole internet**, not just to your mill. It is
+password-protected, so publishing needs the credential — but anyone may try. Restricting
+it to your own outbound address is a one-line firewall change; the same is true of port
+80, which has no login at all. See `ops/DEPLOY.md` §7.
 
 ---
 
-## 1. What to buy
+## 1. What you need
 
-For a **network (IP) camera** such as the CP Plus CP-UNC-TA41L3C-LQ:
+Nothing here is brand-specific. Any camera that serves RTSP will do, and §3 is how you
+find its address whatever the badge on it says.
 
-| item | why |
+| Item | Why |
 | --- | --- |
-| **PoE injector** (~₹600–900) or a small **PoE switch** (~₹1,500) | one cable carries data *and* power |
+| **The camera** — any make that serves RTSP | which is almost all of them. See [`ops/camera-brands.md`](camera-brands.md) |
+| **PoE injector** (~₹600–900) or a small **PoE switch** (~₹1,500) | one cable carries data *and* power. Not needed if the camera has its own 12 V supply |
 | **Cat6 cable**, camera to injector and injector to router | Cat5e works; Cat6 costs almost the same |
-
-**A USB-Ethernet adapter cannot power the camera** — PoE is 48 V and USB gives 5 V. So an
-adapter is not a substitute for the injector or for the camera's 12 V supply.
-
-It *is*, however, a perfectly good way to carry the video: a real adapter is a real network
-interface, and RTSP over it is ordinary traffic. §2b is the whole setup written out, and it
-is a good one — plugging the camera straight into a laptop is the fastest way to a first
-count.
-
-This paragraph previously read *"There is no Ethernet-to-USB path for this camera. An adapter
-of that kind neither powers the camera nor carries RTSP."* The second half of that was simply
-wrong, and it is corrected here rather than deleted, because it would have talked somebody out
-of a setup that works.
-
-**One thing to check before you buy or trust one.** A thin lead with RJ45 on one end and USB-A
-on the other and no module in the middle is a **console/rollover cable**, not an adapter: no
-chipset, no network interface, nothing will ever appear. A real adapter is a small box
-(AX88179, RTL8153 or similar) and your laptop shows **a new network connection appear** when
-you plug it in. If no new connection appears, stop there — that is the fault.
 
 ```
   camera ──Cat6── PoE injector  (the "PoE" / "P+D" port)
@@ -205,33 +200,85 @@ you plug it in. If no new connection appears, stop there — that is the fault.
 ```
 
 Both ports are labelled on the injector and swapping them does nothing — no damage, no
-picture. Check the labels before assuming a fault.
+picture. **Check the labels before assuming a fault**; a picture that never appears and a
+tile that says Offline is exactly what swapped injector ports look like.
 
-**The zero-hardware alternative**, worth doing first if the injector has not arrived:
-an Android phone with the **IP Webcam** app. Press *Start server*, read the address off
-the bottom of its screen, and skip to step 4 with `kind: IPWEBCAM`. It proves the whole
+**A USB-Ethernet adapter cannot power the camera** — PoE is 48 V and USB gives 5 V. So an
+adapter is not a substitute for the injector or for the camera's 12 V supply. It *is*,
+however, a perfectly good way to carry the video: a real adapter is a real network
+interface, and RTSP over it is ordinary traffic. §2b is that setup written out, and it is
+the fastest route to a first count.
+
+> **Check this before you trust an adapter.** A thin lead with RJ45 on one end and USB-A
+> on the other and no module in the middle is a **console/rollover cable**, not an
+> adapter: no chipset, no network interface, nothing will ever appear. A real adapter is a
+> small box (AX88179, RTL8153 or similar) and your laptop shows **a new network connection
+> appear** when you plug it in. If no new connection appears, stop there — that is the
+> fault.
+
+**The zero-hardware alternative**, worth doing first if the injector has not arrived: an
+Android phone with the **IP Webcam** app. Press *Start server*, read the address off the
+bottom of its screen, and skip to §4 with the IP Webcam camera type. It proves the whole
 chain — network, probe, relay, browser, counting — before any cable exists.
 
 ---
 
 ## 2. Find the camera on the network
 
-Power it and give it thirty seconds.
+Power it and give it thirty seconds. Then, in rough order of how well each works:
 
-* Router admin page → *Connected devices* / *DHCP clients*, or
-* CP Plus's own **IPC Config Tool** (Windows), which finds cameras that have no DHCP
-  lease yet.
+| Method | Notes |
+|---|---|
+| **The router's admin page** → *Connected devices* / *DHCP clients* | works when the camera got a lease. The quickest thing to try |
+| **The maker's own discovery tool** | finds cameras with **no lease at all**, because it discovers by broadcast rather than by address. Dahua/CP Plus ship *ConfigTool* / *IPC Config Tool* — **used, and it worked**; Hikvision *SADP*, Axis *AXIS IP Utility*, and the Reolink and Tapo phone apps are **from vendor documentation, not used here**. **Windows-only for most makes** |
+| **ONVIF discovery** | make-independent, and it can hand you the RTSP address as well as the IP — [`ops/camera-brands.md`](camera-brands.md). Multicast, so it does not cross routers |
+| **[`ops/find-camera.sh`](find-camera.sh)** (macOS/Linux) / **[`ops/find-camera.ps1`](find-camera.ps1)** (Windows) | searches the ARP table **by MAC address**, which is what you want, because the IP moves |
 
-Note the IP. If the camera came up on a fixed factory address (often `192.168.1.108`)
-and your router hands out a different range, either set the camera to DHCP from its web
-page or put your laptop temporarily on the camera's range to reach it.
+**Search by MAC, not by address.** A camera on DHCP moves: one unit was observed on four
+different addresses in a single afternoon, because every DHCP server resets its lease
+table when it restarts or a cable is unplugged, and both happen repeatedly while a camera
+is being mounted. A hardware address does not change.
+
+```
+./ops/find-camera.sh  --mac aa:bb:cc:dd:ee:ff --subnet 192.168.1
+.\ops\find-camera.ps1 -Mac aa-bb-cc-dd-ee-ff -Subnet 192.168.1
+```
+
+The two are twins and print the same thing. **Then stop it moving:** set a static address
+in the camera — commonly *Network → TCP/IP → Mode Static* — and neither script is needed
+again.
+
+> **A camera that never answers a ping may still be there.** Some firmware ignores ICMP
+> completely while answering ARP perfectly, because ARP is how the packet gets addressed
+> at all. Both scripts read the ARP table for that reason and discard the ping replies.
+
+If the camera came up on a **fixed factory address** (Dahua and its OEMs commonly
+`192.168.1.108`) and your router hands out a different range, either set the camera to
+DHCP from its web page, or put your laptop temporarily on the camera's range to reach it —
+which is §2b.
+
+### The password is one you set, not one you find
+
+There is nothing to discover. Current firmware on most makes ships **un-activated**: the
+first visit to the camera's web page forces you to create the admin password. Older units
+accept a factory default such as `admin`/`admin` once and then force a change. A
+second-hand camera whose password nobody has needs the physical **reset** button held
+10–15 s while powered.
+
+**The page to use is the camera's own — `http://<camera-ip>` in a browser.**
+
+> **Not the maker's cloud app.** gCMOB, gDMSS, Easy4ip, Reolink and Tapo's phone apps all
+> reach the camera through the manufacturer's servers by serial number, and **none of them
+> exposes a LAN RTSP address**. They are a dead end for this, however convenient they
+> look. The exception is Tapo, where the app is where you *create* the RTSP credential —
+> but you still read the address off the camera, not the app.
 
 ---
 
 ## 2b. If the camera is plugged straight into your laptop
 
-No router in the path. This is the **fastest route to a first count** and it needs one thing
-doing by hand, which is the step everybody misses.
+No router in the path. This needs one thing doing by hand, which is the step everybody
+misses.
 
 ```
   camera ──Cat6── PoE injector ──Cat6── USB-Ethernet adapter ── laptop
@@ -239,197 +286,121 @@ doing by hand, which is the step everybody misses.
                                                           Wi-Fi still ON — you need it
 ```
 
-**Leave Wi-Fi on.** The laptop ends up on two networks at once, and that is what makes this
-work: the adapter reaches the camera, Wi-Fi reaches the VM, and `ffmpeg` reads from one and
-writes to the other. **No IP forwarding and no router configuration** — the bridging happens
-in the application, not in the kernel.
+**Leave Wi-Fi on.** The laptop ends up on two networks at once, and that is what makes
+this work: the adapter reaches the camera, Wi-Fi reaches the internet, and the stack — or
+`ffmpeg` — reads from one and writes to the other.
 
 ### Give the laptop an address, because nothing is handing them out
 
-Plugged into a router the camera is given an IP. Plugged into a laptop **nothing hands out
-addresses**, so the camera falls back to its factory static — on CP Plus (a Dahua OEM) almost
-always **`192.168.1.108`**. Your laptop has to be put on that subnet manually:
+Plugged into a router, the camera is given an IP. Plugged into a laptop **nothing hands
+out addresses**, so the camera falls back to its factory static. Your laptop has to be put
+on that subnet manually:
 
 | | |
 | --- | --- |
-| Windows | Settings → Network → *the new Ethernet adapter* → Edit IP settings → **Manual**, IPv4 on. IP `192.168.1.10`, mask `255.255.255.0`, **gateway blank** |
+| Windows | Settings → Network → *the new Ethernet adapter* → Edit IP settings → **Manual**, IPv4 on. IP `192.168.1.10`, mask `255.255.255.0`, **gateway blank**. **Not verified — written from the Windows settings UI, not run** |
 | macOS | System Settings → Network → *the new adapter* → Details → TCP/IP → Configure IPv4 **Manually**. IP `192.168.1.10`, mask `255.255.255.0`, **router blank**. By command line: `sudo ifconfig en5 192.168.1.10 netmask 255.255.255.0 up` — replace `en5`; `networksetup -listallhardwareports` names the ports, and a USB adapter is the one that appears only when the lead is plugged in. **Not verified — written from `ifconfig(8)` and `networksetup(8)`, not run on a Mac** |
-| Linux | `sudo ip addr add 192.168.1.10/24 dev <iface>` then `sudo ip link set <iface> up`. `ip -brief link` names the interfaces |
+| Linux | `sudo ip addr add 192.168.1.10/24 dev <iface>` then `sudo ip link set <iface> up`. `ip -brief link` names the interfaces. **Not verified — this host has no `ip` command installed** |
 
-Leave the gateway / router **empty**. Filling it in points the laptop's default route down a
-cable with no internet on it, and Wi-Fi stops working.
+Replace `192.168.1.x` with whatever range the camera's factory address is on.
 
-> **macOS is stricter about this than Windows.** It ranks network services in a fixed order
-> (System Settings → Network → ⋯ → Set Service Order) and sends default-route traffic to the
-> highest one that has a router. Give the camera adapter a router and it can outrank Wi-Fi,
-> which takes the machine off the internet while the relay still needs it. Leaving it blank is
-> what keeps both networks working at once.
+**Leave the gateway / router empty.** Filling it in points the laptop's default route down
+a cable with no internet on it, and Wi-Fi stops working.
 
-Then `ping 192.168.1.108`.
+> **macOS is stricter about this than Windows.** It ranks network services in a fixed
+> order (System Settings → Network → ⋯ → Set Service Order) and sends default-route
+> traffic to the highest one that has a router. Give the camera adapter a router and it can
+> outrank Wi-Fi, which takes the machine off the internet while the relay still needs it.
+> Leaving it blank is what keeps both networks working at once.
 
-> **The clash to watch for.** Home and office routers very often use `192.168.1.x` themselves.
-> If your Wi-Fi is on that range too, the two collide and traffic goes to the wrong interface.
-> Fix it from the camera's side once you are logged in: move the **camera** to an unused range
-> such as `10.10.10.108`, and set the adapter to `10.10.10.10`.
+Then ping the camera's address.
+
+> **The clash to watch for.** Home and office routers very often use `192.168.1.x`
+> themselves. If your Wi-Fi is on that range too, the two collide and traffic goes to the
+> wrong interface. Fix it from the camera's side once you are logged in: move the
+> **camera** to an unused range such as `10.10.10.108`, and set the adapter to
+> `10.10.10.10`.
 
 ### If the ping fails
 
-1. **CP Plus IPC Config Tool** (Windows; it is Dahua's *ConfigTool*). **The right tool for
-   this.** It discovers cameras by broadcast, so it finds them *even when the subnet is
-   wrong* — which on a direct link is the usual state — and it can change the camera's IP from
-   inside itself. Try this before anything else. **There is no macOS build.** On a Mac the
-   substitutes are the scripts below, or borrowing a Windows machine once to set a static
-   address on the camera and never needing the tool again.
-2. The ARP table, about a minute after powering the camera. The command differs:
-   `arp -an` on macOS, `ip neigh` on Linux (which has no `arp` on a minimal install),
-   `arp -a` on Windows. **[`ops/find-camera.sh`](find-camera.sh)** does the right one for you
-   and matches by MAC — and by MAC is how you want to search, because the address moves.
-3. `nmap -sn 192.168.1.0/24`, once the laptop is static on that range.
-   `brew install nmap` on macOS, `sudo apt install nmap` on Linux.
+1. **The maker's discovery tool**, if there is one for your make (§2). It discovers by
+   broadcast, so it finds cameras *even when the subnet is wrong* — which on a direct link
+   is the usual state — and most of them can change the camera's IP from inside the tool.
+   Try this before anything else. **Most are Windows-only.** On a Mac the substitutes are
+   the scripts below, or borrowing a Windows machine once to set a static address on the
+   camera and never needing the tool again.
+2. **The ARP table**, about a minute after powering the camera. The command differs by
+   platform — `arp -an` on macOS, `ip neigh` on Linux (which has no `arp` on a minimal
+   install), `arp -a` on Windows. [`ops/find-camera.sh`](find-camera.sh) and
+   [`ops/find-camera.ps1`](find-camera.ps1) run the right one for you and match by MAC.
+3. **`nmap -sn 192.168.1.0/24`**, once the laptop is static on that range.
+   `brew install nmap` on macOS, `sudo apt install nmap` on Linux. **Not verified — nmap
+   is not installed on this host.**
 
-### The password is one you set, not one you find
-
-There is nothing to discover. Current firmware ships **un-activated**: the first visit to the
-camera's web page forces you to create the admin password. Older units accept `admin`/`admin`
-once and then force a change. A second-hand camera whose password nobody has needs the physical
-**reset** button held 10–15 s while powered.
-
-**The page to use is the camera's own: `http://192.168.1.108` in a browser.**
-
-> **Not the cloud apps.** gCMOB, gDMSS and Easy4ip reach the camera through CP Plus's servers by
-> serial number and **never expose a LAN RTSP address**. They are a dead end for this, however
-> convenient they look.
-
-From there, carry on at §3 for the RTSP path, and use §0b's `ffmpeg` command to push it to the
-VM — the address in the `-i` argument is just the camera's own, exactly as VLC proved it.
+From here, carry on at §3.
 
 ---
 
-## 3. Get the RTSP link, and prove it before touching this system
+## 3. Get the RTSP address
 
-Open `http://<camera-ip>` in a browser and log in. The factory default is commonly
-`admin` / `admin`, and the camera will **force a password change on first login**. Set
-one and write it down — you will need it in the URL.
+**Four methods, and they are in this order for a reason.** Work down the list and stop at
+the first that answers. Almost everybody stops at step 1.
 
-> ### ⚠ Read the stream path off the camera's own page. Do not guess it, and do not sweep for it.
+### 3.1 — Read it off the camera's own page. Start here.
+
+> ### ⚠ This is the single biggest time-saver in this document.
 >
-> **This is the single biggest time-saver in this document.**
+> **The camera prints its own correct RTSP format on its own web page.** Open
+> `http://<camera-ip>`, log in, and find the page showing the RTSP **port number** — the
+> format string sits beside it.
 >
-> The documented Dahua path for CP Plus is `/cam/realmonitor?channel=1&subtype=1`. On the
-> first real camera it returned **404**. So did eleven other documented candidates —
-> **twelve paths tried, twelve 404s**, one after another, each taking a minute.
+> On the first real camera connected to this system, the **documented** address for its
+> make returned `404`. So did eleven other documented candidates — **twelve paths tried,
+> twelve refusals**, each taking a minute. The camera's own page had the right answer on
+> it the whole time.
 >
-> The path that actually worked was:
->
-> ```
-> /video/live?channel=1&subtype=1
-> ```
->
-> **The camera prints its own correct format**, on its web page under
-> **Setting → Network → Port**, beside the RTSP port. One page. Read it off there *first*
-> and the entire sweep below never happens.
->
-> (Older firmware and other documentation put this under *Setup → Network → RTSP*. If the
-> page is not where this says, look for whichever Network page shows the RTSP port number —
-> the format string sits next to it.)
+> Where that page lives, by make, is in
+> [`ops/camera-brands.md`](camera-brands.md). It is commonly *Setting → Network → Port* or
+> *Configuration → Network → Advanced*. If your camera's menus do not match, look for
+> **whichever network page shows the RTSP port number** — the format string sits next to
+> it.
 
-CP Plus is a Dahua OEM, so the stream address is *often*:
+### 3.2 — Ask the camera over ONVIF
 
-```
-rtsp://admin:YOURPASS@<camera-ip>:554/cam/realmonitor?channel=1&subtype=1
-```
+Make-independent, and it answers for the firmware in front of you rather than for the make
+in general. `GetStreamUri` is the call; the tools that make it are listed in
+[`ops/camera-brands.md`](camera-brands.md). **Not executed here** — this host has no camera
+on it.
 
-…and was not, on the camera this was measured against. Take the format from the camera.
+### 3.3 — Look up the make
 
-* `subtype=0` — main stream, full resolution
-* `subtype=1` — sub-stream, smaller
+[`ops/camera-brands.md`](camera-brands.md) — Hikvision, Dahua and its OEMs (CP Plus,
+Amcrest), Axis, Reolink, TP-Link/Tapo, Uniview and others. **One row in that table is
+verified on hardware and every other row is transcribed from vendor documentation**, and
+the table says which is which on every line. A make is a good guess and never a promise:
+the documented Dahua path failed on a Dahua OEM.
 
-**Use `subtype=1`.** The deployment VM has 4 vCPUs, and analysis is the bottleneck, not
-the network. A 1080p main stream buys nothing a sub-stream does not, and costs frame
-rate you will notice. The same is true on a laptop.
+### 3.4 — Sweep the candidates
 
-### Two settings on the camera that make a correct URL fail
+Only when you cannot get into the camera's web page at all.
 
-Both were hit on the first real camera, and both produce errors that point nowhere near the
-cause.
-
-**`RTSP over TLS`, under Setting → System → Safety → System Service.** Factory-enabled on at
-least some CP Plus firmware. With it on, the camera accepts the TCP connection on 554 and then
-**resets it the instant a plaintext RTSP request arrives** — no `401`, no `404`, no response
-line at all. In ffmpeg that surfaces as:
-
-```
-[tcp] Successfully connected to 192.168.137.50 port 554
-[rtsp] Failed reading RTSP data: Error number -10054 occurred
-```
-
-`-10054` is `WSAECONNRESET`. Nothing in it suggests TLS, and it is indistinguishable at a
-glance from a wrong password, a connection limit or a firewall. The tell is that the reset
-arrives **before any RTSP status line** — a wrong password gets you a `401`, so no response at
-all means the conversation never started.
-
-**Untick it.** This is not a workaround: `ffmpeg`, `mediamtx` and the OpenCV reader inside the
-counting workers all speak plain RTSP, and `rtsps://` is not a supported transport anywhere in
-this product. The link that actually crosses the internet — the relay in §0b — stays
-authenticated regardless.
-
-**`Digest Algorithm for Authentication`** sits on the same page and is worth knowing about for
-the same reason: it changes how credentials are answered, and getting it wrong looks like a
-password problem rather than a settings problem.
-
-**H.265 on the sub-stream, under *Setting → Camera → Video*.** **H.265 is a common factory
-default and it cannot be stream-copied into FLV**, which is the container the RTMP relay in
-§0b uses. ffmpeg exits complaining about the codec, and nothing in the message suggests the
-camera's own encoder setting is the thing to change.
-
-**Set the sub-stream to H.264 there.** That is better than re-encoding, which costs CPU on the
-relaying machine for no gain. `ops/push-camera.sh` and `ops/push-camera.ps1` both detect H.265
-in the `ffprobe` output and refuse to start rather than failing halfway, and both offer a
-re-encode switch if you cannot change the camera.
-
-> This constraint is **the relay's**, not the counting stack's. A local stack reads the RTSP
-> stream directly and H.265 is not in its way — see
-> [`docs/LOCAL-SETUP.md`](../docs/LOCAL-SETUP.md) §9a. Normalise it to H.264 anyway while you
-> are in the settings; the sub-stream is small either way.
-
-### Reading the errors in the order they arrive
-
-Each of these is *progress* over the one above it, which is the useful thing to know when you
-are staring at a terminal wondering whether you are getting closer:
-
-| what ffmpeg says | what it means | what to do |
-| --- | --- | --- |
-| `Failed reading RTSP data … -10054` | reset before any reply — RTSP is not serving plaintext | untick **RTSP over TLS** |
-| `401 Unauthorized` | RTSP works, the password did not | check it; a password with `@` must be `%40` in the URL |
-| `404 Not Found` | RTSP works, the password worked, the **path** is wrong | **read the path off the camera — *Setting → Network → Port***. Only sweep if that page is unreadable |
-| a moving `frame=` counter | it works | leave the window open |
-
-### Finding the stream path when the documented one 404s
-
-**Read it off the camera first.** *Setting → Network → Port* prints the camera's own RTSP
-format string. On the one camera this was measured on, that page said
-`/video/live?channel=1&subtype=1` and **all twelve** of the candidates below returned 404 —
-including the documented Dahua path. Sweeping found nothing that reading would not have found
-in ten seconds.
-
-Sweep only when you cannot get into the camera's web page at all — and if you are using the
-wrapper scripts, **you do not have to sweep by hand at all**:
+**If you are using the wrapper scripts you do not have to sweep by hand:**
 [`ops/push-camera.sh`](push-camera.sh) and [`ops/push-camera.ps1`](push-camera.ps1) sweep
-their own twelve-candidate list whenever the configured path returns 404, print which one
-answered, use it for that run, and tell you to pass it as `--stream-path` / `-StreamPath`
-next time. They also point you at *Setting → Network → Port* first, for the same reason this
-section does. The loops below are for when you are working without them.
+their own twelve-candidate list whenever the configured path returns `404`, print which
+one answered, use it for that run, and tell you to pass it as `--stream-path` /
+`-StreamPath` next time.
 
-**macOS / Linux:**
+By hand — **macOS / Linux**:
 
 ```bash
-# Percent-encode the password: @ becomes %40. See the warning in section 0b.
+# Percent-encode the password first: / ? # MUST be encoded. See §3d.
 for p in \
-  "/video/live?channel=1&subtype=1" \
-  "/cam/realmonitor?channel=1&subtype=0" "/cam/realmonitor?channel=1&subtype=1" \
-  "/cam/realmonitor?channel=1&subtype=2" "/Streaming/Channels/101" \
-  "/Streaming/Channels/102" "/live" "/live/ch0" "/h264/ch1/main/av_stream" \
-  "/stream1" "/video1" "/media/video1" "/11" "/12"
+  "/cam/realmonitor?channel=1&subtype=1" "/cam/realmonitor?channel=1&subtype=0" \
+  "/video/live?channel=1&subtype=1" "/video/live?channel=1&subtype=0" \
+  "/Streaming/Channels/102" "/Streaming/Channels/101" \
+  "/axis-media/media.amp" "/h264Preview_01_sub" "/h264Preview_01_main" \
+  "/stream2" "/stream1" "/media/video2" "/media/video1" \
+  "/live" "/live/ch0" "/h264/ch1/main/av_stream" "/video1" "/videoMain" "/live.sdp"
 do
   if out=$(ffprobe -v error -rtsp_transport tcp -timeout 5000000 \
              -show_entries stream=codec_name,width,height -of csv=p=0 \
@@ -439,15 +410,16 @@ do
 done
 ```
 
-**Windows:**
+**Windows**:
 
 ```powershell
 $paths = @(
-  "/video/live?channel=1&subtype=1",
-  "/cam/realmonitor?channel=1&subtype=0", "/cam/realmonitor?channel=1&subtype=1",
-  "/cam/realmonitor?channel=1&subtype=2", "/Streaming/Channels/101",
-  "/Streaming/Channels/102", "/live", "/live/ch0", "/h264/ch1/main/av_stream",
-  "/stream1", "/video1", "/media/video1", "/11", "/12"
+  "/cam/realmonitor?channel=1&subtype=1", "/cam/realmonitor?channel=1&subtype=0",
+  "/video/live?channel=1&subtype=1", "/video/live?channel=1&subtype=0",
+  "/Streaming/Channels/102", "/Streaming/Channels/101",
+  "/axis-media/media.amp", "/h264Preview_01_sub", "/h264Preview_01_main",
+  "/stream2", "/stream1", "/media/video2", "/media/video1",
+  "/live", "/live/ch0", "/h264/ch1/main/av_stream", "/video1", "/videoMain", "/live.sdp"
 )
 foreach ($p in $paths) {
   $u = "rtsp://admin:PASSWORD@CAMERA_IP:554$p"
@@ -457,26 +429,173 @@ foreach ($p in $paths) {
 }
 ```
 
-`/video/live?channel=1&subtype=1` is first in both lists because it is the one that has
-actually been seen to work on this hardware. Percent-encode the password. Whatever prints
-`WORKS` is the path; pass it as `--stream-path` to `ops/push-camera.sh`, or `-StreamPath` to
-`ops/push-camera.ps1`.
+Whatever prints `WORKS` is the path. The list is wider than the scripts' twelve — it adds
+Axis, Reolink, Foscam and Vivotek shapes, which the scripts do not carry.
 
-### Prove it in VLC first
+**The `ffprobe` invocation above was executed here** against an unroutable address, which
+confirms these flags are accepted by this build and that it exits non-zero rather than
+hanging. The **loops around it** have not been run against a camera, because there is no
+camera on this host.
 
-*Media → Open Network Stream →* paste the URL. If VLC shows the picture, the URL is
-correct and any later failure is this system's problem rather than yours. If VLC cannot
-open it, nothing downstream will either, and no amount of retrying in the dashboard
-changes that.
+### 3b. Which stream, and prove it before touching the dashboard
 
-This step exists because it separates two faults that look identical from the
-dashboard, and one of them is not ours.
+**Use the camera's second (smaller) stream, not its main one.** Looking at the picture is
+the slow part, not carrying it — measured, and §7 has the figures. A 1080p main stream
+costs frame rate you will notice and buys nothing a smaller stream does not.
+
+Then prove the address outside this system, which separates two faults that look identical
+from the dashboard and one of which is not ours:
+
+```bash
+ffprobe -v error -rtsp_transport tcp -timeout 8000000 \
+  -select_streams v:0 -show_entries stream=codec_name,width,height -of default=nw=1 \
+  "rtsp://admin:PASSWORD@<camera-ip>:554/<stream-path>"
+```
+
+Executed here against an unroutable address, to show what a clean failure looks like:
+
+```
+$ ffprobe -v error -rtsp_transport tcp -timeout 3000000 -select_streams v:0 \
+    -show_entries stream=codec_name,width,height -of default=nw=1 \
+    "rtsp://admin:EXAMPLE%40pass@192.0.2.1:554/Streaming/Channels/102"
+[tcp @ 0x…] Connection to tcp://192.0.2.1:554?timeout=3000000 failed: Connection refused
+rtsp://admin:EXAMPLE%40pass@192.0.2.1:554/Streaming/Channels/102: Connection refused
+$ echo $?
+1
+```
+
+Working, it prints `codec_name`, `width` and `height` instead. **VLC does the same job with
+no terminal** — *Media → Open Network Stream*, paste the URL. If VLC shows a picture, the
+address is right and any later failure belongs to this system.
+
+> **`ffprobe` echoes the URL, password included, into its own error text** — visible in the
+> transcript above. Do not paste that line into a chat or a ticket without deleting the
+> credential. `ops/push-camera.sh` masks it before printing; a command you type yourself
+> does not.
+
+### 3c. Settings on the camera that break a correct address
+
+Every one of these produces an error that points nowhere near the cause. The first two
+were **hit on real hardware**; the rest are the same class of problem and are marked.
+
+**Transport-layer encryption on the RTSP port.** On Dahua and its OEMs this is
+**`RTSP over TLS`**, under *Setting → System → Safety → System Service*, and it is
+**factory-enabled on at least some firmware** — measured. Other makes call it *HTTPS
+only*, *secure RTSP* or *RTSPS*. With it on, the camera accepts the TCP connection on 554
+and then **resets it the instant a plaintext RTSP request arrives** — no `401`, no `404`,
+no response line at all:
+
+```
+[tcp] Successfully connected to <camera-ip> port 554
+[rtsp] Failed reading RTSP data: Error number -10054 occurred
+```
+
+`-10054` is `WSAECONNRESET`. Nothing in it suggests encryption, and it is indistinguishable
+at a glance from a wrong password, a connection limit or a firewall. **The tell is that the
+reset arrives before any RTSP status line** — a wrong password gets you a `401`, so no
+reply at all means the conversation never started.
+
+**Untick it.** This is not a workaround: `ffmpeg`, `mediamtx` and the OpenCV reader inside
+the counting workers all speak plain RTSP, and **`rtsps://` is not a supported transport
+anywhere in this product**. The link that crosses the internet — the relay in §0b — stays
+authenticated regardless.
+
+**H.265, commonly on by default.** *Setting → Camera → Video* on Dahua-style menus; the
+video or encode page on any make. Measured on the first real camera and true of many:
+**H.265 is a common factory default and it cannot be stream-copied into FLV**, which is
+the container the relay in §0b uses. `ffmpeg` exits complaining about the codec and nothing
+in the message suggests the camera's own encoder setting is the thing to change.
+
+Set the second stream to **H.264** there. That is better than re-encoding, which costs CPU
+on the relaying machine for no gain. Both push scripts detect H.265 in the `ffprobe` output
+and refuse to start rather than failing halfway, and both offer a re-encode switch if you
+cannot change the camera.
+
+> **This constraint is the relay's, not the counting stack's.** A local stack reads the
+> RTSP stream directly and H.265 is not in its way. Normalise it to H.264 anyway while you
+> are in the settings; the second stream is small either way.
+
+**A non-standard RTSP port.** Plenty of installs move RTSP off 554 — and some firmware
+ships it elsewhere. **Put the port in the URL**: `rtsp://user:pass@<ip>:8554/<path>`. This
+works and needs no other change, because **an RTSP address is used exactly as typed**:
+nothing in this system rewrites it, adds a port to it, or probes anything but it. The
+camera's own page prints the port beside the format string (§3.1), which is the same page
+and the same reason.
+
+**Digest versus basic authentication.** *From vendor documentation, not measured here.*
+Cameras offer both, and some firmware lets you switch — on Dahua-style menus it sits on
+the same *System Service* page as the TLS setting, as *Digest Algorithm for
+Authentication*. Getting it wrong looks like a password problem rather than a settings
+problem: you get `401` with a correct password. `ffmpeg` and the OpenCV reader handle both,
+so this is usually only worth touching if a correct password keeps returning `401`.
+
+**A concurrent-connection limit.** *From vendor documentation, not measured here.* Many
+cameras serve only a handful of RTSP clients at once — often two to four on the second
+stream. So VLC left open on your desk, plus a colleague's phone app, plus the relay, plus
+the stack, is enough to exhaust it. The symptom is a stream that worked yesterday failing
+now, or working for one viewer and not the next, with no setting having changed. **Close
+VLC and the phone apps before deciding the camera is broken**, and prefer one relay
+feeding the stack over several clients each pulling from the camera.
+
+**A camera that has been knocked.** Not a setting, but it belongs in the same list: moving
+the camera invalidates the traced bed (§5), and the dashboard will say **"Poor Camera View
+— Counting Accuracy May Be Affected"** while still showing a picture. A knocked camera
+looks healthy at a glance. Re-trace the bed after any physical work on the mount.
+
+### 3d. Passwords in a URL: what actually breaks, measured
+
+The credentials go in the URL, so URL punctuation in a password is a real trap. **Measured
+on this host** — Python 3.11.15's URL parser (which the backend uses) and ffmpeg 6.1.1:
+
+| A password containing | What happens | Verdict |
+|---|---|---|
+| **`/`** | **breaks outright.** ffmpeg: `Port missing in uri` → `Invalid argument`. The parser: the host becomes `admin` and the password is lost entirely | **must be encoded** |
+| **`?`** | **breaks outright.** Host becomes `admin`, password lost, path empty | **must be encoded** |
+| **`#`** | **breaks outright.** Host becomes `admin`, password lost, path empty | **must be encoded** |
+| **`@`** | **survived on both.** Both parsers split at the *last* `@`, so the host came back correct | encode it anyway |
+| **`:`** | survived on both | encode it anyway |
+
+```
+$ ffprobe … "rtsp://admin:EX/pass@192.0.2.1:554/Streaming/Channels/102"
+[tcp @ 0x…] Port missing in uri
+rtsp://admin:EX/pass@192.0.2.1:554/Streaming/Channels/102: Invalid argument
+```
+
+> **This corrects what this document used to say.** It previously stated that a `@` in the
+> password *"splits the URL at the wrong place"* and gave a worked example of the host
+> coming back wrong. Measured here, that is **not** what this ffmpeg build or this Python
+> parser does — both split at the last `@` and both got the host right. It is corrected
+> rather than deleted because the *advice* was right for the wrong reason: percent-encode
+> the password. `/`, `?` and `#` genuinely destroy the URL, and not every RTSP client in
+> the world splits at the last `@`.
+
+**Encode `: / ? # @ %`** — the same table `.env.example` gives for `DATABASE_URL`, for the
+same reason. `@` → `%40`, `/` → `%2F`, `?` → `%3F`, `#` → `%23`, `:` → `%3A`, `%` → `%25`.
+Verified here: `EXAMPLE@pass` → `EXAMPLE%40pass`, round-tripped through a URL parser back
+to host `192.0.2.10`, port `554`, username `admin`.
+
+`ops/push-camera.sh` and `ops/push-camera.ps1` do this for you. **The simplest fix is a
+password with no punctuation in it at all** — letters and digits, and long.
+
+### 3e. Reading the errors in the order they arrive
+
+Each of these is *progress* over the one above it, which is the single most useful thing to
+know when you are staring at a terminal wondering whether you are getting closer.
+
+| What you see | What it means | What to do |
+| --- | --- | --- |
+| `Port missing in uri` / `Invalid argument` | the URL never parsed — punctuation in the password | §3d. Encode `/ ? #` |
+| connection **refused** | the host is there and **nothing is serving on that port** | check the RTSP port, and that RTSP is switched on in the camera |
+| nothing at all until the timeout | the address is not reachable **from where you are asking** | §0. This is the mill-LAN-versus-data-centre case |
+| reset with **no RTSP reply at all** (`Failed reading RTSP data`, `-10054` on Windows) | RTSP is not serving plaintext | untick the encryption setting — §3c |
+| **`401 Unauthorized`** | RTSP works, the password did not | check it; encode the punctuation (§3d). If it is definitely right, see digest-versus-basic in §3c |
+| **`404 Not Found`** | RTSP works, the password worked, **the path is wrong** | read the path off the camera's own page — §3.1. Sweep only if that page is unreachable |
+| a codec complaint from `ffmpeg -c:v copy` | the camera is sending H.265 into the relay | §3c. Set the second stream to H.264 |
+| a moving **`frame=`** counter, or `ffprobe` printing `codec_name`/`width`/`height` | **it works** | go to §4 |
 
 ---
 
 ## 4. Add it
-
-Open the dashboard. Then:
 
 1. **Settings → Loading points → + Add** — or reuse an existing point. A camera has to
    belong to one.
@@ -485,95 +604,124 @@ Open the dashboard. Then:
    type just `192.168.x.x:8080` — the address, nothing else. It tries `/video`, then
    `/videofeed`, then the RTSP endpoint, and tells you which one answered.
 4. Pick the loading point.
-5. Save. **It opens a real connection before storing anything.** A refusal names what
-   it tried and what to do about it — "nothing is listening, press Start server on the
-   phone" is a different message from "something answered but not with video", because
-   they have different fixes.
+5. Save.
 
-**It takes about ten seconds and the box says how long.** Saving a camera is a probe, not
-a save: the server opens the stream, waits up to 8 s for a picture, and if none comes
-dials the address once more to work out why. The box counts the seconds and states the
-worst case, so a long wait is not the same thing as a hang. It is not stuck; wait for it.
+**Saving is a probe, not a save.** The server opens a real connection before storing
+anything: it waits up to 8 s for a picture and, if none comes, dials the address once more
+to work out why. The box counts the seconds and states the worst case, so **a long wait is
+not a hang.** Roughly ten seconds. Wait for it.
 
-**For a CCTV camera the refusal now says which of three things happened**, and they need
-three different actions:
+**The refusal says which of three things happened**, and they need three different actions:
 
-| what you read | what it means | what to do |
+| What you read | What it means | What to do |
 | --- | --- | --- |
-| *this server cannot reach that address at all* | no reply of any kind came back. The address is almost certainly correct and simply not reachable from a data centre | **§0b above.** Push the stream to the VM; nothing about the camera needs changing |
+| *this server cannot reach that address at all* | no reply of any kind came back. The address is almost certainly correct and simply not reachable from where the stack is standing | **§0.** Either run the stack on the camera's network, or push the stream to it — §0b. Nothing about the camera needs changing |
 | *refused the connection* | the host IS there and nothing is serving on that port | check the camera's RTSP port, and that RTSP is switched on in the camera |
 | *something IS listening there* | the address and port are right and what came back was not a readable stream | check the username, password and the stream path after the host |
 
-The first of those is the one a mill LAN produces, and before this it read the same as a
+The first of those is what a mill LAN produces, and before this it read the same as a
 mistyped password — which sent the first person who tried it to check a password that was
 never wrong.
 
-**The one field that will catch you: `counts_sacks` defaults to `false`.**
-
-A camera saved without it streams a picture, appears healthy, shows a live tile — and
-contributes **nothing** to any load's count. The camera already on the pilot VM is in
-exactly that state. If you are adding through the API rather than the screens, send it:
+**The one field that will catch you: `counts_sacks` defaults to `false`.** A camera saved
+without it streams a picture, appears healthy, shows a live tile — and contributes
+**nothing** to any load's count. Tick **Sacks** on the camera. If you are adding through
+the API rather than the screens, send it:
 
 ```json
 {"name":"Unload North CCTV","area_id":1,
- "stream_url":"rtsp://admin:PASS@10.0.0.42:554/cam/realmonitor?channel=1&subtype=1",
+ "stream_url":"rtsp://admin:EXAMPLE%40pass@192.0.2.10:554/Streaming/Channels/102",
  "kind":"RTSP","counts_sacks":true,"is_primary":true}
 ```
 
 `is_primary: true` demotes whatever was primary before, which is what you want when
-replacing a test camera. Unknown keys are refused with a 422 naming the key, so a typo
-cannot silently do nothing.
+replacing a test camera and is **not** what you want when adding a second camera to the
+same bed — §7. Unknown keys are refused with a `422` naming the key, so a typo cannot
+silently do nothing.
 
-**On credentials in the URL:** the system stores them because an RTSP camera will not
-open without them, but it never prints them back. A refusal quotes the address with the
-username and password replaced, so a password cannot leak into a response body or a log
-line. That was a real defect, fixed and tested.
+**On credentials in the URL:** the system stores them because an RTSP camera will not open
+without them, but it never prints them back. A refusal quotes the address with the username
+and password replaced, so a password cannot leak into a response body or a log line. That
+was a real defect, fixed and tested.
 
 ---
 
 ## 5. Trace the truck bed — the step that decides everything
 
 **Do this before the first load.** A camera with no traced bed counts **zero**, because
-the counting region is otherwise derived from a detected vehicle, and the shipped
-detector has no vehicle class at all.
+the part of the picture the count happens in is otherwise worked out from a detected
+vehicle, and the shipped detector has no vehicle class at all.
 
-Measured on real mill footage: sack boxes on **1,770 of 1,775 frames** at 0.84–0.92
-confidence, and a final count of **0**. Nothing was wrong with the camera, the network
-or the detector.
+Measured on real mill footage: sack boxes found on **1,770 of 1,775 frames** at 0.84–0.92
+confidence, and a final count of **0**. Nothing was wrong with the camera, the network or
+the detector.
 
-A live load that closes at zero for this reason now says so on its own record. That is
-a report, not a fix — the count is still zero.
+A live load that closes at zero for this reason now says so on its own record. That is a
+report, not a fix — the count is still zero.
+
+### There is no screen for this yet
+
+Stated plainly because it is the step most likely to stop somebody: **the dashboard has no
+bed-tracing screen.** It is an API call, and the frontend deliberately removed its
+half rather than leaving a button that implied a screen existed.
+
+```
+PUT /api/cameras/<id>/calibration
+{
+  "loading_zone":   [[0.05,0.30],[0.95,0.30],[0.95,0.97],[0.05,0.97]],
+  "bed_band":       {"y1": 0.40, "y2": 0.90},
+  "fixed_bed_zone": [[0.08,0.35],[0.92,0.35],[0.94,0.95],[0.06,0.95]]
+}
+```
+
+Coordinates are **fractions of the frame, 0 to 1** — `0,0` top-left, `1,1` bottom-right —
+not pixels, so a bed traced once survives the camera changing resolution. Pixel values are
+refused. Read the numbers off a still from the camera: the picture is on the camera's own
+page in the dashboard.
+
+`fixed_bed_zone` is the truck bed drawn directly, and it is what you want where **the
+camera looks down into the bed and the truck fills the frame** — nothing vehicle-shaped
+exists to detect there, so the derived version is degenerate every frame and the camera
+counts zero with a perfect detector. Leave it out where the **whole truck is visible**,
+which is better in that case because the counting then follows a truck that parks
+differently each time.
+
+Refusals here are specific and worth reading. A bed too small to hold a sack is refused
+with the measurement in it, in the server's own words — *"the loading zone covers 812 px²
+of a 1920x1080 frame — too small to contain a sack, so the camera would count nothing"* —
+rather than stored and silently counting zero.
 
 ### A bed that is the whole frame is worse than no bed
 
-The camera on the pilot VM has a `fixed_bed_zone` of
-`[[0.02,0.02],[0.98,0.02],[0.98,0.98],[0.02,0.98]]` — **the entire picture**, byte-identical
-to its watched region. Somebody stored a placeholder to get past the form.
-
-It is worse than leaving it empty, for two reasons that are easy to miss:
+A `fixed_bed_zone` of `[[0.02,0.02],[0.98,0.02],[0.98,0.98],[0.02,0.98]]` is **the entire
+picture**. Somebody stored a placeholder to get past the form. It is worse than leaving it
+empty, for two reasons that are easy to miss:
 
 * **It silences the diagnostics.** A load that counts zero is explained when *no bed was
-  traced* — and one is traced here. Or when *the bed sits outside the watched part* — and
-  here they are the same shape. So a zero on that camera is still a **silent** zero,
-  which is the exact failure the explanation was built to remove.
-* **It disables automatic load start.** Any zone of three or more points makes the system
-  treat the camera as pointed into a bed, so the loading point reports
+  traced* — and one is traced here. Or when *the bed sits outside the part of the picture
+  the camera watches* — and here they are the same shape. So a zero on that camera is
+  still a **silent** zero, which is the exact failure the explanation was built to remove.
+* **It stops loads starting on their own.** Any bed of three or more points makes the
+  system treat the camera as pointed into a bed, so the loading point reports
   `auto_sessions_possible: false` even with "start a load on its own" switched on.
 
 Clear it by sending `fixed_bed_zone: null` — omitting the field does the same thing — or
-trace a real one. Do not leave a rectangle covering the frame.
+trace a real one. **Do not leave a rectangle covering the frame.**
 
 ### Trace it generously
 
-Take in the tailgate and the approach to it, not just the deck. Err outward.
+Take in the tailgate and the approach to it, not just the deck. **Err outward.**
 
-The reason is measured. On footage where the bed was traced tightly, the carries that
-went **uncounted** spent **0–3 frames** with their box centre inside the traced bed. The
-carries that **counted** spent **14–45**. Same detector, same confidence, same clip —
-the difference was entirely the shape.
+The reason is measured. On footage where the bed was traced tightly, the carries that went
+**uncounted** spent **0–3 frames** with their box centre inside the traced bed. The carries
+that **counted** spent **14–45**. Same detector, same confidence, same clip — the
+difference was entirely the shape.
 
-On one clip, re-tracing the bed **4% higher** lifted recall from 0.42 to 0.50 with no
-code change at all. This one choice is worth more than every threshold in the system.
+On one clip, re-tracing the bed **4% higher** lifted recall from 0.42 to 0.50 with no code
+change at all. **This one choice is worth more than every threshold in the system.**
+
+And re-trace it after any physical work on the mount: a knocked camera invalidates the bed
+under it, and the picture still looks fine.
 
 ---
 
@@ -584,54 +732,298 @@ code change at all. This one choice is worth more than every threshold in the sy
 2. **Start loading.**
 3. Watch the count. It should move within a second or two of a sack going on.
 
----
+### What to expect, none of which is a fault
 
-## What to expect, none of which is a fault
-
-| what you see | why |
+| What you see | Why |
 | --- | --- |
 | The picture updates about **1–2 times a second** | it shows the *analysed* rate, not the camera's. Measured on 4 vCPU: 1.2 fps at 320×240, 0.38 at 640×360. A smooth 25 fps picture with a count derived from 1 fps would be the dishonest option |
-| **"Quality below what we recommend"** | any stream under 1920×1080, and any MJPEG stream, because MJPEG carries no frame rate and inventing one would be an accuracy claim |
+| **"Below recommended quality — accuracy not warranted"** | any stream under 1920x1080, and any MJPEG stream, because MJPEG carries no frame rate and inventing one would be an accuracy claim |
 | A phone always shows below the quality floor | same reason. It still counts |
+| **"Analysing at N fps — only 1 look per sack, counts may be low (needs 4 fps)"** | honest and important. §7 — this is what adding cameras costs |
 | The count moves in steps, not smoothly | a sack is counted once, when it settles on the bed — not while it is in the air |
 
 ---
 
-## When it does not work
+## 7. More than one camera
 
-Work down this list. Each step separates two faults that look the same from the screen.
+Several cameras are supported and are a deliberate feature, not a workaround. **They are
+not free**, and the cost is frame rate.
 
-1. **VLC cannot open the URL** — the camera or the URL, not this system. Recheck the
-   password and the path in the camera's own web page.
-2. **The dashboard refuses to save the camera** — read the message. It names every
-   address it tried and what each one did. "Nothing is listening" means the port is
-   shut; "answered but not with video" means the path is wrong.
-3. **The tile says Offline** — the worker cannot reach the camera *now*, even though it
-   could when you saved it. Check power and cable first; a PoE injector with the ports
-   swapped gives exactly this.
-4. **A picture, but the count stays at zero** — almost always the truck bed. Open the
-   load's own page: if the bed was never traced, it now says so in plain words. Trace it
-   and run another load.
-5. **A picture and a count that is too low** — the bed again, but traced too tightly.
-   See step 5. This is the common case and it is not a detector problem.
-6. **A count that is too high** — the standing pile on a part-loaded truck being counted
-   as sacks. Known, measured, and not yet solved: on one clip four of nine counts were
-   the pile. Correct the load from its own page; corrections are visible, never silent,
-   and the counted figure stays beside the corrected one.
+### The two flags are separate, and neither is overloaded
+
+| Flag | The question it answers | How many per loading point |
+|---|---|---|
+| **`counts_sacks`** | does *this* camera's sack tally count towards the load it is watching | **any number.** Several cameras in one loading point may have it set, and that is the feature |
+| **`is_primary`** | whose picture is this loading point's main view | **exactly one** |
+
+Overloading one flag with both would mean a site could not start cross-checking a count
+without also moving the picture on the dashboard, and could not choose which picture to
+show without changing which cameras count. **The two decisions are made by different
+people for different reasons** — which is why one primary per loading point is a rule and
+several counting cameras is not.
+
+Setting `is_primary: true` on a camera **demotes whatever was primary before**,
+automatically. So when you add a second camera to a bed that already has one, leave
+`is_primary` alone and set `counts_sacks: true`:
+
+```json
+{"name":"Unload North — tailgate view","area_id":1,
+ "stream_url":"rtsp://admin:EXAMPLE%40pass@192.0.2.11:554/Streaming/Channels/102",
+ "kind":"RTSP","counts_sacks":true}
+```
+
+### Two cameras over one bed is a cross-check, not a mistake
+
+This is worth stating because it looks like double counting and is not.
+
+Each counting camera keeps **its own tally** for the load. The load's figure is the
+**highest** of them, never their sum. The reason is a fact about how cameras fail: a camera
+undercounts when a sack passes behind a worker or leaves the frame early, and **a camera
+does not invent a sack that was never carried.** So a disagreement is nearly always one
+camera having missed something, and the higher figure is the one closer to the truth.
+
+The lower figure is shown anyway, with the gap named, on the load's own page and on the
+live card. **A widening gap is how a mill learns a camera needs moving.**
+
+Three consequences worth knowing before you look at a screen and think something is wrong:
+
+* **With one counting camera the cross-check panel renders nothing at all.** A panel
+  listing a single camera would imply a comparison that never happened.
+* **An operator's own correction outranks every camera.** A person who counted by hand and
+  decided is rank 1; the highest camera tally is rank 2.
+* **The raw event total is not the number of sacks on the truck** where two cameras count.
+  Two cameras each commit their own +1 for one physical sack, and the resolution to one
+  figure happens when the figure is read, not when the events are written. Every screen
+  shows the resolved figure. If you are reading the database directly, this is the one
+  place to be careful.
+
+Cameras that do **not** count still earn their place: they run full detection and tracking
+for the picture, for corroboration and for health, and their own uncertainty conditions
+still raise against the same load.
+
+### What it costs: frame rate, and more than you would guess
+
+**Measured on 4 vCPU: 2.08 analysed frames a second with one camera, and 0.47 with two.**
+
+More than the halving you would expect, because the cameras contend for the same CPU.
+
+> **The provenance of those two figures, stated plainly.** They were supplied to this
+> document as measurements and are **not** recorded in `GATES.md` or
+> `docs/release-notes.md`, unlike every other number in this file — so there is no commit
+> behind them in this repository. The *direction* is corroborated by the figures that are
+> recorded: 1.2 fps at 320×240 and 0.38 at 640×360 on the same 4 vCPU, and 3.6 fps at
+> 1280×720 on a 16 vCPU host with one model, dropping to 2.1 fps with two models running.
+> Treat the exact numbers as indicative and **measure on your own hardware** — the
+> low-frame-rate banner on each camera's tile states that camera's own analysed rate, so
+> this is a thing you can check rather than trust.
+
+What that means in practice, because a frame rate is not self-explanatory:
+
+The system needs about **4 analysed frames a second** to follow a dropping sack. Below
+that the tracker starts losing sacks between frames and **the count drifts down** — which
+is why the dashboard says *"Analysing at 2.1 fps — only 1 look per sack, counts may be low
+(needs 4 fps)"* rather than quoting you a rate. At 2.08 fps that banner is already up. At
+0.47 fps it is up and the number under it is further from the truth.
+
+**So adding a camera is a throughput decision, not a free improvement.** Three ways to buy
+the frame rate back, in the order they are worth trying:
+
+| | |
+|---|---|
+| **Use each camera's second (smaller) stream** | free, and the single biggest win. §3b |
+| **More CPU** | measured on a 16 vCPU host, one camera at 1280×720: **275 ms a frame — 3.6 fps** with the sack model alone, and 470 ms — 2.1 fps — with a second model running. Cores are the thing this is short of |
+| **A GPU** | not currently available on the deployed subscription — every GPU family in that Azure region shows a quota of zero. On a local machine with an NVIDIA card, [`docs/LOCAL-SETUP.md`](../docs/LOCAL-SETUP.md) §4.6 |
+
+**Two cameras on a 4 vCPU box is below what this system needs to count accurately.** That
+is not an argument against a second camera — it is an argument for sizing the machine to
+the number of cameras before mounting them.
+
+### A detector per camera
+
+Which sack detector a camera runs is a **per-camera** choice, not an installation-wide one,
+because a detector fine-tuned on one camera is sharper there and close to blind elsewhere.
+
+Measured on one site's own 148 s clip, 50 frames sampled: the general default put **82% of
+its detections on the static background stack**, and 76% of those reappeared in the same
+place three seconds later — while the model fine-tuned on that camera put **0%** there, and
+ran in ~54 ms against ~296 ms. Sharper *and* five times faster, on that camera.
+
+Leave it unset to follow the site-wide setting, which is what you want until you have
+fine-tuned something. Set it per camera with `detect_model`; a name that is not installed
+is refused with a `422` **naming the detectors that are**, so a typo cannot quietly leave
+the camera on the wrong model. `GET /api/detectors` lists them with what is measured about
+each.
+
+Which **categories** a camera watches is per-camera in the same way (`detect_categories`).
+Unset means every category; an explicitly empty list means count nothing, which is a
+decision somebody made rather than a default.
+
+### One ingest path per camera, if you are relaying
+
+Covered in §0b: `MTX_INGEST_PATHS` is a list, the credentials are positional, and **two
+cameras must never share one path** — MediaMTX accepts the second publisher, the worker
+reads whichever frames arrive, both cameras go on looking healthy, and the count is wrong
+with nothing reporting it.
+
+**Name a path after its slot, not after what is plugged into it.** `phone/live` has a CCTV
+camera on it on the deployed stack today, and renaming a path drops whatever is publishing
+to it.
 
 ---
 
-## What this system does not yet do, stated plainly
+## 8. When it does not work
 
-* **Accuracy is not certified.** NFR-204 asks for 0.97. Measured on two real clips:
-  one gave 9 of 9; the other gave 6 counts where 12 sacks were carried. The number of
-  sacks *found* is the weak half, and it is a bed-tracing problem more than a detector
-  problem.
-* **No real camera had been connected when this was written.** Both camera kinds are
-  proven against faithful local servers, including credentialed RTSP against mediamtx.
-  Your camera is the first.
-* **The dashboard has no login**, and on the pilot VM port 80 answers the whole
-  internet. Restricting it to your own network needs your source IP — see
+Every camera-relevant failure this product has, what the operator sees, and what to do.
+The full audit of all 68 failure paths — including the ones with no camera in them — is
+[`docs/failure-messages.md`](../docs/failure-messages.md); this is the camera half of it,
+turned into actions.
+
+### First: work down the ladder
+
+Each step separates two faults that look the same from the screen.
+
+1. **VLC or `ffprobe` cannot open the URL** — the camera or the address, not this system.
+   §3, and the error ladder in §3e.
+2. **The dashboard refuses to save the camera** — read the message. It names every address
+   it tried and what each one did, and it distinguishes *cannot reach at all* from
+   *refused* from *something answered but not with video*. §4.
+3. **The tile says Offline** — the worker cannot reach the camera *now*, even though it
+   could when you saved it. See the table below: "Offline" has more than one cause and they
+   are not all the camera.
+4. **A picture, but the count stays at zero** — almost always the truck bed. Open the
+   load's own page: if the bed was never traced, it says so in plain words. §5.
+5. **A picture and a count that is too low** — the bed again, traced too tightly (§5), or
+   the frame rate (§7). Each has its own surface: the **load's page** names a bed problem,
+   the **camera's tile** names a frame-rate one.
+6. **A count that is too high** — the standing pile on a part-loaded truck being counted
+   as sacks. Known, measured, not yet solved: on one clip four of nine counts were the pile.
+   Correct the load from its own page; corrections are visible, never silent, and the
+   counted figure stays beside the corrected one.
+
+### What each sentence on the screen actually means
+
+The camera tile and the camera's own page show the server's sentences verbatim. These are
+the ones you will meet:
+
+| What the screen says | What it means | What to do |
+|---|---|---|
+| **"Camera Offline — Sack Count May Be Incomplete"** | the picture has stopped arriving | Power and cable first. **A PoE injector with the ports swapped gives exactly this** (§1). Then the camera's own page: if that loads, the fault is between the camera and the stack, not in the camera |
+| **"Waiting for the camera to start — no video yet"** | **not an outage.** The stream server answered and nothing is publishing to it | Press *Start server* on the phone, or start the relay (§0b). Do not go looking for a network fault — this sentence exists specifically to stop that |
+| **"No worker is processing this camera — nothing is being counted"** | the stream may be fine; **nothing is decoding it** | A service to restart, not a cable to chase. This appears alongside the offline sentence rather than instead of it, because both can be true |
+| **"Analysing at N fps — only M looks per sack, counts may be low (needs 4 fps)"** | the camera is online and sharp and **being looked at too slowly to follow a dropping sack.** The count drifts down | §7. Use the smaller stream, or add CPU, or run fewer cameras on this box |
+| **"Below recommended quality — accuracy not warranted"** | the stream is under 1920x1080, or is MJPEG | Nothing, unless you want the accuracy claim. It still counts. A phone always shows this |
+| **"Poor Camera View — Counting Accuracy May Be Affected"** | lens blocked, blurred, dark, **or the camera has been knocked** | Look at the lens. If it was knocked, **re-trace the bed** — the old one no longer lines up with the picture (§5). This one shows a picture with a green dot, so it is easy to miss |
+| **A sentence naming a missing detector, a bad `config.yaml`, or a database it cannot reach** | the worker could not start, and the reason is **not** the camera | Fix what the sentence names. It is shown in place of "Camera Offline" precisely because "Camera Offline" is a false claim about a camera sitting there perfectly reachable, and it sent somebody to the cable and the switch |
+| **"The camera stopped sending — trying again"** | the picture dropped and the browser is retrying | Nothing. It does retry |
+| **"The cameras could not be read: …"**, with a **Try again** button | the dashboard could not reach the backend | Try again. If it persists, the backend, not the camera |
+| ***Start a load* greyed out** | it names which of three reasons: no camera on this loading point, the camera is offline, or a load is already open here | Three different fixes — add a camera in Settings, go and look at the camera, or finish the load that is open |
+| **A refusal naming a bed too small to hold a sack**, with the measurement in it | the traced bed, or the bed band, is too small for the count to ever happen in | §5. Re-trace it, more generously than feels necessary |
+
+### Things that fail silently — worth knowing exist
+
+Honesty about the gaps, from the audit. These are the cases where the screen will *not*
+tell you, so they are worth a periodic look:
+
+* **A count that failed to be written** raises an internal alert and **no screen reads
+  it**. The sack was counted, the write failed, and the total is low by one with nothing
+  saying so. Rare, and there is no operator action — it is recorded here so a total that is
+  low by one is not a mystery.
+* **A duplicate count suppressed** by the engine, and **a presence sighting that could not
+  be recorded**, are the same shape: honest internally, silent on screen.
+* **The database or Redis being down** is reported on a health endpoint **no screen
+  renders**. What you *will* see is loads failing to read and counts marked stale, which is
+  honest about the symptom and does not name the cause.
+* **Two publishers on one relay path** (§0b) is a wrong count that nothing reports. This is
+  the one on the list you can actually prevent, by never sharing a path.
+
+### Deciding whether it is your camera or this system
+
+One rule, and it saves the most time:
+
+> **If VLC on the same machine as the stack can open the URL and the dashboard cannot, it
+> is this system.** If VLC cannot open it either, it is the camera, the address or the
+> network — and no amount of retrying in the dashboard changes that.
+
+The *same machine* matters. VLC on your laptop proving a URL says nothing about whether a
+server in a data centre can reach it. That is §0.
+
+---
+
+## 9. Worked examples
+
+The general case is above. These are the specific ones, kept because a real transcript is
+worth more than a generalisation — and put here, at the end, so that they read as *examples
+of a class* rather than as *the instructions*.
+
+### 9.1 A CP Plus dome on a mill LAN, with the stack in Azure
+
+The camera this whole document was learned on: a **CP Plus CP-UNC-TA41L3C-LQ**, a Dahua
+OEM, on the mill's own network, with the counting stack on an Azure VM. **This is the
+hardest configuration in the document** — everything in §0b existed for it.
+
+What actually happened, in order:
+
+| | |
+|---|---|
+| **The address moved four times in an afternoon** | DHCP. Found by MAC with `find-camera.sh` each time (§2), then fixed with a static address in the camera |
+| **The documented path returned 404** | `/cam/realmonitor?channel=1&subtype=1` — the Dahua path, on a Dahua OEM. Eleven more documented candidates also returned 404 |
+| **The camera's own page had the answer** | *Setting → Network → Port* printed `/video/live?channel=1&subtype=1`. **This is the one hardware-verified path in this documentation** |
+| **`RTSP over TLS` was factory-enabled** | *Setting → System → Safety → System Service*. The camera reset every plaintext RTSP request with no reply at all — `-10054`, `WSAECONNRESET`, which looks like a wrong password and is not (§3c) |
+| **The sub-stream was H.265** | which the relay's FLV container cannot carry. Switched to H.264 in *Setting → Camera → Video* (§3c) |
+| **The stack could not reach it** | 8.0 s, then `failure=not_decodable`. Correct address, no route. The relay in §0b is the answer |
+| **`counts_sacks` was `false`** | a perfect picture contributing nothing to any count (§4) |
+| **The bed was a whole-frame placeholder** | `[[0.02,0.02],[0.98,0.02],[0.98,0.98],[0.02,0.98]]` — worse than none, because it silenced the zero-count explanation (§5) |
+
+Every one of those is a general problem with a general fix, which is why the sections above
+exist. **The only CP-Plus-specific fact in the list is which menu each setting is under.**
+
+### 9.2 A Hikvision on a mill LAN, with the stack on a mill PC
+
+The same mill, one make over and the stack moved onto the LAN — the configuration most
+readers will actually have, and much shorter. **Documentation-derived: no Hikvision has
+been connected to this system.**
+
+1. **§0** — the stack is on the camera's network, so there is no relay. §0b does not apply
+   and neither does the H.265 constraint.
+2. **§2** — Hikvision's *SADP* tool finds it, including with no DHCP lease. Set a static
+   address in the camera.
+3. **§3.1** — read the format off *Configuration → Network → Advanced → Integration
+   Protocol*. Expect `/Streaming/Channels/102` for the second stream, per
+   [`ops/camera-brands.md`](camera-brands.md) — **and check the page rather than trusting
+   that**, which is the whole lesson of 9.1.
+4. If the camera's page will not load at all, try `https://<ip>` — some Hikvision
+   firmware serves HTTPS only, and that blocks the page, not RTSP on 554. The per-make
+   notes of this kind are in [`ops/camera-brands.md`](camera-brands.md).
+5. **§3b** — prove it with `ffprobe` or VLC **on the machine running the stack**.
+6. **§4** — add it, tick **Sacks**.
+7. **§5** — trace the bed. This is still the step that decides whether you get a count.
+
+### 9.3 Two cameras over one bed
+
+Add the first as in §4, with `counts_sacks: true` and `is_primary: true`. Add the second
+with `counts_sacks: true` and **leave `is_primary` alone** — one primary per loading point,
+and setting it would silently demote the first (§7).
+
+Expect: two tallies, the higher one as the load's figure, the gap named underneath, and —
+on a 4 vCPU box — the low-frame-rate banner on both cameras. That last one is the honest
+cost, not a fault.
+
+---
+
+## 10. What this system does not yet do, stated plainly
+
+* **Accuracy is not certified.** The target is 0.97. Measured on two real clips: one gave
+  9 of 9; the other gave 6 counts where 12 sacks were carried. The number of sacks *found*
+  is the weak half, and it is a bed-tracing problem more than a detector problem.
+* **One real camera has been connected, of one make.** A CP Plus Dahua OEM. Every other
+  make in [`ops/camera-brands.md`](camera-brands.md) is transcribed from vendor
+  documentation, and the table says so on every line.
+* **This system does not speak ONVIF.** ONVIF is useful here as a way to *discover* an
+  RTSP address; what you paste into the dashboard is an ordinary RTSP URL.
+* **`rtsps://` is not supported anywhere in this product.**
+* **There is no screen for tracing the truck bed** — §5. It is an API call.
+* **The dashboard has no login**, and on the deployed VM port 80 answers the whole
+  internet. Restricting it to your own network needs your source address — see
   `ops/DEPLOY.md` §7.
 * **Nothing on any screen says the counts are not production-valid.** That is an open
   decision, not an oversight.
@@ -640,6 +1032,14 @@ Work down this list. Each step separates two faults that look the same from the 
 
 ## Reference
 
-The exact request shapes, the four ways a zero gets explained, and the deployment's own
-rollback path are in `ops/DEPLOY.md`. The measurements quoted above are in
-`docs/release-notes.md` and `GATES.md`, with the commits that produced them.
+| | |
+|---|---|
+| RTSP addresses by make, and ONVIF | [`ops/camera-brands.md`](camera-brands.md) |
+| Running the stack on the camera's own network | [`docs/LOCAL-SETUP.md`](../docs/LOCAL-SETUP.md) §9a |
+| Every failure path in the product, audited | [`docs/failure-messages.md`](../docs/failure-messages.md) |
+| The relay scripts | [`ops/push-camera.sh`](push-camera.sh), [`ops/push-camera.ps1`](push-camera.ps1) |
+| Finding a camera by MAC | [`ops/find-camera.sh`](find-camera.sh), [`ops/find-camera.ps1`](find-camera.ps1) |
+| A phone as a camera | [`ops/phone-over-internet.md`](phone-over-internet.md), [`ops/usb-camera.md`](usb-camera.md) |
+| Ingest paths and credentials | [`.env.example`](../.env.example), [`ops/phone-over-internet.md`](phone-over-internet.md) §1b |
+| Request shapes, and the deployment's rollback path | [`ops/DEPLOY.md`](DEPLOY.md) |
+| The measurements quoted here, with the commits that produced them | [`docs/release-notes.md`](../docs/release-notes.md), [`GATES.md`](../GATES.md) |

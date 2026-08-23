@@ -176,6 +176,15 @@ counts nothing and a bay with no primary camera commits nothing:
 troubleshooting table. The most common "everything is green but counts stay at zero"
 causes are all listed there.
 
+**Cameras, whatever the make and however many.**
+[`ops/first-camera.md`](ops/first-camera.md) is the guide: which of two completely
+different setups you are doing (the stack on the camera's network, or not), how to find
+any camera's RTSP address, every way it can fail and what to do about each, and what
+running several cameras costs in frame rate.
+[`ops/camera-brands.md`](ops/camera-brands.md) is the per-make address table — Hikvision,
+Dahua and its OEMs, Axis, Reolink, TP-Link/Tapo, Uniview and ONVIF — and it marks which
+of its rows are verified on hardware and which are transcribed from vendor documentation.
+
 **Cameras that are not on the Docker host's network.** A phone or a USB camera can
 be relayed in: [`ops/phone-over-internet.md`](ops/phone-over-internet.md),
 [`ops/usb-camera.md`](ops/usb-camera.md), [`ops/usb-to-cloud.md`](ops/usb-to-cloud.md).
