@@ -832,6 +832,35 @@ be satisfied by deleting it.
 | SAC-91 | one lost sack announced as six |
 | SAC-92 | **a load that starts while Redis is down is counted into nowhere and no screen says so.** §3.5(b) had said a Redis outage leaves counts safe; that holds only for a load already open when the worker started. A truck arriving *during* the outage leaves the gated sink at `NO_SESSION`, every commit returns `shadow`, and `_count_contradicts_states` suppresses the on-video banner for exactly this case |
 
+### The traceability matrix, regenerated
+
+`docs/traceability.md` had not been regenerated since the 19 August round, and it had drifted
+in the direction that flatters: **the gap count this ledger last recorded was 15 on one branch
+and 17 on a merged tree. Measured now: 4.** Fourteen rows gained code or test references —
+`camera_supervisor.py`, `test_live_zero_note.py`, `CameraBanners.tsx` and others — because the
+seven FS annotations the 19 August entry listed as *"outstanding, mechanical and owned by the
+build agents"* were in fact made, and nobody re-ran the tool.
+
+| | last recorded | measured 23 Aug |
+|---|---|---|
+| Requirement ids | 242 | **242** |
+| Gaps (nothing at all) | 15 / 17 | **4** |
+| Implemented but named by no test | 32 | **33** |
+| Covered (code + test) | — | 93 |
+| Covered via an FSD FS | — | 67 |
+| Test-only (no module) | — | 15 |
+| Open questions | — | 8 answered, 13 open |
+
+`python3 tools/traceability.py --check` still **exits 1**, and correctly: 33 implemented ids
+have no test reference. That is unchanged in kind from the last round and is not a regression
+introduced here — it is the figure the `--check` gate exists to keep visible.
+
+Two cautions on reading the improvement. The gap count fell because *annotations* were added,
+not because behaviour was verified — the tool's own docstring says an id referenced only in a
+docstring counts as a code hit, so a fall from 15 to 4 is a documentation event. And the
+figures above were taken on `scrub-committed-credentials`, which differs from `main` only in
+`docs/` and `ops/`, so they describe `main`'s code.
+
 ### Gate impact
 
 **G4 cannot be recorded** — see the note above; that is the round's blocking item and only
