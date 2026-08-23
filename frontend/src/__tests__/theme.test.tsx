@@ -249,11 +249,11 @@ describe('the stylesheet undoes what an <a> brings with it', () => {
   it("keeps a rail item on the line height the design was drawn on", async () => {
     mount(<App />)
     const rail = document.querySelector('.rail') as HTMLElement
-    await waitFor(() => expect(rail.querySelectorAll('.nav-count')).toHaveLength(2))
+    await waitFor(() => expect(rail.querySelectorAll('.nav-count')).toHaveLength(3))
     const items = [...rail.querySelectorAll<HTMLElement>('a.nav-item')]
     // Every item, not the first: the offset accumulates, so the one that showed the fault
-    // worst is the last one.
-    expect(items).toHaveLength(4)
+    // worst is the last one. Five since FS-604's Alerts queue joined the rail.
+    expect(items).toHaveLength(5)
     for (const item of items) expect(getComputedStyle(item).lineHeight).toBe('normal')
   })
 

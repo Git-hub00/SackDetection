@@ -54,6 +54,18 @@ export interface SessionSummary {
   last_count_at: string | null
   alert_count: number
   unreviewed_alert_count: number
+  /**
+   * FS-305. The server's sentence saying a count on this load could not be saved, so the
+   * total is lower than what was counted — or `null` when there is nothing to say.
+   *
+   * Rendered VERBATIM, for the reason `Caveats.tsx` and `CameraBanners.tsx` give: the
+   * words are the value, and a second version of them here would give the mill two
+   * accounts of one fact and the count sheet a third.
+   *
+   * `null` on every clean load, which is the load-bearing half. A page that marks every
+   * load trains the mill to scroll past the mark.
+   */
+  count_integrity: string | null
   /** Some window of this session went unwatched — the count may be incomplete. */
   has_unverified_gap: boolean
   /**
@@ -107,15 +119,70 @@ export interface Alert {
   session_id: number | null
   camera_id: number | null
   code: string
+  /**
+   * `red` or `orange`, from the FS-601 catalogue.
+   *
+   * **Two values, and they cannot say everything that matters.** `CAMERA_OFFLINE` and a
+   * failed count write are both `red`, and they are not the same claim: one says sacks
+   * may have gone unseen, the other says a sack WAS seen and its total is short. The
+   * distinction lives in `code` and in `message`, never in this field — so nothing here
+   * may treat red as one meaning.
+   */
   severity: string
   message: string
+  /** The FS-601 catalogue's heading for `code`, built server-side. Rendered verbatim. */
+  banner: string
   started_at: string
   ended_at: string | null
   evidence_asset_id: number | null
   reviewed_at: string | null
-  /** Evidence provenance: `clip` is complete | partial | unavailable | failed. */
-  extra: { clip?: string; clip_coverage?: number; reason?: string } | null
+  /**
+   * Whatever the writer of this row put on it. Two families of key so far, and the type
+   * declares both because a type that declares one makes the other unreadable.
+   *
+   * Evidence provenance: `clip` is complete | partial | unavailable | failed, with
+   * `clip_coverage` when partial, and `evidence`/`evidence_reason` where there was never
+   * going to be footage (SAC-57).
+   *
+   * The count-write fault (FS-305): `fault`, and then WHICH sack it was — `event_type` and
+   * `track_id` — plus `attempts`, and `resolved_at` once the retry landed. These were on the
+   * wire with nothing declared and nothing reading them, so `tsc` would have rejected the
+   * first component that tried: a channel that exists end to end and cannot be consumed,
+   * which is the shape of failure this whole area exists to close. `Alerts.tsx` reads them.
+   *
+   * Optional and loosely typed on purpose. This is a JSONB column written by several
+   * services and by builds of different ages — a row from a deployed database may carry
+   * none of these — so every read is a narrowing, never an assumption.
+   */
+  extra: {
+    clip?: string
+    clip_coverage?: number
+    reason?: string
+    evidence?: string
+    evidence_reason?: string
+    fault?: string
+    event_type?: string
+    track_id?: number
+    /** Which vehicle the sack was going onto. Part of the sack's identity, because the
+     *  counting engine's key is (track, vehicle, type) and the table's is not. */
+    vehicle?: string
+    attempts?: number
+    resolved_at?: string | null
+  } | null
 }
+
+/** Written into `extra.fault` by the count-write failure path. Mirrors
+ *  `app/services/count_integrity.COUNT_WRITE_FAULT`; the name is the wire contract. */
+export const COUNT_WRITE_FAULT = 'count_write_failed'
+
+/** What a count-write failure's message has always begun with. Mirrors
+ *  `app/services/count_integrity.COUNT_WRITE_MESSAGE_PREFIX`.
+ *
+ *  The fallback for rows written before `extra.fault` existed — `extra` NULL on every one of
+ *  them in the pilot's own table. Declared here, beside the marker, so the load's sentence
+ *  and the FS-604 queue recognise the same set of rows: they did not, and the queue was the
+ *  half that could not see the legacy rows the sentence pointed it at. */
+export const COUNT_WRITE_MESSAGE_PREFIX = 'Event write failed'
 
 export interface Gap {
   id: number
@@ -744,7 +811,29 @@ export type LiveMessage =
       ts: string
     }
   | { t: 'session'; session_id: number; status: SessionStatus }
-  | { t: 'alert'; id: number; code: string; severity: string; camera_id: number | null; session_id: number | null }
+  // `event` is what the server calls this: `opened` for a new incident, `updated` when an
+  // open one's text changed (a disk going from "will stop at 95%" to "has STOPPED"),
+  // `closed` when the condition ended, and `reviewed` when somebody ticked a row. The first
+  // three change what the banner strip should be showing, which is why the consumer
+  // refetches on any of them rather than only on `opened` — a banner that will not clear is
+  // as misleading as one that never appeared; `reviewed` changes the rail badge and the
+  // queue, which is why `_announce_review` publishes it.
+  //
+  // `reviewed` was missing from this union while the server published it (round one's F12,
+  // round two's Mi2). Harmless in effect, because the hook keys on `t` alone — and wrong
+  // about its own wire, so `tsc` would have REJECTED a correct `message.event === 'reviewed'`
+  // check. A type that forbids the true statement is the shape of defect this file's own
+  // `extra` block was just widened to end.
+  | {
+      t: 'alert'
+      event?: 'opened' | 'updated' | 'closed' | 'reviewed'
+      id: number
+      code: string
+      severity: string
+      message?: string
+      camera_id: number | null
+      session_id: number | null
+    }
   | { t: 'camera'; camera_id: number; status: CameraStatus; analysis_fps?: number }
   | { t: 'upload'; upload_id: number; status: string; progress: number; eta_seconds: number | null }
 

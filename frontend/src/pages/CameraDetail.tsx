@@ -13,6 +13,7 @@ import { useCallback, useState, type ReactNode } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 import { api, type CameraProbe } from '../api/client'
 import { CameraBanners } from '../components/CameraBanners'
+import { CountIntegrity } from '../components/Caveats'
 import { CameraPicture, NoPicture, isConnected } from '../components/CameraPicture'
 import { CountingPill } from '../components/CountingPill'
 import { LoadActionDialogs, finishedWords, useLoadActions } from '../components/LoadActions'
@@ -275,6 +276,12 @@ export function CameraDetail() {
                   <span className="stat-value num" style={{ fontSize: 44 }}>
                     {nfmt(loadCount(load))}
                   </span>
+                  {/* FS-305, and one of the two surfaces `Caveats.tsx` named and did not
+                      have. This is the screen somebody watches while the truck is loaded,
+                      44px of figure and nothing to say it was short by one. Directly under
+                      the number, before the KV rows, because a caveat below a table of
+                      details is a caveat read after the figure has been used. */}
+                  <CountIntegrity load={load} />
                 </div>
                 <div style={{ marginTop: 'var(--s4)' }}>
                   <KV
