@@ -174,12 +174,43 @@ code, run the suite, and treat a non-zero exit as "the mutation was caught" — 
 run makes a mutation that nothing catches look caught.** That is a false negative in the one
 technique this project uses to check whether its tests can fail at all.
 
-It also cost a wrong diagnosis. An earlier episode here produced *"663 errors, identically in
-the baseline and in the mutant"*, and it was written up as being caused by the
-`-p no:randomly` flag, which was in the command line at the time. That was wrong; the flag was
-a coincidence. **The mechanism was this one.** Do not pass `-p no:randomly` — the suite
-genuinely depends on `pytest-randomly` being active — but do not reach for it as an
-explanation either.
+### Two different disasters, and the error text is how you tell them apart
+
+An earlier episode here produced *"663 errors, identically in the baseline and in the
+mutant"*. It was first written up as caused by the `-p no:randomly` flag that happened to be
+on the command line. Then it was written up — **by me, in this section, and that was also
+wrong** — as caused by the tmp-directory race above. Neither is right, and the second guess
+was made while correcting the first, which is worth more than the answer.
+
+**Reproduced deliberately and diagnosed: 663 is the number of tests in this suite that need a
+database, and 663 errors means the database is gone.** The signature is unmissable once you
+read it:
+
+```
+E  psycopg.OperationalError: connection failed: connection to server at "127.0.0.1", port 55390 failed:
+   Connection refused
+```
+
+On the run that finally settled it, the cause was that **the Docker daemon on the host had
+died**, taking the test database with it mid-run. `docker info` said
+`Cannot connect to the Docker daemon`. It came back with `nohup dockerd &` and the suite was
+clean.
+
+So there are **two** large-error-count failures and they are not the same thing:
+
+| errors | error text | cause |
+|---|---|---|
+| ~401 | `FileNotFoundError: .../pytest-of-root/pytest-N` | two runs sharing a basetemp |
+| ~663 | `psycopg.OperationalError: ... Connection refused` | no database — check `docker info` and your container |
+
+**Read the error text before attributing a number.** Both give a non-zero exit, both look
+catastrophic, and both are environmental rather than anything about the code — so in a mutation
+sweep either one manufactures a kill. Three different explanations have now been offered for
+the 663 figure and two of them were wrong, each stated confidently, which is the argument for
+reading the traceback rather than the count.
+
+Do not pass `-p no:randomly` — the suite genuinely depends on `pytest-randomly` being active —
+but it was never the cause of this.
 
 The habit that avoids all of it: give every run its own basetemp **and** its own database,
 and tear both down afterwards.
