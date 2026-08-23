@@ -140,3 +140,78 @@ def render_ok(tmp_path: Path, env: str, *args: str) -> Render:
 def default_render(tmp_path: Path) -> Render:
     """What the pilot VM's .env renders: `phone/live` from the two unsuffixed keys."""
     return render_ok(tmp_path, live_env())
+
+
+#: `ops/preflight-ingest.sh` exits 3 for "a precondition failed, nothing was changed" and
+#: 4 for "you called this wrongly". Named so the tests below assert on the CODE rather
+#: than on wording that will be reworded: classifying a security gate by grepping its
+#: output is how a gate starts passing for the wrong reason.
+PREFLIGHT_REFUSED = 3
+PREFLIGHT_MISUSED = 4
+
+
+@dataclass(frozen=True)
+class Preflight:
+    """One run of `ops/preflight-ingest.sh` against a throwaway tree."""
+
+    returncode: int
+    output: str
+    root: Path
+
+    @property
+    def refused(self) -> bool:
+        return self.returncode == PREFLIGHT_REFUSED
+
+
+def preflight(
+    tmp_path: Path,
+    *args: str,
+    config: str | None = None,
+    config_kind: str = "file",
+    env: str | None = None,
+) -> Preflight:
+    """Run the SHIPPED preflight against a tree assembled to be in one exact state.
+
+    A throwaway tree, for the same reason `render` uses one: the script reads
+    `ops/mediamtx.yml` beside itself, and on a developer's machine that file is the one
+    their own stack is running.
+
+    `config_kind` is the point of this helper. The states that matter are not all
+    "contents of a file" — the defect this script exists for produces a DIRECTORY at that
+    path, and a test that could only write file contents could not express the case it
+    most needs to cover.
+
+      absent     the path does not exist — a fresh checkout
+      file       a regular file holding `config`
+      directory  what Docker leaves behind when it fabricates a missing bind mount
+      empty      a zero-byte file, i.e. an interrupted render
+    """
+    root = tmp_path / "tree"
+    ops = root / "ops"
+    ops.mkdir(parents=True)
+    shutil.copy(OPS / "preflight-ingest.sh", ops / "preflight-ingest.sh")
+    shutil.copy(OPS / "mediamtx.template.yml", ops / "mediamtx.template.yml")
+
+    target = ops / "mediamtx.yml"
+    if config_kind == "file":
+        assert config is not None, "config_kind='file' needs contents"
+        target.write_text(config, encoding="utf-8")
+    elif config_kind == "directory":
+        target.mkdir()
+    elif config_kind == "empty":
+        target.write_bytes(b"")
+    elif config_kind != "absent":
+        raise AssertionError(f"unknown config_kind {config_kind!r}")
+
+    if env is not None:
+        (root / ".env").write_text(env, encoding="utf-8")
+
+    done = subprocess.run(  # noqa: S603
+        ["bash", str(ops / "preflight-ingest.sh"), *args],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+        env={"PATH": "/usr/bin:/bin:/usr/local/bin", "NO_COLOR": "1"},
+    )
+    return Preflight(done.returncode, done.stdout + done.stderr, root)

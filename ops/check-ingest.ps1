@@ -52,8 +52,29 @@ if ($rules.Count -gt 0) {
 Note "The cloud security group is separate and this script cannot see it."
 
 Head "3. The rendered config"
-if (-not (Test-Path $config)) {
+# SAC-93. Three separate verdicts, most specific first, because `Test-Path` alone says
+# "it exists" for a DIRECTORY named mediamtx.yml — and that is the state an operator is
+# most likely to be in when they reach for this script. An older docker-compose.yml
+# bind-mounted ops\mediamtx.yml as a single file, and Docker fabricates a missing
+# bind-mount source as an empty directory, so the first `--profile ingest up` on a tree
+# where the generator had never run created one. `Test-Path` was then true, this check
+# said nothing, Get-Content failed on a directory, and the operator was told their
+# config declared no paths — a false diagnosis of a real problem.
+if (Test-Path $config -PathType Container) {
+    Bad "ops\mediamtx.yml is a DIRECTORY, not the rendered config — Docker created it" `
+        "Remove the folder, then render the real file: Remove-Item -Recurse '$config' ; .\ops\make-ingest-config.ps1"
+    Note "Nothing reads that folder. mediamtx exits with 'read /ops/mediamtx.yml: is a directory' until it is gone."
+    $declared = $null
+} elseif (-not (Test-Path $config -PathType Leaf)) {
     Bad "ops\mediamtx.yml does not exist" ".\ops\make-ingest-config.ps1 -Open"
+    $declared = $null
+} elseif ((Get-Item $config).Length -eq 0) {
+    # MediaMTX accepts an empty YAML, logs `configuration loaded`, and then runs on
+    # every built-in default it has — which allow ANONYMOUS publishing. So an empty
+    # file is not "nearly right", it is the whole control missing while step 4 below
+    # reports success.
+    Bad "ops\mediamtx.yml is EMPTY — MediaMTX would run on its defaults, which allow anonymous publishing" `
+        ".\ops\make-ingest-config.ps1"
     $declared = $null
 } else {
     $lines = Get-Content $config

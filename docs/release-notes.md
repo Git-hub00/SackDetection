@@ -31,6 +31,85 @@ release note that deletes last week's fault list reads as a product that never h
 
 ---
 
+## Security — the same class again: the guard that could not see the file it claimed to protect (SAC-93)
+
+Recorded immediately below the placeholder-guard note on purpose. That note ends with
+"it will happen again in some other file", and this is that, in the same file, four days
+later.
+
+### What was wrong
+
+`docker-compose.yml` bind-mounted the ingest config as a **single file**:
+
+```yaml
+- ./ops/mediamtx.yml:/mediamtx.yml:ro
+```
+
+`ops/mediamtx.yml` is gitignored — it holds the publish password — and does not exist
+until `ops/make-ingest-config.*` renders it. **Docker fabricates a missing bind-mount
+source as an empty directory.** So starting the ingest profile on a tree where the
+generator had never run created a directory at that path, and MediaMTX got no config.
+MediaMTX with no config runs on its built-in defaults, and those defaults are
+`user: any`, action `publish`, `ips: []` — anonymous publishing from any address, on the
+one port this stack publishes to the internet, in front of a system with no login of its
+own (BRD C6, R-06).
+
+Two documented paths reached it, both measured on a clean archive of `2d96fc7`:
+
+| | Placeholder path | Real-password path |
+|---|---|---|
+| What the operator did | `cp .env.example .env` — the documented first step | filled `.env` with a real 43-character random password, forgot the generator |
+| `docker compose --profile ingest config -q` | **exit 0** | **exit 0** |
+| `ops/deploy.sh --dry-run` (`COMPOSE_PROFILES=ingest`) | exit 3 — the `REPLACE_ME` scan catches it | **exit 0 — every check in the repository passed** |
+| `ops/mediamtx.yml` | absent | absent |
+
+The second column is the worse one, and it is the one an operator following the security
+advice lands in: `grep -n mediamtx.yml ops/deploy.sh` returned **nothing**. Nothing
+anywhere checked that the file existed.
+
+### The claim that made it invisible
+
+`docker-compose.yml` said, in a comment above the `:?` guards, that they were "checked
+before any mount happens, so it also prevents Docker silently creating a DIRECTORY named
+mediamtx.yml when the generator has not been run." **`${VAR:?}` fires only on unset or
+empty.** Every placeholder `.env.example` ships is a non-empty string, so the guard did
+not fire, and it has no way to test for a file in any case.
+`docs/LOCAL-SETUP.md` printed `docker compose --profile ingest config --quiet # exit 0`
+under the heading "all three configurations validate", which read as evidence that the
+profile was ready to start. Both statements are corrected.
+
+The existing test asserted `":?" in str(environment[key])` — the guard's **presence**.
+It would have passed on every broken version above. That is the recurring shape in this
+project: *a check that tests whether a guard is written, not whether it works.*
+
+### What it is now
+
+The precondition is the file, because the file is what matters:
+
+* `docker-compose.yml` mounts `./ops` (tracked, therefore always present, so Docker never
+  invents it) and passes `command: ["/ops/mediamtx.yml"]`. MediaMTX opens the file itself
+  and **fails closed**: exit 1 with `open /ops/mediamtx.yml: no such file or directory`,
+  or exit 1 with `read /ops/mediamtx.yml: is a directory`. This closes the raw
+  `docker compose --profile ingest up` path, not only the deploy path.
+* `ops/preflight-ingest.sh` gives the readable version — missing, directory, wrong type,
+  empty, un-rendered template, or a placeholder credential in `.env`, each with the
+  command that fixes it. `ops/deploy.sh` runs it whenever a run deploys the ingest
+  profile; `ops/phone-over-internet.md` §2 tells a hand-started operator to run it.
+* Placeholder refusal and file existence are **separate checks**, because they are
+  separate failures and either one alone loses the port.
+
+Measured after the change: the real-password path is exit **3** where it was exit 0, and
+`docker compose --profile ingest up mediamtx` with the file absent leaves the container
+exiting 1 in a restart loop with nothing ever listening on 1935.
+
+### If your tree already has the directory
+
+`rmdir ops/mediamtx.yml` (PowerShell: `Remove-Item -Recurse ops\mediamtx.yml`), then run
+the generator. It is empty and nothing reads it, and the generator cannot overwrite a
+directory — it fails with a bare `Is a directory` until the folder is gone.
+
+---
+
 ## Security — the placeholder guard had stopped guarding anything
 
 On `main` since SAC-82 (`e4de2a9`). **Not deployed**: applying it recreates `mediamtx` and

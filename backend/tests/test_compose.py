@@ -6,7 +6,15 @@ from pathlib import Path
 
 import yaml
 
-from tests.ingestutil import GOOD_PASS, Render, default_render, live_env, render
+from tests.ingestutil import (
+    GOOD_PASS,
+    Render,
+    default_render,
+    live_env,
+    preflight,
+    render,
+    template_text,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -335,7 +343,14 @@ class TestPhoneOverInternetIngest:
         """`:?` makes compose refuse to start rather than substitute an empty string.
         An anonymous publisher on a public address means anyone who finds the port
         can feed video into the counting system — and a default password is the same
-        thing with extra steps."""
+        thing with extra steps.
+
+        SAC-93: this test asserts the guard's PRESENCE, and that is all it can assert.
+        It passed on every version of `docker-compose.yml` that let port 1935 come up
+        with no publish authentication at all, because `:?` fires only on unset or empty
+        and the failure had nothing to do with either. Presence is worth one line;
+        `TestTheIngestConfigIsARealPrecondition` below tests the effect.
+        """
         environment = self._ingest()["environment"]
         for key in ("MTX_PUBLISH_USER", "MTX_PUBLISH_PASS"):
             assert ":?" in str(environment[key]), f"{key} must be required, not defaulted"
@@ -695,13 +710,28 @@ class TestTheIngestConfigGeneratorRuns:
             assert code != 0, f"{password!r} was accepted: {output}"
             assert not rendered.exists()
 
-    def test_it_writes_the_file_compose_mounts(self, tmp_path: Path) -> None:
-        """The generator's output path and the bind mount's source have to be the
-        same string, or compose creates a DIRECTORY there and mediamtx exits."""
-        mounts = _compose()["services"]["mediamtx"]["volumes"]
-        assert any(str(m).startswith("./ops/mediamtx.yml:") for m in mounts), mounts
+    def test_it_writes_the_file_compose_reads(self, tmp_path: Path) -> None:
+        """The generator's output and the file MediaMTX opens have to be the same path.
+
+        This used to assert the mount source literally began `./ops/mediamtx.yml:` — and
+        its own docstring said that mount "creates a DIRECTORY there and mediamtx exits"
+        if the paths disagree. Both halves of that were the SAC-93 defect: Docker creates
+        the directory whenever the source is missing, agreement or not, and MediaMTX did
+        not exit, it came up on defaults that allow anonymous publishing. So the mount is
+        now `./ops` (committed, therefore never fabricated) with the file named as an
+        argument, and the invariant this test is really about — the generator writes what
+        compose reads — is asserted against the argument.
+        """
+        mediamtx = _compose()["services"]["mediamtx"]
+        command = mediamtx["command"]
+        named = " ".join(command) if isinstance(command, list) else str(command)
+        assert named.endswith("/mediamtx.yml"), named
+        assert any(
+            named.startswith(str(m).split(":")[1].rstrip("/") + "/") for m in mediamtx["volumes"]
+        ), (named, mediamtx["volumes"])
         _, _, rendered = self._run(tmp_path)
         assert rendered.is_file()
+        assert rendered.name == Path(named).name
 
     def test_the_powershell_twin_substitutes_what_the_template_contains(self) -> None:
         """The operator this was built for is on Windows, and PowerShell cannot run
@@ -728,6 +758,342 @@ class TestTheIngestConfigGeneratorRuns:
                 "-Open would silently leave a placeholder in the rendered file"
             )
         assert "-Open" in script and '"any"' in script
+
+
+class TestTheIngestConfigIsARealPrecondition:
+    """SAC-93. Port 1935 must not be able to come up without `ops/mediamtx.yml`.
+
+    THE DEFECT THIS CLASS EXISTS FOR, and why the existing coverage did not catch it.
+
+    `ops/mediamtx.yml` holds the publish password. It is gitignored and does not exist
+    until `ops/make-ingest-config.*` renders it. `docker-compose.yml` bind-mounted it as
+    a SINGLE FILE, and Docker fabricates a missing bind-mount source as an empty
+    directory — so on a tree where the generator had never run, MediaMTX got no config
+    and fell back to its built-in defaults. Those defaults are `user: any`, action
+    `publish`, `ips: []`: measured against a real container, an anonymous stranger with
+    no credentials gets `is publishing to path 'phone/live'`. On the one port this stack
+    publishes to the internet, in front of a system with no login of its own (BRD C6,
+    R-06), the publish password is the ENTIRE control.
+
+    Two documented paths reached it, both measured on a clean archive of `main`:
+
+      cp .env.example .env; docker compose --profile ingest config -q   -> exit 0
+      real random password, generator not run; ops/deploy.sh --dry-run  -> exit 0
+
+    `docker-compose.yml` claimed its `${VAR:?}` guards prevented exactly this. `:?`
+    fires only on unset or empty, and every placeholder `.env.example` ships is a
+    non-empty string, so the guard never fired — and it could not test for a file in any
+    case. `grep -n mediamtx.yml ops/deploy.sh` returned nothing.
+
+    THE TEST-SHAPE THAT MISSED IT is the reason this class is separate. The old
+    assertion was `":?" in str(environment[key])` — the guard's *presence*. It would
+    have passed on every broken version above, and it did. So nothing here inspects a
+    check; every test below puts a tree into one exact state and asserts what the
+    shipped code DOES about it, by exit code.
+    """
+
+    @staticmethod
+    def _mediamtx() -> dict:
+        return _compose()["services"]["mediamtx"]
+
+    @staticmethod
+    def _mounts() -> list[dict[str, str]]:
+        """The mediamtx bind mounts, as `{source, target}` — long or short form."""
+        parsed = []
+        for mount in TestTheIngestConfigIsARealPrecondition._mediamtx()["volumes"]:
+            if isinstance(mount, dict):
+                parsed.append({"source": str(mount["source"]), "target": str(mount["target"])})
+            else:
+                source, target = str(mount).split(":")[:2]
+                parsed.append({"source": source, "target": target})
+        return parsed
+
+    # ── The headline: the profile cannot validate its way past a missing config ──────
+
+    def test_the_ingest_profile_is_refused_when_the_config_is_absent(self, tmp_path: Path) -> None:
+        """The one assertion that had to exist and did not.
+
+        `docker compose --profile ingest config -q` exits 0 with this file missing — it
+        reads the compose file and cannot test the host, so no amount of compose
+        validation can carry this. `ops/preflight-ingest.sh` is what tests the host, and
+        this is the state it was written for: a fresh checkout, generator never run.
+        """
+        result = preflight(tmp_path, config_kind="absent", env=live_env())
+        assert result.refused, (
+            "the ingest preflight ACCEPTED a tree with no ops/mediamtx.yml. Port 1935 "
+            f"would start with MediaMTX's built-in defaults, which allow anonymous "
+            f"publishing from any address.\n{result.output}"
+        )
+
+    def test_the_refusal_names_the_generator_that_fixes_it(self, tmp_path: Path) -> None:
+        """A refusal an operator cannot act on sends them looking for a way round it."""
+        result = preflight(tmp_path, config_kind="absent", env=live_env())
+        assert "make-ingest-config" in result.output, result.output
+
+    def test_deploy_runs_the_preflight_when_it_deploys_ingest(self) -> None:
+        """The check has to be WIRED IN, not merely present — the whole defect was a
+        guard that existed and did nothing. Asserted against `ops/deploy.sh`'s text
+        because the alternative is running a nine-stage production deploy script.
+        """
+        deploy = (REPO_ROOT / "ops" / "deploy.sh").read_text(encoding="utf-8")
+        assert "preflight-ingest.sh" in deploy, (
+            "ops/deploy.sh does not run ops/preflight-ingest.sh. Before SAC-93 "
+            "`grep -n mediamtx.yml ops/deploy.sh` returned nothing at all, which is how "
+            "a deploy with a real password and no rendered config passed every check"
+        )
+        # Gated on the profile, or a default deploy would demand an ingest config it
+        # never starts — the exact over-reach that made an earlier preflight refuse the
+        # documented happy path (see tests/test_deploy_preflight.py).
+        assert "COMPOSE_PROFILES" in deploy
+
+    def test_the_operator_starting_it_by_hand_is_told_to_run_it(self) -> None:
+        """`ops/deploy.sh` is not the only way port 1935 opens.
+        ops/phone-over-internet.md §2 is how a hand-started `mediamtx` gets brought up,
+        and a preflight only the deploy script knows about does not cover that path."""
+        guide = (REPO_ROOT / "ops" / "phone-over-internet.md").read_text(encoding="utf-8")
+        assert "preflight-ingest.sh" in guide, (
+            "ops/phone-over-internet.md never mentions the preflight, so an operator "
+            "running `docker compose --profile ingest up` by hand is not told to run it"
+        )
+
+    # ── Docker must not be able to fabricate the config ─────────────────────────────
+
+    def test_docker_cannot_fabricate_the_config_path(self) -> None:
+        """The root cause, asserted directly.
+
+        A single-file bind mount whose source does not exist makes Docker CREATE A
+        DIRECTORY there. `ops/mediamtx.yml` is generated and gitignored, so on a fresh
+        checkout it never exists — which made the mount itself the bug. The mount source
+        must be a path that is committed and therefore always present.
+        """
+        ignored = (REPO_ROOT / ".gitignore").read_text(encoding="utf-8")
+        for mount in self._mounts():
+            source = mount["source"].removeprefix("./")
+            assert source not in ignored.split(), (
+                f"mediamtx bind-mounts {mount['source']}, which .gitignore names. A "
+                "gitignored source does not exist on a fresh checkout, and Docker "
+                "fabricates a missing bind-mount source as an empty directory — so "
+                "MediaMTX would start with no config and no publish authentication"
+            )
+            assert (REPO_ROOT / source).exists(), (
+                f"mediamtx bind-mounts {mount['source']}, which is not in the "
+                "repository, so Docker will invent it"
+            )
+
+    def test_mediamtx_is_handed_the_config_path_explicitly(self) -> None:
+        """Mounting the directory is only half of it. MediaMTX searches for a config when
+        it is given no argument, and finding none it runs on built-in defaults that allow
+        anonymous publishing. Named as an argument, it opens that exact path itself and
+        exits 1 when it cannot: `open /ops/mediamtx.yml: no such file or directory`, or
+        `read /ops/mediamtx.yml: is a directory`. That is what makes a raw
+        `docker compose --profile ingest up` fail closed rather than fail open.
+        """
+        command = self._mediamtx().get("command")
+        assert command, (
+            "mediamtx is given no config argument, so it falls back to searching — and "
+            "on finding nothing it serves 1935 with anonymous publish permitted"
+        )
+        named = " ".join(command) if isinstance(command, list) else str(command)
+        assert named.endswith("mediamtx.yml"), named
+        # The argument has to land inside something actually mounted, or it names a path
+        # that only ever exists in the image.
+        targets = [m["target"].rstrip("/") for m in self._mounts()]
+        assert any(named.startswith(f"{target}/") for target in targets), (
+            f"the config argument {named} is not under any mount: {targets}"
+        )
+
+    def test_the_generator_still_writes_the_file_compose_reads(self, tmp_path: Path) -> None:
+        """The two halves have to agree. A fix that moved the mount without moving the
+        generator's output — or the reverse — reads as correct in either file alone and
+        leaves the port exactly as exposed as before.
+        """
+        rendered = default_render(tmp_path)
+        assert rendered.path.name == "mediamtx.yml"
+        named = self._mediamtx()["command"]
+        named = " ".join(named) if isinstance(named, list) else str(named)
+        mount = next(m for m in self._mounts() if named.startswith(m["target"].rstrip("/") + "/"))
+        inside = named[len(mount["target"].rstrip("/")) + 1 :]
+        source = Path(mount["source"].removeprefix("./")) / inside
+        assert source == Path("ops/mediamtx.yml"), (
+            f"compose reads {source}, the generator writes ops/mediamtx.yml — a "
+            f"rendered config nothing mounts protects nothing"
+        )
+
+    # ── The directory an affected operator already has ──────────────────────────────
+
+    def test_a_directory_at_the_config_path_is_diagnosed_as_a_directory(
+        self, tmp_path: Path
+    ) -> None:
+        """Anyone who already hit this has a DIRECTORY at ops/mediamtx.yml — Docker put
+        it there. "File not found" would not match what they see: `ls` shows the name,
+        so a not-found message reads as a broken check and invites working around it.
+        """
+        result = preflight(tmp_path, config_kind="directory", env=live_env())
+        assert result.refused, result.output
+        lowered = result.output.lower()
+        assert "director" in lowered, (
+            f"the directory case is not named as a directory:\n{result.output}"
+        )
+        assert "rmdir" in lowered, (
+            "the message does not say how to clear the directory. The generator cannot "
+            f"overwrite it — it fails with a bare `Is a directory`:\n{result.output}"
+        )
+
+    def test_the_windows_self_check_also_separates_the_directory_case(self) -> None:
+        """`ops/preflight-ingest.sh` has no PowerShell twin, so on Windows the operator's
+        diagnostic is `ops/check-ingest.ps1`. `Test-Path` alone answers TRUE for a
+        directory, which made that script report a config that declared no paths — a
+        confident wrong diagnosis of a real problem."""
+        script = (REPO_ROOT / "ops" / "check-ingest.ps1").read_text(encoding="utf-8")
+        assert "-PathType Container" in script, (
+            "check-ingest.ps1 does not distinguish a directory at ops\\mediamtx.yml from "
+            "the rendered file; Test-Path is true for both"
+        )
+        assert "-PathType Leaf" in script
+
+    # ── The other shapes of "the file is there and still wrong" ─────────────────────
+
+    def test_an_empty_config_is_refused(self, tmp_path: Path) -> None:
+        """Measured against a real container: MediaMTX accepts an empty YAML, logs
+        `configuration loaded`, and runs on every built-in default it has. So an
+        interrupted render is not nearly-right, it is the whole control missing while
+        the log reads as success."""
+        result = preflight(tmp_path, config_kind="empty", env=live_env())
+        assert result.refused, result.output
+
+    def test_an_unrendered_template_is_refused(self, tmp_path: Path) -> None:
+        """A file copied from the template rather than rendered from it makes the
+        literal text `__PUBLISH_PASS__` the publish password."""
+        result = preflight(tmp_path, config=template_text(), env=live_env())
+        assert result.refused, result.output
+        assert "__PUBLISH_" in result.output, result.output
+
+    # ── Placeholder refusal, independent of the file ────────────────────────────────
+
+    def test_a_placeholder_credential_is_refused_even_with_a_valid_config(
+        self, tmp_path: Path
+    ) -> None:
+        """Two INDEPENDENT failures, so two independent checks. A perfectly rendered
+        config plus a `.env` straight out of `.env.example` still puts a password
+        published in a public git repository on an internet-facing port, and `${VAR:?}`
+        cannot see it: a placeholder is a non-empty string."""
+        good = default_render(tmp_path / "render")
+        result = preflight(
+            tmp_path / "check",
+            config=good.text,
+            env="MTX_PUBLISH_USER=phone\nMTX_PUBLISH_PASS=REPLACE_ME_WITH_A_LONG_RANDOM_PASSWORD\n",
+        )
+        assert result.refused, f"a placeholder publish password was accepted:\n{result.output}"
+
+    def test_the_refusal_never_prints_the_credential(self, tmp_path: Path) -> None:
+        """The message says which LINE and which KEY, never the value. A preflight that
+        echoed the offending line would print a half-edited credential into a terminal,
+        a CI log, and whatever scrollback gets pasted into a ticket."""
+        secret = "NotAPlaceholderButStillSecret"
+        result = preflight(
+            tmp_path,
+            config_kind="absent",
+            env=f"MTX_PUBLISH_USER=phone\nMTX_PUBLISH_PASS={secret}\n",
+        )
+        assert secret not in result.output, result.output
+
+    # ── And it passes when the tree is right ────────────────────────────────────────
+
+    def test_a_correctly_prepared_tree_passes(self, tmp_path: Path) -> None:
+        """The half that stops this being a check that refuses everything. A gate that
+        cannot pass gets bypassed, and a bypassed gate is the state this defect was
+        already in."""
+        good = default_render(tmp_path / "render")
+        result = preflight(tmp_path / "check", config=good.text, env=live_env())
+        assert result.returncode == 0, result.output
+
+    # ── The false statements must not come back ─────────────────────────────────────
+
+    def test_the_compose_comment_no_longer_claims_the_guard_protects_the_file(self) -> None:
+        """`docker-compose.yml` used to say the `:?` guards were "checked before any
+        mount happens, so it also prevents Docker silently creating a DIRECTORY named
+        mediamtx.yml when the generator has not been run." That sentence is why nobody
+        looked: it described a protection that did not exist, next to code that looked
+        like it."""
+        compose = (REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+        for claim in (
+            "prevents Docker silently creating a DIRECTORY",
+            "checked before any mount happens",
+        ):
+            assert claim not in compose, (
+                f"docker-compose.yml claims {claim!r} again. `:?` fires only on unset or "
+                "empty and cannot test for a file"
+            )
+
+    def test_local_setup_does_not_present_compose_validation_as_readiness(self) -> None:
+        """`docs/LOCAL-SETUP.md` listed `docker compose --profile ingest config --quiet
+        # exit 0` under "all three configurations validate", which reads as evidence the
+        profile is ready to start. It exits 0 with the config file absent."""
+        doc = (REPO_ROOT / "docs" / "LOCAL-SETUP.md").read_text(encoding="utf-8")
+        assert "preflight-ingest.sh" in doc, (
+            "LOCAL-SETUP.md still presents `--profile ingest config` exit 0 without "
+            "saying what it does not cover, or naming the check that does"
+        )
+
+
+class TestOtherSingleFileBindMounts:
+    """SAC-93 sweep. Every single-file bind mount in `docker-compose.yml` has the same
+    latent shape, and whether it is a live defect turns on ONE property: is the source
+    committed to the repository?
+
+    Docker fabricates a missing bind-mount source as an empty directory, always. It is
+    only harmless when the source cannot be missing. So this is not a test about
+    mediamtx — it is the general rule, applied to every mount in the file, so the next
+    generated or gitignored path someone mounts as a file is caught by a failing test
+    instead of by an open port.
+    """
+
+    @staticmethod
+    def _bind_mounts() -> list[tuple[str, str]]:
+        """`(service, source)` for every relative-path bind mount in the file."""
+        found = []
+        for name, service in _compose()["services"].items():
+            for mount in service.get("volumes", []) or []:
+                source = str(mount["source"] if isinstance(mount, dict) else mount).split(":")[0]
+                if source.startswith("./"):
+                    found.append((name, source.removeprefix("./")))
+        return found
+
+    def test_every_bind_mount_source_is_in_the_repository(self) -> None:
+        """The rule, stated once and applied to all of them.
+
+        Sources in `docker-compose.yml` at the time of writing, and their verdict:
+
+          config        (api and workers, directory)  committed — config/config.yaml
+          models        (api and workers, directory)  committed — the shipped .onnx files
+          ops           (mediamtx, directory)         committed
+          ops/nginx.conf (frontend, SINGLE FILE)      committed, so it cannot be missing
+          ops/mediamtx.yml (mediamtx, SINGLE FILE)    WAS gitignored — the SAC-93 defect
+
+        `ops/nginx.conf` is the one to watch. It has the identical shape to the defect
+        and is safe only because it ships: were it ever generated, gitignored, or
+        environment-specific, Docker would create a directory at that path on a fresh
+        checkout and nginx would start serving its own default site with no proxy to the
+        API — the dashboard 404ing under a stack that reports itself healthy. That is the
+        same failure as this ticket with a different blast radius, so it is covered by
+        the same rule rather than left as a comment.
+        """
+        ignored = (REPO_ROOT / ".gitignore").read_text(encoding="utf-8").split()
+        for service, source in self._bind_mounts():
+            assert source not in ignored, (
+                f"{service} bind-mounts {source}, which .gitignore names. It will not "
+                "exist on a fresh checkout, and Docker creates a DIRECTORY for a missing "
+                "bind-mount source — so the container gets a directory where it expected "
+                "its file (SAC-93)"
+            )
+            assert (REPO_ROOT / source).exists(), (
+                f"{service} bind-mounts {source}, which is not in the repository"
+            )
+
+    def test_the_frontend_config_is_a_committed_file(self) -> None:
+        """Named separately from the sweep because it is the one remaining single-file
+        mount, and "it happens to be committed" is the entire reason it is safe."""
+        assert (REPO_ROOT / "ops" / "nginx.conf").is_file()
 
 
 class TestTheIngestSelfCheck:

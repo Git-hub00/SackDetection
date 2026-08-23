@@ -264,6 +264,28 @@ ok ".env present, every credential set, no placeholders left"
 dc config -q || die_preflight "docker-compose.yml did not validate — fix that before deploying"
 ok "compose files validate"
 
+# SAC-93. `dc config -q` above validates the FILE, not the host. It cannot test whether
+# ops/mediamtx.yml exists, and nothing here used to: `grep -n mediamtx.yml ops/deploy.sh`
+# returned nothing. So an operator who set a real long random publish password and forgot
+# ops/make-ingest-config got a clean run of every check in this repository and port 1935
+# published with MediaMTX's built-in defaults — anonymous publish, any IP.
+#
+# Delegated to ops/preflight-ingest.sh rather than inlined, because the operator who
+# runs `docker compose --profile ingest up` by hand — ops/phone-over-internet.md §2 —
+# needs the same check and must not get a second, differently-worded one. One script,
+# two callers.
+#
+# Same COMPOSE_PROFILES test as the placeholder scan above: the ingest services carry
+# `profiles: ["ingest"]`, so this run deploys them only if the profile selects them.
+# Substring, because the variable is comma-separated and may name several.
+case ",${COMPOSE_PROFILES:-}," in
+    *,ingest,*)
+        "${REPO_ROOT}/ops/preflight-ingest.sh" || die_preflight "the ingest preflight refused this host (see above). Port 1935 is public and has no login in front of it, so it does not start without the rendered config"
+        ok "ingest preflight passed"
+        ;;
+    *)  info "not deploying the ingest profile; ops/preflight-ingest.sh not run" ;;
+esac
+
 # The media root must exist and be writable by uid 10001 before the first `up`, or
 # Docker creates it root-owned and every backend service loses write access to the
 # volume it records into.
