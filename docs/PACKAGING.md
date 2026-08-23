@@ -29,7 +29,7 @@ dist/sackcount-<version>/          the bundle, as a directory
 dist/sackcount-<version>.tar.gz    the same thing, as one file to move
 ```
 
-### Measured, on this repository, at commit `2d96fc7`
+### Measured, on this repository, at commit `38e8316`
 
 | | files | size |
 |---|---:|---:|
@@ -193,8 +193,8 @@ Two conditions, both enforced rather than assumed:
 `VERSION` holds three lines and no timestamp:
 
 ```
-version 2d96fc7
-commit  2d96fc7ef638896d5af4ecacedd3798a050bdb13
+version 38e8316
+commit  38e83162ff86c2e17623c3f5c4c085f832ca621d
 images  excluded
 ```
 
@@ -218,8 +218,13 @@ One line per file — `sha256`, two spaces, path — sorted bytewise, LF line en
 total:
 
 ```
-TOTAL 190 files 213013075 bytes sha256=<64 hex characters>
+TOTAL 189 files 212992692 bytes sha256=<64 hex characters>
 ```
+
+**189, not 190.** The bundle holds 190 files; `MANIFEST.txt` lists 189 of them, because it
+cannot contain its own digest. That is the one number in the bundle that is deliberately
+one less than the other, and it is spelled out here so nobody spends ten minutes looking
+for the missing file.
 
 The `TOTAL` digest is taken over the *lines*, not over a concatenation of the files. That
 way renaming a file without changing it still moves the total, which a content-only digest
@@ -252,8 +257,8 @@ After extracting, from inside the bundle:
 extracted directory and no repository.
 
 ```
-== Verifying /opt/sackcount/sackcount-2d96fc7 ==
-  190 files verified against MANIFEST.txt, and the manifest against itself
+== Verifying /opt/sackcount/sackcount-38e8316 ==
+  189 files verified against MANIFEST.txt, and the manifest against itself
 ```
 
 Exit status is 0 on success and 1 on any mismatch, so a script can branch on it. A `CHANGED`
@@ -264,8 +269,8 @@ printed:
 
 | Platform | Command |
 |---|---|
-| **macOS / Linux** | `shasum -a 256 sackcount-2d96fc7.tar.gz` (or `sha256sum`) |
-| **Windows** | `Get-FileHash sackcount-2d96fc7.tar.gz -Algorithm SHA256` |
+| **macOS / Linux** | `shasum -a 256 sackcount-38e8316.tar.gz` (or `sha256sum`) |
+| **Windows** | `Get-FileHash sackcount-38e8316.tar.gz -Algorithm SHA256` |
 
 ### 3.4 Moving it
 
@@ -287,10 +292,10 @@ Steps 1–7 are a terminal. Everything after that is a browser.
 
 | Platform | Command |
 |---|---|
-| **macOS / Linux** | `tar -xzf sackcount-2d96fc7.tar.gz` |
-| **Windows** | `tar -xzf sackcount-2d96fc7.tar.gz` (bsdtar ships with Windows 10 1803+), or 7-Zip |
+| **macOS / Linux** | `tar -xzf sackcount-38e8316.tar.gz` |
+| **Windows** | `tar -xzf sackcount-38e8316.tar.gz` (bsdtar ships with Windows 10 1803+), or 7-Zip |
 
-Then `cd sackcount-2d96fc7`. **Every command from here on is run from inside that
+Then `cd sackcount-38e8316`. **Every command from here on is run from inside that
 directory** — Compose picks its file out of the working directory, and running from one
 level up deploys nothing and says nothing went wrong.
 
@@ -403,18 +408,41 @@ databases.
 docker load -i images/sackcount-images.tar
 ```
 
-**Then, either way:**
+**Then, either way — and the order of these five matters:**
 
 | # | Command | What it does |
 |---|---|---|
 | 1 | `docker compose build` | builds the five local images. Skip on a `--with-images` bundle |
-| 2 | `docker compose up -d` | starts everything |
-| 3 | `docker compose exec api alembic upgrade head` | **creates every table.** Not automatic |
-| 4 | `docker compose ps` | every service `Up`; `frontend` and `api` reach `healthy` |
+| 2 | `docker compose up -d --wait postgres redis minio` | the datastores only, waited on their healthchecks |
+| 3 | `docker compose run --rm --no-deps api alembic upgrade head` | **creates every table** — before any worker exists to read them |
+| 4 | `docker compose up -d` | starts everything else |
+| 5 | `docker compose ps` | every service `Up`; `frontend` and `api` reach `healthy` |
 
-Step 3 is the one people lose an afternoon to. Migrations do **not** run on api start. A
-stack brought up without it looks healthy — the api answers, the dashboard loads — and then
-fails on first use with `relation "..." does not exist`.
+**Migrating before the workers start is the whole point of splitting 2 and 4.** Migrations
+do *not* run on api start. A single `up -d` followed by the migration was the first version
+of these instructions, and it produces this within seconds:
+
+```
+$ docker compose ps
+session-manager  restarting  Restarting (1) 9 seconds ago
+$ docker compose logs session-manager
+sqlalchemy.exc.ProgrammingError: (psycopg.errors.UndefinedTable)
+    relation "sessions" does not exist
+```
+
+It *recovers* — `restart: unless-stopped` brings it back once the tables exist — so the end
+state is the same and nothing is damaged. But a first-time installer watching a service
+crash-loop has no way to know that, and `ops/deploy.sh` splits the same two steps for the
+same reason (its 3/9, 7/9 and 8/9), with the note "run before the new code starts, so the
+schema is ahead of the code rather than behind it".
+
+**And if you skip step 3 entirely**, the stack looks *fine*: the api answers, the dashboard
+loads, `docker compose ps` is all green — and the first real use fails with
+`relation "..." does not exist`. That is the afternoon this step costs when it is missed.
+
+Step 3 uses `run --rm` and not `exec` because at that point there is no api *container* to
+exec into — only the image. `--no-deps` stops it starting the workers as a side effect,
+which would put you back in the crash loop the split exists to avoid.
 
 Then check what the api actually says, rather than only that it answered. Substitute the
 port from §4.5 if you changed it:
@@ -424,12 +452,31 @@ port from §4.5 if you changed it:
 | **macOS / Linux** | `curl -s http://127.0.0.1/api/health` |
 | **Windows** | `Invoke-RestMethod http://127.0.0.1/api/health` |
 
-`"status":"ok"` with `db`, `redis` and `object_store` all true is a working stack. **The api
-answers HTTP 200 with a dead database on purpose**, so the dashboard can explain the fault
-instead of refusing to load — which means a 200 alone proves nothing and the payload is the
-check.
+A working stack, on a fresh install with no cameras yet — this is the real answer, copied
+from one:
 
-`camera_workers` reporting nothing yet is correct: there are no cameras.
+```json
+{"cameras":[],"db":true,"redis":true,
+ "workers":{"session-manager":true,"camera-supervisor":true},
+ "gpu":null,"model_version_name":null,"bring_up_model":true}
+```
+
+Read `db`, `redis` and **both** entries of `workers`. **The api answers HTTP 200 with a dead
+database on purpose**, so the dashboard can explain the fault instead of refusing to load —
+which means a 200 alone proves nothing and the payload is the check. There is no `status`
+field; do not look for one.
+
+`"cameras":[]` is correct: you have not added any yet. `"gpu":null` is correct on a CPU
+host. `"bring_up_model":true` is correct and stays true until a model has been measured
+against a human's count (NFR-204) — it is what puts the *counts not production-valid*
+banner on the dashboard.
+
+And confirm the dashboard itself is being served, not merely that nginx is up:
+
+```
+$ curl -s -o /dev/null -w '%{http_code} %{size_download}\n' http://127.0.0.1/
+200 902
+```
 
 ### 4.6a On a host with an NVIDIA GPU
 
