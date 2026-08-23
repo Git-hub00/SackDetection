@@ -1022,6 +1022,37 @@ class TestNoCredentialReachesAnHttpResponse:
         assert "10.0.0.5" in body
         assert "port" in body
 
+    def test_the_chokepoint_redacts_a_credential_it_is_handed_by_any_future_raise(
+        self,
+    ) -> None:
+        """The layer the route test above cannot kill on its own, tested where it lives.
+
+        Mutating `unusable_address_detail`'s fallback back to a bare `str(exc)` **survived
+        the whole suite**: `parse_endpoint` no longer echoes the address, so with that fix
+        in place there is no input left that reaches the fallback dirty. Two layers, one
+        test between them — which means the outer layer was decoration, and a reviewer
+        would have been right to say so.
+
+        `AddressError` is raised in more than one place in `sources.py`, and nothing stops
+        the next one being written without a `redacted()`. So the chokepoint's own contract
+        is asserted directly, with an exception carrying a raw credential: whatever it is
+        handed, what it returns does not contain the password. Removing either layer now
+        fails a test.
+        """
+        from app.api.routers.system import unusable_address_detail
+        from app.vision.sources import AddressError
+
+        leaky = AddressError(
+            "'rtsp://admin:s3cretpw@10.0.0.5:abc/ch1' does not have a usable port: nope"
+        )
+
+        detail = unusable_address_detail(
+            "IPWEBCAM", "rtsp://admin:s3cretpw@10.0.0.5:abc/ch1", leaky
+        )
+
+        assert "s3cretpw" not in detail, f"the chokepoint passed a credential through: {detail}"
+        assert "admin" not in detail
+
     def test_the_same_holds_for_an_ip_webcam_probe(self, client: Any) -> None:
         area_id = client.post("/api/areas", json={"name": f"C {uuid4().hex[:6]}"}).json()["id"]
         response = client.post(
