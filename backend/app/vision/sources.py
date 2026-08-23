@@ -95,6 +95,37 @@ KIND_WORDS: dict[str, str] = {
     KIND_IPWEBCAM: "Phone running the IP Webcam app",
 }
 
+#: The URL schemes each kind's address may be **written with** — `""` meaning none typed.
+#:
+#: This exists because `well_formed` had no way to fail an `RTSP` address. Its two other
+#: halves are read off `candidate_urls`, and `candidate_urls(KIND_RTSP, x) == [x]`, so both
+#: comparisons compared a string to itself: `well_formed(KIND_RTSP, ·)` was provably
+#: identical to `accepts(KIND_RTSP, ·)` — measured over 22 strings, not one differed. The
+#: docstring called that "trivially and *provably*" correct, and that phrasing was the hole:
+#: a tautology is not a proof of anything except its own emptiness.
+#:
+#: The scheme is the one thing about an `RTSP` address that a URL parser cannot normalise
+#: into agreement with itself, and it is load-bearing precisely for `RTSP`, because
+#: `inspect_endpoint` files **everything that is not http/https** under RTSP. So
+#: `rtp://10.0.0.5:554/ch1` — `rtsp` with a letter dropped, the likeliest typo of the scheme
+#: there is — was dialled as RTSP, came back as a normal unreachable host, and was reported
+#: as a complete address. It is not one; nothing speaks `rtp` here.
+#:
+#: Read off the **typed** scheme for both kinds, not off the candidates, and that asymmetry
+#: is the point. `IPWEBCAM` rebuilds its candidates from `parse_endpoint`, discarding the
+#: typed scheme, so a check on the candidates' schemes is vacuous there in exactly the way
+#: the authority check was vacuous for `RTSP` — `gopher://192.168.1.42:8080/video` would
+#: rebuild to three `http`/`rtsp` URLs and pass. One rule, asked of what the operator wrote.
+#:
+#: `IPWEBCAM` admits `""` because the dialog's help text asks for a bare `host:port`, and
+#: `http`/`https`/`rtsp` because those are the three the app itself serves and the operator
+#: pastes. `RTSP` admits no empty scheme: a bare `host:port` has no host as far as
+#: `_dial_target` is concerned, so `accepts` already refuses it and this adds nothing there.
+KIND_SCHEMES: dict[str, frozenset[str]] = {
+    KIND_RTSP: frozenset({"rtsp", "rtsps"}),
+    KIND_IPWEBCAM: frozenset({"", "http", "https", "rtsp"}),
+}
+
 #: IP Webcam's own default port. Every screenshot in `ops/` shows `:8080`, and an
 #: operator who types only an IP means this.
 DEFAULT_IPWEBCAM_PORT = 8080
@@ -517,6 +548,36 @@ def _typed_parts(address: str) -> tuple[str, str]:
     return authority, f"{slash}{rest}"
 
 
+def _typed_scheme(address: str) -> str:
+    """The scheme the operator actually wrote, or `""` if they wrote none.
+
+    Deliberately **not** `urlsplit(...).scheme`, for the same reason as `_typed_parts`:
+    `urlsplit` reports a scheme for strings that do not have one. `rtsp:/10.0.0.5:554/ch1`
+    comes back from it as scheme `rtsp` — which would make a mistyped scheme indistinguish-
+    able from a correct one on the exact input this check exists to catch. Only a literal
+    `://` separates a scheme from an authority, so only a literal `://` is read as one.
+    """
+    text = address.strip()
+    return text.split("://", 1)[0].lower() if "://" in text else ""
+
+
+def _dials_the_port_it_names(url: str) -> bool:
+    """Whether the port this URL will be dialled at is the port it says.
+
+    `_dial_target` computes `port or _default_port(scheme)`, and `0` is falsy — so a typed
+    `:0` is silently read as "no port given" and replaced. Measured: `rtsp://10.0.0.5:0/ch1`
+    dials `10.0.0.5:554`. Nothing listens on port 0 by definition (to `bind` it means "pick
+    one for me"), so an operator who typed it has typed a mistake, and a substitution they
+    did not ask for must not be reported back to them as an address that needs no changing.
+    """
+    try:
+        return urlsplit(url).port != 0
+    except ValueError:
+        # No readable port at all. `accepts` refuses these already; this is not the
+        # function that gets to decide, so it declines rather than guessing.
+        return False
+
+
 def _same_authority(typed: str, dialled: str) -> bool:
     """Whether `dialled` is the authority `typed` names, with at most a port filled in.
 
@@ -545,24 +606,43 @@ def well_formed(kind: str, address: str) -> bool:
         rtsp//10.0.0.5:554/ch1   -> host 'rtsp',     port 8080
         10.0.0.5:554/ch1         -> host '10.0.0.5', port 554, '/ch1' discarded
 
-    So `well_formed` asks the whole question, of every candidate the kind would build:
+    So `well_formed` asks the whole question:
 
     * the authority every candidate dials must be the authority the operator **wrote**,
       with nothing but a defaulted port added (`_same_authority`); and
     * a path they wrote must be one this kind actually dials — for a phone the app's own
       endpoints, which is why `192.168.1.42:8080/video` is well formed and
-      `10.0.0.5:554/ch1` is not.
+      `10.0.0.5:554/ch1` is not; and
+    * the **scheme** they wrote must be one this kind is dialled over (`KIND_SCHEMES`),
+      and the port a candidate names must be the port it is dialled at.
 
-    Both halves are read off `candidate_urls`, so neither is a fact about a named kind.
-    `RTSP` passes trivially and *provably* rather than by exemption: its one candidate is
-    the string as typed, so the two comparisons are the string against itself, which is the
-    module's "used exactly as typed" promise expressed as an assertion.
+    Those first two halves are read off `candidate_urls`. **The third cannot be, and the
+    reason is the defect this function shipped with.** `candidate_urls(KIND_RTSP, x)` is
+    `[x]`, so for `RTSP` both of the first two comparisons compare a string to itself:
+    `_same_authority(a, a)` is True by its first line and `p in {p}` is True. The whole
+    rule collapsed to `accepts`, its own first line — measured over 22 strings, `well_formed`
+    and `accepts` did not differ on one of them under `RTSP`. An earlier version of this
+    docstring described that as passing "trivially and *provably*"; it was neither. A
+    tautology proves nothing but its own emptiness, and the cost was four addresses —
+    `rtp://…`, `rstp://…`, `http://…?x=1`, `rtsp://…:0/…` — reported to an operator as
+    complete addresses needing no change, on a commit whose purpose was deleting that
+    sentence.
+
+    So the scheme is asked of what the operator **wrote**, for both kinds. Reading it off
+    the candidates would be vacuous for `IPWEBCAM` in the mirror-image way: that kind
+    rebuilds its candidates through `parse_endpoint` and throws the typed scheme away, so
+    `gopher://192.168.1.42:8080/video` would rebuild into three `http`/`rtsp` URLs and pass.
+    One rule, asked once, of the string in front of the operator.
     """
     if not accepts(kind, address):
+        return False
+    if _typed_scheme(address) not in KIND_SCHEMES.get(kind, frozenset()):
         return False
     try:
         candidates = candidate_urls(kind, address)
     except AddressError:  # pragma: no cover - `accepts` was True, so this parsed already
+        return False
+    if not all(_dials_the_port_it_names(url) for url in candidates):
         return False
     typed_authority, typed_path = _typed_parts(address)
     dialled = [_typed_parts(url) for url in candidates]

@@ -58,6 +58,7 @@ from app.vision.sources import (
     FIXES,
     KIND_IPWEBCAM,
     KIND_RTSP,
+    KIND_SCHEMES,
     KIND_WORDS,
     KINDS,
     NO_LISTENER,
@@ -1810,6 +1811,96 @@ class TestAMistypedAddressIsReportedAsMistyped:
         # And the sentence does not claim the server could not dial it, because it could.
         assert "this server can dial" not in advice
 
+    #: Malformed `RTSP` addresses whose fault is only their scheme or their port — the
+    #: class `well_formed` had no way to reject, because `candidate_urls(KIND_RTSP, x)` is
+    #: `[x]` and its other two checks therefore compared a string to itself. Each of these
+    #: has a real host, a real path, and is dialled without complaint by `_dial_target`.
+    RTSP_MALFORMED_BUT_DIALABLE = (
+        "rtp://10.0.0.5:554/ch1",
+        "rstp://10.0.0.5:554/ch1",
+        "http://10.0.0.5:8080?x=1",
+        "rtsp://10.0.0.5:0/ch1",
+        "file://x/y",
+        "gopher://h:70/1",
+        "ftp://10.0.0.5/x",
+        "//10.0.0.5:554",
+    )
+
+    @pytest.mark.parametrize("typed", RTSP_MALFORMED_BUT_DIALABLE)
+    def test_well_formed_can_actually_fail_an_rtsp_address(self, typed: str) -> None:
+        """The assertion the round-three rule could not have satisfied, by construction.
+
+        `well_formed(KIND_RTSP, ·)` was `accepts(KIND_RTSP, ·)` written out at length: its
+        one candidate is the string as typed, so `_same_authority(a, a)` is True by its
+        first line and `p in {p}` is True. Over 22 strings the two functions did not differ
+        once. It was documented as passing "trivially and *provably*", and a tautology
+        proves nothing but its own emptiness — the cost was four addresses reported to an
+        operator as complete, by the very commit that existed to stop that happening.
+
+        So the property under test is not "these particular strings are rejected" but
+        **`well_formed` is capable of rejecting an RTSP address at all**: `accepts` is True
+        for every row here and `well_formed` must not be. A revert to the tautology fails
+        this on all eight rows at once, whatever the rows are.
+        """
+        assert accepts(KIND_RTSP, typed) is True, "dialable — that is what made it deceptive"
+        assert well_formed(KIND_RTSP, typed) is False
+        assert wrong_kind_advice(KIND_IPWEBCAM, typed) is None, (
+            "and so it is never offered to a phone operator as a CCTV address"
+        )
+
+    def test_the_phones_own_url_typed_as_rtsp_now_names_the_dropdown(self) -> None:
+        """A gain that fell out of the same check, and the commonest paste there is.
+
+        `http://192.168.1.42:8080/video` is what the IP Webcam app puts on the phone's
+        screen. Chosen as `CCTV camera over RTSP` it used to get **no** wrong-kind advice at
+        all — `well_formed(KIND_RTSP, ·)` was vacuously True, so the guard at the top of
+        `wrong_kind_advice` fired and the operator was sent to check an address that was
+        perfect. `http` is not a scheme a CCTV stream is dialled over here, so the sentence
+        now names the dropdown.
+        """
+        for typed in (
+            "http://192.168.1.42:8080/video",
+            "http://192.168.1.42:8080/videofeed",
+            "https://192.168.1.42:8080/video",
+        ):
+            advice = wrong_kind_advice(KIND_RTSP, typed)
+
+            assert advice is not None, typed
+            assert f'change "What kind of camera" to "{KIND_WORDS[KIND_IPWEBCAM]}"' in advice
+            assert well_formed(KIND_IPWEBCAM, typed) is True, typed
+
+    def test_a_port_of_zero_is_not_the_port_it_gets_dialled_at(self) -> None:
+        """Why `:0` is a typo and not an address, measured rather than asserted.
+
+        `_dial_target` computes `port or _default_port(scheme)` and `0` is falsy, so the
+        address the operator typed and the address the server dials are different machines'
+        ports. Reporting the typed one as needing no change is reporting a substitution
+        nobody asked for.
+        """
+        attempt = connect_only("rtsp://10.0.0.5:0/ch1", timeout_s=QUICK_CONNECT_S)
+
+        assert ":554" in attempt.detail, f"the substitution, in the module's own words: {attempt.detail!r}"
+        assert ":0" not in attempt.detail
+        assert well_formed(KIND_RTSP, "rtsp://10.0.0.5:0/ch1") is False
+
+    def test_the_scheme_is_read_off_what_was_typed_and_not_off_urlsplit(self) -> None:
+        """The check would have been vacuous on its own target if it used `urlsplit`.
+
+        `urlsplit("rtsp:/10.0.0.5:554/ch1").scheme` is `"rtsp"` — a *correct* scheme, for
+        a string whose fault is that its scheme is broken. Reading the scheme the way a URL
+        parser reads it would have made a mistyped scheme indistinguishable from a right
+        one on exactly the input the round-two fix was about, which is the same shape of
+        mistake as reading the authority off the candidates.
+        """
+        from urllib.parse import urlsplit
+
+        from app.vision.sources import _typed_scheme
+
+        assert urlsplit("rtsp:/10.0.0.5:554/ch1").scheme == "rtsp", "the trap"
+        assert _typed_scheme("rtsp:/10.0.0.5:554/ch1") == "", "no `://`, so no scheme typed"
+        assert _typed_scheme("RTSP://10.0.0.5:554/ch1") == "rtsp", "and case is not a typo"
+        assert well_formed(KIND_RTSP, "RTSP://10.0.0.5:554/ch1") is True
+
     def test_the_evidence_survives_the_advice_being_withheld(self) -> None:
         """`attempts` is what an on-call engineer reads, and it is untouched by any of this."""
         resolution = resolve_source(
@@ -1858,6 +1949,44 @@ class TestEveryCopyOfTheKindListIsPinnedToTheOthers:
         block = re.search(rf"{name}: Record<CameraKind, [^>]+> = \{{(.*?)\n\}}", text, re.S)
         assert block is not None, f"no recognisable {name} in {path.name}"
         return set(re.findall(r"^\s*([A-Z][A-Z0-9_]*):", block.group(1), re.M))
+
+    def test_every_kind_says_which_schemes_its_address_may_be_written_with(self) -> None:
+        """`KIND_SCHEMES` is the eighth copy of the kind list, and the newest.
+
+        A kind missing from it is worse than a kind missing from `KIND_WORDS`: `well_formed`
+        reads it with `.get(kind, frozenset())`, so an absent kind quietly becomes "no
+        address is ever well formed for you" — no advice, no exception, and the honest
+        sentence about the address for every address. Silent, and in the direction that
+        looks like the code working.
+        """
+        assert set(KIND_SCHEMES) == set(KINDS), (
+            f"KIND_SCHEMES covers {sorted(KIND_SCHEMES)}; the resolver has {sorted(KINDS)}"
+        )
+        for kind, schemes in KIND_SCHEMES.items():
+            assert schemes, f"{kind} has no scheme it can be written with, so nothing fits it"
+            assert all(s == s.lower() for s in schemes), f"{kind}: compared lower-cased"
+
+    def test_each_kinds_own_correct_address_is_well_formed_for_it(self) -> None:
+        """The other direction, and the one that catches a scheme set trimmed too far.
+
+        `test_every_kind_says_which_schemes…` passes for a set of the wrong schemes. This
+        one takes each kind's canonical address — the shape `ops/` documents and the shape
+        the dialog's own example shows — and asserts the kind still accepts it. Trimming
+        `rtsp` out of the phone's set, or `rtsps` out of the CCTV set, fails here.
+        """
+        canonical = {
+            KIND_RTSP: ("rtsp://10.0.0.5:554/ch1", "rtsps://10.0.0.5:322/ch1"),
+            KIND_IPWEBCAM: (
+                "192.168.1.42:8080",
+                "http://192.168.1.42:8080/video",
+                "https://192.168.1.42:8080/video",
+                "rtsp://192.168.1.42:8080/h264_ulaw.sdp",
+            ),
+        }
+        assert set(canonical) == set(KINDS), "a kind was added and left out of this table"
+        for kind, addresses in canonical.items():
+            for address in addresses:
+                assert well_formed(kind, address) is True, f"{kind}: {address}"
 
     def test_the_wire_schema_offers_exactly_the_kinds_the_resolver_has(self) -> None:
         """`CameraKindName` is what turns a kind into a 422, and it is the copy that was
