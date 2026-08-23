@@ -1,0 +1,1204 @@
+# When it is not doing what you expect
+
+**Who this is for.** Somebody at a mill, standing in front of the dashboard, with a
+number that looks wrong or a camera that will not come up. It is organised by **what you
+can see**, not by which part of the system is at fault, because from where you are
+standing there is no way to know which part is at fault. That is the whole point of the
+document.
+
+**How to use it.** Read §1 first — *what working actually looks like*. Most of the time
+what somebody calls a fault is a working system saying something honest, and you cannot
+recognise a broken screen if you have never looked closely at a healthy one. Then find
+your symptom in §2 and follow it.
+
+**What this covers.** Any number of cameras, of any mix of makes, some on the same
+network as the counting server and some pushed to it through a relay, some counting
+sacks and some only watching. Nothing here assumes one camera.
+
+**Where this fits with the other documents:**
+
+| Document | What it is for |
+|---|---|
+| [`ops/first-camera.md`](../ops/first-camera.md) | **connecting** cameras: finding them, the RTSP address, the relay, tracing the truck bed, running several |
+| [`ops/camera-brands.md`](../ops/camera-brands.md) | the RTSP address by make of camera, and ONVIF |
+| [`docs/LOCAL-SETUP.md`](LOCAL-SETUP.md) | getting the software running on a machine, per platform |
+| [`docs/failure-messages.md`](failure-messages.md) | the engineers' audit of all 68 failure paths, graded. Not written for an operator |
+| **this document** | you are looking at a screen and something is wrong |
+
+This document does not repeat those. It links.
+
+---
+
+## Contents
+
+1. [What working looks like](#1-what-working-looks-like)
+2. [Find your symptom](#2-find-your-symptom)
+3. [The observations](#3-the-observations)
+4. [Commands, in all three forms](#4-commands-in-all-three-forms)
+5. [What the system will not tell you](#5-what-the-system-will-not-tell-you)
+6. [If none of this worked: exactly what to collect](#6-if-none-of-this-worked-exactly-what-to-collect)
+7. [What is not verified in this document](#7-what-is-not-verified-in-this-document)
+
+---
+
+## 1. What working looks like
+
+Screen by screen. If what you see matches, you do not have a problem — whatever else is
+bothering you is somewhere below.
+
+### 1.1 Three facts that explain most of §3
+
+Read these three before the screens. Nearly every entry in §3 turns on one of them.
+
+**a. Where the counting server runs decides what it can reach.** A private address —
+`10.x`, `172.16–31.x`, `192.168.x` — means *"on the network of whoever is asking"*. A
+server in a data centre asking for `192.168.1.50` is asking about its own data-centre
+network, and there is nothing there. The camera is fine; the packets have nowhere to go.
+A stack on a mill PC on the same LAN as the camera opens it directly with no relay at
+all. This one fact is the first section of both camera documents
+([`ops/first-camera.md`](../ops/first-camera.md) §0 and
+[`docs/LOCAL-SETUP.md`](LOCAL-SETUP.md) "Read this first").
+
+**b. Every sentence on a camera tile is the server's own words, shown unchanged.** The
+server works out which fault it is and writes the sentence; the screen prints it. So the
+sentence is worth reading slowly — it is not a generic label, and two sentences that look
+similar send you to different places. `frontend/src/components/CameraBanners.tsx` is the
+component that does it, and it re-words nothing.
+
+**c. Each camera is a separate process.** One camera failing does not touch the others,
+and one camera coming back does not need the system restarted. A change you save to a
+camera — a corrected address, a traced bed — reaches its process within about **30
+seconds** (`RESCAN_S` in `backend/app/vision/camera_supervisor.py`), because the process
+is replaced rather than reconfigured. If you save a fix and nothing happens, wait half a
+minute before concluding it did not work.
+
+### 1.2 The Cameras screen — the one to learn
+
+`/cameras`. One tile per camera. A healthy counting camera's tile has **all** of:
+
+| On the tile | Where it comes from |
+|---|---|
+| a moving picture | the worker is decoding this camera and publishing frames |
+| a **`Live`** tag with a dot, top-right of the picture | `frontend/src/components/CameraTile.tsx:54` |
+| the camera's name, then one pill: **`Counting`**, **`Waiting for a truck`**, or **`Watching`** | `CameraTile.tsx:70`, `:73`, `:67` |
+| `<loading point> · this camera counts the sacks here` | `CameraTile.tsx:80` |
+| `Counts: …` — what it is looking for | `CameraTile.tsx:84` |
+| **no sentences underneath** | this is the important one. See below |
+
+**A healthy tile carries no sentence under the `Counts:` line.** Every sentence that can
+appear there is a fault or a caveat. If there is nothing there, the server has nothing to
+report about this camera. If there is something there, read it — that is the diagnosis,
+and §3 is organised around them.
+
+A camera that is a **second view** rather than a counting camera reads `Watching` and
+`a second view of the same place — it does not count` (`CameraTile.tsx:67`, `:81`). That
+is correct and healthy — it is not a broken camera.
+
+A camera with **no picture** shows the words `No picture` and an `Offline` pill
+(`CameraTile.tsx:47`, `:63`). Never an empty black box: "no picture" and "nothing is
+happening in the bay" must not look the same.
+
+### 1.3 A camera's own page
+
+`/cameras/<id>`. Healthy:
+
+- the picture, with a `Live` tag (`CameraDetail.tsx:212`);
+- over the picture, one of `second view`, `N sacks`, or `waiting for a truck`
+  (`CameraDetail.tsx:215-219`);
+- **nothing** in the notes strip directly under the picture (`CameraDetail.tsx:231-233` —
+  same component as the tile, same sentences);
+- a **This camera** card giving the loading point, `Counts sacks here: Yes` or
+  `No — extra view only`, `What it is:` either `CCTV camera over RTSP` or
+  `Phone running the IP Webcam app` (`CameraDetail.tsx:46-47`), and the address;
+- three buttons: `Stop counting on this camera` / `Count sacks on this camera`,
+  **`Check this camera now`** (`CameraDetail.tsx:499`), and `Remove camera`.
+
+Where there is no picture this page says `No picture from this camera`
+(`CameraDetail.tsx:223`) — the longer form of the tile's `No picture`. On its own that
+sentence is true and points nowhere, which is why the notes strip underneath it exists:
+**read what is under the words, not the words.**
+
+**`Check this camera now` is the single most useful control in the product.** It probes
+the camera *now* and prints what happened. On success: `The camera answered.` followed by
+the server's sentence and the frame size in brackets (`CameraDetail.tsx:508-510`). Press
+it before you believe anything else on this page.
+
+### 1.4 The Dashboard
+
+`/`. Healthy, with loading going on:
+
+- four tiles — sacks today, trucks, people, busiest point;
+- **Loading points right now**: one row per loading point. A row with a load running says
+  `started HH:MM · N sacks so far` and carries a **`Counting`** pill;
+- a row with no load says **`waiting for a truck`** and its `Start a load` button is
+  **enabled**.
+
+**If a row says anything other than `waiting for a truck` or a running load, that
+sentence is the diagnosis** — it is `cannotStartHere` in `frontend/src/yard.ts:64-72`,
+and it is one of exactly three sentences. See §3.7.
+
+### 1.5 A finished load's page
+
+`/loads/<id>`. Healthy:
+
+- the count, large;
+- **nothing under it** except, where they are true, `Some footage from this load is
+  missing.` or `This truck already had sacks on it when the load started, so they are not
+  in this count.` (`frontend/src/components/Caveats.tsx:23`, `:27-28`);
+- with **two or more counting cameras**, a `Counted by N cameras` card, each camera's own
+  tally, and a pill reading either `they agree` or `N apart`
+  (`frontend/src/components/PerCamera.tsx:67`).
+
+**A sentence under the count is the thing to read.** Those sentences mean *the number
+above may never have been a measurement at all*. §3.3.
+
+**With one counting camera the cross-check card is absent entirely** — deliberately. A
+panel listing one camera would imply a comparison nobody made.
+
+### 1.6 Settings
+
+`/settings`. The one panel worth checking on a multi-camera site is **Where the count is
+cross-checked** (`frontend/src/pages/Settings.tsx:319`). Per loading point it shows a pill
+and a sentence:
+
+| Pill | Sentence | Healthy? |
+|---|---|---|
+| `N cameras` | `Both count the same truck; the higher figure is the load, the gap is shown.` | yes — this is the cross-check working |
+| `one camera` | `A missed sack here would go unnoticed. A second camera would catch it.` | working, not cross-checked |
+| `nothing counting` | `A load started here would count nothing.` | **no.** §3.7 |
+
+Lines: `Settings.tsx:348`, `:350`, `:351`.
+
+### 1.7 Working, with four cameras of three makes
+
+Nothing about several cameras or several makes changes the above. What it adds:
+
+- **each camera has its own tile with its own sentences.** Two of four carrying a sentence
+  and two clean is normal on a mixed site, and it tells you exactly which two to work on.
+- **`Counts:` differs per camera and that is the design.** A camera watching the gate for
+  vehicles and a camera over the bed counting sacks are both healthy; they read
+  differently. A camera showing `Looks for:` rather than `Counts:` is a second view
+  (`CameraTile.tsx:84`).
+- **the make of camera stops mattering the moment the address works.** There is no
+  per-make code path anywhere in this system. Everything make-specific is in getting the
+  RTSP address right, which is [`ops/camera-brands.md`](../ops/camera-brands.md).
+- **relayed and direct cameras look identical on screen.** A camera pushed to the server
+  through the relay is an ordinary `RTSP` camera whose address happens to be the ingest
+  server. Its tile says nothing about the relay.
+- **frame rate is shared.** Cameras contend for the same CPU, so adding one can push all
+  of them under the rate needed to follow a sack, and each affected tile then carries the
+  `Analysing at …` sentence. This is the most common multi-camera fault and it is §3.4.
+
+---
+
+## 2. Find your symptom
+
+| What you can see | Go to |
+|---|---|
+| Adding a camera was refused | [§3.1](#31-i-added-a-camera-and-it-says-it-cannot-connect) |
+| Adding a camera just sits on `Adding…` | [§3.2](#32-adding-the-camera-just-sits-there-saying-adding) |
+| A picture, and the count stays at zero | [§3.3](#33-the-camera-shows-a-picture-but-the-count-stays-at-zero) |
+| The count moves but the numbers look wrong | [§3.4](#34-the-count-is-going-up-but-the-numbers-look-wrong) |
+| `Camera Offline`, and the camera is plainly on | [§3.5](#35-the-dashboard-says-camera-offline-and-the-camera-is-plainly-on) |
+| A picture, and a sentence under it | [§3.6](#36-there-is-a-picture-and-a-sentence-under-it) |
+| `Start a load` is greyed out | [§3.7](#37-start-a-load-is-greyed-out) |
+| Several cameras, only some work | [§3.8](#38-i-have-several-cameras-and-only-some-of-them-work) |
+| The page will not load, or every panel says it could not be read | [§3.9](#39-the-page-will-not-load-at-all) |
+| It worked yesterday and does not today | [§3.10](#310-it-worked-yesterday-and-does-not-today) |
+| Uploaded a video and got nothing back | [§3.11](#311-i-uploaded-a-video-and-got-nothing-back) |
+| The count on screen has stopped moving | [§3.12](#312-the-count-on-screen-has-stopped-moving) |
+| Two cameras on one truck disagree | [§3.13](#313-two-cameras-on-one-truck-report-different-numbers) |
+
+---
+
+## 3. The observations
+
+### 3.1 "I added a camera and it says it cannot connect"
+
+**What it means.** Adding a camera is not a save, it is a **probe**. The server opens the
+stream and reads a frame out of it before it will store the row, so a camera that cannot
+be opened is refused rather than accepted and left silently producing nothing. The refusal
+is shown under the form (`frontend/src/components/SetupDialogs.tsx:195`) and it is the
+**server's whole sentence**, which names the address it tried, what happened, and what to
+do about it.
+
+**The sentence tells you which of four it is.** Read the second half — that is the fix.
+These are the four, built from `RTSP_FIXES` in
+`backend/app/vision/sources.py:169-190` and quoted here exactly as the code produces them:
+
+---
+
+#### (a) Nothing answered at all
+
+> `rtsp://…@192.0.2.10:554/Streaming/Channels/102 could not be opened: nothing at
+> 192.0.2.10:554 answered within 3s. This server cannot reach that address at all — no
+> reply came back from it. A camera on the mill's own network is not reachable from the
+> counting server, however correct its address is: the stream has to be pushed to the
+> server instead. See ops/first-camera.md §0b.`
+
+**What it can be:** the counting server is not on the camera's network (§1.1a) — by far
+the most common; or a firewall between them; or the camera is powered off; or the camera
+has moved to a different address.
+
+**How to tell them apart.** From **the machine the counting server runs on**, not your
+laptop:
+
+```bash
+# macOS / Linux
+ffprobe -rtsp_transport tcp -v error -show_entries stream=codec_name,width,height \
+        -of default=nw=1 "rtsp://USER:PASS@192.0.2.10:554/YOUR/PATH"
+```
+
+```powershell
+# Windows PowerShell
+ffprobe -rtsp_transport tcp -v error -show_entries stream=codec_name,width,height `
+        -of default=nw=1 "rtsp://USER:PASS@192.0.2.10:554/YOUR/PATH"
+```
+
+If `ffprobe` prints a `codec_name` and a size, the address is good and the fault is this
+system — go to §6. If `ffprobe` also hangs until it gives up, the server genuinely cannot
+reach the camera and no amount of retrying in the dashboard changes that.
+
+**The fix.** Either move the stack onto the camera's network
+([`docs/LOCAL-SETUP.md`](LOCAL-SETUP.md) §9a) or **push** the camera to the stack through
+the relay ([`ops/first-camera.md`](../ops/first-camera.md) §0b). Those are the only two
+outcomes; there is no third.
+
+---
+
+#### (b) The connection was refused
+
+> `… could not be opened: 192.0.2.10:554 refused the connection. A refusal means that host
+> IS reachable and nothing is serving on that port. Check the camera's RTSP port, and that
+> RTSP is switched on in the camera.`
+
+**Why this is good news:** a refusal **proves the host is there**. The address is right;
+the port or a camera setting is wrong.
+
+**What it can be:** RTSP is switched off in the camera; RTSP is on a port other than 554
+(some recorders use 555, 8554, or a port per channel); or the camera serves RTSP over TLS
+only, which will not answer plaintext.
+
+**How to tell them apart.** Open the camera's own web page — `http://<camera-address>` in
+a browser on a machine that can reach it — and read **Setting → Network → Port**. The
+camera prints its own RTSP port and, on most makes, its own stream path. Do not guess
+either. Encryption settings that make a correct address fail are
+[`ops/first-camera.md`](../ops/first-camera.md) §3c.
+
+**The fix.** Correct the port in the address, or switch RTSP on, or untick the encryption
+setting. Then press `Check this camera now`.
+
+---
+
+#### (c) Something is listening and would not give up a picture
+
+> `… could not be opened: 192.0.2.10:554 accepted a connection, but no frame could be
+> decoded from it (…). Something IS listening there, so the address and the port are right
+> and what came back is not a stream this can read. Check the username and password in the
+> URL, and the stream path after the host.`
+
+**What it can be, in the order it usually is:**
+
+1. **the stream path is wrong** — the commonest by a distance, because paths differ by
+   make and by whether the box is a camera or a recorder;
+2. **the password is wrong**, or is right and got destroyed by punctuation (below);
+3. the camera is sending a codec this cannot read — H.265 into a relay is the usual case
+   ([`ops/first-camera.md`](../ops/first-camera.md) §3c).
+
+**How to tell them apart.** Run the `ffprobe` command from (a). Its error separates them
+where the dashboard's single sentence cannot:
+
+| `ffprobe` says | It is |
+|---|---|
+| `401 Unauthorized` | the credentials |
+| `404 Not Found` | the path — the credentials are fine |
+| a codec complaint | the codec |
+
+The full ladder, with more rungs, is [`ops/first-camera.md`](../ops/first-camera.md) §3e.
+
+**About punctuation in the password — get this right, it is easy to have backwards.**
+Measured on this codebase's own URL parser and on ffmpeg 6.1.1
+([`ops/first-camera.md`](../ops/first-camera.md) §3d):
+
+- **`/`, `?` and `#` destroy the URL outright.** The authority ends at the first one, so
+  `rtsp://admin:Mill/North@10.0.0.5:554/live` does not parse at all — the host comes back
+  as `admin` and the port comes out as the text `Mill`. These **must** be percent-encoded.
+- **A raw `@` does not break it.** Both parsers split the userinfo at the **last** `@`, so
+  the host comes back correct. Encode it anyway (`%40`), because not every RTSP client in
+  the world splits at the last `@` — but do not spend an afternoon on an `@` when a `/` is
+  the thing that is actually broken.
+- Encodings: `@` → `%40`, `/` → `%2F`, `?` → `%3F`, `#` → `%23`, `:` → `%3A`, `%` → `%25`.
+- The simplest fix is a camera password with **no punctuation in it at all** — letters and
+  digits, and long.
+
+**The fix.** Read the stream path off the camera's own page (**Setting → Network → Port**)
+rather than sweeping for it. [`ops/camera-brands.md`](../ops/camera-brands.md) is the
+by-make fallback for when that page is unreachable.
+
+---
+
+#### (d) The address could not be turned into a host and port
+
+> `… could not be opened: that address has no host in it to dial. Check the address as
+> typed — this server could not turn it into a host and port to dial. If it is a name
+> rather than an IP address, this server may have no way to look that name up.`
+
+**What it can be:** a typo; punctuation in the password (see (c)); or a hostname the
+counting server has no DNS for.
+
+**How to tell them apart.** Replace the name with the numeric address and try again. If
+the numeric address works, it was DNS.
+
+**The fix.** Use the numeric address. Then stop the camera moving: set a static address in
+the camera (**Setting → Network → TCP/IP → Mode Static**), which is also the real fix for
+§3.10.
+
+---
+
+**Any make, any number.** All four of the above are about one address. Adding the fourth
+camera of the third make takes exactly the same path as the first — there is no per-make
+branch. What differs by make is only the stream path and the port.
+
+**One limitation, stated plainly.** The **Add a camera** form always creates an `RTSP`
+camera: `frontend/src/pages/Cameras.tsx:41-51` sends no `kind`, and the API defaults it to
+`RTSP` (`backend/app/schemas/api.py:126`). **A phone running the IP Webcam app cannot be
+added from the dashboard** — it needs `POST /api/cameras` with `"kind": "IPWEBCAM"`. If
+you typed a phone's address into the form and got a refusal naming one address rather than
+three, this is why.
+
+---
+
+### 3.2 "Adding the camera just sits there saying `Adding…`"
+
+**What it means.** It is probing, and probing takes real time. While the request is out the
+form shows a **live counter and the worst case**
+(`frontend/src/components/SetupDialogs.tsx:68-75`):
+
+> `Trying <the address> — 7s so far. Opening a camera takes up to about 11s: 8s to read a
+> picture out of it, then 3s more to work out why if none came. It has not stopped.`
+
+**Eleven seconds is normal.** Eight seconds to try to decode, plus three to work out why it
+failed (`DECODE_TIMEOUT_S` and `CONNECT_TIMEOUT_S`,
+`backend/app/vision/sources.py:91-95`).
+
+**What it can be:**
+
+1. **it is working normally** — the counter is moving and is under about 11 s. Wait;
+2. **the counter has passed ~11 s and is still going** — the request is not coming back.
+   Almost always the backend rather than the camera: §3.9;
+3. **no counter at all and no message** — the page is not running the current build.
+
+**How to tell them apart.** Watch the number. If it moves, nothing is stuck. If it passes
+15 s, check the backend with the commands in §4.3.
+
+**The fix.** For (1), wait. For (2), §3.9.
+
+---
+
+### 3.3 "The camera shows a picture but the count stays at zero"
+
+**What it means.** The camera and the network are fine. Either nothing crossed the place
+the count happens, or **there was no such place**. Those are completely different answers,
+and the system now says which.
+
+**Where to look: the load's own page, not the camera.** The camera tile cannot tell you
+this. Open `/loads/<id>` for the load that counted zero and read the sentence directly
+under the figure (`frontend/src/pages/LoadDetail.tsx:329`, rendered by
+`frontend/src/components/Caveats.tsx:142`).
+
+There are **five** states and the sentence names which one it is. Quoted as
+`backend/app/services/counting_region.py` produces them:
+
+---
+
+#### (a) No truck bed has been marked out
+
+The overwhelmingly common one, and the reason almost every first camera at a mill counts
+zero.
+
+> `No sacks were counted on this load: the truck bed has not been marked out for this
+> camera, and no whole truck was ever in shot for the system to work it out on its own, so
+> there was nowhere for a sack to be counted onto. Sacks were in the picture on 1,770 of
+> the 1,775 frames looked at, so this count of nothing is about the truck bed and not about
+> what the camera saw. Mark out the truck bed on this camera's picture so the next load can
+> be counted.`
+
+Read the middle sentence. *Sacks were in the picture on 1,770 of 1,775 frames and the count
+was zero* — the footage was fine and the setup was not.
+
+**The fix.** Trace the truck bed for that camera:
+[`ops/first-camera.md`](../ops/first-camera.md) §5. **There is no screen for this** — it is
+a `PUT /api/cameras/<id>/calibration` call, and §5 has the exact body. The frontend
+deliberately has no button rather than a button implying a screen exists.
+
+Two traps in §5 worth naming here, because they produce this same zero:
+
+- a `fixed_bed_zone` covering the **whole frame** is worse than none: it silences this very
+  diagnostic, so the zero goes back to being a *silent* zero, **and** it stops loads
+  starting on their own;
+- trace it **generously**. A bed too small to hold a sack is refused with the measurement
+  in it, in the server's own words.
+
+---
+
+#### (b) The bed was marked out and the watched part misses it
+
+> `No sacks were counted on this load: every sack seen was outside the part of the picture
+> this camera watches, so none of them could be counted onto the truck bed marked out for
+> this camera. Sacks were in the picture and outside the watched part on 900 of the 1,775
+> frames looked at, so this count of nothing is about the two shapes marked out on this
+> camera and not about what the camera saw. Check that the part of the picture being watched
+> takes in the whole truck bed, before the next load.`
+
+Two shapes exist and they do not meet. **The fix:** widen the watched part
+(`loading_zone`) so it takes in the whole bed.
+
+---
+
+#### (c) No bed marked out, and a truck was in shot but outside the watched part
+
+> `No sacks were counted on this load: a truck was in shot but outside the part of the
+> picture this camera watches, so the system could not work out where its truck bed was and
+> there was nowhere for a sack to be counted onto. A truck was in the picture and outside
+> the watched part on 900 of the 1,775 frames looked at, so this count of nothing is about
+> the part of the picture this camera watches and not about what the camera saw. Check that
+> the part of the picture being watched takes in the whole truck, before the next load.`
+
+Note how this **contradicts** (a): a truck *was* there. **The fix:** widen the watched part
+to take in the whole truck, or trace the bed directly.
+
+---
+
+#### (d) The truck was only in shot for part of the time
+
+> `The truck was only in shot for part of this load — 430 of the 1,775 frames looked at —
+> so this is a count of that part and not of the whole load.`
+
+Not a zero, but the same family: the count is real and covers part of the load. **The fix:**
+trace the bed — a traced bed applies on every frame regardless of what was detected — or
+move the camera.
+
+---
+
+#### (e) Nothing at all under the figure
+
+A region existed throughout, and nothing crossed it. **This is a real zero and a real
+answer** — a truck that was loaded with nothing. The system deliberately says nothing here,
+because a warning on every zero is worth the same as no warning at all.
+
+---
+
+**If the tile has no picture either, this is not your section** — go to §3.5.
+
+**Two more causes worth ruling out before you re-trace anything:**
+
+- **`Counts: …` on the tile does not include sacks.** A camera set to watch only people and
+  vehicles counts no sacks and is behaving correctly. Open the camera and tick Sacks.
+- **This camera is not a counting camera.** The tile says `Watching` and `a second view of
+  the same place — it does not count` (`CameraTile.tsx:67`, `:81`). Check Settings → *Where
+  the count is cross-checked*: a loading point reading `nothing counting` has no camera
+  counting there, and `A load started here would count nothing.`
+  (`frontend/src/pages/Settings.tsx:351`).
+
+---
+
+### 3.4 "The count is going up but the numbers look wrong"
+
+Split it first: **too low** and **too high** are different faults.
+
+#### Too low
+
+**(a) The camera is being looked at too slowly to follow a dropping sack.** The most common
+cause of a quietly low count on any site with more than one camera. The tile says so:
+
+> `Analysing at 2.1 fps — only 1 look per sack, counts may be low (needs 4 fps)`
+
+Built by `low_rate_banner`, `backend/app/vision/health.py:57-72`, and rendered on the tile
+and the camera page through `CameraBanners.tsx:49`. The floor is `4.0` fps
+(`config/config.yaml`, `pipeline.min_analysis_fps`) and the decision window is `0.5 s`
+(`fsm.t_confirm_in_s`), so 2.1 fps really is **one look** at each sack.
+
+*How to tell it apart:* the sentence is on the tile or it is not. It is a measurement of
+that camera, not a guess.
+
+*The fix, in the order worth trying* — all three from
+[`ops/first-camera.md`](../ops/first-camera.md) §7:
+
+1. **use each camera's second, smaller stream.** Free, and the biggest single win;
+2. **more CPU.** Measured: 2.08 fps with one camera on 4 vCPU and 0.47 with two — worse
+   than halving, because the cameras contend for the same cores. Two cameras on 4 vCPU is
+   below what this system needs to count accurately;
+3. a GPU.
+
+**(b) The truck bed is traced too tightly.** Sacks that settle outside the traced bed are
+not counted. *How to tell:* the count is low but non-zero, and the load's page carries no
+sentence. *The fix:* re-trace more generously — §5 of the camera guide.
+
+**(c) The camera physically cannot see part of the loading.** Sacks passing behind a worker
+or leaving frame early are missed. *How to tell:* a **second camera on the same bed counts
+higher** — which is exactly what the cross-check is for. §3.13.
+
+#### Too high
+
+**Known, measured, and not yet solved.** The standing pile of sacks already on a
+part-loaded truck can be counted as newly loaded sacks. On one measured clip **four of nine
+counts were the pile**.
+
+*How to tell it apart:* the count runs ahead early in a load, on a truck that arrived with
+sacks already on it. A load whose page says `This truck already had sacks on it when the
+load started, so they are not in this count.` (`Caveats.tsx:27-28`) is the flag for this
+shape.
+
+*The fix:* correct the load from its own page. Corrections are **visible, never silent** —
+the counted figure stays on screen beside the corrected one, and the cross-check note says
+so too. There is no camera setting that fixes this today.
+
+#### One trap that applies to both, on a multi-camera site
+
+**Two cameras must never share one relay ingest path.** MediaMTX accepts the second
+publisher, the worker reads whichever frames happen to arrive, **both cameras go on looking
+perfectly healthy**, and the count is wrong with nothing reporting it. One path per camera
+— [`ops/first-camera.md`](../ops/first-camera.md) §0b. This is the one silent wrong-count
+in §5 that you can prevent outright.
+
+---
+
+### 3.5 "The dashboard says `Camera Offline` and the camera is plainly on"
+
+**What it means.** `Camera Offline — Sack Count May Be Incomplete`
+(`backend/app/vision/health.py:46`) means **frames are not arriving here**. It does not mean
+the camera is dead, and it is not always about the camera at all.
+
+**First: read whether there is a second sentence under it.** The server distinguishes these
+cases and the tile shows them all (`_banners_for`,
+`backend/app/api/routers/system.py:1214-1275`).
+
+---
+
+#### (a) `Camera Offline` on its own
+
+The stream has stopped arriving and nothing more specific is known.
+
+**What it can be:** power or cable; the camera has moved to a new address; a network change
+between the camera and the server.
+
+**How to tell them apart.** Open the camera and press **`Check this camera now`**
+(`CameraDetail.tsx:499`). The answer is the whole of §3.1 — it will say *nothing answered* /
+*refused* / *something is listening and would not give up a picture*, each with its own fix.
+If it says the camera answered and the tile still says Offline, the fault is between the
+two: go to (b).
+
+**The fix.** Whatever the probe named. A **PoE injector with its two ports swapped** gives
+exactly this symptom and is worth checking early
+([`ops/first-camera.md`](../ops/first-camera.md) §1).
+
+---
+
+#### (b) `Camera Offline` **plus** `No worker is processing this camera — nothing is being counted`
+
+(`backend/app/api/routers/system.py:1059`.)
+
+**These two appear together on purpose** and they are not the same fault. The second means
+**nothing is decoding this camera** — a service to start, not a cable to chase.
+
+**What it can be:**
+
+1. the camera-worker service is not running, or is crash-looping;
+2. **Redis is unreachable from the API.** Worker liveness is read from Redis, and
+   `_worker_liveness` reports *unknown as down*
+   (`backend/app/api/routers/system.py:1072-1077`). So a Redis outage makes **every camera**
+   read Offline with this sentence **while the workers are in fact running and counting**.
+   The counts are still going to the database.
+
+**How to tell them apart.** **All cameras at once, or one?** All of them → suspect Redis.
+One → suspect that camera's worker. Then the status and log commands in §4.3: a
+crash-looping `camera-workers` container names its own reason, and a `redis` container that
+is not healthy is unmistakable.
+
+**The fix.** Start or fix whatever is down. **Nothing needs doing to the camera.** If it was
+Redis, the counts taken during the outage are not lost.
+
+---
+
+#### (c) A sentence naming something that is not the camera
+
+Instead of `Camera Offline` you may get one of these, and it **replaces** the offline
+sentence rather than sitting under it — because "Camera Offline" would be a false claim
+about a camera sitting there perfectly reachable
+(`backend/app/vision/camera_worker.py:1085-1123`):
+
+| The sentence names | What it means | The fix |
+|---|---|---|
+| a missing detector file, and where it looked | the worker has no model to run | install or register a detector; the sentence names the paths it checked |
+| `config.yaml` and a key in it | the configuration is invalid, so no worker will start | fix that key — see below, this one is worth knowing about |
+| `This camera is not being watched because the counting system's database is not answering. Nothing is wrong with the camera. The system needs restarting, or its database does.` | Postgres | restart the database, or the stack |
+| `This camera stopped because of a fault in the counting system, not in the camera: …` plus a log line to search for | an unrecognised fault | collect it and go to §6 |
+
+All four end with `This camera has stopped counting until that is fixed.`
+(`camera_worker.py:1082`).
+
+**The `config.yaml` one is worth a paragraph, because it takes down everything at once and
+looks like total failure.** A configuration file containing a key the running build does not
+know about stops **every** backend service, deliberately, rather than silently ignoring it.
+Observed on this host while writing this document — the api, session-manager, camera-workers
+and upload-worker containers all restarting, with:
+
+```
+app.core.settings.SettingsError: config invalid (/srv/config/config.yaml):
+2 validation errors for FileConfig
+pipeline.max_sack_bed_width_frac
+  Extra inputs are not permitted [type=extra_forbidden, ...]
+fsm.exit_continuity_iou
+  Extra inputs are not permitted [type=extra_forbidden, ...]
+```
+
+Both keys are valid in the current source. The **running images were older than the
+configuration file** — somebody updated the config and did not rebuild. If every camera is
+Offline *and* every screen says it could not be read, this is a strong candidate: §4.3, and
+[`docs/LOCAL-SETUP.md`](LOCAL-SETUP.md) §10 under `SettingsError: config invalid`.
+
+---
+
+#### (d) `Waiting for the camera to start — no video yet`
+
+(`health.py:54`.) Shown **instead of** `Camera Offline`.
+
+**This is not an outage**, and the sentence exists specifically to stop you hunting a
+network fault. The stream server answered; **nothing is publishing to it**.
+
+**What it can be:** the relay is not running (a pushed camera —
+[`ops/first-camera.md`](../ops/first-camera.md) §0b); or, for a phone, *Start server* has
+not been pressed in the IP Webcam app.
+
+**How to tell them apart.** Was this camera set up as a relayed/pushed camera or a direct
+one? A direct camera should never show this.
+
+**The fix.** Start the publisher. **Do not go looking at the network.**
+
+---
+
+### 3.6 "There is a picture, and a sentence under it"
+
+A camera can be sending a perfectly good picture and still be worth acting on. These
+sentences appear **with** a live picture and a green `Live` dot, which is exactly why they
+are easy to miss.
+
+| The sentence | What it means | What to do |
+|---|---|---|
+| `Poor Camera View — Counting Accuracy May Be Affected` (`health.py:47`) | the lens is blocked, the picture is blurred or dark, **or the camera has been knocked** | look at the lens. **If it was knocked, re-trace the truck bed** — the old one no longer lines up with the picture, and every count against it is suspect. This is the one on this list that quietly invalidates the setup |
+| `Below recommended quality — accuracy not warranted` (`health.py:48`) | the stream is below the quality floor, or its frame rate cannot be measured at all | nothing, unless you want the accuracy claim. It still counts. A phone camera **always** shows this, because MJPEG has no readable frame rate |
+| `Analysing at N fps — only M looks per sack, counts may be low (needs 4 fps)` | too slow to follow a dropping sack | §3.4 |
+| `The camera stopped sending — trying again` (`frontend/src/components/CameraPicture.tsx:57`) | the picture dropped and the browser is retrying, every 10 s | nothing. It does retry. If it does not come back, §3.5 |
+
+**More than one can be true at once, and they stack.** A camera can be poor-view *and*
+below the floor *and* slow, and you will see three sentences. Each is a separate fact with
+its own fix.
+
+---
+
+### 3.7 "`Start a load` is greyed out"
+
+**What it means.** The dashboard names which of three things is wrong, both on the row and
+on the button's hover text (`frontend/src/yard.ts:64-72`, rendered at
+`frontend/src/pages/Dashboard.tsx:247` and `:267`). Read it — the three have three
+different fixes and often three different people.
+
+| The sentence | The fix |
+|---|---|
+| `No camera is attached to this loading point yet. Add one in Settings.` | add a camera to that loading point |
+| `No camera here is set to count sacks. Open a camera and press “Count sacks on this camera”.` | a camera is there and is only watching. Turn counting on |
+| `The camera that counts here is not sending. Open it and press “Check this camera now” to see why.` | §3.5 |
+
+On a camera's own page the equivalent is `This camera is not connected, so a load cannot be
+started on it.` (`frontend/src/pages/CameraDetail.tsx:404`).
+
+**One catch on a single-camera bed.** Pressing `Stop counting on this camera` where it is
+the only counting camera at that point is refused with a toast: `This is the only camera
+counting here — another one has to count first` (`CameraDetail.tsx:443`). That is
+deliberate: it stops you turning a loading point into one that counts nothing.
+
+---
+
+### 3.8 "I have several cameras and only some of them work"
+
+**What it means.** Cameras are independent processes, so this is normal — and it is
+diagnostic. Whatever is wrong is specific to the ones that are failing, and the ones that
+work have already ruled out everything shared.
+
+**Do this in order. Each step eliminates a whole class.**
+
+**Step 1 — is it all of them or some of them?** Look at `/cameras`. If **every** tile is
+Offline, it is not the cameras: go to §3.5(b) and §3.5(c) — Redis, the database, or a
+configuration file that stops every service. If **some** tiles are healthy, the shared
+infrastructure is fine and you have per-camera faults.
+
+**Step 2 — group the failing ones by what their sentence says.** Not by make, not by
+location. Cameras sharing a sentence share a fix, and §3.1 and §3.5 say which. Four cameras
+with four different sentences is four jobs, and the tiles have already sorted them for you.
+
+**Step 3 — group by how they reach the server.** Split the failing cameras into:
+
+- **direct on the LAN** — the server opens them itself. A failure here is address, port,
+  path, credentials or power;
+- **pushed through the relay** — something else opens the camera and publishes to the
+  server. A failure here is usually **the relay**, not the camera, and it shows as `Waiting
+  for the camera to start — no video yet` rather than as Offline (§3.5(d)).
+
+If every direct camera works and every relayed camera does not, the relay is the fault and
+no camera needs touching.
+
+**Step 4 — check whether they are simply starving each other.** If the "failing" cameras are
+not failing but *counting low*, and their tiles say `Analysing at …`, this is throughput and
+not connectivity: §3.4. **Adding a camera makes every other camera slower.** Two cameras on
+a 4 vCPU box is already below what this system needs.
+
+**Step 5 — only then look at the make.** Make matters for exactly one thing: the RTSP
+address, meaning the port and the stream path.
+[`ops/camera-brands.md`](../ops/camera-brands.md) is the by-make table, and the camera's own
+web page under **Setting → Network → Port** beats the table every time. There is no other
+per-make behaviour anywhere in this system.
+
+**Finding several cameras on a network.** `ops/find-camera.sh` (macOS/Linux) and
+`ops/find-camera.ps1` (Windows) sweep a subnet and report the address of **one** camera,
+identified by the hardware address you pass in.
+
+> **`NOT VERIFIED: these scripts do not list every device on a subnet.`** Read as shipped
+> on `main`, both take a MAC and print one address; there is no all-devices mode, and both
+> carry a hard-coded default MAC that is not yours. On a site with several cameras, run them
+> once per camera with that camera's own MAC.
+
+```bash
+# macOS / Linux — once per camera
+./ops/find-camera.sh --mac 02:00:5e:10:00:01 --subnet 192.168.1
+./ops/find-camera.sh --mac 02:00:5e:10:00:02 --subnet 192.168.1
+```
+
+```powershell
+# Windows — once per camera
+.\ops\find-camera.ps1 -Mac 02-00-5e-10-00-01 -Subnet 192.168.1
+.\ops\find-camera.ps1 -Mac 02-00-5e-10-00-02 -Subnet 192.168.1
+```
+
+Note the separator: **Windows `arp -a` prints MAC addresses with dashes** where macOS and
+Linux print colons. `find-camera.sh` normalises either, so write down whichever your machine
+showed you.
+
+**The real fix for a multi-camera site is a static address in each camera** — *Setting →
+Network → TCP/IP → Mode Static*. A camera left on DHCP moves, and on a site with several
+cameras a moved address is indistinguishable from a dead camera. See §3.10.
+
+---
+
+### 3.9 "The page will not load at all"
+
+**Three different situations. Tell them apart before doing anything.**
+
+#### (a) The browser shows nothing — a connection error, not the product
+
+The web server itself is not answering. Check the address is right, then §4.3.
+
+#### (b) The page loads, the rail and the headings are there, and every panel says it could not be read
+
+This is the common one, and it means the front end is fine and **the API is not**. Each
+panel says so in its own words — for example `The cameras could not be read: <reason>` with
+a **Try again** button (`frontend/src/pages/CameraDetail.tsx:136`, `:152`), and `The loads
+could not be read: <reason>` (`frontend/src/components/LoadTable.tsx:55` via
+`frontend/src/components/ui.tsx:242`).
+
+**Read the `<reason>` — it is the diagnosis:**
+
+| The reason reads | What it means |
+|---|---|
+| `502 Bad Gateway` | the web server is up and **the API process is not**. Verified on this host: `GET /api/health` answered `HTTP/1.1 502 Bad Gateway` from nginx while the dashboard itself answered `200` |
+| `500 Internal Server Error` | the API is running and something behind it failed — most often the database |
+| `this screen cannot reach the counting system. Counting itself may well be running — the cameras record straight to the database and do not go through this screen. If the system was just restarted, wait a moment and try again; otherwise it needs starting.` | nothing answered at all. This is `NO_RESPONSE_MESSAGE`, `frontend/src/api/client.ts:414-417` |
+
+**That third message is the important one, and the second half of it is not obvious: the
+counting is probably still running.** The cameras write straight to the database and do not
+pass through this screen. A blank dashboard during a load does **not** mean the count has
+been lost — and restarting things is the way to actually lose it.
+
+#### (c) `That screen does not exist.`
+
+(`frontend/src/App.tsx:110`.) A bad URL. The product has five screens: `/`, `/cameras`,
+`/loads`, `/settings`, and a camera's or a load's own page.
+
+**How to tell (a) from (b):** if you can see the left rail and the headings, it is (b).
+
+**The fix for (b):** §4.3, then §3.5(c) — a configuration file that stops every service
+produces exactly this, and so does a database that is not answering.
+
+---
+
+### 3.10 "It worked yesterday and does not today"
+
+**What it means.** Something moved. Almost always one of five things, and they are quick to
+separate.
+
+| What moved | How it shows | How to confirm | The fix |
+|---|---|---|---|
+| **the camera's address** (its DHCP lease changed) | `Camera Offline`; `Check this camera now` says *nothing answered* | find the camera again by its hardware address (§3.8) and compare against the address shown on its page (`CameraDetail.tsx:423-428`) | correct the address, then **set a static address in the camera** so it cannot happen again |
+| **the camera's password** (rotated) | `Check this camera now` says *something is listening and would not give up a picture* | `ffprobe` the URL (§4.1) — a `401` names it | update the address with the new password, percent-encoded (§3.1c) |
+| **a service stopped** | every camera Offline, or `No worker is processing this camera` | §4.3 | start it |
+| **the configuration, or the images** | every screen says it could not be read | §3.5(c) | rebuild, or revert the config key |
+| **the camera was knocked** | a picture, and `Poor Camera View — Counting Accuracy May Be Affected` | compare the picture with where it used to point | re-aim it **and re-trace the truck bed**. This is the case that quietly invalidates every count until the bed is redone |
+
+**Two more, for when nothing was touched at all:**
+
+- **you added a camera yesterday.** Every camera is now slower. Check the tiles for
+  `Analysing at …` — §3.4;
+- **the disk filled up.** Uploads stop; live counting continues. `Storage is full — uploads
+  are stopped until space is freed. Counting continues.`
+  (`backend/app/api/routers/uploads.py:50`). **`NOT VERIFIED: no screen in frontend/src/
+  reads GET /api/storage.`** You will meet that sentence only through the API (§4.4), never
+  on a screen.
+
+**One thing that is *not* a cause.** A change you saved to a camera takes up to **30
+seconds** to reach that camera's process (§1.1c). If you fixed something a moment ago and
+nothing has changed yet, wait.
+
+---
+
+### 3.11 "I uploaded a video and got nothing back"
+
+**Read this first. `NOT VERIFIED: there is no upload screen.`**
+`frontend/src/App.tsx:99-114` routes five screens and none of them is uploads, and nothing
+in `frontend/src/` posts to `/api/uploads` except the client function itself. **Uploading is
+an API operation**, so everything below is about the response to a request you made with
+`curl` or a similar tool, not about something on a screen.
+
+**What it means.** Either the upload was refused, or it was accepted and the analysis
+produced nothing.
+
+#### (a) It was refused
+
+The response body carries the sentence. These are the exact strings
+(`backend/app/api/routers/uploads.py:42-50`):
+
+| Status | The sentence | What to do |
+|---|---|---|
+| 422 | `Unsupported format — allowed: MP4, MKV, AVI, MOV (H.264/H.265)` | convert it |
+| 422 | `File is corrupt or unreadable` | the file itself — re-export it |
+| 422 | `No video stream found` | the container has no video track. Deliberately a different message from the one above, because the two send you to different places |
+| 413 | `File exceeds the 2 GB limit` | split it |
+| 422 | `Video resolution …x… exceeds the …x… limit.` — with the measurement in it | re-encode smaller |
+| 429 | `Too many uploads are already being processed. Wait for one to finish.` | wait |
+| 507 | `Storage is full — uploads are stopped until space is freed. Counting continues.` | free space. **Live counting is unaffected** |
+| 422 | `That camera does not exist. Pick one from the list, or leave it unset.` | fix the camera id |
+
+#### (b) It was accepted and the count came back zero
+
+This is §3.3, and it is the same five states — but the wording is about a *file* rather than
+a load, and it tells you to put the file through again once you have traced the bed. Open
+the resulting load's page at `/loads/<id>` and read the sentence under the figure.
+
+**Attribute the upload to a camera.** A file with no camera named has no traced bed to count
+against, and its zero says exactly that:
+
+> `No sacks were counted on this video: this file was not attributed to a camera, so nothing
+> said which part of the picture is the truck bed, and no whole truck was ever in shot for
+> the system to work that out on its own, so there was nowhere for a sack to be counted
+> onto. Sacks were in the picture on 1,770 of the 1,775 frames looked at, so this count of
+> nothing is about the truck bed and not about the video. Say which camera this footage came
+> from, mark out the truck bed on that camera's picture, and put the file through again.`
+
+#### (c) The analysis failed
+
+The upload row carries an error — `Analysis failed: …`, or `The uploaded file is no longer
+on disk.` (`backend/app/services/uploads.py:284`). Both are API-only, and the first is a raw
+fault with no direction in it. Collect it and go to §6.
+
+---
+
+### 3.12 "The count on screen has stopped moving"
+
+**What it means.** Distinguish *the count has stopped* from *the screen has stopped hearing
+about it*. The product tells you which, deliberately.
+
+**Look at the pill beside the count** (`frontend/src/components/CountingPill.tsx`):
+
+| The pill says | What it means |
+|---|---|
+| `Counting`, with a beating dot | the live feed is connected. The count on screen is current, and nothing is being loaded right now |
+| `Last count 4m ago` | **the live feed is not delivering.** The number on screen is the last one that really happened, and it is four minutes old |
+| `No count yet` | connected, and nothing has been counted on this load yet |
+
+Lines: `CountingPill.tsx:56` and `:64`.
+
+**`Last count N ago` is the honest state, not a fault in itself.** The count is not being
+contradicted; it has stopped being *current*. What it can be:
+
+1. the live message bus is down. **Counting itself continues and is durable** — it goes
+   straight to the database, not through this screen. Reload the page and the figure will be
+   right;
+2. the API is unreachable — §3.9;
+3. genuinely nothing has been counted for four minutes, and the feed is fine.
+
+**How to tell (1)/(2) from (3):** reload the page. If the figure jumps, the feed was stale.
+If it does not, nothing has been counted.
+
+**Do not restart anything to fix a stale feed.** The one thing that is definitely working is
+the counting.
+
+---
+
+### 3.13 "Two cameras on one truck report different numbers"
+
+**What it means.** This is the cross-check doing its job, and it is not double counting.
+
+- each counting camera keeps **its own tally**;
+- **the load's figure is the highest of them, never the sum.** A camera undercounts when a
+  sack passes behind a worker; a camera does not invent a sack that was never carried;
+- the lower figure is shown anyway, with the gap named
+  (`frontend/src/components/PerCamera.tsx:45`, `:67`, from the server's sentence in
+  `backend/app/services/counts.py:224-241`):
+
+> `12 apart. Using the higher: a camera misses a sack, it does not invent one.`
+
+or, when they match:
+
+> `Both cameras counted 340 — they agree.`
+
+(That reads `All 3 cameras counted 340 — they agree.` with three or more.)
+
+**A widening gap over days is how a mill learns a camera needs moving.** One load 12 apart
+is ordinary. The same pair drifting further apart every day is a camera whose view has
+degraded — check it for `Poor Camera View` and for `Analysing at …`, and consider re-aiming
+it.
+
+**If you are reading the database directly, be careful here.** Two cameras each write their
+own `+1` for one physical sack, and the resolution to a single figure happens when the
+figure is *read*. Every screen shows the resolved figure; the raw event total is not the
+number of sacks on the truck.
+
+---
+
+## 4. Commands, in all three forms
+
+None of these is hard-coded to one operating system. Where a flag differs, both forms are
+given — and one of them differs by three orders of magnitude, which is why this section
+exists at all.
+
+### 4.1 Prove the camera's address, from the machine the server runs on
+
+The single most useful command in the document, because it settles whose fault it is (§4.5).
+
+```bash
+# macOS / Linux
+ffprobe -rtsp_transport tcp -v error \
+        -show_entries stream=codec_name,width,height,avg_frame_rate \
+        -of default=nw=1 "rtsp://USER:PASS@198.51.100.20:554/YOUR/PATH"
+```
+
+```powershell
+# Windows PowerShell — same tool, backtick continuation
+ffprobe -rtsp_transport tcp -v error `
+        -show_entries stream=codec_name,width,height,avg_frame_rate `
+        -of default=nw=1 "rtsp://USER:PASS@198.51.100.20:554/YOUR/PATH"
+```
+
+Percent-encode punctuation in the password first — `/ ? #` **must** be encoded or the URL
+will not parse at all (§3.1c).
+
+### 4.2 Is anything at that address at all
+
+```bash
+# Linux — -W is in SECONDS
+ping -c 1 -W 1 198.51.100.20
+
+# macOS — -W is in MILLISECONDS. Same flag letter, three orders of magnitude apart: the
+# Linux value here asks macOS to wait one millisecond and finds nothing, and the macOS
+# value on Linux asks it to wait 300 seconds per address.
+ping -c 1 -W 300 198.51.100.20
+```
+
+```powershell
+# Windows — different flags again: -n is the count, -w the timeout in milliseconds
+ping -n 1 -w 300 198.51.100.20
+```
+
+**A camera that never answers a ping may still be perfectly alive** — some firmware ignores
+ICMP entirely and still serves RTSP happily. Use §4.1 as the real test; a failed ping proves
+nothing on its own.
+
+Reading the address table, when you need to match a camera to an address:
+
+```bash
+# Linux
+ip neigh show
+
+# macOS — there is no `ip` command on macOS at all. This is the single most common reason
+# a Linux-written instruction fails on a Mac.
+arp -an
+```
+
+```powershell
+# Windows — prints MAC addresses with DASHES where macOS and Linux print colons
+arp -a
+```
+
+### 4.3 Is the system itself running
+
+Run from the directory that holds `docker-compose.yml`.
+
+```bash
+# macOS / Linux / Windows — identical
+docker compose ps
+docker compose logs --tail=100 api
+docker compose logs --tail=100 camera-workers
+docker compose logs --tail=100 session-manager
+```
+
+The service names are `api`, `camera-workers`, `session-manager`, `upload-worker`,
+`postgres`, `redis`, `minio` and `frontend`. A service showing `Restarting` is crash-looping,
+and its log names why — a configuration key the running build does not know about
+crash-loops **every** backend service on purpose (§3.5(c)).
+
+**Do not** use `docker compose down -v`, and do not remove a volume. `-v` destroys the
+database, which is where every count lives.
+
+### 4.4 What the system says about itself
+
+```bash
+# macOS / Linux
+curl -s http://localhost/api/health
+```
+
+```powershell
+# Windows PowerShell
+curl.exe -s http://localhost/api/health
+# or:  Invoke-RestMethod http://localhost/api/health
+```
+
+Read the fields, not the status code — this endpoint answers `200` with `"db": false` on
+purpose, so that the dashboard can explain the fault rather than fail to load. `db`,
+`redis`, `workers` (one entry per service **and one per camera**), and each camera's
+`banners`.
+
+**`NOT VERIFIED: nothing in frontend/src/ fetches /api/health.`** Confirmed by grep: the
+dashboard reads `/api/cameras`, and `/api/health` is a command-line diagnostic only. It is
+the one place `db` and `redis` are reported, which is why §3.5(b) tells you to look at the
+containers rather than at a screen.
+
+### 4.5 The one rule that saves the most time
+
+> **If `ffprobe` or VLC on the machine the counting server runs on can open the URL, and
+> the dashboard cannot, it is this system.** If `ffprobe` cannot open it either, it is the
+> camera, the address or the network — and no amount of retrying in the dashboard changes
+> that.
+
+**"The same machine" is load-bearing.** `ffprobe` on your laptop proving a URL says nothing
+about whether a server in a data centre can reach it. That is §1.1a, and it is the mistake
+that costs the most days.
+
+---
+
+## 5. What the system will not tell you
+
+Honesty about the gaps, so that a number which is quietly wrong is not a mystery. These are
+real, and there is mostly nothing to do about them except know they exist. Each is recorded
+in [`docs/failure-messages.md`](failure-messages.md).
+
+- **A count that failed to be written** raises an internal alert row and **no screen reads
+  it**. `NOT VERIFIED: nothing in frontend/src/ reads GET /api/alerts or
+  SessionDetail.alerts` — confirmed by grep. The sack was counted, the write failed, the
+  total is low by one, and no screen says so. Rare, and there is no operator action; it is
+  here so that a total low by one is not a mystery.
+- **A suppressed duplicate count**, and **a person seen but not recorded**, are the same
+  shape: honest internally, silent on screen.
+- **The database or the message bus being down** is reported on `/api/health`, which no
+  screen renders (§4.4). What you *will* see is panels failing to read and counts marked
+  stale — honest about the symptom, silent about the cause.
+- **The storage meter** has no screen either (`GET /api/storage`). A volume filling up
+  surfaces as uploads being refused, and nowhere else.
+- **Which windows of a load went unwatched** (`SessionDetail.gaps`) has no screen. The
+  *fact* that some window went unwatched does appear, as `Some footage from this load is
+  missing.` (`Caveats.tsx:23`) — but not which window.
+- **Two publishers on one relay ingest path** is a wrong count with nothing reporting it.
+  This is the one on the list you can prevent outright: one path per camera (§3.4).
+- **A `fixed_bed_zone` covering the whole frame** silences the zero-count diagnostics
+  entirely, so a camera that counts nothing goes back to counting nothing *silently*. Never
+  store a placeholder rectangle (§3.3a).
+- **There is no bed-tracing screen** (§3.3a) and **no upload screen** (§3.11), and the **Add
+  a camera** form cannot add a phone (§3.1). Those are missing surfaces, not faults — but
+  looking for them wastes an afternoon.
+
+---
+
+## 6. If none of this worked: exactly what to collect
+
+Collect **all six**, in this order, before asking for help. Every one of them answers a
+question that otherwise gets asked back at you and costs another day.
+
+1. **The sentence off the screen, word for word.** Not "it says offline" — the whole
+   sentence, including anything underneath it. The sentences are the diagnosis, and they are
+   different from each other.
+2. **`Check this camera now`, on each camera that is failing.** `/cameras/<id>` →
+   `Check this camera now` (`frontend/src/pages/CameraDetail.tsx:499`). Copy the whole
+   answer, which begins `The camera answered.` or `The camera did not answer.`
+   (`CameraDetail.tsx:508`). This is the highest-value single item on the list.
+3. **What the system says about itself:** `curl -s http://localhost/api/health` (§4.4).
+   Include all of it — `db`, `redis`, `workers`, and every camera's `banners`.
+4. **Service status and logs:** `docker compose ps` and
+   `docker compose logs --tail=100 api camera-workers session-manager` (§4.3).
+5. **`ffprobe` against the camera's URL, run on the machine the counting server runs on**
+   (§4.1) — with the password replaced by `xxxx` before you send it anywhere.
+6. **How many cameras, of what makes, and which of them work.** "Four cameras, two makes,
+   the two on the relay are down and the two direct ones are fine" is a diagnosis on its
+   own. So is "all four went down at once".
+
+**Never send a real password, in a URL or anywhere else.** Replace it with `xxxx`. The
+system itself redacts credentials from its own messages — a failure sentence prints
+`rtsp://…@192.0.2.10:554/path`, never the password — and a screenshot or a log paste should
+hold to the same standard.
+
+---
+
+## 7. What is not verified in this document
+
+Stated rather than smoothed over, because a document that cannot be told apart from a guess
+is worth less than one that says which parts are which.
+
+**Every message quoted here as operator-visible was traced from the code that writes it to
+the component that renders it**, and the renderer's file and line is given inline. The
+sentences in §3.1, §3.3, §3.4 and §3.6 were produced by **running the real functions that
+build them**, so the wording is the code's and not a paraphrase.
+
+**BLOCKED CAPABILITY: no browser.** No screen in this product was loaded and looked at while
+writing this. The rendering claims rest on reading the render path plus the existing tests in
+`frontend/src/__tests__/failure-messages.test.tsx` and
+`frontend/src/__tests__/cameras.test.tsx`, which assert exactly these sentences reaching
+exactly these components. So: **`NOT VERIFIED: the visual placement and ordering of the
+sentences on a tile.`** They render as a list of notes; which sits above which on a real
+screen was not observed.
+
+**BLOCKED CAPABILITY: no camera.** There is no camera on the host this was written on. No
+step in §3.1, §3.5 or §3.10 was performed against real hardware. The failure sentences are
+the real output of the real classifier, driven with each failure it can produce.
+
+**BLOCKED CAPABILITY: `ping`, `arp` and `ip` are not installed on this host.** None of the
+commands in §4.2 was run, and no output of any of them is quoted anywhere in this document.
+The macOS forms in particular come from the macOS manual pages — exactly as
+`ops/find-camera.sh` records for its own macOS branches.
+
+**BLOCKED CAPABILITY: the API on this host would not start.** Its configuration file carries
+two keys the running images do not know (§3.5(c)), so `/api/cameras`,
+`POST /api/cameras/{id}/test` and `/api/health` could not be exercised end to end. What
+**was** verified by running it: the dashboard answers `200` and `GET /api/health` answers
+`HTTP/1.1 502 Bad Gateway` from nginx, which is exactly the §3.9(b) state.
+
+**`NOT VERIFIED: ops/find-camera.sh and ops/find-camera.ps1 do not list every device on a
+subnet.`** As shipped on `main`, both take a hardware address and report one camera; neither
+has an all-devices mode, and both carry a hard-coded default MAC. §3.8 documents them as they
+are rather than as they would be more useful.
+
+**Not measured here:** the frame-rate figures in §3.4 (2.08 fps with one camera and 0.47 with
+two, on 4 vCPU) are carried over from [`ops/first-camera.md`](../ops/first-camera.md) §7,
+which itself records that they were supplied as measurements and have no commit behind them
+in this repository. Treat them as indicative and measure on your own hardware — each
+camera's tile states that camera's own rate, so this is something you can check rather than
+trust.
+
+**Addresses in this document** are documentation ranges (`192.0.2.x`, `198.51.100.x`,
+`203.0.113.x`) or private ranges, and the MAC addresses are locally-administered
+placeholders. None of them belongs to any real installation.
