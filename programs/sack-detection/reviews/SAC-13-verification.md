@@ -305,10 +305,26 @@ E  Failed: REFUSING TO RECORD A VERDICT. The executing half of this pass cannot 
 ```
 
 `SAC13_INSPECTION_ONLY=1` is the acknowledged escape hatch: it turns that failure into a skip
-whose reason names what was *not* checked (`35 passed, 5 skipped`, exit 0). What it cannot do
-is stay silent. The three Redis-dependent tests still skip individually with their own printed
-reason — that `Connection refused` is the fixture being honest, and is not the same signature
-as a database that has gone away mid-run.
+whose reason names what was *not* checked, **and raises an `InspectionOnlyWarning` carrying the
+same text** (`35 passed, 5 skipped, 1 warning`, exit 0):
+
+```
+InspectionOnlyWarning: SAC-13 VERIFICATION PASS: INSPECTION ONLY (SAC13_INSPECTION_ONLY=1).
+The executing half did not run: ... NO VERDICT MAY BE RECORDED FROM IT.
+```
+
+What it cannot do is stay silent — and round 3 found that under the `-q` invocation documented
+here it *was* silent, because pytest prints skip reasons only with `-rs` or `-v`. The only
+visible difference an opt-out run made was one more `s` in the progress line. An escape hatch
+whose whole purpose is to be noticed has to be noticed at the verbosity people actually use, so
+it is a warning as well as a skip; the warnings summary prints under `-q`. `-W error::tests.test_sac13_verification.InspectionOnlyWarning` turns it back into a failure for CI.
+
+The **four** Redis-dependent tests still skip individually with their own reason — that
+`Connection refused` is the fixture being honest, and is not the same signature as a database
+that has gone away mid-run. Round 3 counted them: three `async def` relay tests
+(`..._comes_back_out_of_the_relay`, `..._for_a_camera_that_never_published`,
+`..._after_the_first_frame`) and one sync (`test_the_key_expires_so_a_stopped_worker_cannot_look_alive`) — four, not the three this document claimed, and the `ssss` in the progress line
+is the count.
 
 ## What this pass did not do
 
@@ -335,9 +351,45 @@ as a database that has gone away mid-run.
 * **`BELOW_FLOOR`, `CAMERA_OFFLINE` and `POOR_VIEW` have no producer** — already recorded in
   `SAC-15-round-1.md:50-57`, still true, and now measured rather than grepped. Worth a ticket;
   not worth presenting as new.
+* **What the tags are, and what they are not.** Nothing in the repository verifies that a test
+  tagged `EXECUTES` actually executes production code. The `SELFCHECK` asserts that the *tally*
+  matches `DECLARED_TAGS`; it cannot read a docstring and tell whether the word is true. Round 3
+  measured it instead, by per-test coverage arcs: **all 12 `EXECUTES` tests execute production
+  code (9–1111 arcs each) and all 11 `INSPECTS` tests execute none.** So the tags are honest **as
+  measured on 2026-08-23, by coverage, in the round-3 review** — not self-enforcing. Pinning it
+  cheaply was considered and rejected: an in-file assertion would have to run each test under its
+  own coverage tracer from inside the suite, which is a second test runner, far more machinery
+  than the claim is worth. If it matters later, the right shape is a CI step that runs
+  `pytest --cov` per test id and diffs arcs against the tag, not an assertion in this file.
+* **Fix 3's executing tests drive production through `_JustEnough` duck-types.** Two of them
+  build a minimal stand-in carrying only the attributes the method under test touches, rather
+  than a real collaborator. That keeps the tests runnable without a detector, and it is why they
+  execute production code at all — but it is brittle in a specific way: if production starts
+  reading a *new* attribute, the test fails with `AttributeError` on the stub instead of with the
+  domain assertion it was written to make. Safe (it fails, it does not silently pass) but the
+  failure text will point at the fixture rather than at the behaviour. Worth knowing before
+  reading one of those tracebacks.
 * **Four weaknesses inside this pass**, all four found by mutating it rather than by reading
   it: a test that asserted a property of its own fixture; a mutation too weak to remove what
   it aimed at; a guard that exempted the exact case its own docstring named; and a self-check
   whose AST walk could not see `async def` tests, which is how a declared count of 8 came to
   look correct. Recorded rather than quietly corrected, because the pass's value depends on
   its checks being able to fail.
+* **Two more, from round 3, and the first is the same blindness one layer down.** The Fix 4
+  narrowing guard (`test_no_reader_narrows_gap_status_to_a_single_state`) still walked
+  `ast.FunctionDef` alone after the tally was fixed. Proven: a planted **`async def`** gap reader
+  narrowing `Gap.status == "UNVERIFIED"` gave **40 passed, exit 0**; the identical function
+  written `def` gave exit 1. Every reader in the tree is sync, so no verdict recorded here was
+  ever false — it was a latent hole, one keyword wide. Fixed, and generalised: the `SELFCHECK`
+  now walks this file for **any** `isinstance(..., ast.FunctionDef)` that omits
+  `ast.AsyncFunctionDef` and fails on it, because the lesson is not the instance — **an AST check
+  that enumerates node types is blind to the ones it forgot**, and reviewing for that does not
+  scale.
+* **`GAP_READERS` and `NOT_ROW_SINKS` were declared and read by nothing** — coverage stated in
+  prose with no assertion behind it, which is the defect class this whole pass exists to find,
+  committed by the pass itself. `NOT_ROW_SINKS` also cited a test name that did not exist
+  (`..._into_a_row` for the real `..._into_an_alert_row`). Both are now asserted: the narrowing
+  guard requires the set of functions actually reading `Gap.status`, minus the work queues, to
+  equal `GAP_READERS`, so a fourth reader fails until it is listed and executed; and
+  `test_nothing_turns_system_alerts_into_an_alert_row` requires every `NOT_ROW_SINKS` emitter to
+  still exist in the tree and to still be absent from both sink tables.

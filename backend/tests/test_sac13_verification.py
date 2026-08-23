@@ -51,6 +51,7 @@ from __future__ import annotations
 import ast
 import asyncio
 import os
+import warnings
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -70,6 +71,15 @@ THIS_FILE = Path(__file__).resolve()
 #: run on this host. Without it a host with no Redis or no database makes the pass FAIL
 #: rather than report 25 green ticks having executed nothing — see `TestThePassItself`.
 INSPECTION_ONLY_ENV = "SAC13_INSPECTION_ONLY"
+
+
+class InspectionOnlyWarning(UserWarning):
+    """Raised by the GATE when the opt-out is used, so `-q` shows it.
+
+    A skip reason is invisible without `-rs` or `-v`. A warning appears in the warnings
+    summary at every verbosity, which is what an acknowledged escape hatch needs.
+    It is its own class so a caller can turn it into an error with `-W error::...`."""
+
 
 T0 = datetime(2026, 8, 23, 9, 0, tzinfo=UTC)
 
@@ -248,8 +258,10 @@ QUALIFIED_ROW_SINKS: dict[tuple[str, str], str] = {
 
 #: Emitters that look like producers and are not. `CameraPipeline._alert` appends to
 #: `PipelineResult.system_alerts`, and `on_tick` puts CAMERA_OFFLINE there too — but NOTHING
-#: in the tree reads `system_alerts` into a row. `test_nothing_turns_system_alerts_into_a_row`
-#: is what keeps this exclusion honest instead of assumed.
+#: in the tree reads `system_alerts` into a row.
+#: `test_nothing_turns_system_alerts_into_an_alert_row` is what keeps this exclusion honest
+#: instead of assumed -- and it asserts against this dict by name, so the citation cannot
+#: rot into a test that does not exist the way the previous spelling of it had.
 NOT_ROW_SINKS: dict[str, str] = {
     "PipelineAlert": "goes to PipelineResult.system_alerts, which nothing drains into a row",
 }
@@ -657,6 +669,26 @@ class TestFix2EveryCatalogueCodeHasAProducer:
         scanner does not treat that as a producer, and it is only entitled to do that while
         nothing reads `system_alerts` into a row. If a drain appears, this fails and the
         CAMERA_OFFLINE verdict has to be re-taken."""
+        # NOT_ROW_SINKS is the prose form of this exclusion, so assert against it rather than
+        # letting it sit next to the scanner as an unchecked claim. Every emitter listed there
+        # must (a) still exist in the tree and (b) still be absent from the sink tables the
+        # scanner trusts -- otherwise the same callee is documented as harmless and counted as
+        # a producer at the same time.
+        for emitter in NOT_ROW_SINKS:
+            cited = [relpath(q) for q in app_sources() if emitter in q.read_text()]
+            assert cited, (
+                f"NOT_ROW_SINKS excuses {emitter!r}, which no longer exists in backend/app. "
+                "Either it was renamed and the exclusion is stale, or it is gone and the "
+                "exclusion is claiming coverage of nothing."
+            )
+            assert emitter not in ROW_SINKS, (
+                f"{emitter!r} is in both ROW_SINKS and NOT_ROW_SINKS: the scanner counts it as "
+                "a producer while this dict says it writes no row. One of them is wrong."
+            )
+            assert not any(name == emitter for _, name in QUALIFIED_ROW_SINKS), (
+                f"{emitter!r} is excused by NOT_ROW_SINKS and also a QUALIFIED_ROW_SINK"
+            )
+
         readers = sorted({relpath(p) for p in app_sources() if "system_alerts" in p.read_text()})
         assert readers == ["vision/pipeline.py"], (
             "something outside the pipeline now touches PipelineResult.system_alerts: "
@@ -1061,6 +1093,12 @@ class TestFix3Fs404IsReachedFromProduction:
 
 #: Every production function that asks "has anybody looked at this window?". All three are
 #: run against a real database below; a mutation to any one of them fails a named test.
+#:
+#: This tuple is ASSERTED, not merely stated: `test_no_reader_narrows_gap_status_to_a_single_state`
+#: collects every function in `backend/app` that touches `Gap.status`, subtracts the work queues,
+#: and requires the remainder to be exactly this. A fourth reader added anywhere in the tree
+#: fails that test until it is listed here and given execution in `_read_gap_flags`, which is the
+#: whole point of writing the list down. Round 3 found it declared and never read.
 GAP_READERS = (
     "services/recovery.py:session_is_unverified",
     "services/recovery.py:gap_total_seconds",
@@ -1157,12 +1195,25 @@ class TestFix4AnUnwatchedGapIsVisibleEverywhere:
         `.in_(("UNVERIFIED",))` was invisible. Exemption is by function name now, not by
         substring."""
         offenders = []
+        touches_gap_status: list[str] = []
         for path in app_sources():
             module = relpath(path)
             tree = ast.parse(path.read_text())
             for function in ast.walk(tree):
-                if not isinstance(function, ast.FunctionDef):
+                # Both node types, always. An `async def` reader is an `ast.AsyncFunctionDef`
+                # and matches neither branch of an `ast.FunctionDef` check, so this guard used
+                # to let a planted `async def` reader narrowing to `== "UNVERIFIED"` through at
+                # exit 0 while the identical function spelled `def` failed. Every reader in the
+                # tree happens to be sync today, so no verdict was ever false -- but the guard
+                # was one keyword away from being blind, which is the defect this whole file
+                # exists to catch. `TestThePassItself` now asserts it for every walk here.
+                if not isinstance(function, ast.FunctionDef | ast.AsyncFunctionDef):
                     continue
+                if any(
+                    isinstance(node, ast.Attribute) and _is_gap_status(node)
+                    for node in ast.walk(function)
+                ):
+                    touches_gap_status.append(f"{module}:{function.name}")
                 if (module, function.name) in WORK_QUEUES:
                     continue
                 for node in ast.walk(function):
@@ -1182,6 +1233,18 @@ class TestFix4AnUnwatchedGapIsVisibleEverywhere:
         assert not offenders, (
             "a gap reader narrows status to one state instead of asking NOT_VERIFIED:\n  "
             + "\n  ".join(offenders)
+        )
+        # GAP_READERS was declared and read by nothing until round 3 said so. Pin it: the set
+        # of functions this guard actually walked, minus the work queues, IS the reader list.
+        # A new reader appearing anywhere in `backend/app` now fails here until somebody adds
+        # it to GAP_READERS and gives it a real row in `_read_gap_flags` -- which is the only
+        # thing that makes "all readers are covered" mean anything.
+        queues = {f"{module}:{name}" for module, name in WORK_QUEUES}
+        assert sorted(set(touches_gap_status) - queues) == sorted(GAP_READERS), (
+            "the set of production functions reading Gap.status is no longer the set this pass "
+            f"executes. Walked {sorted(set(touches_gap_status) - queues)}; GAP_READERS declares "
+            f"{sorted(GAP_READERS)}. A reader missing from GAP_READERS is a reader nothing here "
+            "runs against a real gap row -- exactly the blindness this pass exists to catch."
         )
 
     def test_every_reader_of_the_set_imports_it_rather_than_copying_it(self) -> None:
@@ -1284,6 +1347,28 @@ def _test_functions() -> list[Any]:
     ]
 
 
+def _blind_function_def_checks() -> list[str]:
+    """Every `isinstance(..., ast.FunctionDef)` in THIS file that forgot `AsyncFunctionDef`.
+
+    The general lesson, not just the instance: **an AST check that enumerates node types is
+    blind to the ones it forgot.** Twice on this ticket the forgotten type was
+    `ast.AsyncFunctionDef` — first in the tag tally, then in the Fix 4 narrowing guard, where
+    a planted `async def` reader narrowing `Gap.status == "UNVERIFIED"` passed at exit 0 while
+    the identical `def` failed. Reviewing for it does not scale; asserting it does. Any future
+    walk here that filters function definitions must name both node types or fail this."""
+    tree = ast.parse(THIS_FILE.read_text())
+    blind = []
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.Call) and _callee_name(node) == "isinstance"):
+            continue
+        if len(node.args) != 2:
+            continue
+        named = {child.attr for child in ast.walk(node.args[1]) if isinstance(child, ast.Attribute)}
+        if "FunctionDef" in named and "AsyncFunctionDef" not in named:
+            blind.append(f"{THIS_FILE.name}:{node.lineno}")
+    return blind
+
+
 def _tagged_tests() -> dict[str, list[str]]:
     """Every test function in this module, by the tag its docstring opens with."""
     out: dict[str, list[str]] = {}
@@ -1305,12 +1390,26 @@ class TestThePassItself:
 
         `SAC13_INSPECTION_ONLY=1` is the acknowledged escape hatch: it turns the failure into
         a skip whose reason names what was NOT checked, for someone who genuinely wants the
-        inspecting half alone. What it must never do is stay silent."""
+        inspecting half alone. What it must never do is stay silent.
+
+        Round 3 found that under the documented `-q` invocation it *was* silent: pytest prints
+        skip reasons only with `-rs` or `-v`, so the only difference an opt-out run showed was
+        one more `s` in the progress line. An escape hatch whose whole purpose is to be noticed
+        must be noticed at the verbosity people actually use, so the acknowledgement is now
+        raised as a warning as well. The warnings summary is printed under `-q`."""
         reasons = _unreachable()
         if not reasons:
             return
         detail = "; ".join(reasons)
         if os.environ.get(INSPECTION_ONLY_ENV) == "1":
+            warnings.warn(
+                f"SAC-13 VERIFICATION PASS: INSPECTION ONLY ({INSPECTION_ONLY_ENV}=1). "
+                "The executing half did not run: Fix 1 is not verified at all, and Fix 2's "
+                "drain, Fix 3's live adoption and all of Fix 4's readers are unverified in "
+                f"this run. NO VERDICT MAY BE RECORDED FROM IT. ({detail})",
+                InspectionOnlyWarning,
+                stacklevel=1,
+            )
             pytest.skip(
                 f"{INSPECTION_ONLY_ENV}=1 — INSPECTION ONLY. Fix 1 is not verified at all, and "
                 "Fix 2's drain, Fix 3's live adoption and all of Fix 4's readers are "
@@ -1336,6 +1435,14 @@ class TestThePassItself:
             "no async test is visible to this tally. Either the walker is blind to "
             "ast.AsyncFunctionDef again, or the relay tests are gone and Fix 1 has no "
             "executing check at all. Both are the same failure: a number nobody measured."
+        )
+        blind = _blind_function_def_checks()
+        assert not blind, (
+            "an AST check in this file filters ast.FunctionDef without ast.AsyncFunctionDef, "
+            f"so `async def` is invisible to it: {blind}. That exact omission hid two async "
+            "relay tests from the tag tally, and left the Fix 4 narrowing guard passing a "
+            "planted async gap reader at exit 0. An AST check that enumerates node types is "
+            "blind to the ones it forgot; name both."
         )
         tagged = _tagged_tests()
         unknown = {tag: names for tag, names in tagged.items() if tag not in DECLARED_TAGS}

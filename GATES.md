@@ -100,6 +100,19 @@ could be falsified; it is deliberately not a substitute for a review round.
 > recorded in it, including a self-check whose AST walk could not see `async def` tests —
 > which is how a declared count that had been corrected *downwards* was still not measured.
 >
+> **Round 3 found two more, making six, and the first is the same blindness one layer down.**
+> The Fix 4 narrowing guard still walked `ast.FunctionDef` alone: a planted `async def` gap
+> reader narrowing `Gap.status` to one state passed at **40 passed, exit 0**, where the
+> identical `def` failed. No verdict was false — every reader in the tree is sync — but the
+> guard was one keyword from blind. The fix is generalised rather than spot-applied: the
+> self-check now fails on **any** `isinstance(..., ast.FunctionDef)` in the file that omits
+> `ast.AsyncFunctionDef`, because **an AST check that enumerates node types is blind to the
+> ones it forgot**. The second: `GAP_READERS` and `NOT_ROW_SINKS` were declared and read by
+> nothing — coverage asserted in prose only, by the pass whose whole purpose is to catch that
+> — and are now wired into assertions. Also: **nothing here verifies that a test tagged
+> `EXECUTES` executes anything.** The tags were measured honest by per-test coverage arcs in
+> the round-3 review on 23 August; they are not self-enforcing, and the write-up says so.
+>
 > The memo's central caution is unchanged and is not addressed by this: the four
 > post-round-3 fixes have still never had an adversarial review round.
 
