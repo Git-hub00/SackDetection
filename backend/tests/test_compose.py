@@ -152,6 +152,15 @@ def resolve_compose(overlay: Path | None, profile: str | None) -> dict:
     would put the test's idea of how `-f` composes between the reader and the answer, and
     the whole reason this test exists is that a merged-in setting was missed.
     """
+    assert shutil.which("docker") is not None, (
+        "the `docker` CLI is not on PATH, so the merged-configuration sweep cannot run. "
+        "It FAILS rather than skips: this is the half of the MTX_AUTH* control that reads "
+        "what compose actually resolves for the documented GPU invocation, and a security "
+        "check that quietly does not run is the shape this ticket exists for. The "
+        "file-level sweep beside it still holds on such a host, so the property is not "
+        "unchecked — only checked less strongly. `docker compose config` needs the CLI "
+        "only; it does not contact the daemon."
+    )
     command = ["docker", "compose", "--env-file", str(REPO_ROOT / ".env.example")]
     command += ["-f", str(REPO_ROOT / "docker-compose.yml")]
     if overlay is not None:
