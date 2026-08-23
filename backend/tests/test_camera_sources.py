@@ -1737,6 +1737,57 @@ class TestAMistypedAddressIsReportedAsMistyped:
         "[fe80::1]:8080",
     )
 
+    #: **A residual that is kept on purpose, asserted as it currently behaves.**
+    #:
+    #: A bare single-label word chosen as `RTSP` is told it is a complete phone address.
+    #: That is *true* of every string here — `KIND_HELP` invites a bare host and a
+    #: single-label hostname is a real thing on a mill LAN — and an operator who typed
+    #: `rtsp` and stopped almost certainly meant a URL. `wrong_kind_advice` cannot tell
+    #: those two apart without a scheme-word blacklist — a list of single-label words that
+    #: are schemes and therefore assumed not to be hostnames — which is a guess about
+    #: intent; refusing to guess about intent is what the last two
+    #: rounds bought, and the list would break the operator whose camera is called `http`.
+    #:
+    #: It is a **class, not a case**: `rtsp`, `rtsps`, `http` and `https` all behave
+    #: identically, and `myphone` is here to show why — the honest single-label host is
+    #: indistinguishable from the truncated scheme by anything this function can see.
+    #:
+    #: Asserted rather than merely mentioned so that changing it is a decision with a
+    #: failing test attached. The previous round left this undocumented while describing it
+    #: as disclosed: a grep for it found only the mechanism of the defect being *fixed*.
+    KNOWN_RESIDUAL = ("rtsp", "rtsps", "http", "https", "myphone")
+
+    @pytest.mark.parametrize("typed", KNOWN_RESIDUAL)
+    def test_a_bare_word_still_reads_as_a_phone_address_and_that_is_known(
+        self, typed: str
+    ) -> None:
+        advice = wrong_kind_advice(KIND_RTSP, typed)
+
+        assert advice is not None, (
+            f"{typed!r} no longer gets the phone sentence. If that was deliberate, this "
+            "test and the residual paragraph in `wrong_kind_advice` both need updating; if "
+            "it was not, a scheme-word blacklist has crept in somewhere."
+        )
+        assert f'change "What kind of camera" to "{KIND_WORDS[KIND_IPWEBCAM]}"' in advice
+        assert well_formed(KIND_IPWEBCAM, typed) is True, (
+            "and it is well formed for a phone, which is why the sentence is true"
+        )
+
+    def test_the_residual_is_documented_where_a_maintainer_will_meet_it(self) -> None:
+        """The claim that the residual is disclosed, checked instead of asserted in prose.
+
+        Round three's finding was not that the residual should go — it was that leaving it
+        was right and *the claim that it was stated was false*. So the statement itself is
+        the thing under test: a grep that finds only the fixed defect's mechanism is what
+        this exists to stop happening again.
+        """
+        doc = wrong_kind_advice.__doc__ or ""
+
+        assert "residual" in doc.lower(), "the function that has it does not mention it"
+        for word in self.KNOWN_RESIDUAL:
+            assert word in doc, f"{word!r} is part of the class and is not named"
+        assert "class rather than a case" in doc or "class rather than one case" in doc
+
     def _refusal(self, kind: str, address: str) -> str:
         """The sentence the operator reads, for any (kind, address) — including the ones
         that never reach a probe.
@@ -2079,6 +2130,80 @@ class TestEveryCopyOfTheKindListIsPinnedToTheOthers:
         kind's example is the defect this dialog was rewritten to fix."""
         for name in ("EXAMPLE_ADDRESS", "KIND_HELP"):
             assert self._record_keys(self.DIALOGS, name) == set(KINDS), name
+
+    @staticmethod
+    def _record_blocks(path: Path, name: str) -> dict[str, str]:
+        """The source text of each entry in a `NAME: Record<CameraKind, …>` literal.
+
+        Text and not evaluated values: `KIND_HELP`'s entries are template literals
+        concatenated across lines, and the alternative to reading them as text is running
+        node inside the backend suite (`test_palette_parity.py`'s reasoning). What matters
+        here is which example each sentence interpolates, and that is visible in the text.
+        """
+        text = path.read_text(encoding="utf-8")
+        block = re.search(rf"{name}: Record<CameraKind, [^>]+> = \{{(.*?)\n\}}", text, re.S)
+        assert block is not None, f"no recognisable {name} in {path.name}"
+        body = block.group(1)
+        starts = [(m.start(), m.group(1)) for m in re.finditer(r"^\s*([A-Z][A-Z0-9_]*):", body, re.M)]
+        assert starts, f"no entries found in {name}"
+        out: dict[str, str] = {}
+        for index, (offset, key) in enumerate(starts):
+            end = starts[index + 1][0] if index + 1 < len(starts) else len(body)
+            out[key] = body[offset:end]
+        return out
+
+    def test_each_kinds_example_address_is_a_real_address_for_that_kind(self) -> None:
+        """P3 from round three: these were pinned on **keys only**, so the values could rot.
+
+        `EXAMPLE_ADDRESS` is what the form is pre-filled with and what the help sentence
+        quotes — it is how an operator decides which option they are looking at. Two keys
+        with their values swapped satisfies a key check, `tsc`, and every existing test,
+        and puts the RTSP URL in front of somebody who has chosen the phone: the one thing
+        that kind refuses.
+
+        Asserted through `well_formed` rather than against a copy of the literal, so this
+        is a claim about the address being *right for its kind* and not a second place the
+        string is written down. Swapping the two entries fails both directions at once.
+        """
+        examples = {
+            kind: match.group(1)
+            for kind, block in self._record_blocks(self.DIALOGS, "EXAMPLE_ADDRESS").items()
+            if (match := re.search(r"'([^']+)'", block))
+        }
+        assert set(examples) == set(KINDS), f"unreadable EXAMPLE_ADDRESS values: {examples}"
+
+        for kind, address in examples.items():
+            assert well_formed(kind, address) is True, (
+                f"the dialog offers {address!r} as the example for {kind}, and this module "
+                f"does not consider it an address for {kind} at all"
+            )
+            for other in KINDS:
+                if other != kind:
+                    assert well_formed(other, address) is False, (
+                        f"{address!r} is offered as {kind}'s example but is also a valid "
+                        f"{other} address, so a swap of the two would not be detectable"
+                    )
+
+    def test_each_help_sentence_quotes_its_own_kinds_example(self) -> None:
+        """The other half of P3, and the swap the dialog's own comment claims immunity to.
+
+        `SetupDialogs.tsx` says the sentences are built around `EXAMPLE_ADDRESS[kind]`
+        "so the example and the advice cannot come apart: swapping these two sentences
+        swaps the examples with them and a test sees it". There was no such test. This is
+        it: each entry must interpolate its own kind's example and not the other's.
+        """
+        blocks = self._record_blocks(self.DIALOGS, "KIND_HELP")
+        assert set(blocks) == set(KINDS)
+
+        for kind, block in blocks.items():
+            assert f"EXAMPLE_ADDRESS.{kind}" in block, (
+                f"{kind}'s help sentence does not quote {kind}'s own example"
+            )
+            for other in KINDS:
+                if other != kind:
+                    assert f"EXAMPLE_ADDRESS.{other}" not in block, (
+                        f"{kind}'s help sentence quotes {other}'s example"
+                    )
 
 
 class TestTheScreenPromisesTheWaitTheProbeSpends:

@@ -730,6 +730,32 @@ def wrong_kind_advice(kind: str, address: str) -> str | None:
     cannot tell those apart; what it can do is name the kind whose address shape this
     genuinely is and stop claiming the address is wrong. Every candidate and its own
     failure still rides in `attempts`, so nothing is hidden — only the advice changes.
+
+    **A residual this deliberately does not fix, and it is a class rather than a case.**
+    A bare single-label word typed as `RTSP` gets the phone sentence:
+
+        rtsp     -> 'rtsp' is not an address for "CCTV camera over RTSP", but it is a
+        http        complete address for "Phone running the IP Webcam app" …
+        rtsps       the address itself does not need changing.
+        https
+        myphone
+
+    Every one of those is a well-formed phone address and the sentence is true of every one
+    of them, `myphone` included — `KIND_HELP` invites a bare host, and a single-label
+    hostname is a real thing on a mill LAN. An operator who typed `rtsp` and stopped
+    probably meant a URL, but *this function cannot know that*: telling `rtsp` apart from
+    `myphone` needs a scheme-word blacklist — a list of single-label words that are schemes
+    and therefore assumed not to be hostnames — which is
+    a guess about intent, and refusing to guess about intent is the whole of what the two
+    rounds above bought. A blacklist would also break the operator whose camera really is
+    called `http`.
+
+    So it stays, stated rather than discovered: pinned by `KNOWN_RESIDUAL` in
+    `test_camera_sources.py`, which asserts this *current* behaviour so that a future change
+    to it is a deliberate decision with a test to update rather than an accident. It is
+    listed here and not only there because this docstring is where a maintainer meets the
+    function, and the previous round left the residual undocumented while describing it as
+    disclosed — a grep for it found only the mechanism of the defect being *fixed*.
     """
     # The kind that was tried gets asked FIRST, and a well-formed address for it ends this.
     # `rtsp://cam/1` is also dialable as an IP Webcam address (host `cam`, port 8080
