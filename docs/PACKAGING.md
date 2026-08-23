@@ -375,6 +375,25 @@ services:
 so you would still try to bind 80. Then add `-f docker-compose.yml -f local-override.yml`
 to every `docker compose` command below.
 
+**Check the replacement port is free before you choose it, not after.** Picking a
+plausible-looking one cost a whole pass of this install: the frontend failed to start with
+
+```
+failed to bind host port 0.0.0.0:8091/tcp: address already in use
+```
+
+and because `up -d` reports that for the frontend while starting everything else
+successfully, the stack looked fine — and every subsequent `curl` was answered by whatever
+*else* was on 8091, which returned a 404 for the dashboard and a 501 for the API. A
+verification that talks to the wrong server is worse than no verification. One line, no
+extra tools, works on all three platforms:
+
+```
+python3 -c "import socket;s=socket.socket();s.bind(('0.0.0.0',8090));print('free')"
+```
+
+`OSError: [Errno 98] Address already in use` means pick another.
+
 The API and MinIO ports need no override file — they are already variables, and they
 default to loopback. If 8080 or 9000/9001 are taken, set `API_BIND_ADDR` and
 `MINIO_BIND_ADDR` in `.env` to another loopback address (`127.0.0.2`, `127.0.0.3`; all of
@@ -458,7 +477,7 @@ from one:
 ```json
 {"cameras":[],"db":true,"redis":true,
  "workers":{"session-manager":true,"camera-supervisor":true},
- "gpu":null,"model_version_name":null,"bring_up_model":true}
+ "gpu":null,"model_version_name":"sack-detector-cuval-v1","bring_up_model":true}
 ```
 
 Read `db`, `redis` and **both** entries of `workers`. **The api answers HTTP 200 with a dead
@@ -470,6 +489,16 @@ field; do not look for one.
 host. `"bring_up_model":true` is correct and stays true until a model has been measured
 against a human's count (NFR-204) — it is what puts the *counts not production-valid*
 banner on the dashboard.
+
+`"model_version_name"` is **`null` for the first few seconds** and then becomes
+`"sack-detector-cuval-v1"`: the api registers the shipped model on startup rather than at
+build time. Both values were seen on the same install a minute apart. A persistent `null`
+means no detector resolved — check that `models/` really is mounted:
+
+```
+$ docker compose exec api ls /srv/models/sack-detector-cuval-v1.onnx
+/srv/models/sack-detector-cuval-v1.onnx
+```
 
 And confirm the dashboard itself is being served, not merely that nginx is up:
 
@@ -537,7 +566,21 @@ Open `http://<host>/` — port 80, or whatever §4.5 chose.
 
 Saving is a **probe, not a save**: the server opens the stream and waits up to 8 s for a
 picture, and dials the address again to work out why if none comes. A long wait is not a
-hang; the box counts the seconds.
+hang; the box counts the seconds. Eleven seconds, on this install, for an address nothing
+answers — and what comes back names the address, the failure class and where to read next:
+
+```json
+{"detail":{"error":"the stream could not be opened",
+ "detail":"rtsp://198.51.100.7:554/… could not be opened: nothing at 198.51.100.7:554
+   answered within 3s … This server cannot reach that address at all — no reply came back
+   from it. … See ops/first-camera.md §0b.",
+ "attempts":[{"url":"…","ok":false,"failure":"unreachable", … }]}}
+```
+
+That is the *correct* answer for an address that does not exist, and it is worth triggering
+once on purpose: it proves the probe is real, and it shows you the shape of the message you
+will get from a camera that is genuinely unreachable. `ops/first-camera.md` ships in the
+bundle, so the section it names is on the machine in front of you.
 
 Getting the URL right is a camera job, not a packaging one, and it has its own guide:
 [`ops/first-camera.md`](../ops/first-camera.md) — RTSP formats by make, the error ladder
