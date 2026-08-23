@@ -148,6 +148,22 @@ very mistake SAC-91 exists to undo. The pilot's own table proves the case: six r
 NULL on every one of them, and nothing stored that could settle whether that was one sack or
 six.
 
+## Two things about the identity a later reader should not have to re-derive
+
+**``event_type`` has FIVE values, not two.** ``LOAD``, ``REMOVE``, ``HUMAN``, ``VEHICLE`` and
+``ANIMAL`` (`events.EventType`). The three presence events are one-per-individual on the
+table's own UNIQUE, so one track can carry a LOAD, a REMOVE and a VEHICLE at a single instant
+on a single truck, and the type is then the only thing separating three identities. Their
+existence makes the type's place in the key MORE necessary, not less — which is why it is
+compared at both ends and why `test_alert_surface.py` pins a stored LOAD refusing to vouch
+for a REMOVE.
+
+**Nothing serialises this identity.** `SackKey` is built, compared and discarded in memory: it
+is in no schema, no API payload and no column, and `EventCommitter._publish` carries counters
+and no identity at all. Only the individual ``extra`` keys are persisted. So the shape of the
+key can be changed without a migration or an API version — what constrains changing it is this
+module's tests, not a wire format.
+
 ## What it deliberately does NOT do
 
 **It says nothing about a clean load.** No alerts, alerts that are not count-write failures,
@@ -208,6 +224,19 @@ VEHICLE = "vehicle"
 #:
 #: ``None`` on a row written by a build that recorded only ``VEHICLE``. Such a row cannot be
 #: attributed to a truck at all; see `sack_key` for what that costs it.
+#:
+#: **On a FIXED-BED camera it discriminates nothing, and that is not a defect.** FS-308: where
+#: the count is made against an operator-drawn bed rather than a detected truck, `pipeline.py`
+#: uses the constant ``FIXED_BED_KEY = "bed"`` — for every truck, on every frame, for the whole
+#: session — and derived-mode track ids restart at 1 on a worker restart. So on such a camera
+#: four of the identity's five components are constant or reusable, and `CROSSING_TS` is the
+#: SOLE separator between two lost sacks.
+#:
+#: The identity is still right, because the crossing is what one sack IS. What is not safe is
+#: a later change made on the assumption that this field always tells two sacks apart — it
+#: frequently does not, and on a fixed-bed line it never does. `test_alert_surface.py` exercises
+#: the fixed-bed shape with the real constant, so that assumption fails a test rather than a
+#: load's total.
 VEHICLE_KEY = "vehicle_key"
 #: WHICH CROSSING — the instant the pipeline drafted this decided count, as a canonical UTC
 #: ISO string (`crossing_stamp`).
@@ -223,6 +252,14 @@ VEHICLE_KEY = "vehicle_key"
 #: object itself and `_drain_retry_queue` re-commits that same object, so every attempt at
 #: one crossing carries the identical ``ts`` — which is precisely why the draft's own instant
 #: is the discriminator here and the *attempt* time (``last_attempt_at``) is not.
+#:
+#: **On the live path it can neither be absent nor collide**, and that is worth stating so a
+#: later reader does not re-derive it. ``draft.ts`` is ``utc_from_ts(frame.ts)`` over a
+#: microsecond system clock, so a live draft always carries an instant and two decided
+#: crossings do not share one; and ``count_events.ts`` is NOT NULL in the model, in the DDL and
+#: in every migration. The ``None`` cases handled below are about rows a DEPLOYED DATABASE
+#: already holds — builds that recorded no crossing — and about the malformed ``extra`` shapes
+#: JSONB permits. They are not about anything the pipeline can emit today.
 CROSSING_TS = "crossing_ts"
 #: When the count for this sack became durable — a landed retry, or a `duplicate` answer,
 #: which is FS-304 saying it was already stored. Its presence is what takes the row out of

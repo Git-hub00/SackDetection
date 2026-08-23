@@ -44,7 +44,7 @@ from app.services import count_integrity
 from app.services.alerts import CATALOGUE, AlertService
 from app.services.events import EventCommitter, EventDraft
 from app.vision.counting_fsm import FsmEvent
-from app.vision.pipeline import CameraPipeline
+from app.vision.pipeline import FIXED_BED_KEY, CameraPipeline
 from app.vision.stream import Frame
 from tests.dbutil import fresh_migrated_engine
 
@@ -1923,3 +1923,396 @@ class TestARowThatCannotNameItsCrossingIsAFloor:
         assert key is not None and count_integrity.is_discriminating(key) is True
         said = count_integrity.sentence(rows)
         assert said is not None and said.startswith("A sack counted"), said
+
+
+#: The session timezones the durable comparison is exercised under. Two, with offsets of
+#: opposite sign and one of them not a whole number of hours, because a normalisation that
+#: happened to work for one sign or one granularity would not be pinned by the other.
+NON_UTC_ZONES = ["Asia/Kolkata", "America/New_York"]
+
+
+@pytest.fixture(params=NON_UTC_ZONES)
+def non_utc_factory(engine: sa.engine.Engine, request: Any) -> Any:
+    """A session factory whose connection renders ``timestamptz`` at a NON-UTC offset.
+
+    Over the schema the `engine` fixture already migrated — a second
+    `fresh_migrated_engine` would wipe it out from under this one.
+
+    `app.core.db.make_engine` passes no ``connect_args`` and sets no ``TimeZone``, so the
+    offset a connection renders is whatever the server, the role or ``PGTZ`` says. Every
+    other test in this file runs against a database whose ``TimeZone`` is ``Etc/UTC``, which
+    is why the normalisation `crossing_stamp` performs was load-bearing and exercised by
+    nothing. This fixture supplies the deployment that is not UTC.
+    """
+    tz = request.param
+    off_engine = sa.create_engine(
+        engine.url, future=True, connect_args={"options": f"-c TimeZone={tz}"}
+    )
+    try:
+        yield make_session_factory(off_engine), tz
+    finally:
+        off_engine.dispose()
+
+
+class TestTheCrossingComparisonSurvivesTheConnectionsOwnTimezone:
+    """`crossing_stamp`'s UTC normalisation, exercised rather than described.
+
+    The comparison in `_durable_row_is_this_sack` puts a ``timestamptz`` READ BACK FROM
+    POSTGRES beside a `datetime` the pipeline built in UTC. psycopg renders the first at the
+    session's ``TimeZone``, and `make_engine` sets no ``TimeZone`` and passes no
+    ``connect_args`` — so on a deployment whose server, role or ``PGTZ`` is not UTC the two
+    ends arrive as ``2026-08-14T15:30:00+05:30`` and ``2026-08-14T10:00:00+00:00``. Those are
+    the same instant and different strings.
+
+    `crossing_stamp` is what reconciles them, and if that normalisation regressed the
+    durable check would answer False for every recovered sack: the retry landed, the total is
+    right, and the load's page goes on saying it is short **in red, for ever**. That is the
+    Mo1 direction — a stated wrong number, not a silent undercount — and it was pinned by
+    nothing, because every other test in this file runs at ``Etc/UTC`` where the
+    normalisation is a no-op.
+
+    A test asserting that the normalisation is *called* would be a check on a description.
+    These set the session ``TimeZone`` instead and assert the precondition they depend on,
+    so they cannot keep passing while quietly exercising nothing.
+    """
+
+    def test_the_durable_check_holds_when_the_connection_renders_a_non_utc_offset(
+        self, non_utc_factory: Any
+    ) -> None:
+        factory, tz = non_utc_factory
+        camera_id, session_id = _seed(factory, loaded=0)
+        committer = EventCommitter(factory, SpyPublisher())
+        draft = _draft(session_id, camera_id, track=41, vehicle_key="veh-A")
+        assert committer.commit(draft).status == "committed"
+
+        with factory() as db:
+            stored_ts = db.execute(select(CountEvent.ts)).scalar_one()
+        # The precondition, ASSERTED and not assumed. Without these three the test would go
+        # on passing against a UTC connection while exercising none of what it is for.
+        assert stored_ts.utcoffset() != timedelta(0), (
+            f"TimeZone={tz} should make psycopg render a non-UTC offset, "
+            f"got {stored_ts.isoformat()} — this test is no longer exercising anything"
+        )
+        assert stored_ts == draft.ts, "the same instant at both ends"
+        assert stored_ts.isoformat() != draft.ts.isoformat(), (
+            f"the two ends must render that instant as DIFFERENT strings for this to be a "
+            f"test: {stored_ts.isoformat()} vs {draft.ts.isoformat()}"
+        )
+
+        assert committer._durable_row_is_this_sack(draft) is True, (
+            f"under TimeZone={tz} the stored row IS this crossing, and saying otherwise "
+            f"leaves a recovered sack claiming its load is short for ever"
+        )
+
+    def test_a_recovered_sack_does_not_go_on_claiming_the_load_is_short(
+        self, non_utc_factory: Any
+    ) -> None:
+        """The consequence, end to end through the real committer.
+
+        The sequence `_drain_retry_queue` actually produces: the write reached the database
+        while the caller saw a failure, the alert was filed, and the retry comes round to a
+        draft that is already durable. `duplicate` is the only answer that can clear the
+        flag, and it can only clear it if the crossing comparison holds.
+        """
+        factory, tz = non_utc_factory
+        camera_id, session_id = _seed(factory, loaded=0)
+        committer = EventCommitter(factory, SpyPublisher())
+        draft = _draft(session_id, camera_id, track=42, vehicle_key="veh-A")
+        assert committer.commit(draft).status == "committed"
+        _lost_sack(factory, session_id, track=42, camera_id=camera_id, vehicle_key="veh-A")
+        assert committer.commit(draft).status == "duplicate"
+
+        with factory() as db:
+            rows = list(db.execute(select(Alert)).scalars())
+        assert len(rows) == 1, "the episode stays on the review queue"
+        assert (rows[0].extra or {}).get(count_integrity.RESOLVED_AT) is not None, (
+            f"under TimeZone={tz} the recovered count was never stamped durable"
+        )
+        assert count_integrity.sentence(rows) is None, (
+            f"under TimeZone={tz} a load whose total is RIGHT was left saying it is short"
+        )
+
+
+def _second_load_on_the_same_camera(factory: Any, camera_id: int) -> int:
+    """A second open load in the same area, watched by the SAME camera.
+
+    Two loads can run in one area across a shift, and a camera-worker restart reissues track
+    ids from 1 (`tracker.py`), so one camera can hand two loads the same track id. Nothing
+    stops the two rows coexisting: `count_events`' FS-304 UNIQUE is
+    ``(session, camera, track, type)``, and the session is what separates them.
+    """
+    with factory() as db:
+        area_id = db.execute(select(Camera.area_id).where(Camera.id == camera_id)).scalar_one()
+        row = SessionRow(
+            type="LIVE",
+            area_id=area_id,
+            vehicle_label="Vehicle 2",
+            status="ACTIVE",
+            loaded_count=0,
+            removed_count=0,
+            started_at=TS - timedelta(minutes=10),
+            notes=[],
+        )
+        db.add(row)
+        db.commit()
+        return int(row.id)
+
+
+def _second_camera_in_the_same_area(factory: Any, camera_id: int) -> int:
+    """A second camera on the same loading point — the cross-checked shape of FS-304."""
+    with factory() as db:
+        area_id = db.execute(select(Camera.area_id).where(Camera.id == camera_id)).scalar_one()
+        camera = Camera(
+            name=f"Cam {uuid4().hex[:6]}",
+            area_id=area_id,
+            stream_url="rtsp://fixture/2",
+            is_primary=False,
+            status="OK",
+        )
+        db.add(camera)
+        db.commit()
+        return int(camera.id)
+
+
+class TestEveryComparisonInTheDurableCheckSelectsTheRightRow:
+    """All SIX comparisons in `_durable_row_is_this_sack`, one mutation each.
+
+    The predicate narrows `count_events` on **session, camera, track and type**, then
+    compares **vehicle_key and crossing_ts** on the row it found. Round five pinned the last
+    three. The first three were not pinned, and the rule this file works to is that a guard
+    nothing tests is a guard that silently stops applying.
+
+    The reviewer's mitigation — that FS-304's quadruple already selects the row, so these
+    three merely *find* it rather than *decide* identity — does not survive being written
+    down: the query has **no ``ORDER BY``** and takes ``.first()``, so with any one of the
+    three narrowings gone it reads whatever row PostgreSQL hands back first. Where that row
+    happens to carry this sack's truck and this sack's instant — which is precisely the
+    reissued-track-id and two-loads-one-camera shape the rest of this file is about — the
+    answer flips from "this count was dropped" to "already stored", and the sack disappears
+    with nothing on screen to say so. That is the Mo1 direction, so each is pinned rather
+    than argued about.
+
+    Each test asks the predicate about a draft whose sack is **not** in `count_events`, while
+    a row that differs from it in exactly one of the three narrowed columns IS. The right
+    answer is False every time; the mutant that drops that narrowing finds the wrong row,
+    matches on truck and crossing, and answers True.
+    """
+
+    def test_another_tracks_row_does_not_vouch_for_this_sack(self, factory: Any) -> None:
+        """Same load, same camera, same truck, same instant — a DIFFERENT track."""
+        camera_id, session_id = _seed(factory, loaded=0)
+        committer = EventCommitter(factory, SpyPublisher())
+        stored = _draft(session_id, camera_id, track=61, vehicle_key="veh-A", at=TS)
+        assert committer.commit(stored).status == "committed"
+
+        mine = _draft(session_id, camera_id, track=62, vehicle_key="veh-A", at=TS)
+        assert committer._durable_row_is_this_sack(mine) is False, (
+            "track 61's row says nothing about track 62's sack"
+        )
+
+    def test_another_loads_row_does_not_vouch_for_this_sack(self, factory: Any) -> None:
+        """One camera, two loads, a reissued track id — a DIFFERENT session."""
+        camera_id, session_a = _seed(factory, loaded=0)
+        session_b = _second_load_on_the_same_camera(factory, camera_id)
+        committer = EventCommitter(factory, SpyPublisher())
+        stored = _draft(session_a, camera_id, track=63, vehicle_key="veh-A", at=TS)
+        assert committer.commit(stored).status == "committed"
+
+        mine = _draft(session_b, camera_id, track=63, vehicle_key="veh-A", at=TS)
+        assert committer._durable_row_is_this_sack(mine) is False, (
+            "the other load's stored sack must not make this load's total look whole"
+        )
+
+    def test_another_cameras_row_does_not_vouch_for_this_sack(self, factory: Any) -> None:
+        """A cross-checked loading point: same load, same track id, a DIFFERENT camera.
+
+        Track ids are per camera, which is the reason the camera is in the key at all.
+        """
+        camera_a, session_id = _seed(factory, loaded=0)
+        camera_b = _second_camera_in_the_same_area(factory, camera_a)
+        committer = EventCommitter(factory, SpyPublisher())
+        stored = _draft(session_id, camera_a, track=64, vehicle_key="veh-A", at=TS)
+        assert committer.commit(stored).status == "committed"
+
+        mine = _draft(session_id, camera_b, track=64, vehicle_key="veh-A", at=TS)
+        assert committer._durable_row_is_this_sack(mine) is False, (
+            "camera A's row says nothing about camera B's sack"
+        )
+
+    def test_a_cameras_row_does_not_vouch_for_a_cameraless_draft(self, factory: Any) -> None:
+        """The ``is_(None)`` branch of the camera narrowing, which is a second code path.
+
+        An upload or catch-up replay carries ``camera_id = NULL``. Dropping the narrowing
+        altogether lets a live camera's row answer for it; that is the direction that hides
+        a lost sack, and it is what this pins.
+        """
+        camera_a, session_id = _seed(factory, loaded=0)
+        committer = EventCommitter(factory, SpyPublisher())
+        stored = _draft(session_id, camera_a, track=65, vehicle_key="veh-A", at=TS)
+        assert committer.commit(stored).status == "committed"
+
+        replay = _draft(session_id, None, track=65, vehicle_key="veh-A", at=TS)
+        assert committer._durable_row_is_this_sack(replay) is False, (
+            "a camera's row must not vouch for a replay that no camera produced"
+        )
+
+
+class TestTheCoalescingKeysCameraHoldsOnTheWriterSide:
+    """The writer's own camera comparison, through the real committer.
+
+    `test_the_same_track_on_two_cameras_is_two_sacks` pins this on the READER, over rows
+    `_lost_sack` writes by hand. That leaves `_outstanding_alert_query`'s camera clause —
+    the writer's half of the same key — exercised by nothing, which is the pair-covering
+    shape round five removed everywhere else: the reader can be right about hand-built rows
+    while the writer folds two cameras' losses into one row before the reader ever sees them.
+
+    Two cameras on one loading point, one track id, one truck, one instant. Two sacks, so
+    two rows.
+    """
+
+    def test_two_cameras_losing_one_track_each_are_two_rows(self, factory: Any) -> None:
+        camera_a, session_id = _seed(factory, loaded=0)
+        camera_b = _second_camera_in_the_same_area(factory, camera_a)
+        _refuse_count_events(factory)
+        committer = EventCommitter(factory, SpyPublisher())
+
+        # Three drains of the retry queue, both cameras' drafts each time: the attempts
+        # coalesce onto their own rows and the sacks do not coalesce onto each other.
+        for _ in range(3):
+            for camera_id in (camera_a, camera_b):
+                assert (
+                    committer.commit(
+                        _draft(session_id, camera_id, track=70, vehicle_key="veh-A", at=TS)
+                    ).status
+                    == "failed"
+                )
+
+        with factory() as db:
+            rows = list(db.execute(select(Alert)).scalars())
+            said = count_integrity.sentence(rows)
+        assert len(rows) == 2, (
+            f"one row per camera, {len(rows)} found — the writer folded two cameras' "
+            f"losses into one before the reader could count them"
+        )
+        assert {row.camera_id for row in rows} == {camera_a, camera_b}
+        assert [(row.extra or {})[count_integrity.ATTEMPTS] for row in rows] == [3, 3]
+        assert said is not None
+        assert said.startswith("2 sacks counted on this load could not be saved"), said
+
+    def test_a_cameraless_replay_does_not_share_a_camera_s_row(self, factory: Any) -> None:
+        """The writer's ``is_(None)`` branch. An upload's loss is its own row."""
+        camera_a, session_id = _seed(factory, loaded=0)
+        _refuse_count_events(factory)
+        committer = EventCommitter(factory, SpyPublisher())
+
+        for _ in range(2):
+            for camera_id in (camera_a, None):
+                assert (
+                    committer.commit(
+                        _draft(session_id, camera_id, track=71, vehicle_key="veh-A", at=TS)
+                    ).status
+                    == "failed"
+                )
+
+        with factory() as db:
+            rows = list(db.execute(select(Alert)).scalars())
+        assert len(rows) == 2, f"the replay's loss is its own row, {len(rows)} found"
+        assert {row.camera_id for row in rows} == {camera_a, None}
+        assert [(row.extra or {})[count_integrity.ATTEMPTS] for row in rows] == [2, 2]
+
+
+class TestAFixedBedCameraHasOnlyTheCrossingToSeparateSacks:
+    """`FIXED_BED_KEY` — the shape production actually produces on a fixed-bed camera.
+
+    FS-308: where the count is made against an operator-drawn bed rather than a detected
+    truck, `pipeline.py` uses the constant ``vehicle_key = FIXED_BED_KEY = "bed"`` — for
+    every truck, on every frame, for the whole session. And derived-mode track ids restart at
+    1 on a camera-worker restart. So on a fixed-bed camera the identity's five components
+    reduce to four that are constant or reusable, and **``crossing_ts`` is the sole
+    separator**. That is not a defect — the crossing IS the sack — but a reader who assumes
+    ``vehicle_key`` always discriminates will make a wrong change here later, so it is
+    written down where they will meet it.
+
+    It is also round three's fixture rule, only partly enforced. `_draft` goes through the
+    production constructor, but the ``vehicle_key`` *value* is still test-chosen, and no
+    camera emits ``"veh-1"`` or ``"veh-A"``. A suite whose every truck has a distinct key is
+    a suite more discriminating than a fixed-bed deployment — a weaker form of exactly what
+    blocked round three. These cases use the real constant instead.
+    """
+
+    def test_the_constant_really_is_one_string_for_every_truck(self) -> None:
+        """The premise, asserted rather than assumed, so it cannot quietly stop being true."""
+        assert FIXED_BED_KEY == "bed"
+        assert isinstance(FIXED_BED_KEY, str) and FIXED_BED_KEY != ""
+
+    def test_two_crossings_on_a_fixed_bed_camera_are_two_sacks(self, factory: Any) -> None:
+        """One track id, one ``vehicle_key``, two instants — and it must be two rows.
+
+        Every other component of the identity is identical here, because on a fixed-bed
+        camera that is what production produces. If the crossing left the key this load
+        would be told it lost one sack when it lost two.
+        """
+        camera_id, session_id = _seed(factory, loaded=0)
+        _refuse_count_events(factory)
+        committer = EventCommitter(factory, SpyPublisher())
+        first = _draft(session_id, camera_id, track=1, vehicle_key=FIXED_BED_KEY, at=TS)
+        second = _draft(session_id, camera_id, track=1, vehicle_key=FIXED_BED_KEY, at=TS2)
+
+        for _ in range(2):
+            for draft in (first, second):
+                assert committer.commit(draft).status == "failed"
+
+        with factory() as db:
+            rows = list(db.execute(select(Alert)).scalars())
+            said = count_integrity.sentence(rows)
+        assert len(rows) == 2, (
+            f"two crossings of one bed are two sacks, {len(rows)} row(s) found — on a "
+            f"fixed-bed camera the crossing is the ONLY thing separating them"
+        )
+        keys = {count_integrity.sack_key(row) for row in rows}
+        assert len(keys) == 2 and all(
+            key is not None and count_integrity.is_discriminating(key) for key in keys
+        )
+        assert said is not None
+        assert said.startswith("2 sacks counted on this load could not be saved"), said
+
+    def test_the_durable_check_separates_two_bed_crossings(self, factory: Any) -> None:
+        """The same shape at the durable check, where `vehicle_key` can no longer help it.
+
+        The stored row and the asked-about draft agree on session, camera, track, type AND
+        truck. Only the crossing differs, and on a fixed-bed camera that is the whole of the
+        answer.
+        """
+        camera_id, session_id = _seed(factory, loaded=0)
+        committer = EventCommitter(factory, SpyPublisher())
+        first = _draft(session_id, camera_id, track=1, vehicle_key=FIXED_BED_KEY, at=TS)
+        second = _draft(session_id, camera_id, track=1, vehicle_key=FIXED_BED_KEY, at=TS2)
+        assert committer.commit(first).status == "committed"
+
+        assert committer._durable_row_is_this_sack(first) is True, "this crossing is stored"
+        assert committer._durable_row_is_this_sack(second) is False, (
+            "the second crossing of the same bed on the same track was NOT stored, and "
+            "vehicle_key cannot tell them apart — only the crossing can"
+        )
+
+    def test_a_bed_crossing_refused_as_a_duplicate_is_still_its_own_lost_sack(
+        self, factory: Any
+    ) -> None:
+        """FS-304 refuses the second crossing; the load must still say it is short."""
+        camera_id, session_id = _seed(factory, loaded=0)
+        committer = EventCommitter(factory, SpyPublisher())
+        first = _draft(session_id, camera_id, track=1, vehicle_key=FIXED_BED_KEY, at=TS)
+        second = _draft(session_id, camera_id, track=1, vehicle_key=FIXED_BED_KEY, at=TS2)
+        assert committer.commit(first).status == "committed"
+        assert committer.commit(second).status == "duplicate"
+
+        with factory() as db:
+            rows = list(db.execute(select(Alert)).scalars())
+            said = count_integrity.sentence(rows)
+        assert len(rows) == 1, "the dropped second crossing files its own loss"
+        assert (rows[0].extra or {})[count_integrity.VEHICLE_KEY] == FIXED_BED_KEY
+        assert (rows[0].extra or {})[count_integrity.CROSSING_TS] == (
+            count_integrity.crossing_stamp(TS2)
+        )
+        assert said is not None
+        assert said.startswith("A sack counted on this load could not be saved"), said

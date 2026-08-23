@@ -528,6 +528,16 @@ class EventCommitter(CommitSink):
         was always "already stored", so a dropped count cleared instead of raising, exactly
         as it did before any of this existed.
 
+        SIX comparisons decide this: session, camera, track and type narrow `count_events`,
+        then ``vehicle_key`` and the crossing are compared on the row that comes back. The
+        first four merely *select* the row — FS-304's quadruple already makes it unique — but
+        the query has no ``ORDER BY`` and takes ``.first()``, so a lost narrowing does not
+        return nothing, it returns the WRONG row, and a wrong row that happens to share this
+        truck and this instant answers "already stored" for a sack that was dropped. So all
+        six are pinned one mutation each, in
+        `test_alert_surface.py::TestEveryComparisonInTheDurableCheckSelectsTheRightRow` and
+        the two classes beside it, rather than argued to be redundant.
+
         **A read that cannot answer returns False**, which raises the alert rather than
         clearing one. The direction is deliberate: a load wrongly marked short sends somebody
         to a weighbridge, and a load wrongly marked whole is a wrong number with nothing on
