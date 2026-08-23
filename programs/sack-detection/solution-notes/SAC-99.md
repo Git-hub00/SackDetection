@@ -189,3 +189,69 @@ reason other than the one it claims.
   wrong direction.
 - **The bare-path floor is a tripwire, not a census** — `>= 50`, stated as such. The old
   `> 40` would have passed after the sweep lost a third of its reach.
+
+## Gates
+
+Every one classified by exit code, read directly and never through a pipe.
+
+| gate | exit | result |
+|---|---:|---|
+| whole backend suite | **0** | **2076 passed, 8 skipped**, 365.38s |
+| `tests/test_packaging.py` | **0** | **132 passed**, 268.71s (was 107 at `778e37e`) |
+| `ruff check` | **0** | all checks passed |
+| `ruff format --check` | **0** | 148 files already formatted |
+| `mypy app` | **0** | no issues, 67 source files |
+| `bash -n` × `package.sh`, `deploy.sh`, `backup.sh`, `find-camera.sh` | **0** | |
+| `shellcheck ops/package.sh` (`LC_ALL=C.UTF-8`) | 1 | **3 × SC2016, all `info`** — backticks inside single-quoted `printf` used as markdown quoting, deliberately unexpanded |
+| `shellcheck --severity=warning` × all four | **0** | |
+| `pwsh` parse × all 7 `ops/*.ps1` | **0** | 0 parse errors, PowerShell 7.4.6 |
+| `pwsh` **real run** of `ops/package.ps1` | **0** | full six-step build, manifest byte-identical to the `.sh` |
+
+2076 = round two's 2051 plus the 25 test ids added here. The 8 skips are the same
+environmental ones round two recorded — 1 × no `mediamtx` binary, 2 × site frames absent,
+5 × `MINIO_TEST_ENDPOINT` unset — and none is in the packaging file.
+
+**`shellcheck` needs a UTF-8 locale, and that is pre-existing.** With no locale set it exits
+**2** with `<stdout>: commitBuffer: invalid argument (invalid character)`: shellcheck cannot
+encode the non-ASCII characters in this file's own comments to a C-locale stdout. Checked
+against `778e37e` — round two's head does exactly the same, so it is not a regression from
+this change. Under `LC_ALL=C.UTF-8` both give exit 1 with the same three informational hits.
+Worth a `# shellcheck disable=SC2016` and a locale in CI if CI ever runs it.
+
+### Criterion 7 — byte-identical manifests, re-proved
+
+Built one at a time, each measured and deleted before the next; the two bundles were never
+both on disk. Measured at `9307504`:
+
+| | `ops/package.sh` | `ops/package.ps1` |
+|---|---|---|
+| files in bundle | 190 | 190 |
+| manifest data lines | 189 | 189 |
+| `sha256 MANIFEST.txt` | `8a0feb0071368bf32485ba62a39acbdbeaae30e9167799e6f7295e49c366ece2` | **identical** |
+| `TOTAL` sha256 inside it | `f6ae61292ad46074b2dbca24e1be569060d4cbdcdaa5914036f72d92f9da4bca` | **identical** |
+| `sha256 VERSION` | `c1ae5796ab142bef498b42d98fb58334ef057908e182600369706910dd7e9607` | **identical** |
+| bundle bytes | 213,050,053 | 213,050,053 |
+| `ops/*.sh` modes | all `755` | all `755` |
+| `cmp MANIFEST.txt` | **exit 0** | |
+
+The tarball, listed without extracting: 215 members — **190 files, 25 directories, 0
+symlinks** — one top-level directory `sackcount-9307504`, no absolute and no `..` members,
+and no `.env` of any kind but `.env.example`. Deleted immediately after measuring.
+
+This is the criterion most at risk from a diff that touches the selection lists in **both**
+packagers, which is why it was measured after the change rather than assumed from round two.
+
+## Not verified here
+
+- `BLOCKED CAPABILITY: docker save --with-images` — 3–4 GB against ~4.5 GB of headroom
+  shared with seven other agents. `BUNDLED_IMAGES` therefore stays source-checked, which is
+  two of the six remaining source-only tests.
+- `BLOCKED CAPABILITY: Windows filesystem` — `Set-Content`/`Out-File` add a BOM and CRLF
+  only on Windows; on Linux they behave, so an executed check would pass on the bug.
+- `BLOCKED CAPABILITY: non-C locale` — `locale -a` offers exactly `C`, `C.utf8`, `POSIX`, so
+  the collation-order test cannot be executed. Note that the culture-sensitive comparison
+  fixed above is a *different* mechanism and was demonstrated, twice, on this host.
+- No real camera, no GPU, no `--profile ingest`.
+- The tarball's interior digests were not recomputed member by member; round two did that in
+  full and nothing in this change touches the `tar` step. The member list, types, modes and
+  absence of `.env` were checked.
