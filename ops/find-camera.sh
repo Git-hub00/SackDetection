@@ -26,7 +26,7 @@
 # WHAT IS VERIFIED, AND WHAT IS NOT
 #   Verified by running, on Linux:
 #     * argument parsing and --help;
-#     * MAC normalisation (f8-20-97-6a-16-8f, f8:20:97:6a:16:8f, F820976A168F all equal);
+#     * MAC normalisation (aa-bb-cc-dd-ee-ff, aa:bb:cc:dd:ee:ff, AABBCCDDEEFF all equal);
 #     * IPv4 validation (999.999.1.1 and 256.1.1.1 rejected, not just pattern-matched);
 #     * the table parser below, against captured real output of all three formats --
 #       `ip neigh` (Linux), `arp -an` (macOS, including its abbreviated `0:15:5d:...`
@@ -45,7 +45,7 @@
 #
 # USAGE
 #   ./ops/find-camera.sh                                  # defaults below
-#   ./ops/find-camera.sh --mac f8:20:97:6a:16:8f --subnet 192.168.1
+#   ./ops/find-camera.sh --mac aa:bb:cc:dd:ee:ff --subnet 192.168.1
 #   ./ops/find-camera.sh --subnet 192.168.137 --user admin
 #
 # No password is asked for and none is needed: this finds an address, it does not open a
@@ -55,7 +55,7 @@ set -euo pipefail
 
 # Dashes or colons, upper or lower case -- normalised before comparison, so the address
 # you copied off a Windows `arp -a` (which prints dashes) is accepted here unchanged.
-MAC="f8-20-97-6a-16-8f"
+MAC="aa-bb-cc-dd-ee-ff"
 # Windows Internet Connection Sharing hands out 192.168.137.x. A router is usually
 # 192.168.0.x or 192.168.1.x. A camera on its factory static is 192.168.1.108.
 SUBNET="192.168.137"
@@ -125,8 +125,8 @@ have() { command -v "$1" >/dev/null 2>&1; }
 # is your mistake and a missing `ping` is the machine's, and being told about the second
 # one while the first is still there wastes a trip back to the terminal.
 # ---------------------------------------------------------------------------------
-# Normalise a MAC to twelve lowercase hex digits, so f8-20-97-6a-16-8f,
-# f8:20:97:6a:16:8f and F820976A168F all compare equal. Windows prints dashes, macOS
+# Normalise a MAC to twelve lowercase hex digits, so aa-bb-cc-dd-ee-ff,
+# aa:bb:cc:dd:ee:ff and AABBCCDDEEFF all compare equal. Windows prints dashes, macOS
 # and Linux print colons, and people write down whichever they saw.
 norm_mac() { printf '%s' "$1" | tr 'A-F' 'a-f' | tr -cd '0-9a-f'; }
 
@@ -144,7 +144,7 @@ valid_ipv4() {
 WANT="$(norm_mac "$MAC")"
 if [ ${#WANT} -ne 12 ]; then
     bad "'$MAC' is not a MAC address: it has ${#WANT} hex digits, not 12."
-    say "Expected something like f8:20:97:6a:16:8f (colons or dashes, either case)."
+    say "Expected something like aa:bb:cc:dd:ee:ff (colons or dashes, either case)."
     exit 1
 fi
 
@@ -188,8 +188,8 @@ wait 2>/dev/null || true
 # ---------------------------------------------------------------------------------
 # Read the table. Both formats put the address and the MAC on one line, in different
 # orders, so each is parsed with its own expression rather than one clever shared one.
-#   Linux  `ip neigh`: 192.168.1.108 dev eth0 lladdr f8:20:97:6a:16:8f REACHABLE
-#   macOS  `arp -an` : ? (192.168.1.108) at f8:20:97:6a:16:8f on en5 ifscope [ethernet]
+#   Linux  `ip neigh`: 192.168.1.108 dev eth0 lladdr aa:bb:cc:dd:ee:ff REACHABLE
+#   macOS  `arp -an` : ? (192.168.1.108) at aa:bb:cc:dd:ee:ff on en5 ifscope [ethernet]
 # ---------------------------------------------------------------------------------
 if [ "$ARP_READER" = "ip" ]; then
     TABLE="$(ip neigh show 2>/dev/null || true)"

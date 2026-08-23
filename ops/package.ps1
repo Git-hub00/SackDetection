@@ -1,0 +1,522 @@
+#Requires -Version 7.0
+<#
+ops/package.ps1 — build the offline deployment bundle. Windows twin of ops/package.sh.
+
+    .\ops\package.ps1                 # the common case: source bundle, ~215 MB
+    .\ops\package.ps1 -WithImages     # air-gapped target: adds `docker save`, ~+1 GB
+
+The runbook is docs/PACKAGING.md. This header is the summary, not the instructions.
+
+THIS IS A TWIN, AND THE THING IT MUST MATCH IS A FILE, NOT A FEELING
+
+ops/package.sh and this script must produce a BYTE-IDENTICAL MANIFEST.txt from the same
+tree. That is what makes publishing the digest worth doing: a digest that depended on
+which laptop built the bundle would prove nothing about the bundle. Everything below
+that looks pedantic is the reason it holds, and every one of these is a way PowerShell
+differs from a shell by default:
+
+  * Get-FileHash returns UPPERCASE hex. sha256sum returns lowercase. Every digest here
+    is .ToLowerInvariant() before it is written.
+  * Sort-Object is CULTURE-DEPENDENT. `LC_ALL=C sort` is not. Every sort here uses
+    [System.StringComparer]::Ordinal, which is the same order on every machine.
+  * Set-Content and Out-File write CRLF on Windows and add a BOM. Every file here is
+    written with [System.IO.File]::WriteAllText and a UTF8Encoding($false), and every
+    line is joined with "`n" — never "`r`n".
+  * Paths come back with backslashes. The manifest uses forward slashes.
+  * "{0:N1}" formats with the CURRENT culture, so a French-locale host would print
+    "203,1". Console only, but it is fixed the same way: InvariantCulture.
+
+PowerShell cannot be executed on the machine this was written on, so nothing here has
+been run. backend/tests/test_packaging.py is what holds the two scripts together: it
+extracts the deny lists, the image list, the manifest line format, the sort comparer,
+the encoding and the git command out of BOTH files and asserts they are equal. Read
+docs/PACKAGING.md §8 before relying on this script: run it once, and compare its
+MANIFEST.txt against an ops/package.sh build of the same commit.
+
+WHAT IS NOT IN HERE
+
+No secret, and no default for one. `.env` is gitignored so `git ls-files` cannot reach
+it, and this script refuses to build a bundle containing one anyway (Deny-Secrets). What
+ships is `.env.example`, whose every credential is a REPLACE_ME. The stack has no login
+of its own (BRD C6, risk R-06); the credentials in `.env` are the only ones that exist
+anywhere in it, and a bundle that arrived with working ones would be a breach in a
+tarball.
+#>
+
+[CmdletBinding()]
+param(
+    # also `docker save` the images a default `up` starts, so the target needs no
+    # registry at all. Adds roughly 1 GB.
+    [switch]$WithImages,
+    # the default; present so the choice can be written down explicitly
+    [switch]$NoImages,
+    # where the bundle goes (default: <repo>/dist)
+    [string]$Out = "",
+    # leave the staging directory, do not write the .tar.gz
+    [switch]$NoArchive,
+    # override the version instead of asking git
+    [string]$Version = "",
+    # check an already-extracted bundle against its own MANIFEST.txt and exit
+    [string]$Verify = ""
+)
+
+$ErrorActionPreference = "Stop"
+Set-StrictMode -Version Latest
+
+# ── Where we are ────────────────────────────────────────────────────────────────
+# From the script's own path, not the current directory: this gets run from the repo
+# root and from an editor's terminal, and `git ls-files` answers about the working
+# directory.
+$ScriptDir = Split-Path -Parent $PSCommandPath
+$RepoRoot  = (Resolve-Path (Join-Path $ScriptDir "..")).Path
+
+# ── What ships ──────────────────────────────────────────────────────────────────
+#
+# A DENY list over `git ls-files`, not an allow list, and that is a deliberate choice:
+# with an allow list, a file added to the deployment (a new ops script, a new migration)
+# is missing from the bundle until somebody remembers to add it here, and the failure
+# shows up on the target machine. With a deny list the default is "ships", and the
+# mistake is a bundle slightly larger than it needs to be.
+#
+# Directory prefixes. Order is fixed and asserted against ops/package.sh.
+$ExcludeDirs = @(
+    "training/"                  # 346.4 MB / 8,818 files. The whole point. Nothing under
+                                 # backend/app imports it; models/*.onnx is its output.
+    "backend/tests/"             # the test suite runs in the repository, not on the VM
+    "frontend/src/__tests__/"    # same
+    "programs/"                  # BRD and programme governance — not deployment
+    "tools/"                     # developer analysis helpers
+    ".claude/"                   # agent role prompts
+    ".github/"                   # CI
+)
+# Exact paths.
+$ExcludeFiles = @(
+    ".gitattributes"             # repository metadata; there is no repository at the far end
+    ".gitignore"                 # same
+    "GATES.md"                   # 94 KB gate ledger; a governance record, not an instruction
+    "frontend/src/test-setup.ts" # loaded by vitest only, never by `vite build`
+)
+
+# Images a DEFAULT `docker compose up` starts, in bytewise order.
+#
+# Held here rather than parsed out of the compose file because both twins have to agree
+# on it exactly, and two YAML parsers agreeing is a bigger bet than two lists being
+# equal. backend/tests/test_packaging.py parses docker-compose.yml with a real YAML
+# parser and asserts this list is exactly the set of images belonging to services with
+# no `profiles:` — so a service added to compose without being added here fails a test
+# rather than a deployment.
+#
+# `bluenviron/mediamtx` is deliberately absent: it sits behind `profiles: ["ingest"]`
+# and a default `up` never starts it. -WithImages says so in its output.
+$BundledImages = @(
+    "minio/minio:RELEASE.2025-09-07T16-13-09Z"
+    "postgres:16"
+    "redis:7"
+    "sackcount-api:latest"
+    "sackcount-camera-workers:latest"
+    "sackcount-frontend:latest"
+    "sackcount-session-manager:latest"
+    "sackcount-upload-worker:latest"
+)
+
+if ($NoImages) { $WithImages = $false }
+if ($Out -eq "") { $Out = Join-Path $RepoRoot "dist" }
+
+# ── Output ──────────────────────────────────────────────────────────────────────
+function Step($text) { Write-Host "" ; Write-Host "== $text ==" -ForegroundColor DarkGray }
+function Info($text) { Write-Host "  $text" }
+function Good($text) { Write-Host "  $text" -ForegroundColor Green }
+function Warn($text) { Write-Host "  WARNING $text" -ForegroundColor Yellow }
+function Die($text)  { Write-Host "" ; Write-Host "FAILED  $text" -ForegroundColor Red ; exit 1 }
+
+# InvariantCulture, not "{0:N1}": on a host whose culture uses a comma for the decimal
+# separator this would otherwise print 203,1 and a reader comparing it against the .sh
+# output would think the two disagreed.
+function Mb($bytes) {
+    return ([double]$bytes / 1048576).ToString("0.0", [System.Globalization.CultureInfo]::InvariantCulture)
+}
+
+# ── sha256, lowercase, always ───────────────────────────────────────────────────
+# Get-FileHash returns uppercase hex; sha256sum returns lowercase. A manifest that
+# differed only in case would be byte-DIFFERENT while looking correct to a human, which
+# is the worst kind of divergence.
+function Sha256File($path) {
+    return (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+}
+function Sha256Text($text) {
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $bytes = [System.Text.Encoding]::UTF8.GetBytes($text)
+        return [System.BitConverter]::ToString($sha.ComputeHash($bytes)).Replace("-", "").ToLowerInvariant()
+    } finally { $sha.Dispose() }
+}
+
+# UTF-8 with NO BOM and LF line endings. Set-Content would add both a BOM and CRLF on
+# Windows, and either one alone breaks byte-identity with the .sh twin.
+$Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+function WriteLf($path, $text) {
+    [System.IO.File]::WriteAllText($path, $text, $Utf8NoBom)
+}
+
+# The one sort used everywhere. Ordinal is the same order as `LC_ALL=C sort`.
+function SortOrdinal($items) {
+    $array = @($items)
+    [System.Array]::Sort($array, [System.StringComparer]::Ordinal)
+    return $array
+}
+
+###############################################################################
+# -Verify: check an extracted bundle and stop
+###############################################################################
+# Defined before anything is built, because the person running it is at the far end of
+# the transfer and has no repository — they have an extracted directory and this script,
+# which ships inside that directory under ops/.
+function Verify-Bundle($root) {
+    $manifest = Join-Path $root "MANIFEST.txt"
+    if (-not (Test-Path -LiteralPath $manifest -PathType Leaf)) {
+        Die "$manifest does not exist; that directory is not an extracted bundle"
+    }
+
+    $bad = 0
+    $checked = 0
+    $entries = @()
+    foreach ($line in [System.IO.File]::ReadAllLines($manifest)) {
+        if ($line -eq "" -or $line.StartsWith("#") -or $line.StartsWith("TOTAL ")) { continue }
+        $entries += $line
+        $want = $line.Substring(0, $line.IndexOf(" "))
+        $path = $line.Substring($line.IndexOf("  ") + 2)
+        $full = Join-Path $root $path
+        if (-not (Test-Path -LiteralPath $full -PathType Leaf)) {
+            Write-Host "  MISSING  $path" -ForegroundColor Red ; $bad++ ; continue
+        }
+        if ((Sha256File $full) -ne $want) {
+            Write-Host "  CHANGED  $path" -ForegroundColor Red ; $bad++ ; continue
+        }
+        $checked++
+    }
+
+    # The TOTAL line is re-derived, not trusted. A manifest with lines deleted from it
+    # would otherwise verify perfectly: every remaining line matches, and nothing
+    # notices the ones that are gone.
+    $wantTotal = ""
+    foreach ($line in [System.IO.File]::ReadAllLines($manifest)) {
+        if ($line.StartsWith("TOTAL ")) { $wantTotal = ($line -split "sha256=")[-1] }
+    }
+    $gotTotal = Sha256Text (($entries -join "`n") + "`n")
+    if ($wantTotal -ne $gotTotal) {
+        Write-Host "  TOTAL line does not match the lines above it: the manifest itself has been edited" -ForegroundColor Red
+        $bad++
+    }
+
+    if ($bad -ne 0) {
+        Die "$bad problem(s); $checked file(s) verified. Do not deploy this copy — transfer it again"
+    }
+    Good "$checked files verified against MANIFEST.txt, and the manifest against itself"
+}
+
+if ($Verify -ne "") {
+    Step "Verifying $Verify"
+    Verify-Bundle (Resolve-Path -LiteralPath $Verify).Path
+    exit 0
+}
+
+###############################################################################
+# 1. Version
+###############################################################################
+Push-Location $RepoRoot
+try {
+
+Step "1/6  Version"
+
+$isGit = $false
+& git rev-parse --git-dir *> $null
+if ($LASTEXITCODE -eq 0) { $isGit = $true }
+
+if ($Version -ne "") {
+    $bundleVersion = $Version
+    $commit = "(-Version was given; no commit recorded)"
+    Info "version from -Version"
+} elseif ($isGit) {
+    # `--always` is what makes this work in a tree with no tags: describe falls back to
+    # the short commit instead of failing with "No names found". `--dirty` is not
+    # cosmetic — a bundle built over uncommitted edits cannot be reproduced from the
+    # commit it names, and the person holding it three months from now has no other way
+    # to find that out.
+    $bundleVersion = (& git describe --tags --always --dirty) -join ""
+    if ($LASTEXITCODE -ne 0 -or $bundleVersion -eq "") { $bundleVersion = "unknown" }
+    $commit = (& git rev-parse HEAD) -join ""
+    if ($LASTEXITCODE -ne 0 -or $commit -eq "") { $commit = "unknown" }
+    if ($bundleVersion.EndsWith("-dirty")) {
+        Warn "the working tree has uncommitted changes; this bundle cannot be rebuilt from $commit"
+    }
+} else {
+    # Packaging an extracted bundle, or a tarball of the source. Not an error: it just
+    # means the version cannot be derived, and saying so beats inventing one.
+    $bundleVersion = "unknown"
+    $commit = "unknown"
+    Warn "not a git checkout; version recorded as 'unknown'"
+}
+$name = "sackcount-$bundleVersion"
+Info "version $bundleVersion"
+Info "commit  $commit"
+
+###############################################################################
+# 2. The file list
+###############################################################################
+Step "2/6  Choosing files"
+
+if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
+    Die "git is not on PATH; the file list comes from git ls-files"
+}
+if (-not $isGit) { Die "$RepoRoot is not a git checkout; run this from the repository" }
+
+# core.quotepath=off so a non-ASCII path comes back as itself rather than as
+# \303\251 escapes, which would be hashed under a name that does not exist.
+$allPaths = @(& git -c core.quotepath=off ls-files)
+if ($LASTEXITCODE -ne 0) { Die "git ls-files failed" }
+
+# A tracked path containing a NEWLINE is the one shape the twins cannot both handle:
+# ops/package.sh reads NUL-delimited records and survives it, and this script reads
+# git's line-oriented output and would split the path in two — so the same tree would
+# produce two different manifests and the byte-identity guarantee would be quietly
+# false. Refused here, on both platforms, rather than left to differ.
+$nulCount = @(& git ls-files -z) -join "" | ForEach-Object { ($_ -split "`0").Count - 1 }
+if ($nulCount -ne $allPaths.Count) {
+    Die "a tracked path contains a newline. Rename it: the manifest is line-oriented, and this script cannot read such a path at all, so the two twins would disagree"
+}
+
+function Test-Excluded($path) {
+    foreach ($prefix in $ExcludeDirs) { if ($path.StartsWith($prefix)) { return $true } }
+    foreach ($file in $ExcludeFiles) { if ($path -ceq $file) { return $true } }
+    return $false
+}
+
+$ship = [System.Collections.Generic.List[string]]::new()
+$skip = [System.Collections.Generic.List[string]]::new()
+foreach ($path in $allPaths) {
+    if (Test-Excluded $path) { $skip.Add($path) } else { $ship.Add($path) }
+}
+
+# Ordinal, so the order is by byte and not by the collation of whoever is running this.
+# The shell twin sorts with `LC_ALL=C sort`, which is the same order.
+$shipSorted = SortOrdinal $ship
+if ($shipSorted.Count -eq 0) { Die "the file list is empty; nothing would be packaged" }
+
+function Bytes-Of($paths) {
+    $total = [long]0
+    foreach ($p in $paths) { $total += (Get-Item -LiteralPath $p).Length }
+    return $total
+}
+$shipBytes = Bytes-Of $shipSorted
+$skipBytes = Bytes-Of $skip
+
+# Sizes, measured rather than remembered. This is the claim the header makes, printed
+# from the tree in front of us, so it is wrong loudly instead of quietly.
+Info ("ship  {0,5} files  {1,8} MB" -f $shipSorted.Count, (Mb $shipBytes))
+Info ("skip  {0,5} files  {1,8} MB   (excluded, see the header)" -f $skip.Count, (Mb $skipBytes))
+$trainingPaths = @($skip | Where-Object { $_.StartsWith("training/") })
+$trainingBytes = if ($trainingPaths.Count -gt 0) { Bytes-Of $trainingPaths } else { 0 }
+Info ("  of which training/  {0,5} files  {1,8} MB" -f $trainingPaths.Count, (Mb $trainingBytes))
+
+# ── Nothing that is a secret, or that shelters one ──────────────────────────────
+#
+# `git ls-files` already cannot see `.env` or `ops/mediamtx.yml` — both are gitignored.
+# This is the second lock, and it is here because the first one is a property of a
+# *configuration file* somebody could change: a `git add -f .env`, or a future version
+# of this script that walks the filesystem instead, and the bundle leaves with a working
+# password in it. This system has no login of its own, so that password is the whole of
+# its security.
+function Deny-Secrets($paths) {
+    foreach ($path in $paths) {
+        $leaf = $path.Split("/")[-1]
+        if ($leaf -eq ".env" -or ($leaf.StartsWith(".env.") -and $path -cne ".env.example")) {
+            Die "refusing to package ${path}: it is an environment file and may hold live credentials"
+        }
+        if ($path -ceq "ops/mediamtx.yml") {
+            Die "refusing to package ops/mediamtx.yml: it is the RENDERED ingest config and contains the publish password. Ship ops/mediamtx.template.yml, which is what is in the list"
+        }
+    }
+}
+Deny-Secrets $shipSorted
+Good "no environment file and no rendered ingest config in the list"
+
+###############################################################################
+# 3. Stage
+###############################################################################
+Step "3/6  Staging"
+
+$stage = Join-Path $Out $name
+if (Test-Path -LiteralPath $stage) {
+    Info "removing the previous $stage"
+    Remove-Item -LiteralPath $stage -Recurse -Force
+}
+New-Item -ItemType Directory -Force -Path $stage | Out-Null
+
+foreach ($path in $shipSorted) {
+    $dest = Join-Path $stage $path
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $dest) | Out-Null
+    Copy-Item -LiteralPath $path -Destination $dest
+}
+Good "$($shipSorted.Count) files staged into $stage"
+
+###############################################################################
+# 4. Images, if asked
+###############################################################################
+Step "4/6  Images"
+
+if ($WithImages) {
+    if (-not (Get-Command docker -ErrorAction SilentlyContinue)) { Die "-WithImages needs docker on PATH" }
+    & docker info *> $null
+    if ($LASTEXITCODE -ne 0) { Die "-WithImages needs a running docker daemon (docker info failed)" }
+
+    $missing = @()
+    foreach ($image in $BundledImages) {
+        & docker image inspect $image *> $null
+        if ($LASTEXITCODE -ne 0) { $missing += $image }
+    }
+    if ($missing.Count -gt 0) {
+        Write-Host ""
+        Write-Host "These images are not on this host:" -ForegroundColor Red
+        foreach ($image in $missing) { Write-Host "    $image" }
+        Die "build and pull everything first — 'docker compose build && docker compose pull' — then run this again. A bundle missing an image looks complete and fails on a machine with no registry"
+    }
+
+    New-Item -ItemType Directory -Force -Path (Join-Path $stage "images") | Out-Null
+    $imagesTar = Join-Path $stage "images/sackcount-images.tar"
+    Info "saving $($BundledImages.Count) images (this takes a while and is mostly disk)"
+    & docker save -o $imagesTar @BundledImages
+    if ($LASTEXITCODE -ne 0) { Die "docker save failed" }
+    Good "$(Mb (Get-Item -LiteralPath $imagesTar).Length) MB of images saved"
+    Warn "docker save is not reproducible: its tar carries metadata that changes between runs, so THIS file's digest will differ from a second run of the same script on the same host. Every other digest in MANIFEST.txt is stable."
+} else {
+    Info "no images saved (the default). The target builds them."
+}
+
+###############################################################################
+# 5. VERSION and MANIFEST.txt
+###############################################################################
+Step "5/6  VERSION and MANIFEST.txt"
+
+# No date. See the header: a timestamp here would change the manifest digest on every
+# run, and a digest that always changes is not a check.
+$imagesWord = if ($WithImages) { "included" } else { "excluded" }
+WriteLf (Join-Path $stage "VERSION") (
+    "version $bundleVersion`n" +
+    "commit  $commit`n" +
+    "images  $imagesWord`n"
+)
+
+# Every file now in the staging directory, including VERSION and any image tar, and
+# excluding only MANIFEST.txt itself — which cannot contain its own digest.
+$stageFull = (Resolve-Path -LiteralPath $stage).Path
+$staged = SortOrdinal @(
+    Get-ChildItem -LiteralPath $stageFull -File -Recurse |
+        Where-Object { $_.Name -ne "MANIFEST.txt" } |
+        ForEach-Object { $_.FullName.Substring($stageFull.Length + 1).Replace("\", "/") }
+)
+
+$lines = [System.Collections.Generic.List[string]]::new()
+$totalBytes = [long]0
+foreach ($path in $staged) {
+    $full = Join-Path $stageFull $path
+    $lines.Add("$(Sha256File $full)  $path")
+    $totalBytes += (Get-Item -LiteralPath $full).Length
+}
+# The total digest is over the LINES, not over a concatenation of the files: that way a
+# file renamed but not changed moves the total, which a content-only digest would not
+# notice.
+$linesText = ($lines -join "`n") + "`n"
+$totalSha = Sha256Text $linesText
+
+WriteLf (Join-Path $stage "MANIFEST.txt") (
+    "# sackcount deployment bundle`n" +
+    "# sha256  path   (paths relative to this file, sorted bytewise, LF line endings)`n" +
+    "# Check with:  ./ops/package.sh --verify .`n" +
+    $linesText +
+    "TOTAL $($lines.Count) files $totalBytes bytes sha256=$totalSha`n"
+)
+
+Good "MANIFEST.txt: $($lines.Count) files, $(Mb $totalBytes) MB"
+Info "TOTAL sha256 $totalSha"
+
+# Read it back with the same code the far end will run. A manifest that does not verify
+# where it was written will not verify anywhere.
+Verify-Bundle $stageFull
+
+###############################################################################
+# 6. Archive
+###############################################################################
+Step "6/6  Archive"
+
+$archive = ""
+if (-not $NoArchive) {
+    $archive = Join-Path $Out "$name.tar.gz"
+    if (Test-Path -LiteralPath $archive) { Remove-Item -LiteralPath $archive -Force }
+    # bsdtar ships with Windows 10 1803 and later. -C so the tarball holds
+    # `sackcount-<version>/...` and never the absolute path of whoever built it.
+    & tar -czf $archive -C $Out $name
+    if ($LASTEXITCODE -ne 0) { Die "tar failed. Windows 10 1803+ has tar.exe; on an older host use 7-Zip and pass -NoArchive here" }
+    Good "$archive  ($(Mb (Get-Item -LiteralPath $archive).Length) MB)"
+    Info "sha256 $(Sha256File $archive)"
+} else {
+    Info "-NoArchive: the staging directory is the bundle"
+}
+
+###############################################################################
+# What the target machine now needs
+###############################################################################
+Write-Host ""
+Write-Host "== What the target machine needs ==" -ForegroundColor DarkGray
+
+if ($WithImages) {
+    Write-Host @"
+  MODE: -WithImages (air-gapped).
+
+  Nothing to download. The target needs Docker and Docker Compose installed, and
+  nothing else — no registry, no PyPI, no npm.
+
+    docker load -i images/sackcount-images.tar
+    ./ops/deploy.sh --no-git --no-build
+
+  NOT included, because a default ``up`` does not start it: bluenviron/mediamtx:1.9.3,
+  which is only used by ``--profile ingest`` (a camera the Docker host cannot reach —
+  ops/phone-over-internet.md). If you need that on an air-gapped host, save it
+  separately: docker pull bluenviron/mediamtx:1.9.3 && docker save -o mediamtx.tar bluenviron/mediamtx:1.9.3
+"@
+} else {
+    Write-Host "  MODE: -NoImages (the default)."
+    Write-Host ""
+    Write-Host "  The target needs Docker, Docker Compose, and network access to pull and"
+    Write-Host "  build. ``./ops/deploy.sh --no-git`` does the build. It will fetch:"
+    Write-Host ""
+    foreach ($image in $BundledImages) {
+        if ($image.StartsWith("sackcount-")) { continue }
+        Write-Host "    $image          (pulled)"
+    }
+    # From the Dockerfiles rather than a second hand-written list, so a changed base
+    # image cannot leave this message stale.
+    foreach ($dockerfile in @("backend/Dockerfile", "frontend/Dockerfile")) {
+        $full = Join-Path $stage $dockerfile
+        if (-not (Test-Path -LiteralPath $full -PathType Leaf)) { continue }
+        foreach ($line in [System.IO.File]::ReadAllLines($full)) {
+            if ($line -cmatch '^FROM ([^ ]+)') {
+                Write-Host "    $($Matches[1])          (build base, $dockerfile)"
+            }
+        }
+    }
+    Write-Host ""
+    Write-Host "    PyPI       — the backend image runs ``pip install``"
+    Write-Host "    npm        — the frontend image runs ``npm ci``"
+    Write-Host ""
+    Write-Host "  If the target has no internet, rebuild this bundle with -WithImages."
+}
+
+Write-Host ""
+Write-Host "== Next ==" -ForegroundColor DarkGray
+if ($archive -ne "") {
+    Write-Host "  Move $(Split-Path -Leaf $archive) to the target, then follow docs/PACKAGING.md §4."
+} else {
+    Write-Host "  $stage is the bundle. docs/PACKAGING.md §4 installs it."
+}
+
+} finally { Pop-Location }

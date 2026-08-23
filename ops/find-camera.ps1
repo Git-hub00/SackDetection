@@ -45,7 +45,7 @@
 
 param(
   # Your camera's hardware address. Find it once with `arp -a` and it never changes.
-  [string]$Mac = "f8-20-97-6a-16-8f",
+  [string]$Mac = "aa-bb-cc-dd-ee-ff",
   # ICS uses 192.168.137.x. A router would be 192.168.0.x or similar.
   [string]$Subnet = "192.168.137",
   [string]$CameraUser = "admin"
