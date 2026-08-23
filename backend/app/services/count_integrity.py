@@ -34,12 +34,13 @@ close it, and both live on the writer's side rather than being patched over here
 * **`_raise_system_alert` coalesces.** A repeat failure of the same draft UPDATES the row it
   already wrote — bumping ``extra["attempts"]`` and refreshing the message — instead of
   inserting a second one. The identity it folds on is ``(session, camera, event_type,
-  track_id, vehicle)``: what the COUNTING ENGINE calls one event, not what the table does.
-  The table's FS-304 UNIQUE is ``(session, camera, track, type)`` and the FSM's key is
-  ``(track, vehicle, type)``, and the difference is not academic — `pipeline.py` documents
-  one sack moved between two trucks as reachable and as *dropping a real count*. Folding on
-  the table's quadruple alone meant two sacks lost on one track were reported as one, and
-  one sack's recovery marked the other one's loss recovered too (review B1).
+  track_id, vehicle_key, crossing_ts)``: what the COUNTING ENGINE calls one event, not what
+  the table does. The table's FS-304 UNIQUE is ``(session, camera, track, type)`` and the
+  FSM's key is ``(track, vehicle_key, type)``, and the difference is not academic —
+  `pipeline.py` documents one sack moved between two trucks as reachable and as *dropping a
+  real count*. Folding on the table's quadruple alone meant two sacks lost on one track were
+  reported as one, and one sack's recovery marked the other one's loss recovered too.
+
 * **This module counts DISTINCT SACKS, never rows.** Coalescing alone would still be one row
   per sack per *worker restart* — the queue is in memory, so a restarted worker re-attempts
   from the FSM instead and can write a fresh row. Counting the identities rather than the
@@ -48,6 +49,38 @@ close it, and both live on the writer's side rather than being patched over here
 `extra["track_id"]` and ``extra["event_type"]`` are what make that possible, and this is the
 consumer they were missing. A row that carries neither cannot be attributed to a sack at all
 — see the lower-bound wording below.
+
+## The identity has to be per-TRUCK and per-CROSSING — round three
+
+Two rounds of review got the shape of this right and the field wrong, and the second failure
+is worth more than the first because it passed a full suite.
+
+**Round two** established that the table's quadruple is the wrong identity. **Round three's
+fix keyed on ``draft.vehicle_label``** — and that field is allocated once per session
+(`session_store.allocate_vehicle_label`), reaches the pipeline as the single attribute
+`CameraPipeline.vehicle_label`, and is stamped onto every draft the session produces. So the
+"identity" compared two copies of one string. It could not return "different sack" for any
+two drafts a camera worker can emit, and the shipped behaviour was byte for byte what it was
+before the fix: two sacks decided, one stored, zero alert rows, no sentence anywhere.
+
+It survived because the **tests were more discriminating than production** — they hand-built
+drafts with ``vehicle="Vehicle 1"`` and ``"Vehicle 2"`` inside one session, a distinction the
+mill cannot make. A mutation forcing the durability check to return ``True`` unconditionally
+was "killed" by those fixtures while being, on every input the pipeline can generate,
+*exactly what the code already did*.
+
+Two things follow, and both are load-bearing:
+
+* The discriminator is ``FsmEvent.vehicle_key`` — the engine's own per-truck key — carried as
+  a first-class field on `EventDraft` and written onto the alert row. See `VEHICLE_KEY`.
+* ``vehicle_key`` alone is still not a crossing. A camera-worker restart reissues track ids
+  (`tracker.py` sets ``_next_id = 1``) inside an unchanged session, and one truck can be
+  attributed two genuine crossings of one track — so two lost sacks still coalesced into one
+  row. The crossing's own instant completes the key. See `CROSSING_TS`.
+
+And the fixture rule that comes out of it: **a test must build its input the way production
+builds it, or go through the production path.** `test_alert_surface.py::_draft` now calls
+`CameraPipeline._draft`, so a fixture cannot express a distinction a camera worker cannot.
 
 ## What is outstanding, not what ever failed — SAC-91
 
@@ -65,9 +98,10 @@ failed.
 
 That qualification is the whole of review B1 and it is not a detail. `duplicate` says a row
 exists for the table's quadruple; it does not say THIS crossing was stored. Where the stored
-row is a different vehicle the answer is a dropped count — `pipeline.py` says so twenty lines
-from where it is handled — and treating it as durability took a load that was short by two
-and made all eight surfaces read clean: row 2j, rebuilt by the fix for row 2j.
+row is a different truck's sack, or a different crossing, the answer is a dropped count —
+`pipeline.py` says so twenty lines from where it is handled — and treating it as durability
+took a load that was short by two and made all eight surfaces read clean: row 2j, rebuilt by
+the fix for row 2j.
 
 The ROW stays in the FS-604 queue with its resolution written on it. FS-604 says nothing
 auto-expires, and "a write failed and the retry recovered it" is a real episode a reviewer
@@ -133,7 +167,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Protocol
 
 #: Written into ``alerts.extra["fault"]`` by `EventCommitter._raise_system_alert`. The
@@ -151,16 +185,45 @@ COUNT_WRITE_MESSAGE_PREFIX = "Event write failed"
 #: whole area exists to close.
 TRACK_ID = "track_id"
 EVENT_TYPE = "event_type"
-#: Which vehicle the sack was going onto — `EventDraft.vehicle_label`, and the field that
-#: makes this identity the FSM's rather than the table's.
+#: The load's operator-facing name — ``EventDraft.vehicle_label``. Recorded for a reader of
+#: the FS-604 queue and for NOTHING ELSE.
 #:
-#: `count_events`' FS-304 UNIQUE is ``(session, camera, track, type)``; the counting engine's
-#: idea of one event is ``(track, vehicle, type)``. Those differ for one sack moved between
-#: two trucks, which `pipeline.py` documents as reachable and as *dropping a real count* —
-#: so the table's key is the wrong identity for this fault in exactly the case the fault
-#: matters. Without the vehicle, one sack's write landing marks another sack's loss
-#: recovered, and two sacks lost on one track are reported as one.
+#: **It is not a discriminator and must never be used as one.** It is allocated once per
+#: session (`session_store.allocate_vehicle_label`), reaches the pipeline as the single field
+#: `CameraPipeline.vehicle_label`, and `_draft` stamps that same string onto every draft the
+#: session produces. Keying identity on it collapses every sack in a session into one
+#: identity — which is what round three found, and what `VEHICLE_KEY` below exists to
+#: correct. Kept on the row because a reviewer reading the queue wants the load's name;
+#: dropped from every key.
 VEHICLE = "vehicle"
+#: Which truck the FSM attributed the sack to — ``FsmEvent.vehicle_key``, the counting
+#: engine's own per-truck discriminator (`counting_fsm` keys ``(vehicle_key, kind)`` per
+#: track when it decides a LOAD).
+#:
+#: This is the field that makes the identity below the FSM's rather than the table's.
+#: `count_events`' FS-304 UNIQUE is ``(session, camera, track, type)``; the engine's idea of
+#: one event is ``(track, vehicle_key, type)``. Those differ for one sack moved between two
+#: trucks, which `pipeline.py` documents as reachable and as *dropping a real count* — so the
+#: table's key is the wrong identity for this fault in exactly the case the fault matters.
+#:
+#: ``None`` on a row written by a build that recorded only ``VEHICLE``. Such a row cannot be
+#: attributed to a truck at all; see `sack_key` for what that costs it.
+VEHICLE_KEY = "vehicle_key"
+#: WHICH CROSSING — the instant the pipeline drafted this decided count, as a canonical UTC
+#: ISO string (`crossing_stamp`).
+#:
+#: Camera, type, track and ``vehicle_key`` together still do not name a crossing, and this is
+#: the second half of round three's blocker. `tracker.py` sets ``_next_id = 1`` at
+#: construction, so a camera-worker restart mid-session reissues track ids while the session
+#: and its single label are unchanged; and a truck can be attributed the same
+#: ``vehicle_key`` across two genuine crossings of one track. Without a crossing component
+#: two sacks lost on one track coalesce into one row and the load is told it lost one.
+#:
+#: A RETRY is not a new crossing and must not become one. `SackPipeline` queues the draft
+#: object itself and `_drain_retry_queue` re-commits that same object, so every attempt at
+#: one crossing carries the identical ``ts`` — which is precisely why the draft's own instant
+#: is the discriminator here and the *attempt* time (``last_attempt_at``) is not.
+CROSSING_TS = "crossing_ts"
 #: When the count for this sack became durable — a landed retry, or a `duplicate` answer,
 #: which is FS-304 saying it was already stored. Its presence is what takes the row out of
 #: the load's sentence while leaving it in the review queue.
@@ -187,19 +250,64 @@ class AlertRow(Protocol):
     extra: dict | None
 
 
-#: One lost sack, identified the way the COUNTING ENGINE identifies one event — camera,
-#: event type, track and vehicle — rather than the way `count_events` does.
+#: One lost sack — one CROSSING — identified the way the counting engine identifies one
+#: event: camera, event type, track, the truck the FSM attributed it to, and which crossing.
 #:
-#: The table's UNIQUE is ``(session, camera, track, type)`` and the FSM's key is
-#: ``(track, vehicle, type)``. Keying a lost sack on the table's quadruple alone is what let
-#: one sack's recovery clear another sack's loss (review B1): two crossings on one track,
-#: one stored, one dropped, and every surface clean. The vehicle is the discriminator the
-#: engine already has and the row already records.
+#: Round three's blocker was that the fourth position held ``vehicle_label``, a per-session
+#: constant, so the key discriminated nothing the pipeline could actually produce. It holds
+#: ``vehicle_key`` now — see `VEHICLE_KEY`. The fifth position is the crossing itself, without
+#: which two genuine crossings sharing a reissued track id still collapse into one — see
+#: `CROSSING_TS`.
 #:
-#: ``None`` in the last position is a row from a build that did not record the vehicle; such
-#: rows group among themselves exactly as they did before, so nothing that a deployed
-#: database already holds changes meaning.
-SackKey = tuple[int | None, str, int, str | None]
+#: ``None`` in either of the last two positions is a row that cannot say: a build that did not
+#: record the field, or an ``extra`` that is not a JSON object at all. Such rows still name a
+#: sack (this camera, this type, this track) and still count as one, but they cannot be told
+#: apart from another crossing of the same track — so they make the answer a FLOOR rather
+#: than an exact count. `is_discriminating` is that distinction and `outstanding` applies it.
+SackKey = tuple[int | None, str, int, str | None, str | None]
+
+
+def crossing_stamp(moment: datetime) -> str:
+    """One crossing's instant, canonical so the two ends can be compared as strings.
+
+    The alert row records this string; `count_events` records a ``timestamptz``. Both are
+    normalised through here before they are compared, so the answer does not depend on the
+    offset a connection happens to render a timestamp in. A naive datetime is read as UTC,
+    which is what `DR-104`'s single time base means everywhere else in this codebase.
+    """
+    if moment.tzinfo is None:
+        return moment.replace(tzinfo=UTC).isoformat()
+    return moment.astimezone(UTC).isoformat()
+
+
+def is_discriminating(key: SackKey) -> bool:
+    """Can this key be told apart from another crossing of the same track?
+
+    True only when the row carries BOTH the truck the FSM attributed the sack to and which
+    crossing it was. A key missing either is a real sack that cannot be distinguished from a
+    second one, and counting such rows as though they were distinguishable is the mistake
+    that made two lost sacks read as one.
+    """
+    return key[3] is not None and key[4] is not None
+
+
+def _extra(row: AlertRow) -> dict:
+    """The row's ``extra`` as a mapping, or an empty one when it is not a JSON object.
+
+    ``alerts.extra`` is JSONB. Nothing writes a scalar or an array there today, but the
+    column permits ``null``, ``1``, ``"str"``, ``[]`` and ``true``, and every read in this
+    module used to do ``row.extra or {}`` and then ``.get`` — which is an ``AttributeError``
+    on any truthy non-object, i.e. HTTP 500 on the loads page for every load on it.
+
+    The whole thesis of this module is that a row it cannot read must still make its load say
+    the total is short. So a malformed ``extra`` degrades to "this row tells me nothing":
+    `is_count_write_failure` falls through to the message-prefix fallback and still
+    recognises the fault, and `sack_key` returns a key with no truck and no crossing on it,
+    which makes the load's sentence the honest floor form rather than an exact count. Missing
+    information is surfaced as missing — not as a crash, and not as though the row were fine.
+    """
+    extra = row.extra
+    return extra if isinstance(extra, dict) else {}
 
 
 def is_count_write_failure(row: AlertRow) -> bool:
@@ -217,7 +325,7 @@ def is_count_write_failure(row: AlertRow) -> bool:
     """
     if row.code != "SYSTEM":
         return False
-    extra = row.extra or {}
+    extra = _extra(row)
     if extra.get("fault") == COUNT_WRITE_FAULT:
         return True
     return row.message.startswith(COUNT_WRITE_MESSAGE_PREFIX)
@@ -231,31 +339,43 @@ def is_outstanding(row: AlertRow) -> bool:
     """
     if not is_count_write_failure(row):
         return False
-    return (row.extra or {}).get(RESOLVED_AT) in (None, "")
+    return _extra(row).get(RESOLVED_AT) in (None, "")
 
 
 def sack_key(row: AlertRow) -> SackKey | None:
     """Which sack this row is about, or None when the row cannot say.
 
     None for the legacy rows described in the module docstring — written before ``extra``
-    carried anything — and for any future writer that forgets the identity. It is returned
-    rather than guessed, because a guess here becomes a number on a count sheet.
+    carried anything, or carrying something that is not a JSON object at all — and for any
+    future writer that forgets the identity. It is returned rather than guessed, because a
+    guess here becomes a number on a count sheet.
+
+    ``vehicle_key`` and ``crossing_ts`` are read but NOT required, for the same reason
+    ``vehicle`` was not: a row lacking them still names a sack (this camera, this type, this
+    track) and must keep counting as one. What it cannot do is be told apart from a second
+    crossing of the same track — so it carries ``None`` there, `is_discriminating` says so,
+    and `outstanding` turns the load's sentence into the floor form instead of an exact
+    count. That is the difference between "the record does not settle this" and quietly
+    reporting two lost sacks as one.
+
+    ``vehicle_label`` is deliberately absent. It is one string per session, so including it
+    would have added a column to the key and no discrimination at all — round three's
+    blocker, which is `VEHICLE`'s own note.
     """
-    extra = row.extra or {}
+    extra = _extra(row)
     track = extra.get(TRACK_ID)
     event_type = extra.get(EVENT_TYPE)
     if not isinstance(track, int) or isinstance(track, bool):
         return None
     if not isinstance(event_type, str) or event_type == "":
         return None
-    vehicle = extra.get(VEHICLE)
-    # Not required, unlike the two above: a row with no vehicle on it still names a sack
-    # (this camera, this type, this track) and must keep counting as one. It simply cannot
-    # be told apart from another crossing of the same track, which is what carrying `None`
-    # in the key says.
-    if not isinstance(vehicle, str) or vehicle == "":
-        vehicle = None
-    return (row.camera_id, event_type, track, vehicle)
+    vehicle_key = extra.get(VEHICLE_KEY)
+    if not isinstance(vehicle_key, str) or vehicle_key == "":
+        vehicle_key = None
+    crossing = extra.get(CROSSING_TS)
+    if not isinstance(crossing, str) or crossing == "":
+        crossing = None
+    return (row.camera_id, event_type, track, vehicle_key, crossing)
 
 
 def count_write_failures(rows: Iterable[AlertRow]) -> list[AlertRow]:
@@ -338,6 +458,11 @@ def outstanding(rows: Iterable[AlertRow], *, stored: set[SackKey] | None = None)
     """
     identified: set[SackKey] = set()
     unidentified = 0
+    #: A key that names a track but cannot name WHICH CROSSING of it. Such keys still count
+    #: — they are real lost sacks — but two of them on one track are indistinguishable, so
+    #: the total they contribute to is a floor and not an exact figure. Reporting it as exact
+    #: is how two lost sacks were read as one (round three, M-A).
+    blurred = False
     durable = stored or set()
     for row in rows:
         if not is_outstanding(row):
@@ -349,8 +474,10 @@ def outstanding(rows: Iterable[AlertRow], *, stored: set[SackKey] | None = None)
             unidentified += 1
         elif key not in durable:
             identified.add(key)
+            if not is_discriminating(key):
+                blurred = True
     if unidentified == 0:
-        return Outstanding(sacks=len(identified), exact=True)
+        return Outstanding(sacks=len(identified), exact=not blurred)
     return Outstanding(sacks=max(len(identified), 1), exact=False)
 
 

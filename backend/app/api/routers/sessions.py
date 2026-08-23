@@ -325,12 +325,20 @@ def _durable_sacks(
     The read-time half of review M3, and the reason the sentence is now about the count
     rather than about whether one best-effort UPDATE ran.
 
-    Keyed on the counting engine's identity — camera, event type, track, vehicle — which is
-    what `sack_key` returns and what `_raise_system_alert` writes onto the row. It is
-    deliberately NOT the table's FS-304 quadruple: two crossings of one track on two trucks
+    Keyed on the counting engine's identity — camera, event type, track, the truck the FSM
+    attributed the sack to (``extra["vehicle_key"]``) and which crossing it was (the event's
+    own ``ts``) — which is what `sack_key` returns and what `_raise_system_alert` writes onto
+    the row. It is deliberately NOT the table's FS-304 quadruple: two crossings of one track
     are two sacks, one of them can be stored while the other is dropped, and matching on the
     quadruple would reconcile the lost one against the stored one's row. That is review B1 in
     the other direction.
+
+    It is also deliberately not ``vehicle_label``, which is what round three found: that
+    column holds one string per session, so a key built on it reconciles any lost sack against
+    any stored one in the same load.
+
+    A stored event with no ``vehicle_key`` in its ``extra`` yields ``None`` in that position,
+    which matches only an alert row that also lacks one. Nothing is reconciled on a guess.
 
     Rows with no identity on them are not looked up and are never reconciled: nothing can be
     asked about them, and clearing them on a guess is how a lost sack stops being mentioned.
@@ -348,7 +356,8 @@ def _durable_sacks(
             CountEvent.camera_id,
             CountEvent.type,
             CountEvent.track_id,
-            CountEvent.vehicle_label,
+            CountEvent.extra[count_integrity.VEHICLE_KEY].astext,
+            CountEvent.ts,
         ).where(
             CountEvent.session_id.in_(ids),
             # The tracks named by the outstanding rows, and no others. A load's whole event
@@ -357,9 +366,15 @@ def _durable_sacks(
         )
     ).all()
     durable: dict[int, set[count_integrity.SackKey]] = {}
-    for session_id, camera_id, event_type, track_id, vehicle_label in rows:
+    for session_id, camera_id, event_type, track_id, vehicle_key, event_ts in rows:
         durable.setdefault(int(session_id), set()).add(
-            (camera_id, str(event_type), int(track_id), str(vehicle_label))
+            (
+                camera_id,
+                str(event_type),
+                int(track_id),
+                vehicle_key,
+                count_integrity.crossing_stamp(event_ts) if event_ts is not None else None,
+            )
         )
     return {
         session_id: durable.get(session_id, set()) & keys for session_id, keys in wanted.items()

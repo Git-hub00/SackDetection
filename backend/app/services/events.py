@@ -72,6 +72,19 @@ class EventDraft:
     source: EventSource = "LIVE"
     evidence_asset_id: int | None = None
     extra: dict | None = None
+    #: Which TRUCK the counting engine attributed this sack to — `FsmEvent.vehicle_key`.
+    #:
+    #: A first-class field rather than a key inside `extra`, and that is the whole of round
+    #: three's blocker. ``vehicle_label`` above is allocated once per session and stamped on
+    #: every draft the session produces, so it discriminates nothing; ``vehicle_key`` is what
+    #: the FSM actually keys a decided LOAD on. It used to reach the database only inside
+    #: ``extra`` and never reached the alert path at all, so the count-write identity was
+    #: built out of a per-session constant and collapsed every sack in a session into one.
+    #:
+    #: ``None`` for a draft with no truck behind it — a presence sighting (`_presence_draft`),
+    #: an offline replay, a hand-built draft. Such a draft cannot be told apart from another
+    #: crossing of its track by truck, only by `ts`.
+    vehicle_key: str | None = None
 
 
 @dataclass(frozen=True)
@@ -333,7 +346,7 @@ class EventCommitter(CommitSink):
             #   `_drain_retry_queue` gets most often on a recovered draft, so leaving it
             #   out would leave the flag standing on exactly the loads that recovered.
             # * Different sack — one sack moved between two trucks. The FSM's key is
-            #   ``(track, vehicle, type)`` and the table's is not, so the engine decides a
+            #   ``(track, vehicle_key, type)`` and the table's is not, so the engine decides a
             #   new event and the constraint refuses it. `SackPipeline` says of this exact
             #   answer that it "drops a real count. Never treated as benign." Clearing the
             #   flag on it took a load that was short by two and made all eight surfaces
@@ -349,7 +362,9 @@ class EventCommitter(CommitSink):
                     draft,
                     RuntimeError(
                         "suppressed as a duplicate of another sack on the same track "
-                        f"({draft.vehicle_label}) — this count was not stored"
+                        f"(vehicle {draft.vehicle_key}, crossing "
+                        f"{count_integrity.crossing_stamp(draft.ts)}) — this count was "
+                        "not stored"
                     ),
                 )
             return CommitResult(status="duplicate")
@@ -455,7 +470,7 @@ class EventCommitter(CommitSink):
         engine calls one event. Reporting one lost sack as several is the SAC-91 defect, and
         folding on the table's FS-304 quadruple alone closed it in one direction and opened
         it in the other (review B1): ``(session, camera, track, type)`` is what the database
-        calls one event, and the FSM's key is ``(track, vehicle, type)``. Those differ for
+        calls one event, and the FSM's key is ``(track, vehicle_key, type)``. Those differ for
         one sack moved between two trucks, which `SackPipeline` documents as reachable and
         as *dropping a real count* — so on the table's key alone, one sack's write landing
         cleared another sack's loss, and two sacks lost on one track coalesced into one row
@@ -481,7 +496,15 @@ class EventCommitter(CommitSink):
             Alert.extra["fault"].astext == COUNT_WRITE_FAULT,
             Alert.extra[count_integrity.EVENT_TYPE].astext == str(draft.type),
             Alert.extra[count_integrity.TRACK_ID].astext == str(draft.track_id),
-            Alert.extra[count_integrity.VEHICLE].astext == draft.vehicle_label,
+            # The truck the FSM attributed it to, and WHICH CROSSING. Both, because neither
+            # alone names one sack: `vehicle_label` is a per-session constant (round three's
+            # blocker) and `(camera, type, track, vehicle_key)` still folds two genuine
+            # crossings of a reissued track id into one row. `crossing_ts` is the draft's own
+            # instant, and every re-attempt of one crossing re-commits the same draft object,
+            # so a retry still lands on the row it already wrote.
+            Alert.extra[count_integrity.VEHICLE_KEY].astext.is_not_distinct_from(draft.vehicle_key),
+            Alert.extra[count_integrity.CROSSING_TS].astext
+            == count_integrity.crossing_stamp(draft.ts),
             Alert.extra[count_integrity.RESOLVED_AT].astext.is_(None),
         )
         if draft.camera_id is None:
@@ -493,9 +516,17 @@ class EventCommitter(CommitSink):
 
         The only question a `duplicate` answer leaves open, and the one that decides whether
         the load's total is whole. The constraint fired on ``(session, camera, track, type)``;
-        the engine decided an event on ``(track, vehicle, type)``. So the stored row is read
-        and its ``vehicle_label`` compared: equal means this crossing is durable, different
-        means the durable row is a different sack and this decided count was dropped.
+        the engine decided an event on ``(track, vehicle_key, type)``, at a particular
+        crossing. So the stored row is read and BOTH are compared — which truck the sack was
+        attributed to, and which crossing it was. Equal on both means this crossing is
+        durable; different on either means the durable row is a different sack and this
+        decided count was dropped.
+
+        It used to compare ``vehicle_label``, which is allocated once per session and stamped
+        on every draft — so it compared two copies of one string and could not return False
+        for any two drafts a session can produce. That is round three's blocker: the answer
+        was always "already stored", so a dropped count cleared instead of raising, exactly
+        as it did before any of this existed.
 
         **A read that cannot answer returns False**, which raises the alert rather than
         clearing one. The direction is deliberate: a load wrongly marked short sends somebody
@@ -505,7 +536,10 @@ class EventCommitter(CommitSink):
         """
         try:
             with self._factory() as session:
-                query = select(CountEvent.vehicle_label).where(
+                query = select(
+                    CountEvent.extra[count_integrity.VEHICLE_KEY].astext,
+                    CountEvent.ts,
+                ).where(
                     CountEvent.session_id == draft.session_id,
                     CountEvent.track_id == draft.track_id,
                     CountEvent.type == draft.type,
@@ -517,7 +551,7 @@ class EventCommitter(CommitSink):
                     query = query.where(CountEvent.camera_id.is_(None))
                 else:
                     query = query.where(CountEvent.camera_id == draft.camera_id)
-                stored = session.execute(query).scalars().first()
+                stored = session.execute(query).first()
         except Exception as exc:  # noqa: BLE001 - unreadable means unproven, see above
             log.warning("duplicate_owner_unreadable", session_id=draft.session_id, error=str(exc))
             return False
@@ -531,7 +565,16 @@ class EventCommitter(CommitSink):
                 type=str(draft.type),
             )
             return False
-        return bool(stored == draft.vehicle_label)
+        stored_key, stored_ts = stored
+        # Both halves, and an unrecorded one is UNPROVEN rather than a match. A stored row
+        # written before `vehicle_key` reached `count_events.extra` cannot be shown to be this
+        # crossing, and the safe direction here is the documented one: say the count may be
+        # missing rather than assert a durability the record does not establish.
+        if stored_key != draft.vehicle_key:
+            return False
+        if stored_ts is None:
+            return False
+        return count_integrity.crossing_stamp(stored_ts) == count_integrity.crossing_stamp(draft.ts)
 
     def _raise_system_alert(self, draft: EventDraft, exc: Exception) -> None:
         """One row per lost sack, updated on every re-attempt — SAC-91.
@@ -620,9 +663,15 @@ class EventCommitter(CommitSink):
                             "fault": COUNT_WRITE_FAULT,
                             count_integrity.EVENT_TYPE: str(draft.type),
                             count_integrity.TRACK_ID: draft.track_id,
-                            # The fourth part of the identity, and the one the table's own
-                            # key does not have. Without it two crossings of one track are
-                            # one sack to this file and one sack to `count_integrity`.
+                            # Which TRUCK and which CROSSING — the two parts of the identity
+                            # the table's own key does not have. Without `vehicle_key` two
+                            # crossings of one track on two trucks are one sack here and one
+                            # sack to `count_integrity`; without `crossing_ts` two crossings
+                            # on ONE truck still are. `vehicle_label` is written beside them
+                            # for a reader of the FS-604 queue and is not part of any key —
+                            # it is one string per session and discriminates nothing.
+                            count_integrity.VEHICLE_KEY: draft.vehicle_key,
+                            count_integrity.CROSSING_TS: count_integrity.crossing_stamp(draft.ts),
                             count_integrity.VEHICLE: draft.vehicle_label,
                             count_integrity.ATTEMPTS: 1,
                             "last_attempt_at": draft.ts.isoformat(),
