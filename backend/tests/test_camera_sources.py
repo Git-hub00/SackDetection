@@ -1758,9 +1758,7 @@ class TestAMistypedAddressIsReportedAsMistyped:
     KNOWN_RESIDUAL = ("rtsp", "rtsps", "http", "https", "myphone")
 
     @pytest.mark.parametrize("typed", KNOWN_RESIDUAL)
-    def test_a_bare_word_still_reads_as_a_phone_address_and_that_is_known(
-        self, typed: str
-    ) -> None:
+    def test_a_bare_word_still_reads_as_a_phone_address_and_that_is_known(self, typed: str) -> None:
         advice = wrong_kind_advice(KIND_RTSP, typed)
 
         assert advice is not None, (
@@ -1980,7 +1978,9 @@ class TestAMistypedAddressIsReportedAsMistyped:
         """
         attempt = connect_only("rtsp://10.0.0.5:0/ch1", timeout_s=QUICK_CONNECT_S)
 
-        assert ":554" in attempt.detail, f"the substitution, in the module's own words: {attempt.detail!r}"
+        assert ":554" in attempt.detail, (
+            f"the substitution, in the module's own words: {attempt.detail!r}"
+        )
         assert ":0" not in attempt.detail
         assert well_formed(KIND_RTSP, "rtsp://10.0.0.5:0/ch1") is False
 
@@ -2144,7 +2144,9 @@ class TestEveryCopyOfTheKindListIsPinnedToTheOthers:
         block = re.search(rf"{name}: Record<CameraKind, [^>]+> = \{{(.*?)\n\}}", text, re.S)
         assert block is not None, f"no recognisable {name} in {path.name}"
         body = block.group(1)
-        starts = [(m.start(), m.group(1)) for m in re.finditer(r"^\s*([A-Z][A-Z0-9_]*):", body, re.M)]
+        starts = [
+            (m.start(), m.group(1)) for m in re.finditer(r"^\s*([A-Z][A-Z0-9_]*):", body, re.M)
+        ]
         assert starts, f"no entries found in {name}"
         out: dict[str, str] = {}
         for index, (offset, key) in enumerate(starts):
