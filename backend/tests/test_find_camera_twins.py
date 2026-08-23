@@ -1,19 +1,29 @@
-"""ops/find-camera.sh and ops/find-camera.ps1 are twins, and one of them cannot be run here.
+"""ops/find-camera.sh and ops/find-camera.ps1 are twins, and both of them are now run here.
 
-Two things are checked, and they are different in kind:
+Three things are checked, and they are different in kind:
 
 1.  The .sh is EXECUTED, through the SACK_FAKE_ARP_TABLE hook, against captured real output
     of `ip neigh` (Linux), `arp -an` (macOS) and `arp -a` (Windows). Its list mode, its
     select mode and both of its not-found paths are driven and their text asserted. This is
     the real script, not a copy of it.
 
-2.  The .ps1 cannot be executed -- no PowerShell here -- so its MAC normaliser is lifted
-    out and run as a transliteration, and the rest is compared against the .sh
-    structurally. That is weaker and is labelled weaker. Anything asserted about the .ps1
-    by reading its source says only "this line exists", which is exactly the check-a-
-    description-of-the-thing shape this repository keeps finding defects in. The
-    normaliser is the part where the two could silently disagree about a real address, so
-    that one is run.
+2.  The .ps1 is EXECUTED too, as of 23 Aug, under PowerShell 7.4.6 (`TestThePs1Executed`,
+    `TestNormMacExecutedAgainstTheShellTwin`). Every test that runs it is skipped rather
+    than silently passed if `pwsh` is absent, so on a host without PowerShell this file
+    falls back to (3) and says so in the skip reason.
+
+    For three review rounds it could NOT be run, and the cost of that is worth recording:
+    the reviewer's G1 -- a camera that has moved reported as two devices -- was fixed on
+    the .sh and left standing on the .ps1, because the check covering the .ps1 half read
+    its source and found the lines present. Running the file found the defect in one
+    command.
+
+3.  Structural comparisons between the two files, for things neither fixture can reach --
+    the option lists, the advice paths, the absence of a site-specific default. These say
+    "both files contain this", which is weaker than running them, and each one says so.
+    Anything asserted about a script by reading its source says only "this line exists",
+    which is exactly the check-a-description-of-the-thing shape this repository keeps
+    finding defects in. Where a behaviour can be executed, it is executed.
 
 The specific defect this file exists to prevent from returning:
 
@@ -504,8 +514,10 @@ class TestBothNormalisersAgree:
 
 class TestTheTwoScriptsOfferTheSameThings:
     """Read-only comparisons. These say "both files contain this", which is weaker than
-    running them -- but the .ps1 cannot be run here, and a path list that exists in one
-    script and not the other is a real way for a Windows operator to be told less."""
+    running them, and they are kept for the things no fixture reaches -- a path list that
+    exists in one script and not the other is a real way for a Windows operator to be told
+    less, and most of these lines are advice printed on a failure no fixture produces. The
+    behaviours that CAN be executed are executed in `TestThePs1Executed` instead."""
 
     @pytest.mark.parametrize(
         "brand_path",
@@ -680,8 +692,9 @@ class TestRowsThatAreNotDevicesAndDevicesThatLookLikeRows:
                 )
 
     def test_both_scripts_take_the_whole_octet_run_not_the_first_six(self) -> None:
-        """Read-only, and it is the .ps1 half that needs it -- that file cannot be run here,
-        and `{5}` versus `+` is a one-character difference with a wrong-answer consequence."""
+        """Read-only on both halves, because a fixture would have to carry a 20-octet link
+        address to distinguish them and the greedy form is the whole point: `{5}` versus `+`
+        is a one-character difference with a wrong-answer consequence."""
         assert "([0-9a-fA-F]{1,2}[:-])+[0-9a-fA-F]{1,2}" in sh_text(), (
             "the .sh MAC regex is not greedy; a fixed count slices longer link addresses"
         )
@@ -1522,6 +1535,87 @@ class TestNoOutputStringIsMangledByABacktick:
             if m.group(1) in PS1_CONTROL_ESCAPES
         ]
         assert not offenders, offenders
+
+
+LOCAL_SETUP = REPO / "docs/LOCAL-SETUP.md"
+
+
+class TestTheSetupDocDoesNotDriftFromTheSuite:
+    """`docs/LOCAL-SETUP.md` quotes this file's test count as evidence of how much of the
+    operator scripts is really executed. That number has been wrong twice — it said 106 when
+    the file had 151, and the row beside it claimed every mutation a reviewer aimed at the
+    script was killed while three of them survived.
+
+    A number in prose that nothing checks is a number that drifts, and this whole repository
+    exists downstream of one wrong number being believed. So the doc is read and compared
+    with the real collection, not with a hand-maintained constant."""
+
+    @staticmethod
+    def _quoted_counts() -> tuple[int, int]:
+        text = LOCAL_SETUP.read_text()
+        m = re.search(r"test_find_camera_twins\.py`: (\d+) tests, (\d+) assertions", text)
+        assert m, (
+            "docs/LOCAL-SETUP.md no longer quotes this file's counts in the expected shape. "
+            "If the sentence moved, move this test with it — do not delete the guard."
+        )
+        return int(m.group(1)), int(m.group(2))
+
+    def test_the_quoted_test_count_is_the_real_one(self) -> None:
+        quoted, _ = self._quoted_counts()
+        r = subprocess.run(
+            [
+                "python3",
+                "-m",
+                "pytest",
+                str(Path(__file__).resolve()),
+                "--collect-only",
+                "-q",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=180,
+            cwd=str(REPO / "backend"),
+            env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"),
+        )
+        assert r.returncode == 0, r.stdout + r.stderr
+        m = re.search(r"^(\d+) tests collected", r.stdout, re.MULTILINE)
+        assert m, r.stdout[-2000:]
+        real = int(m.group(1))
+        assert quoted == real, (
+            f"docs/LOCAL-SETUP.md says {quoted} tests; pytest collects {real}. "
+            "Update the doc — the count is quoted there as evidence."
+        )
+
+    def test_the_quoted_assertion_count_is_the_real_one(self) -> None:
+        _, quoted = self._quoted_counts()
+        real = len(re.findall(r"^\s+assert\b", Path(__file__).read_text(), re.MULTILINE))
+        assert quoted == real, (
+            f"docs/LOCAL-SETUP.md says {quoted} assertions; this file has {real}."
+        )
+
+    def test_the_doc_no_longer_says_the_ps1_cannot_be_run(self) -> None:
+        """It could not be, for three rounds. It can now, and a doc that still says
+        otherwise tells the next person not to bother trying."""
+        text = LOCAL_SETUP.read_text()
+        assert "find-camera.ps1` cannot be run here at all" not in text, (
+            "the doc still claims the .ps1 cannot be executed; it is executed by "
+            "TestThePs1Executed under pwsh"
+        )
+
+    def test_the_doc_does_not_claim_every_mutation_was_killed(self) -> None:
+        """The claim was false when written: M3, M4 and M5 survived round three. A blanket
+        'every mutation is killed' cannot be true of a file under active review, so the shape
+        of the sentence is what is banned, not one wording of it."""
+        text = LOCAL_SETUP.read_text()
+        offenders = [
+            line.strip()
+            for line in text.splitlines()
+            if re.search(r"every mutation[^.]{0,80}(is|are|was|were) killed", line)
+            and "was false" not in line
+        ]
+        assert not offenders, (
+            "docs/LOCAL-SETUP.md claims every mutation is killed:\n  " + "\n  ".join(offenders)
+        )
 
 
 PWSH = shutil.which("pwsh")
