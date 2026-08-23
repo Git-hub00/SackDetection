@@ -44,10 +44,18 @@
 #   Treat the first run on a real network as the test, and fix this file if it is wrong.
 #
 # USAGE
-#   ./ops/find-camera.sh                                  # list every device on the subnet
-#   ./ops/find-camera.sh --subnet 192.168.1               # list, on a different subnet
+#   ./ops/find-camera.sh                                  # list every device on this range
+#   ./ops/find-camera.sh --subnet 192.168.1               # list, on a range you name
 #   ./ops/find-camera.sh --mac 0a:1b:2c:3d:4e:5f          # pick out one known camera
 #   ./ops/find-camera.sh --mac 0a:1b:2c:3d:4e:5f --subnet 192.168.1
+#
+# WHICH RANGE, WITH NO --subnet: the one this machine is on. This script runs on the
+# machine that has to reach the camera, so that machine's own address is the only evidence
+# there is. If this machine is on MORE THAN ONE range it refuses and asks which -- a
+# counting server usually has one leg on the camera network and one on the office network,
+# and nothing here can know which side the camera is on. This used to default to
+# 192.168.137, one particular laptop's Internet-Connection-Sharing range, which meant
+# every other site's copy swept an empty range and reported the camera missing.
 #
 # WITH NO --mac IT LISTS, IT DOES NOT PICK. Every address that answered is printed with
 # its MAC, which is what you want with more than one camera on the LAN, or with a camera
@@ -68,9 +76,21 @@ set -euo pipefail
 # When set: dashes or colons, upper or lower case -- normalised before comparison, so the
 # address you copied off a Windows `arp -a` (which prints dashes) is accepted unchanged.
 MAC=""
-# Windows Internet Connection Sharing hands out 192.168.137.x. A router is usually
-# 192.168.0.x or 192.168.1.x. A camera on its factory static is 192.168.1.108.
-SUBNET="192.168.137"
+# EMPTY BY DEFAULT, FOR THE SAME REASON THE MAC IS. This was `192.168.137` -- the range
+# Windows Internet Connection Sharing hands out, i.e. the range this script's author was on
+# with one camera plugged into a laptop. It is one site's network hard-coded into everyone
+# else's tool, and it is WORSE than the MAC default was: with an empty MAC the tool lists
+# everything and you see the truth, but with the wrong subnet it sweeps a range where
+# nothing lives and prints "Nothing answered on 192.168.137.1-254". An operator whose
+# camera is sitting on 192.168.1.108 reads that as "the camera is unreachable".
+#
+# Empty means "work it out from this machine's own addresses, and refuse rather than guess".
+# See derive_subnet below.
+SUBNET=""
+# "given" or "derived". Read in the nothing-answered path, where the two cases need
+# different advice: a range you named may be the wrong range, and a range derived from this
+# machine is definitely the right range with nothing on it.
+SUBNET_SOURCE="given"
 CAMERA_USER="admin"
 # Sub-stream, not main. Analysis is the bottleneck, not bandwidth -- see ops/first-camera.md.
 STREAM_PATH="/video/live?channel=1&subtype=1"
@@ -98,7 +118,14 @@ while [ $# -gt 0 ]; do
                  printf '  Omit --mac entirely to list every device found.\n' >&2
                  exit 1; }
                MAC="$2"; shift 2 ;;
-        --subnet) SUBNET="$2"; shift 2 ;;
+        # An EMPTY --subnet is a mistake for the same reason an empty --mac is: it is the
+        # shape `--subnet "$CAMERA_SUBNET"` takes with that variable unset, and falling
+        # back to the derivation would sweep a range the operator did not ask for.
+        --subnet) [ -n "${2:-}" ] || {
+                    printf '  X  --subnet was given an empty value.\n' >&2
+                    printf '  Omit --subnet entirely to derive it from this machine.\n' >&2
+                    exit 1; }
+                  SUBNET="$2"; SUBNET_SOURCE="given"; shift 2 ;;
         --user) CAMERA_USER="$2"; shift 2 ;;
         --stream-path) STREAM_PATH="$2"; shift 2 ;;
         -h|--help) usage 0 ;;
@@ -244,10 +271,172 @@ if [ -n "$MAC" ]; then
     fi
 fi
 
+# ---------------------------------------------------------------------------------
+# WHICH RANGE TO SWEEP, when --subnet was not given.
+#
+# The tool runs on the machine that has to reach the camera, so that machine's own
+# addresses are the only evidence available about where the camera might be. This does NOT
+# guess:
+#
+#   exactly one /24 on this machine  ->  sweep it, and say where the number came from
+#   more than one                    ->  REFUSE, list them, ask which
+#   none                             ->  REFUSE, say the interface has no address yet
+#
+# The refusal on more than one is the important case and it is not laziness. A counting
+# server is normally dual-homed: one leg on the mill's camera VLAN and one on the office
+# network. `ip route get` would hand back the DEFAULT route, which is the office leg --
+# the wrong one, confidently. There is nothing on this machine that knows which leg the
+# camera is on, so the operator is asked instead of being told something false.
+#
+# TEST HOOK: SACK_FAKE_HOST_IP, one or more addresses separated by spaces or commas. Same
+# contract as SACK_FAKE_ARP_TABLE -- loud, and a test asserts the real path still runs
+# with it unset.
+# ---------------------------------------------------------------------------------
+FAKE_HOST_IP="${SACK_FAKE_HOST_IP:-}"
+
+# CAN this machine's addresses be read at all? "No address" and "no way to look" are
+# different answers and the second one must not be reported as the first. This host is the
+# proof: it has an address and reaches the internet, but no `ip` and no `ifconfig`, and the
+# first version of this code told it "this machine has no ordinary IPv4 address" -- a claim
+# it had no evidence for. A tool that cannot look must say it cannot look.
+have_address_reader() {
+    [ -n "$FAKE_HOST_IP" ] && return 0
+    have ip && return 0
+    have ifconfig && return 0
+    # `hostname -I` is a third reader and it earns its place: on THIS host neither `ip` nor
+    # `ifconfig` exists, so without it the .sh refused to derive anything while the .ps1
+    # twin -- which reads addresses through .NET and needs no external command -- happily
+    # derived them. Two twins disagreeing about whether the machine has an address is the
+    # kind of split that gets one platform's behaviour tested and the other's assumed.
+    # Not on macOS: BSD hostname(1) has no -I.
+    [ "$OS" = Linux ] && have hostname && return 0
+    return 1
+}
+
+# Every global IPv4 this machine holds, one per line. Loopback and link-local excluded:
+# 127.x is not a range a camera is on, and 169.254.x means DHCP failed, which is a state to
+# report rather than a range to sweep.
+host_addresses() {
+    if [ -n "$FAKE_HOST_IP" ]; then
+        # TRAILING NEWLINE, and it is not cosmetic: `printf '%s'` here dropped the LAST
+        # address, because `while read` exits without running its body when the final line
+        # has no newline. With one address in the variable that meant zero candidates and
+        # the script refused with "this machine has no ordinary IPv4 address"; with two it
+        # silently used the first and never noticed the second. Found by running it.
+        printf '%s\n' "$FAKE_HOST_IP" | tr ', ' '\n\n'
+        return 0
+    fi
+    if have ip; then
+        # `scope global` is what drops 127.0.0.1 and 169.254.x without grepping for them.
+        ip -4 -o addr show scope global 2>/dev/null | awk '{ print $4 }' | cut -d/ -f1
+    elif [ "$OS" = Linux ] && have hostname; then
+        # Space-separated on one line, and it prints every address including loopback on
+        # some builds -- sweepable_address below is what filters it, which is why that
+        # filter lives in host_subnets and not in the readers.
+        hostname -I 2>/dev/null | tr ' ' '\n'
+    elif have ifconfig; then
+        # UNVERIFIED (macOS): `inet 192.168.1.42 netmask 0xffffff00 broadcast ...`.
+        # BSD ifconfig has no `scope global`, so loopback and link-local are filtered here.
+        ifconfig 2>/dev/null | awk '/[ \t]inet /{ print $2 }' \
+            | grep -v -e '^127\.' -e '^169\.254\.' || true
+    fi
+    return 0
+}
+
+# Loopback, link-local, multicast, broadcast and 0.0.0.0 are not ranges a camera is on.
+# THE FILTER LIVES HERE, not in the readers, because there are three readers and only this
+# one is on every path. It was in the `ifconfig` branch alone at first, and the test hook
+# then accepted `127.0.0.1` and swept `127.0.0.1-254` with a straight face -- a wrong answer
+# produced confidently, which is the exact failure this script keeps being fixed for.
+sweepable_address() {
+    case "$1" in
+        127.*|169.254.*|0.*) return 1 ;;
+    esac
+    # 224.0.0.0/4 and up: multicast and reserved. First octet 224-255, which also covers
+    # 255.255.255.255 -- listed separately at first, until the rule forbidding a `.255`
+    # filter caught it. That rule is right: `.255` IS a host address on any prefix shorter
+    # than /24, so a script that drops it hides a real device. The separate clause was
+    # redundant as well as forbidden, so it is gone rather than exempted.
+    case "${1%%.*}" in
+        2[2-5][0-9]) [ "${1%%.*}" -lt 224 ] || return 1 ;;
+    esac
+    return 0
+}
+
+# The distinct /24s behind those addresses. Two addresses on one /24 are not a question.
+host_subnets() {
+    local a
+    # A PLAIN `read`, and the trailing newline in host_addresses is what makes that safe.
+    # This loop carried `|| [ -n "$a" ]` as a second guard against a reader whose output
+    # lacks a final newline. Both were then mutated separately and BOTH SURVIVED -- each
+    # covered for the other, so no test could tell which one was doing the work, and a
+    # future edit could have removed either with the suite still green. Every reader here
+    # ends its output with a newline (`ip`, `ifconfig`, `hostname -I | tr`, and the hook's
+    # own `printf '%s\n'`), so the second guard could not be reached even deliberately.
+    # Two mechanisms where one suffices, and one of them untestable: the untestable one is
+    # gone, and removing the newline is now a mutation the suite kills.
+    host_addresses | while IFS= read -r a; do
+        [ -n "$a" ] || continue
+        valid_ipv4 "$a" || continue
+        sweepable_address "$a" || continue
+        printf '%s\n' "${a%.*}"
+    done | sort -u
+}
+
+if [ -z "$SUBNET" ]; then
+    if [ -n "$FAKE_HOST_IP" ]; then
+        say "*** SACK_FAKE_HOST_IP is set: the range below is not this machine. Test mode. ***"
+        printf '  *** SACK_FAKE_HOST_IP is set: test mode. ***\n' >&2
+    fi
+    if ! have_address_reader; then
+        bad "None of 'ip', 'hostname' or 'ifconfig' is available, so this machine cannot"
+        bad "be asked which range it is on. That is not the same as having no address."
+        say "Install one of them:  $BREW_HINT"
+        printf '\n'
+        say "Or name the range yourself and skip the question entirely:"
+        say "  ./ops/find-camera.sh --subnet 192.168.1"
+        exit 1
+    fi
+    CANDIDATES="$(host_subnets)"
+    CANDIDATE_COUNT="$(printf '%s\n' "$CANDIDATES" | grep -c . || true)"
+    if [ "$CANDIDATE_COUNT" -eq 1 ]; then
+        SUBNET="$CANDIDATES"
+        SUBNET_SOURCE="derived"
+        say "No --subnet given, so sweeping the range this machine is on: $SUBNET.1-254"
+    elif [ "$CANDIDATE_COUNT" -gt 1 ]; then
+        bad "This machine is on $CANDIDATE_COUNT ranges, and only you know which one the camera is on."
+        say "Nothing here can tell them apart -- a counting server usually has one leg on"
+        say "the camera network and one on the office network, and sweeping the office one"
+        say "would report the camera missing when it is fine. So: pick one."
+        printf '\n'
+        printf '%s\n' "$CANDIDATES" | while IFS= read -r c; do
+            [ -n "$c" ] && say "  ./ops/find-camera.sh --subnet $c"
+        done
+        printf '\n'
+        say "If you do not know, the camera is on the same range as the switch it is"
+        say "plugged into. Its factory static is often 192.168.1.108."
+        exit 1
+    else
+        bad "This machine has no ordinary IPv4 address, so there is no range to sweep."
+        say "Either the network cable is out, or DHCP has not answered yet (which shows up"
+        say "as a 169.254.x.x address, and that is not a range any camera is on). Check:"
+        if have ip; then
+            say "  ip -4 addr show      # is there an inet line that is not 127.0.0.1?"
+            say "  ip -brief link       # is the interface UP?"
+        else
+            say "  ifconfig             # is there an inet line that is not 127.0.0.1?"
+        fi
+        printf '\n'
+        say "Or name the range yourself, if you know it:"
+        say "  ./ops/find-camera.sh --subnet 192.168.1"
+        exit 1
+    fi
+fi
+
 # The subnet is the first three octets, so it is checked as an address ending .1
 if ! valid_ipv4 "$SUBNET.1"; then
     bad "'$SUBNET' is not the first three octets of an IPv4 address."
-    say "Expected something like 192.168.137 -- three numbers, no trailing dot."
+    say "Expected something like 192.168.1 -- three numbers, no trailing dot."
     exit 1
 fi
 
@@ -560,6 +749,19 @@ if [ -z "$WANT" ]; then
     if [ "$ROW_COUNT" -eq 0 ]; then
         printf '\n'
         bad "Nothing answered on $SUBNET.1-254."
+        # WHERE THE RANGE CAME FROM CHANGES THE ANSWER. If the operator named it, the most
+        # likely explanation is that they named the wrong one. If it was derived from this
+        # machine's own address, then the range is certainly right and it is genuinely
+        # empty -- and sending that operator away to double-check the number they never
+        # typed wastes the trip.
+        if [ "$SUBNET_SOURCE" = "derived" ]; then
+            say "That range came from this machine's own address, so it is the right range"
+            say "and nothing on it answered. The camera is either not powered, not plugged"
+            say "into this network, or still booting (about 90 seconds from power-on)."
+        else
+            say "You named that range. If the camera is on a different one, this sweep could"
+            say "not have seen it -- omit --subnet and this machine's own range is used."
+        fi
         # BEFORE the generic advice, because "there are devices, just not here" is a much
         # better answer than "check your cabling" and this is the case the reviewer hit.
         other_subnet_hint

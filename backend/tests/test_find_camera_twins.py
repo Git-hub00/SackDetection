@@ -41,6 +41,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -123,9 +124,25 @@ ABBREVIATED_AS_MACOS_PRINTS_IT = "0:15:5d:1:2:3"
 ABBREVIATED_IN_FULL = "00:15:5D:01:02:03"
 
 
-def run_sh(table: str, *args: str) -> subprocess.CompletedProcess[str]:
-    """Run the real ops/find-camera.sh against a fixed ARP table."""
+#: A single address, so the derivation below has exactly one answer and existing tests that
+#: omit --subnet keep sweeping 192.168.1 as they always did. Passed by DEFAULT rather than
+#: per-test because the alternative — every one of those tests refusing with "this machine is
+#: on 3 ranges" — would have been read as the tests being broken rather than as the default
+#: being gone.
+HOST_IP = "192.168.1.42"
+
+
+def run_sh(
+    table: str, *args: str, host_ip: str | None = HOST_IP
+) -> subprocess.CompletedProcess[str]:
+    """Run the real ops/find-camera.sh against a fixed ARP table.
+
+    `host_ip=None` unsets the hook, which is how the real derivation path is reached."""
     env = dict(os.environ, SACK_FAKE_ARP_TABLE=table)
+    if host_ip is None:
+        env.pop("SACK_FAKE_HOST_IP", None)
+    else:
+        env["SACK_FAKE_HOST_IP"] = host_ip
     return subprocess.run(
         ["bash", str(SH), *args],
         capture_output=True,
@@ -967,15 +984,23 @@ class TestFailuresReachStderrOnBothPlatforms:
         )
 
 
-class TestThePs1BehavioursThatCannotBeRunHere:
-    """Three mutations survived the review because the assertions checked that a STRING was
-    present, when the defect was in the expression that string sat inside. The .ps1 cannot
-    be executed here — no PowerShell — so these pin the expressions themselves.
+class TestThePs1ExpressionsAsWellAsItsBehaviour:
+    """Three mutations survived an early review round because the assertions checked that a
+    STRING was present when the defect was in the expression that string sat inside. These
+    pin the expressions themselves.
 
-    That is a weaker kind of check and it is labelled weaker. It catches a changed operator
-    or a changed subscript; it cannot catch a change in behaviour that leaves those intact.
-    Only a run on Windows does that, and the file's own header says so.
-    """
+    **This class was called `TestThePs1BehavioursThatCannotBeRunHere` and its docstring said
+    the .ps1 could not be executed.** That was true for three rounds and is not true now:
+    every behaviour named below is also EXECUTED, in `TestThePs1Executed`,
+    `TestThePs1OutputIsAssertedInFullNotDescribed`, `TestTheRangeToSweepIsDerivedNotGuessed`
+    and `TestTheSweptRangeIsMatchedWholeNotByPrefix`. A reviewer found the stale name and
+    was right to: a class whose name asserts a limitation that has been lifted tells the
+    next reader not to try.
+
+    Kept rather than deleted, because a pin and a run fail differently and say different
+    things. A pin names the line that changed; a run names the output that went wrong. Where
+    only one of the two exists for a behaviour, it is the run that is missing and that is a
+    gap — not the other way round."""
 
     def test_select_mode_compares_the_whole_address_for_equality(self) -> None:
         """A mutation to `-ne` made select mode report the first NON-matching device as
@@ -1053,6 +1078,189 @@ class TestTheTestHookCannotQuietlyBecomeTheRealAnswer:
         assert "test mode, no network swept" in r.stderr, (
             "the hook took precedence over real tools and said so on only one stream"
         )
+
+
+def executable_part(line: str) -> str:
+    """The line with any trailing comment removed, quote-aware.
+
+    The default rules below skipped only lines that *began* with `#`, so a trailing comment
+    was executable code as far as they were concerned -- a reviewer defeated one of them by
+    writing the banned literal in a comment at the end of a real assignment, and it was
+    reported as a defect in code that had none. `#` inside a quoted string is not a comment,
+    which is why this walks the line rather than calling `split("#")`."""
+    out = []
+    quote = ""
+    i = 0
+    while i < len(line):
+        ch = line[i]
+        if quote:
+            out.append(ch)
+            if ch == "\\" and quote == '"' and i + 1 < len(line):
+                out.append(line[i + 1])
+                i += 2
+                continue
+            if ch == quote:
+                quote = ""
+        elif ch in "'\"":
+            quote = ch
+            out.append(ch)
+        elif ch == "#" and (not out or out[-1] in " \t"):
+            break
+        else:
+            out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def literal_value(rhs: str) -> str:
+    """A right-hand side reduced to the characters a shell or PowerShell would really use.
+
+    Four things defeated the first version of the default rules, and all four are the same
+    mistake -- the rule matched one *spelling* of a literal rather than the literal:
+
+      * `VM_HOST=203.0.113.9`                unquoted, and the rule required quotes
+      * `VM_HOST="${VM_HOST:-203.0.113.9}"`  the value starts with `$`, and `$` was the
+                                             marker for "this is a parameter, not a default"
+                                             -- but the text inside `:-` IS the default
+      * `VM_HOST="203.0.""113.9"`            adjacent strings, concatenated by the shell
+      * `$Subnet = "192.168" + ".137"`       the same trick in PowerShell
+
+    So quotes and concatenation are stripped, `${VAR:-default}` is reduced to its default,
+    and what remains is compared against the address shapes. A bare `$2` or `$env:X` reduces
+    to nothing, which is correct: taking the operator's value is the opposite of a default."""
+    v = rhs.strip().rstrip(",;")
+    # `${VAR:-default}` and `${VAR:=default}`: keep the default, drop the variable.
+    v = re.sub(r"\$\{[A-Za-z_][A-Za-z0-9_]*:[-=]([^}]*)\}", r"\1", v)
+    # JOIN BEFORE STRIPPING, in this order, because `"192.168" + ".137"` with the quotes
+    # removed first becomes `192.168  .137` -- two numbers with whitespace between them, and
+    # no address regex matches that. Consuming the quotes AROUND the join operator is what
+    # makes the concatenation disappear rather than leaving a gap where it was.
+    v = re.sub(r"['\"]\s*\+\s*['\"]", "", v)  # "a" + "b"  ->  "ab"
+    v = re.sub(r"['\"]\s*['\"]", "", v)  # "a""b"     ->  "ab"
+    # Drop every remaining variable reference, so only literal text is left.
+    v = re.sub(r"\$(\{[^}]*\}|[A-Za-z_][A-Za-z0-9_:.]*|\d+)", "", v)
+    # Now remove the quotes themselves.
+    return re.sub(r"['\"]", "", v)
+
+
+class TestTheDefaultRulesReadValuesNotSpellings:
+    """The four defeats above, as tests. Each asserts the reducer really does see through
+    one of them -- a rule is only as good as the worst spelling it accepts, and these were
+    found by a reviewer writing them, not by anybody reading the rule."""
+
+    @pytest.mark.parametrize(
+        "line,expected",
+        [
+            ("VM_HOST=203.0.113.9", "203.0.113.9"),
+            ('VM_HOST="203.0.113.9"', "203.0.113.9"),
+            ('VM_HOST="${VM_HOST:-203.0.113.9}"', "203.0.113.9"),
+            ('VM_HOST="${VM_HOST:=203.0.113.9}"', "203.0.113.9"),
+            ('VM_HOST="203.0.""113.9"', "203.0.113.9"),
+            ('[string]$VmHost = "203.0." + "113.9",', "203.0.113.9"),
+            ('SUBNET="192.168.""137"', "192.168.137"),
+        ],
+    )
+    def test_every_spelling_of_a_literal_reduces_to_the_literal(
+        self, line: str, expected: str
+    ) -> None:
+        rhs = line.split("=", 1)[1]
+        assert literal_value(rhs) == expected, literal_value(rhs)
+
+    @pytest.mark.parametrize(
+        "line",
+        [
+            'VM_HOST="$2"',
+            "VM_HOST=$2",
+            'SUBNET="$2"',
+            "[string]$VmHost = $args[1],",
+            'VM_HOST="$env:VM_HOST"',
+            '[string]$Subnet = "",',
+            'VM_HOST=""',
+        ],
+    )
+    def test_taking_the_operators_value_is_not_a_default(self, line: str) -> None:
+        """The property is "no address survives", not "nothing survives". `$args[1]` reduces
+        to `[1]` -- the subscript is left behind, and that is fine, because a rule looking
+        for a dotted quad cannot be fooled by it. Asserting emptiness instead would have
+        forced the reducer to strip characters it has no business stripping."""
+        rhs = line.split("=", 1)[1]
+        reduced = literal_value(rhs)
+        assert not re.search(r"\b\d{1,3}\.\d{1,3}\.\d{1,3}\b", reduced), reduced
+
+    def test_a_trailing_comment_is_not_executable_code(self) -> None:
+        """The over-fire. A reviewer wrote the banned literal in a trailing comment and the
+        rule reported a defect in code that had none, which is as bad as missing one: the
+        next person deletes the rule."""
+        line = 'CAMERA_USER="admin"   # it was VM_HOST="203.0.113.9" before'
+        assert executable_part(line).strip() == 'CAMERA_USER="admin"'
+
+    def test_a_hash_inside_a_string_is_not_a_comment(self) -> None:
+        """If it were, the reducer would truncate real code and the rules would silently
+        stop looking at everything after the first `#` in a URL or a colour."""
+        line = 'STREAM_PATH="/video/live?channel=1#frag"   # trailing'
+        assert executable_part(line).strip() == 'STREAM_PATH="/video/live?channel=1#frag"'
+
+    @pytest.mark.parametrize("path", ALL_FOUR_SCRIPTS, ids=lambda p: p.name)
+    def test_no_host_or_range_literal_survives_the_reducer(self, path: Path) -> None:
+        """The rule, applied with the reducer, over every operator script. Any assignment
+        whose reduced value contains a dotted quad or a bare three-octet prefix."""
+        quad = re.compile(r"\b\d{1,3}\.\d{1,3}\.\d{1,3}(?:\.\d{1,3})?\b")
+        offenders = []
+        for lineno, raw in enumerate(path.read_text().splitlines(), 1):
+            line = executable_part(raw)
+            stripped = line.strip()
+            if not stripped or stripped.startswith(("#", "<#")):
+                continue
+            m = re.search(
+                r"(?<![=!<>])=\s*(.+)$",
+                line,
+            )
+            if not m:
+                continue
+            reduced = literal_value(m.group(1))
+            for hit in quad.finditer(reduced):
+                offenders.append(f"{path.name}:{lineno}: {hit.group(0)}  <-  {stripped[:80]}")
+        assert not offenders, (
+            "an address or range literal is assigned as a default:\n  "
+            + "\n  ".join(offenders)
+            + "\nThere must be no default host and no default range: prompt, derive, or "
+            "refuse. A default sends the operator's camera somewhere, or sweeps a range "
+            "nothing is on and reports every camera in the world as missing."
+        )
+
+    @pytest.mark.parametrize(
+        "defeat",
+        [
+            "VM_HOST=203.0.113.9",
+            'VM_HOST="${VM_HOST:-203.0.113.9}"',
+            'VM_HOST="203.0.""113.9"',
+            'SUBNET="192.168.""137"',
+            "SUBNET=192.168.137",
+            '  [string]$Subnet = "192.168" + ".137",',
+        ],
+    )
+    def test_the_rule_fires_on_each_defeat(self, defeat: str) -> None:
+        """Every one of these survived the earlier rules. If any stops firing here, the rule
+        has been narrowed back to a spelling."""
+        quad = re.compile(r"\b\d{1,3}\.\d{1,3}\.\d{1,3}(?:\.\d{1,3})?\b")
+        line = executable_part(defeat)
+        m = re.search(r"(?<![=!<>])=\s*(.+)$", line)
+        assert m, defeat
+        assert quad.search(literal_value(m.group(1))), (
+            f"{defeat!r} reduced to {literal_value(m.group(1))!r} and was not caught"
+        )
+
+    @pytest.mark.parametrize("path", ALL_FOUR_SCRIPTS, ids=lambda p: p.name)
+    def test_the_scan_reaches_real_assignments(self, path: Path) -> None:
+        """A rule that matches no assignment at all passes on every file."""
+        seen = 0
+        for raw in path.read_text().splitlines():
+            line = executable_part(raw)
+            if line.strip().startswith(("#", "<#")) or not line.strip():
+                continue
+            if re.search(r"(?<![=!<>])=\s*\S", line):
+                seen += 1
+        assert seen > 15, f"{path.name}: only {seen} assignments seen"
 
 
 class TestNoScriptDefaultsToAHostAtAll:
@@ -1145,7 +1353,9 @@ class TestThisFileDoesNotItselfCarryARealAddress:
         "3c:84:6a:11:22:33",
         "3c-84-6a-11-22-33",
         "bc:ad:28:99:88:77",
+        "bc-ad-28-99-88-77",
         "aa:bb:cc:dd:ee:ff",
+        "aa-bb-cc-dd-ee-ff",
         "ff-ff-ff-ff-ff-ff",
         "ff:ff:ff:ff:ff:ff",
         "aa:bb:cc:dd:ee:01",
@@ -1446,15 +1656,31 @@ class TestTheDefaultRulesCatchEverySpellingTheyClaimTo:
 # and the pins protecting the un-run twin defeatable ten distinct ways. A fourth round of
 # pins would not have settled it.
 #
-# PowerShell 7.4.6 is installed at /opt/pwsh now, so the tests below RUN the .ps1 against
+# PowerShell 7.4.6 is installed now (`shutil.which("pwsh")` finds it; the binary lives
+# under /opt/pwsh and is symlinked onto PATH, and this comment named the unlinked path
+# until a reviewer pointed out nobody could follow it), so the tests below RUN the .ps1
 # the same captured `arp -a` output the .sh gets. They skip rather than fail where pwsh is
 # absent, so the suite still passes on a host without it — but the skip is loud, because a
 # silently-skipped test is how the .ps1 went three rounds unexecuted.
 # ======================================================================================
 
 #: The escapes PowerShell resolves to a control character inside a double-quoted string.
-#: `\`n`, `\`r` and `\`t` are deliberate line breaks and are not in this set.
-PS1_CONTROL_ESCAPES = {"a": "BEL", "b": "backspace", "f": "form feed", "v": "vertical tab"}
+#: `\`n`, `\`r` and `\`t` are deliberate line breaks and are the ONLY three left out.
+#:
+#: `\`0` and `\`e` were in the allowed set at first, on the reasoning that they were
+#: "intended" like `\`n`. They are not: NUL truncates the line for anything reading the
+#: stream, and ESC starts a terminal control sequence that can swallow the text after it or
+#: repaint the screen. A reviewer defeated the rule with `\`e` in `ops/push-camera.ps1` and
+#: it survived every check. Three characters are legitimate in a message; every other escape
+#: in one is a mistake.
+PS1_CONTROL_ESCAPES = {
+    "a": "BEL",
+    "b": "backspace",
+    "f": "form feed",
+    "v": "vertical tab",
+    "0": "NUL, which truncates the line",
+    "e": "ESC, which starts a terminal control sequence",
+}
 
 
 class TestNoOutputStringIsMangledByABacktick:
@@ -1602,19 +1828,93 @@ class TestTheSetupDocDoesNotDriftFromTheSuite:
             "TestThePs1Executed under pwsh"
         )
 
+    #: Words that mark a passage as retracting the claim rather than making it.
+    RETRACTION = ("was false", "were false", "claimed", "no longer", "survived", "not true")
+
+    #: The banned shape. Case-insensitive, and the verb list is wide on purpose.
+    EVERY_MUTATION = re.compile(
+        r"every mutation[^.|]{0,120}?(is|are|was|were|had been|have been)\s+killed",
+        re.IGNORECASE,
+    )
+
+    @classmethod
+    def _unretracted_claims(cls, text: str) -> list[str]:
+        """PASSAGES, NOT LINES, and that is the whole fix.
+
+        This guard's first version scanned lines and exempted any line containing "was
+        false". `docs/LOCAL-SETUP.md` is a Markdown table, so the whole row -- 2,366
+        characters, the claim and an unrelated retraction together -- is ONE line. The
+        exemption therefore swallowed the very claim it was written to catch, and re-adding
+        the banned sentence survived the mutation. It was case-sensitive too.
+
+        A guard that cannot fire on the line it guards is the shape this repository has now
+        removed four times, and this one was added in the same commit that removed the third.
+        """
+        # A passage ends at `. `, a newline, or a table cell boundary `|`. Splitting on all
+        # three means a retraction in a NEIGHBOURING cell no longer excuses a claim here.
+        out = []
+        for part in re.split(r"(?<=\.)\s|\n|\|", text):
+            if not cls.EVERY_MUTATION.search(part):
+                continue
+            if any(w in part.lower() for w in cls.RETRACTION):
+                continue
+            out.append(part.strip()[:200])
+        return out
+
     def test_the_doc_does_not_claim_every_mutation_was_killed(self) -> None:
-        """The claim was false when written: M3, M4 and M5 survived round three. A blanket
-        'every mutation is killed' cannot be true of a file under active review, so the shape
-        of the sentence is what is banned, not one wording of it."""
-        text = LOCAL_SETUP.read_text()
-        offenders = [
-            line.strip()
-            for line in text.splitlines()
-            if re.search(r"every mutation[^.]{0,80}(is|are|was|were) killed", line)
-            and "was false" not in line
-        ]
+        """The claim was false when written: M3, M4 and M5 survived round three, and six
+        more survived round four. A blanket 'every mutation is killed' cannot be true of a
+        file under active review, so the shape of the sentence is banned, not one wording."""
+        offenders = self._unretracted_claims(LOCAL_SETUP.read_text())
         assert not offenders, (
             "docs/LOCAL-SETUP.md claims every mutation is killed:\n  " + "\n  ".join(offenders)
+        )
+
+    @pytest.mark.parametrize(
+        "claim",
+        [
+            "every mutation an independent reviewer aimed at it is killed",
+            "Every mutation aimed at it was killed.",
+            "EVERY MUTATION the reviewer wrote had been killed",
+            "every mutation are killed",
+        ],
+    )
+    def test_the_rule_fires_on_the_claim_however_it_is_spelled(self, claim: str) -> None:
+        """Case, verb and tense all varied, because the first version was case-sensitive and
+        a capitalised sentence walked straight past it."""
+        assert self._unretracted_claims(claim), claim
+
+    def test_the_rule_fires_when_a_row_holds_the_claim_and_an_unrelated_retraction(
+        self,
+    ) -> None:
+        """The exact configuration that defeated it: one line, one table row, the claim in
+        one cell and the word "false" in another."""
+        row = (
+            "| `ops/find-camera.sh` | **partly.** 163 tests, and every mutation an "
+            "independent reviewer aimed at it is killed | a different claim was false | n/a |"
+        )
+        assert self._unretracted_claims(row), (
+            "a claim beside an unrelated retraction was exempted again"
+        )
+
+    def test_the_rule_does_not_fire_on_the_retraction_itself(self) -> None:
+        """The doc has to be able to SAY the claim was made and was false. A rule that
+        banned that too could only be satisfied by deleting the correction."""
+        for retraction in (
+            'An earlier version claimed "every mutation an independent reviewer aimed at it '
+            'is killed". That was false when written.',
+            "The row said every mutation was killed; three had survived.",
+            "It is not true that every mutation was killed.",
+        ):
+            assert self._unretracted_claims(retraction) == [], retraction
+
+    def test_the_real_doc_still_carries_the_correction(self) -> None:
+        """Not just an absence of the claim. Without this, a future edit could satisfy every
+        test above by deleting the paragraph that records the false claim."""
+        text = LOCAL_SETUP.read_text()
+        assert "every mutation" in text.lower(), (
+            "the correction naming the false claim has gone, and the rule above would then "
+            "pass on a document that says nothing about it at all"
         )
 
 
@@ -1630,10 +1930,16 @@ Interface: 192.168.1.10 --- 0xf
   192.168.1.50          0a-1b-2c-3d-4e-5f     dynamic"""
 
 
-def run_ps1(table: str, *args: str) -> subprocess.CompletedProcess[str]:
+def run_ps1(
+    table: str, *args: str, host_ip: str | None = HOST_IP
+) -> subprocess.CompletedProcess[str]:
     """Run the real ops/find-camera.ps1 under pwsh against a fixed ARP table."""
     assert PWSH, "run_ps1 called without pwsh"
     env = dict(os.environ, SACK_FAKE_ARP_TABLE=table)
+    if host_ip is None:
+        env.pop("SACK_FAKE_HOST_IP", None)
+    else:
+        env["SACK_FAKE_HOST_IP"] = host_ip
     return subprocess.run(
         [PWSH, "-NoLogo", "-NonInteractive", "-File", str(PS1), *args],
         capture_output=True,
@@ -1851,3 +2157,793 @@ class TestNormMacExecutedAgainstTheShellTwin:
         the rule was narrower than the code it guards."""
         real = self._real_ps1_norm_mac([spelling])
         assert real[spelling] == "0a1b2c3d4e5f", real
+
+
+#: One device, on 192.168.1, for the derivation tests below. Deliberately NOT on the same
+#: range as every candidate address used here — a fixture where the derived range and the
+#: device's range always agree cannot tell a working derivation from one that ignores the
+#: derived value entirely.
+ONE_DEVICE_ON_192_168_1 = "192.168.1.108 dev eth0 lladdr 0a:1b:2c:3d:4e:5f REACHABLE"
+ONE_DEVICE_ON_192_168_1_WINDOWS = """\
+Interface: 192.168.1.10 --- 0xf
+  Internet Address      Physical Address      Type
+  192.168.1.108         0a-1b-2c-3d-4e-5f     dynamic"""
+
+
+class TestNoScriptDefaultsToARangeEither:
+    """`SUBNET="192.168.137"` shipped in both twins, and `TestNoScriptDefaultsToAHostAtAll`
+    let it through on purpose. Its docstring said so:
+
+        Deliberately narrow: SUBNET and CAMERA_USER keep their defaults. Sweeping the
+        wrong subnet costs a second attempt ...
+
+    That reasoning is wrong and this class exists because it was written down. Sweeping the
+    wrong range does not cost a second attempt — it prints *"Nothing answered on
+    192.168.137.1-254"*, which an operator reads as "the camera is not working", not as "I
+    should pass a different flag". 192.168.137.x is what Windows Internet Connection Sharing
+    hands out, i.e. the range the script was written on with one camera plugged into a
+    laptop: one site's network, in everybody else's copy, producing a confident wrong answer.
+
+    `CAMERA_USER="admin"` is genuinely different and keeps its default: it is the factory
+    username on nearly every CCTV camera, it is not a secret, and a wrong one produces an
+    authentication failure that says so rather than a silent empty result."""
+
+    SUBNET_ASSIGN = re.compile(r"""(?<![=!<>-])=\s*['"](\d{1,3}\.\d{1,3}\.\d{1,3})['"]""")
+
+    @pytest.mark.parametrize("path", ALL_FOUR_SCRIPTS, ids=lambda p: p.name)
+    def test_no_three_octet_range_is_assigned_as_a_default(self, path: Path) -> None:
+        """Any assignment of a bare three-octet prefix to anything, outside comments. Not
+        scoped to a variable named SUBNET: the rule that missed this one was scoped, and
+        the hole was exactly the width of its scope."""
+        offenders = []
+        for lineno, line in enumerate(path.read_text().splitlines(), 1):
+            stripped = line.strip()
+            if stripped.startswith("#") or stripped.startswith("<#"):
+                continue
+            for m in self.SUBNET_ASSIGN.finditer(line):
+                offenders.append(f"{path.name}:{lineno}: {m.group(1)}")
+        assert not offenders, (
+            "a three-octet range is assigned as a default:\n  "
+            + "\n  ".join(offenders)
+            + "\nThere must be no default range. Derive it from this machine, or refuse — "
+            "a wrong range reports every camera in the world as missing."
+        )
+
+    def test_the_rule_catches_the_default_that_shipped(self) -> None:
+        """The rule is only worth having if it fires on the real line."""
+        for shipped in ('SUBNET="192.168.137"', '  [string]$Subnet = "192.168.137",'):
+            assert self.SUBNET_ASSIGN.search(shipped), shipped
+
+    def test_the_rule_does_not_fire_on_an_argument_or_a_full_address(self) -> None:
+        """`--subnet) SUBNET="$2"` is the parser taking what the operator typed, which is
+        the opposite of a default. A four-octet literal is a host address and is covered by
+        the host rule, not this one."""
+        for benign in (
+            '        --subnet) SUBNET="$2"; SUBNET_SOURCE="given"; shift 2 ;;',
+            'CAMERA_IP="192.168.1.108"',
+            '  [string]$Subnet = "",',
+        ):
+            assert not self.SUBNET_ASSIGN.search(benign), benign
+
+    @pytest.mark.parametrize("path", ALL_FOUR_SCRIPTS, ids=lambda p: p.name)
+    def test_the_scan_actually_reads_lines(self, path: Path) -> None:
+        """A rule over an empty line list passes."""
+        lines = [
+            ln
+            for ln in path.read_text().splitlines()
+            if ln.strip() and not ln.strip().startswith("#")
+        ]
+        assert len(lines) > 40, f"{path.name}: only {len(lines)} executable lines seen"
+
+
+class TestTheRangeToSweepIsDerivedNotGuessed:
+    """Executed, on both twins. The whole point of removing the default is the behaviour
+    that replaces it, and asserting that `SUBNET=""` appears in the file says nothing about
+    what happens next."""
+
+    # -------------------------------------------------------------- the .sh twin
+    def test_sh_one_address_derives_that_range_and_says_so(self) -> None:
+        r = run_sh(ONE_DEVICE_ON_192_168_1, host_ip="192.168.1.42")
+        assert r.returncode == 0, both(r)
+        out = both(r)
+        assert (
+            "No --subnet given, so sweeping the range this machine is on: 192.168.1.1-254" in out
+        ), out
+        assert "1 device(s) answered on 192.168.1" in out, out
+
+    def test_sh_derives_the_range_it_was_given_not_a_fixed_one(self) -> None:
+        """The fixture's device is on 192.168.1; this run's machine is on 10.9.8. If the
+        derivation were ignored and a constant used, the assertion below would still find a
+        192.168.1 device — so the check is that the SWEPT range followed the machine."""
+        r = run_sh(ONE_DEVICE_ON_192_168_1, host_ip="10.9.8.7")
+        assert r.returncode == 1, both(r)
+        out = both(r)
+        assert "sweeping the range this machine is on: 10.9.8.1-254" in out, out
+        assert "Nothing answered on 10.9.8.1-254" in out, out
+        assert "1 device(s) answered" not in out, "it swept a range it was not on"
+
+    def test_sh_two_ranges_is_a_refusal_that_names_both(self) -> None:
+        r = run_sh(ONE_DEVICE_ON_192_168_1, host_ip="192.168.1.42 10.0.0.7")
+        assert r.returncode == 1, both(r)
+        out = both(r)
+        assert "This machine is on 2 ranges" in out, out
+        assert "--subnet 192.168.1" in out and "--subnet 10.0.0" in out, out
+        assert "device(s) answered" not in out, "it picked one and swept it"
+
+    def test_sh_two_addresses_on_one_range_is_not_a_question(self) -> None:
+        r = run_sh(ONE_DEVICE_ON_192_168_1, host_ip="192.168.1.42,192.168.1.43")
+        assert r.returncode == 0, both(r)
+        assert "This machine is on" not in both(r), both(r)
+        assert "1 device(s) answered on 192.168.1" in both(r)
+
+    @pytest.mark.parametrize(
+        "address",
+        ["127.0.0.1", "169.254.10.5", "0.0.0.0", "224.0.0.22", "255.255.255.255"],
+    )
+    def test_sh_an_unsweepable_address_is_not_a_range(self, address: str) -> None:
+        """127.x is not a range a camera is on and 169.254.x means DHCP never answered.
+        Both were accepted at first and `127.0.0.1-254` was swept with a straight face."""
+        r = run_sh(ONE_DEVICE_ON_192_168_1, host_ip=address)
+        assert r.returncode == 1, both(r)
+        assert "no ordinary IPv4 address" in both(r), both(r)
+
+    def test_sh_a_public_address_near_the_multicast_boundary_is_allowed(self) -> None:
+        """24.x is real and routable, and `2[2-5][0-9]` in the octet test is one careless
+        edit away from rejecting it."""
+        r = run_sh("24.5.6.9 dev eth0 lladdr 0a:1b:2c:3d:4e:5f REACHABLE", host_ip="24.5.6.7")
+        assert r.returncode == 0, both(r)
+        assert "1 device(s) answered on 24.5.6" in both(r), both(r)
+
+    def test_sh_loopback_beside_a_real_address_does_not_become_a_question(self) -> None:
+        r = run_sh(ONE_DEVICE_ON_192_168_1, host_ip="127.0.0.1 192.168.1.42")
+        assert r.returncode == 0, both(r)
+        assert "This machine is on" not in both(r), both(r)
+
+    def test_sh_an_explicit_subnet_beats_the_derivation(self) -> None:
+        r = run_sh(ONE_DEVICE_ON_192_168_1, "--subnet", "192.168.1", host_ip="10.0.0.7")
+        assert r.returncode == 0, both(r)
+        out = both(r)
+        assert "No --subnet given" not in out, "the derivation ran anyway"
+        assert "1 device(s) answered on 192.168.1" in out, out
+
+    def test_sh_an_empty_subnet_is_a_refusal_not_a_derivation(self) -> None:
+        """`--subnet "$CAMERA_SUBNET"` with that variable unset. Falling through to the
+        derivation would sweep a range the operator did not ask for and did not see."""
+        r = run_sh(ONE_DEVICE_ON_192_168_1, "--subnet", "", host_ip="192.168.1.42")
+        assert r.returncode == 1, both(r)
+        assert "--subnet was given an empty value" in both(r), both(r)
+        assert "device(s) answered" not in both(r)
+
+    def test_sh_nothing_answered_reads_differently_when_the_range_was_derived(self) -> None:
+        """Two failures that look identical and have opposite remedies: a range you named
+        may be the wrong range, and a range taken off this machine is certainly the right
+        one. Telling the second operator to re-check a number they never typed wastes the
+        trip."""
+        table = "10.0.0.9 dev eth0 lladdr aa:bb:cc:dd:ee:ff REACHABLE"
+        derived = both(run_sh(table, host_ip="192.168.1.42"))
+        given = both(run_sh(table, "--subnet", "192.168.1", host_ip="192.168.1.42"))
+        assert "came from this machine" in derived, derived
+        assert "You named that range" not in derived, derived
+        assert "You named that range" in given, given
+        assert "came from this machine" not in given, given
+
+    def test_sh_the_hook_is_not_the_normal_path(self) -> None:
+        """With SACK_FAKE_HOST_IP unset the script must consult the real machine. On this
+        host that means either a real derivation or an honest refusal — never the fixture
+        address, which is what a hook that had leaked into the default would produce."""
+        r = run_sh(ONE_DEVICE_ON_192_168_1, host_ip=None)
+        out = both(r)
+        assert "SACK_FAKE_HOST_IP is set" not in out, out
+        assert "192.168.1.42" not in out, (
+            "the test address appeared with the hook unset, so it is not only a hook"
+        )
+
+    def test_sh_no_way_to_look_is_not_reported_as_nothing_to_find(self) -> None:
+        """The branch a mutation proved nothing reached. "This machine has no IPv4 address"
+        and "I have no tool to read its addresses" are different answers with different
+        remedies, and reporting the second as the first is a claim with no evidence behind
+        it — this very host is the example: it has an address and reaches the internet, and
+        has neither `ip` nor `ifconfig`.
+
+        Reached by running the script with a PATH that holds everything it needs EXCEPT the
+        three address readers. That is the only way in: on this host `hostname` exists, so
+        `have_address_reader` is satisfied and the branch is otherwise unreachable."""
+        needed = [
+            "bash",
+            "uname",
+            "sed",
+            "grep",
+            "tr",
+            "sort",
+            "awk",
+            "cut",
+            "head",
+            "seq",
+            "cat",
+        ]
+        withheld = ["ip", "ifconfig", "hostname"]
+        with tempfile.TemporaryDirectory() as tmp:
+            binn = Path(tmp) / "bin"
+            binn.mkdir()
+            missing = []
+            for tool in needed:
+                found = shutil.which(tool)
+                if found is None:
+                    missing.append(tool)
+                else:
+                    (binn / tool).symlink_to(found)
+            assert not missing, f"cannot build the sandbox PATH, absent: {missing}"
+            for tool in withheld:
+                assert not (binn / tool).exists(), tool
+            env = dict(
+                os.environ,
+                PATH=str(binn),
+                SACK_FAKE_ARP_TABLE=ONE_DEVICE_ON_192_168_1,
+            )
+            env.pop("SACK_FAKE_HOST_IP", None)
+            r = subprocess.run(
+                [str(shutil.which("bash") or "bash"), str(SH)],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=60,
+            )
+        out = r.stdout + r.stderr
+        assert r.returncode == 1, out
+        assert "cannot" in out and "which range it is on" in out, out
+        assert "no ordinary IPv4 address" not in out, (
+            "a missing tool was reported as a missing address:\n" + out
+        )
+        assert "not the same as having no address" in out, out
+
+    def test_sh_the_sandbox_path_really_withholds_the_readers(self) -> None:
+        """If the sandbox above silently still had `hostname` on PATH, that test would pass
+        by taking the ordinary derivation and never reaching the branch at all. So the
+        negative case is asserted too: with one reader put back, the same run derives."""
+        needed = [
+            "bash",
+            "uname",
+            "sed",
+            "grep",
+            "tr",
+            "sort",
+            "awk",
+            "cut",
+            "head",
+            "seq",
+            "cat",
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            binn = Path(tmp) / "bin"
+            binn.mkdir()
+            for tool in [*needed, "hostname"]:
+                found = shutil.which(tool)
+                if found:
+                    (binn / tool).symlink_to(found)
+            assert (binn / "hostname").exists(), "hostname is absent; this test cannot run"
+            env = dict(os.environ, PATH=str(binn), SACK_FAKE_ARP_TABLE=ONE_DEVICE_ON_192_168_1)
+            env.pop("SACK_FAKE_HOST_IP", None)
+            r = subprocess.run(
+                [str(shutil.which("bash") or "bash"), str(SH)],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=60,
+            )
+        out = r.stdout + r.stderr
+        assert "which range it is on" not in out or "cannot" not in out, (
+            "the no-reader branch fired with a reader present:\n" + out
+        )
+
+    def test_sh_the_hook_announces_itself_on_both_streams(self) -> None:
+        """A run redirected with `> cameras.txt` must not hide the fact that the range did
+        not come from this machine. The ARP hook already does this; so must this one."""
+        r = run_sh(ONE_DEVICE_ON_192_168_1, host_ip="192.168.1.42")
+        assert "SACK_FAKE_HOST_IP is set" in r.stdout, r.stdout
+        assert "SACK_FAKE_HOST_IP is set" in r.stderr, r.stderr
+
+    def test_sh_a_range_the_machine_is_not_on_still_reports_other_ranges(self) -> None:
+        """The derivation must not swallow the existing "there are devices, just not here"
+        hint — that hint is the most useful thing on this path."""
+        r = run_sh(ONE_DEVICE_ON_192_168_1, host_ip="10.9.8.7")
+        assert r.returncode == 1
+        assert "other range" in both(r), both(r)
+        assert "--subnet 192.168.1" in both(r), both(r)
+
+    # ------------------------------------------------------------- the .ps1 twin
+    @pytest.mark.skipif(not PWSH, reason="pwsh not installed")
+    def test_ps1_one_address_derives_that_range_and_says_so(self) -> None:
+        r = run_ps1(ONE_DEVICE_ON_192_168_1_WINDOWS, host_ip="192.168.1.42")
+        assert r.returncode == 0, r.stdout + r.stderr
+        out = r.stdout + r.stderr
+        assert (
+            "No -Subnet given, so sweeping the range this machine is on: 192.168.1.1-254" in out
+        ), out
+        assert "1 device(s) answered on 192.168.1" in out, out
+
+    @pytest.mark.skipif(not PWSH, reason="pwsh not installed")
+    def test_ps1_a_single_candidate_is_a_range_not_its_first_character(self) -> None:
+        """`return @($x)` unrolls on the way out of a PowerShell function, so a
+        single-element array arrives as a string and `$candidates[0]` is its first
+        CHARACTER. That turned 192.168.1 into "1" and swept "1.1-254". The file's own .NOTES
+        block documents this exact trap and the code fell into it anyway, which is why this
+        is asserted on the swept range rather than on the count."""
+        r = run_ps1(ONE_DEVICE_ON_192_168_1_WINDOWS, host_ip="192.168.1.42")
+        out = r.stdout + r.stderr
+        assert re.search(r"sweeping the range this machine is on: 192\.168\.1\.1-254", out), out
+        assert "on: 1.1-254" not in out, "the array unrolled and a character was indexed"
+
+    @pytest.mark.skipif(not PWSH, reason="pwsh not installed")
+    def test_ps1_two_ranges_is_a_refusal_that_names_both(self) -> None:
+        r = run_ps1(ONE_DEVICE_ON_192_168_1_WINDOWS, host_ip="192.168.1.42 10.0.0.7")
+        assert r.returncode == 1, r.stdout + r.stderr
+        out = r.stdout + r.stderr
+        assert "This machine is on 2 ranges" in out, out
+        assert "-Subnet 192.168.1" in out and "-Subnet 10.0.0" in out, out
+        assert "device(s) answered" not in out, "it picked one and swept it"
+
+    @pytest.mark.skipif(not PWSH, reason="pwsh not installed")
+    @pytest.mark.parametrize(
+        "address", ["127.0.0.1", "169.254.10.5", "0.0.0.0", "224.0.0.22", "255.255.255.255"]
+    )
+    def test_ps1_an_unsweepable_address_is_not_a_range(self, address: str) -> None:
+        r = run_ps1(ONE_DEVICE_ON_192_168_1_WINDOWS, host_ip=address)
+        assert r.returncode == 1, r.stdout + r.stderr
+        assert "No ordinary IPv4 address" in r.stdout + r.stderr, r.stdout + r.stderr
+
+    @pytest.mark.skipif(not PWSH, reason="pwsh not installed")
+    def test_ps1_an_explicit_subnet_beats_the_derivation(self) -> None:
+        r = run_ps1(ONE_DEVICE_ON_192_168_1_WINDOWS, "-Subnet", "192.168.1", host_ip="10.0.0.7")
+        assert r.returncode == 0, r.stdout + r.stderr
+        assert "No -Subnet given" not in r.stdout + r.stderr
+        assert "1 device(s) answered on 192.168.1" in r.stdout + r.stderr
+
+    @pytest.mark.skipif(not PWSH, reason="pwsh not installed")
+    def test_ps1_nothing_answered_reads_differently_when_derived(self) -> None:
+        table = """Interface: 10.0.0.5 --- 0xf
+  10.0.0.9              aa-bb-cc-dd-ee-ff     dynamic"""
+        derived = run_ps1(table, host_ip="192.168.1.42")
+        given = run_ps1(table, "-Subnet", "192.168.1", host_ip="192.168.1.42")
+        d, g = derived.stdout + derived.stderr, given.stdout + given.stderr
+        assert "came from this machine" in d, d
+        assert "You named that range" in g, g
+        assert "You named that range" not in d and "came from this machine" not in g
+
+    @pytest.mark.skipif(not PWSH, reason="pwsh not installed")
+    def test_ps1_an_empty_subnet_is_a_refusal_not_a_derivation(self) -> None:
+        """`-Subnet "$env:CAMERA_SUBNET"` with that variable unset. The .sh twin already
+        refused an empty --subnet; the .ps1 could not, because `-not $Subnet` cannot tell ""
+        from absent, so it fell through and swept a range the operator never saw named. It
+        asks `$PSBoundParameters` now. This is the pair's second empty-value asymmetry — the
+        first was `--mac ""` — and both were found the same way, by trying it."""
+        r = run_ps1(ONE_DEVICE_ON_192_168_1_WINDOWS, "-Subnet", "", host_ip="192.168.1.42")
+        assert r.returncode == 1, r.stdout + r.stderr
+        out = r.stdout + r.stderr
+        assert "-Subnet was given an empty value" in out, out
+        assert "device(s) answered" not in out, "it derived a range instead of refusing"
+
+    @pytest.mark.skipif(not PWSH, reason="pwsh not installed")
+    def test_both_twins_refuse_an_empty_range_the_same_way(self) -> None:
+        """The property, not the wording: giving the flag with nothing after it is a refusal
+        on both, and neither sweeps."""
+        sh = run_sh(ONE_DEVICE_ON_192_168_1, "--subnet", "", host_ip="192.168.1.42")
+        ps = run_ps1(ONE_DEVICE_ON_192_168_1_WINDOWS, "-Subnet", "", host_ip="192.168.1.42")
+        assert sh.returncode == 1 and ps.returncode == 1, (both(sh), ps.stdout + ps.stderr)
+        for out in (both(sh), ps.stdout + ps.stderr):
+            assert "empty value" in out, out
+            assert "device(s) answered" not in out, out
+
+    @pytest.mark.skipif(not PWSH, reason="pwsh not installed")
+    def test_ps1_the_hook_is_not_the_normal_path(self) -> None:
+        r = run_ps1(ONE_DEVICE_ON_192_168_1_WINDOWS, host_ip=None)
+        out = r.stdout + r.stderr
+        assert "SACK_FAKE_HOST_IP is set" not in out, out
+        assert "192.168.1.42" not in out, out
+
+    # -------------------------------------------------------------- both twins
+    @pytest.mark.skipif(not PWSH, reason="pwsh not installed")
+    def test_both_twins_refuse_the_same_ambiguity(self) -> None:
+        """They read addresses by different means — `ip`/`hostname`/`ifconfig` on one side,
+        .NET on the other — so agreeing here is a real result, not a tautology. The .sh had
+        no reader on this host at first, so it refused to derive anything while the .ps1
+        derived happily: one platform tested, the other assumed."""
+        sh = both(run_sh(ONE_DEVICE_ON_192_168_1, host_ip="192.168.1.42 10.0.0.7"))
+        ps = run_ps1(ONE_DEVICE_ON_192_168_1_WINDOWS, host_ip="192.168.1.42 10.0.0.7")
+        ps_out = ps.stdout + ps.stderr
+        assert "This machine is on 2 ranges" in sh and "This machine is on 2 ranges" in ps_out
+        for r in ("192.168.1", "10.0.0"):
+            assert r in sh and r in ps_out
+
+
+#: Three rows with three distinct hardware addresses, so "every row prints row 0's MAC" and
+#: "each row prints its own" are different outputs. With one row they are the same output.
+WINDOWS_ARP_A_THREE_DEVICES = """\
+Interface: 192.168.1.10 --- 0xf
+  Internet Address      Physical Address      Type
+  192.168.1.1           3c-84-6a-11-22-33     dynamic
+  192.168.1.77          bc-ad-28-99-88-77     dynamic
+  192.168.1.108         0a-1b-2c-3d-4e-5f     dynamic"""
+
+#: The .ps1's four output lines, written out in full. A substring of the right answer is not
+#: the right answer: `assert f"@{ip}:554" in out` passes with the port changed, the user
+#: emptied or the path wrong, and nine of fifteen surviving mutations in an earlier round of
+#: this PR had precisely that shape.
+PS1_EXPECTED_LINES = (
+    "  Web page   http://{ip}",
+    "  RTSP       rtsp://admin:<password>@{ip}:554/video/live?channel=1&subtype=1",
+    "  Relay it   .\\ops\\push-camera.ps1 -CameraIp {ip}",
+)
+
+
+@pytest.mark.skipif(not PWSH, reason="pwsh not installed: the .ps1 cannot be executed here")
+class TestThePs1OutputIsAssertedInFullNotDescribed:
+    """Every line the .ps1 prints for a camera, asserted as written, against the running
+    script. The .sh twin has had this since round two; the .ps1 never did.
+
+    `EXPECTED_RTSP_LINE` and the whole-line discipline around it were written for the .sh and
+    fed only to `run_sh`. A reviewer then changed the .ps1's port to 5544, emptied its camera
+    user, turned http into https, gave PrettyMac a trailing colon, flipped the default
+    sub-stream to the main stream, and made every row print row 0's MAC. **All six survived.**
+    The .ps1 was being RUN and what it PRINTED was still only described -- round three's
+    defect one level down, which is how the reviewer put it."""
+
+    @staticmethod
+    def _row_blocks(out: str) -> dict[str, str]:
+        """The output split into one block per listed address."""
+        parts = re.split(r"^  OK (?=\d{1,3}(?:\.\d{1,3}){3}\s)", out, flags=re.MULTILINE)[1:]
+        blocks = {}
+        for part in parts:
+            m = re.match(r"(\d{1,3}(?:\.\d{1,3}){3})", part)
+            if m:
+                blocks[m.group(1)] = part
+        return blocks
+
+    def test_the_fixture_really_has_three_distinct_macs(self) -> None:
+        """Guards the fixture, not the code. With two rows sharing a MAC the dedup would
+        collapse them and the row-confusion test below would have nothing to detect."""
+        macs = re.findall(r"([0-9a-f]{2}(?:-[0-9a-f]{2}){5})", WINDOWS_ARP_A_THREE_DEVICES)
+        assert len(macs) == 3 and len(set(macs)) == 3, macs
+
+    def test_the_blocks_were_actually_found(self) -> None:
+        """A splitter that matches nothing makes every assertion below vacuous."""
+        r = run_ps1(WINDOWS_ARP_A_THREE_DEVICES, "-Subnet", "192.168.1")
+        assert r.returncode == 0, r.stdout + r.stderr
+        blocks = self._row_blocks(r.stdout)
+        assert sorted(blocks) == ["192.168.1.1", "192.168.1.108", "192.168.1.77"], r.stdout
+
+    def test_every_row_carries_all_three_lines_complete(self) -> None:
+        """Kills the port, the camera user, the scheme and the stream path in one test,
+        because each is a character inside a line that is asserted whole."""
+        r = run_ps1(WINDOWS_ARP_A_THREE_DEVICES, "-Subnet", "192.168.1")
+        assert r.returncode == 0, r.stdout + r.stderr
+        blocks = self._row_blocks(r.stdout)
+        assert blocks, r.stdout
+        for ip, block in blocks.items():
+            for template in PS1_EXPECTED_LINES:
+                expected = template.format(ip=ip)
+                assert expected in block, (
+                    f"the line for {ip} is not present as written.\nexpected: {expected!r}"
+                    f"\nblock:\n{block}"
+                )
+
+    def test_each_row_reports_its_own_address_and_not_another_rows(self) -> None:
+        """A mutation made every row print row 0's URLs. Three rows all naming the first
+        address is a confidently wrong answer: you dial the wrong camera."""
+        r = run_ps1(WINDOWS_ARP_A_THREE_DEVICES, "-Subnet", "192.168.1")
+        blocks = self._row_blocks(r.stdout)
+        assert len(blocks) == 3, r.stdout
+        for ip, block in blocks.items():
+            for other in set(blocks) - {ip}:
+                # ANCHORED ON THE LINE END, because one address is a prefix of another:
+                # `http://192.168.1.1` is a substring of `http://192.168.1.108`, and the
+                # unanchored form of this assertion failed on correct output.
+                assert not re.search(rf"http://{re.escape(other)}$", block, re.MULTILINE), (
+                    f"the block for {ip} also prints {other}'s web page"
+                )
+
+    def test_each_row_reports_its_own_hardware_address(self) -> None:
+        """The mutation the reviewer found: `$allRows[0].Mac` for every row. It satisfied a
+        test that only asked whether *a* MAC was printed, and it means the operator matches
+        the label on one camera against the row of another."""
+        r = run_ps1(WINDOWS_ARP_A_THREE_DEVICES, "-Subnet", "192.168.1")
+        expected = {
+            "192.168.1.1": "3c:84:6a:11:22:33",
+            "192.168.1.77": "bc:ad:28:99:88:77",
+            "192.168.1.108": "0a:1b:2c:3d:4e:5f",
+        }
+        for ip, mac in expected.items():
+            assert f"  OK {ip}   ({mac})" in r.stdout, (
+                f"{ip} is not shown with its own hardware address as written; got:\n{r.stdout}"
+            )
+
+    def test_the_pretty_mac_has_no_trailing_separator(self) -> None:
+        """`(.{2})(?!$)` versus `(.{2})` is one lookahead, and without it every address
+        prints as `0a:1b:2c:3d:4e:5f:` -- which is not a MAC, shown as fact."""
+        r = run_ps1(WINDOWS_ARP_A_THREE_DEVICES, "-Subnet", "192.168.1")
+        offenders = re.findall(r"\(([0-9a-f:]+:)\)", r.stdout)
+        assert not offenders, f"a printed MAC ends in a separator: {offenders}"
+        assert "(0a:1b:2c:3d:4e:5f)" in r.stdout, r.stdout
+
+    def test_select_mode_prints_the_same_three_lines_complete(self) -> None:
+        r = run_ps1(WINDOWS_ARP_A_THREE_DEVICES, "-Subnet", "192.168.1", "-Mac", CAMERA_MAC)
+        assert r.returncode == 0, r.stdout + r.stderr
+        for template in PS1_EXPECTED_LINES:
+            assert template.format(ip=CAMERA_IP) in r.stdout, (
+                f"select mode: {template.format(ip=CAMERA_IP)!r} missing from:\n{r.stdout}"
+            )
+
+    def test_the_two_twins_print_the_same_rtsp_line_for_the_same_camera(self) -> None:
+        """Both files claim in their own headers to print the same thing. The port, the
+        user, the scheme and the stream path are four places for them to drift, and a
+        Windows operator reading a different URL from a Linux one is a support call nobody
+        can reproduce. The relay line differs by design -- different script, different flag
+        spelling -- so it is compared with that one substitution applied."""
+        sh = run_sh(LINUX_IP_NEIGH, "--subnet", "192.168.1")
+        ps = run_ps1(WINDOWS_ARP_A_THREE_DEVICES, "-Subnet", "192.168.1")
+        assert sh.returncode == 0 and ps.returncode == 0
+        line = EXPECTED_RTSP_LINE.format(ip=CAMERA_IP)
+        assert line in sh.stdout, sh.stdout
+        assert f"  {line}" in ps.stdout or line in ps.stdout, (
+            f"the .ps1 prints a different RTSP line.\nsh: {line!r}\nps1:\n{ps.stdout}"
+        )
+
+
+#: THREE addresses for one hardware address, not two. With the two-row fixture the printed
+#: count and the hard-coded literal `2` are the same value, so a mutation replacing the count
+#: with `2` survived on both twins -- the minimal-fixture case, where the right answer and
+#: the wrong answer coincide.
+LINUX_IP_NEIGH_MOVED_TWICE = """\
+192.168.1.196 dev eth0 lladdr 0a:1b:2c:3d:4e:5f REACHABLE
+192.168.1.50 dev eth0 lladdr 0a:1b:2c:3d:4e:5f STALE
+192.168.1.7 dev eth0 lladdr 0a:1b:2c:3d:4e:5f STALE"""
+
+WINDOWS_ARP_A_MOVED_TWICE = """\
+Interface: 192.168.1.10 --- 0xf
+  Internet Address      Physical Address      Type
+  192.168.1.196         0a-1b-2c-3d-4e-5f     dynamic
+  192.168.1.50          0a-1b-2c-3d-4e-5f     dynamic
+  192.168.1.7           0a-1b-2c-3d-4e-5f     dynamic"""
+
+
+class TestTheAmbiguityCountIsCountedNotAsserted:
+    """A camera that has moved leaves its old address in the ARP table, and the tool says so
+    rather than guessing silently. The number in that warning is the part that was never
+    checked: hard-coding `2` survived on both twins, because the only tie fixture had two
+    rows.
+
+    On Windows every duplicate is a tie -- `arp -a` never marks an entry current -- so all
+    three rows tie there. On Linux `ip neigh` gives REACHABLE/STALE, so one row is fresher
+    and the .sh resolves it instead of warning. Those are different behaviours by design,
+    and both are asserted here rather than assumed."""
+
+    @pytest.mark.skipif(not PWSH, reason="pwsh not installed")
+    def test_ps1_counts_three_tied_addresses_as_three(self) -> None:
+        r = run_ps1(WINDOWS_ARP_A_MOVED_TWICE, "-Subnet", "192.168.1", "-Mac", CAMERA_MAC)
+        assert r.returncode == 0, r.stdout + r.stderr
+        out = r.stdout + r.stderr
+        assert "CAUTION: 3 addresses" in out, (
+            "the tie count is not the number of tied rows:\n" + out
+        )
+        for addr in ("192.168.1.196", "192.168.1.50", "192.168.1.7"):
+            assert addr in out, f"{addr} is tied and was not listed:\n{out}"
+
+    @pytest.mark.skipif(not PWSH, reason="pwsh not installed")
+    def test_ps1_still_counts_two_as_two(self) -> None:
+        """Both arities, so neither number can be the hard-coded one."""
+        r = run_ps1(WINDOWS_ARP_A_MOVED_CAMERA, "-Subnet", "192.168.1", "-Mac", CAMERA_MAC)
+        assert "CAUTION: 2 addresses" in r.stdout + r.stderr, r.stdout + r.stderr
+
+    @pytest.mark.skipif(not PWSH, reason="pwsh not installed")
+    def test_ps1_collapses_three_rows_to_one_device(self) -> None:
+        r = run_ps1(WINDOWS_ARP_A_MOVED_TWICE, "-Subnet", "192.168.1")
+        assert r.returncode == 0, r.stdout + r.stderr
+        count = re.search(r"^  OK (\d+) device\(s\) answered", r.stdout, re.MULTILINE)
+        assert count and int(count.group(1)) == 1, r.stdout
+
+    def test_sh_prefers_the_reachable_row_and_does_not_warn(self) -> None:
+        """The .sh has a real freshness signal and uses it, so three rows with one REACHABLE
+        is NOT a tie: it picks the live one and stays quiet. A warning here would be noise,
+        and printing a STALE address would be the wrong answer."""
+        r = run_sh(LINUX_IP_NEIGH_MOVED_TWICE, "--subnet", "192.168.1", "--mac", CAMERA_MAC)
+        assert r.returncode == 0, both(r)
+        out = both(r)
+        assert "Camera at 192.168.1.196" in out, out
+        assert "CAUTION" not in out, (
+            "the .sh warned about a tie it had the evidence to resolve:\n" + out
+        )
+
+    def test_sh_warns_when_the_freshness_signal_cannot_break_the_tie(self) -> None:
+        """All three STALE. Now the .sh has nothing to choose on either, and must say so with
+        the right number -- which is where the hard-coded `2` was found."""
+        table = LINUX_IP_NEIGH_MOVED_TWICE.replace("REACHABLE", "STALE")
+        r = run_sh(table, "--subnet", "192.168.1", "--mac", CAMERA_MAC)
+        assert r.returncode == 0, both(r)
+        out = both(r)
+        assert "CAUTION: 3 addresses" in out, out
+        for addr in ("192.168.1.196", "192.168.1.50", "192.168.1.7"):
+            assert addr in out, f"{addr} is tied and was not listed:\n{out}"
+
+    def test_the_two_fixtures_really_differ_in_freshness(self) -> None:
+        """Guards the fixtures. If both said STALE the two tests above would be one test, and
+        the freshness behaviour would be untested in either direction."""
+        assert "REACHABLE" in LINUX_IP_NEIGH_MOVED_TWICE
+        assert "REACHABLE" not in LINUX_IP_NEIGH_MOVED_TWICE.replace("REACHABLE", "STALE")
+        assert LINUX_IP_NEIGH_MOVED_TWICE.count("0a:1b:2c:3d:4e:5f") == 3
+
+
+class TestEachAddressReaderIsReallyUsed:
+    """`have hostname` is the reader that works on this host -- there is no `ip` and no
+    `ifconfig` here -- and removing it from the .sh survived every test, because every
+    derivation test goes through the SACK_FAKE_HOST_IP hook instead. A reader nothing
+    exercises is a reader that can be deleted by accident."""
+
+    #: Everything the script needs that is not an address reader.
+    SUPPORT = (
+        "bash",
+        "uname",
+        "sed",
+        "grep",
+        "tr",
+        "sort",
+        "awk",
+        "cut",
+        "head",
+        "seq",
+        "cat",
+    )
+
+    @classmethod
+    def _run_with_only(cls, readers: tuple[str, ...]) -> subprocess.CompletedProcess[str]:
+        """Run the .sh with a PATH holding the support tools plus exactly `readers`."""
+        with tempfile.TemporaryDirectory() as tmp:
+            binn = Path(tmp) / "bin"
+            binn.mkdir()
+            for tool in (*cls.SUPPORT, *readers):
+                found = shutil.which(tool)
+                if found:
+                    (binn / tool).symlink_to(found)
+            for tool in ("ip", "ifconfig", "hostname"):
+                if tool not in readers:
+                    assert not (binn / tool).exists(), f"{tool} leaked into the sandbox"
+            env = dict(os.environ, PATH=str(binn), SACK_FAKE_ARP_TABLE=ONE_DEVICE_ON_192_168_1)
+            env.pop("SACK_FAKE_HOST_IP", None)
+            return subprocess.run(
+                [str(shutil.which("bash") or "bash"), str(SH)],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=60,
+            )
+
+    def test_hostname_alone_is_enough_to_derive_a_range(self) -> None:
+        """`hostname -I` is a real reader with a real code path, and this is the only test
+        that goes through it. Whatever this machine's ranges are, the script must either
+        derive one or list several -- never claim it has no address."""
+        assert shutil.which("hostname"), "hostname is absent; this test cannot run"
+        r = self._run_with_only(("hostname",))
+        out = r.stdout + r.stderr
+        assert "no ordinary IPv4 address" not in out, (
+            "hostname -I was available and the script said it had no address:\n" + out
+        )
+        assert "which range it is on" not in out, (
+            "hostname -I was available and the script said it had no way to look:\n" + out
+        )
+        assert re.search(
+            r"(sweeping the range this machine is on|This machine is on \d+ ranges)", out
+        ), out
+
+    def test_with_no_reader_at_all_it_says_it_cannot_look(self) -> None:
+        """The control for the test above: same sandbox, readers withheld. Without this, the
+        first test could pass because the sandbox never withheld anything."""
+        r = self._run_with_only(())
+        out = r.stdout + r.stderr
+        assert r.returncode == 1, out
+        assert "which range it is on" in out, out
+        assert "no ordinary IPv4 address" not in out, out
+
+
+class TestTheSweptRangeIsMatchedWholeNotByPrefix:
+    """G9, executed on both twins. `192.168.1.` is a string prefix of `192.168.10.5`, so a
+    prefix compare without the trailing dot admits a device from a completely different
+    range into the count -- and then reports it under the heading "N device(s) answered on
+    192.168.1". A wrong answer with nothing surfacing it.
+
+    Both twins are correct today. Neither had an executed fixture that could tell: dropping
+    the dot from the .sh's `case "$SUBNET".*` survived every test, and the .ps1's equivalent
+    was held only by a source-reading pin."""
+
+    #: A device on 192.168.10 while 192.168.1 is swept. `.10` rather than `.2` because the
+    #: defect is specifically a decimal prefix collision, and 192.168.2.x would not collide.
+    LINUX_NEIGHBOURING_RANGE = """\
+192.168.1.108 dev eth0 lladdr 0a:1b:2c:3d:4e:5f REACHABLE
+192.168.10.5 dev eth0 lladdr 3c:84:6a:11:22:33 REACHABLE"""
+
+    WINDOWS_NEIGHBOURING_RANGE = """\
+Interface: 192.168.1.10 --- 0xf
+  Internet Address      Physical Address      Type
+  192.168.1.108         0a-1b-2c-3d-4e-5f     dynamic
+  192.168.10.5          3c-84-6a-11-22-33     dynamic"""
+
+    def test_the_fixture_addresses_really_do_collide_as_strings(self) -> None:
+        """If they did not, this whole class would pass without exercising anything."""
+        assert "192.168.10.5".startswith("192.168.1")
+        assert not "192.168.10.5".startswith("192.168.1.")
+
+    def test_sh_excludes_the_neighbouring_range_from_the_count(self) -> None:
+        r = run_sh(self.LINUX_NEIGHBOURING_RANGE, "--subnet", "192.168.1")
+        assert r.returncode == 0, both(r)
+        out = both(r)
+        assert "1 device(s) answered on 192.168.1" in out, out
+        assert "192.168.10.5" not in re.sub(r"--subnet 192\.168\.10\b", "", out), (
+            "a device on 192.168.10 was listed under a 192.168.1 sweep:\n" + out
+        )
+
+    def test_sh_offers_the_neighbouring_range_rather_than_hiding_it(self) -> None:
+        """Excluded from the count is not the same as thrown away. "there are devices, just
+        not here" is the most useful thing this script can say."""
+        r = run_sh(self.LINUX_NEIGHBOURING_RANGE, "--subnet", "192.168.1")
+        assert "--subnet 192.168.10" in both(r), both(r)
+
+    @pytest.mark.skipif(not PWSH, reason="pwsh not installed")
+    def test_ps1_excludes_the_neighbouring_range_from_the_count(self) -> None:
+        r = run_ps1(self.WINDOWS_NEIGHBOURING_RANGE, "-Subnet", "192.168.1")
+        assert r.returncode == 0, r.stdout + r.stderr
+        out = r.stdout + r.stderr
+        assert "1 device(s) answered on 192.168.1" in out, out
+        assert "192.168.10.5" not in re.sub(r"-Subnet 192\.168\.10\b", "", out), (
+            "a device on 192.168.10 was listed under a 192.168.1 sweep:\n" + out
+        )
+
+    @pytest.mark.skipif(not PWSH, reason="pwsh not installed")
+    def test_ps1_offers_other_ranges_when_nothing_at_all_answered(self) -> None:
+        """The .sh printed the other-subnet hint on the nothing-answered path and the .ps1
+        did not — measured by a reviewer, and it is the case where the hint matters most:
+        the operator has an empty list and the answer is sitting in `$otherSubnets`. Removing
+        the call again survived every test, so it is asserted here.
+
+        Compounds with the range default that used to exist: on Windows the operator got
+        `Nothing answered on 192.168.137.1-254` and nothing else."""
+        table = """Interface: 10.0.0.5 --- 0xf
+  Internet Address      Physical Address      Type
+  10.0.0.9              0a-1b-2c-3d-4e-5f     dynamic"""
+        r = run_ps1(table, "-Subnet", "192.168.1")
+        assert r.returncode == 1, r.stdout + r.stderr
+        out = r.stdout + r.stderr
+        assert "Nothing answered on 192.168.1.1-254" in out, out
+        assert "other range" in out, (
+            "nothing answered on the swept range, devices exist on another, and the .ps1 "
+            "did not say so:\n" + out
+        )
+        assert "-Subnet 10.0.0" in out, out
+
+    def test_sh_offers_other_ranges_when_nothing_at_all_answered(self) -> None:
+        """The twin of the above, so the pair cannot drift back apart silently."""
+        r = run_sh("10.0.0.9 dev eth0 lladdr 0a:1b:2c:3d:4e:5f REACHABLE", "--subnet", "192.168.1")
+        assert r.returncode == 1, both(r)
+        out = both(r)
+        assert "Nothing answered on 192.168.1.1-254" in out, out
+        assert "other range" in out, out
+        assert "--subnet 10.0.0" in out, out
+
+    @pytest.mark.skipif(not PWSH, reason="pwsh not installed")
+    def test_ps1_offers_the_neighbouring_range_rather_than_hiding_it(self) -> None:
+        r = run_ps1(self.WINDOWS_NEIGHBOURING_RANGE, "-Subnet", "192.168.1")
+        assert "-Subnet 192.168.10" in r.stdout + r.stderr, r.stdout + r.stderr
+
+    def test_sh_select_mode_does_not_find_a_camera_on_the_neighbouring_range(self) -> None:
+        """The worse half. In select mode a prefix match would return the OTHER range's
+        device as "the camera", with exit 0 and a full set of URLs for it."""
+        r = run_sh(
+            self.LINUX_NEIGHBOURING_RANGE, "--subnet", "192.168.1", "--mac", "3c:84:6a:11:22:33"
+        )
+        assert r.returncode == 1, both(r)
+        assert "192.168.10.5" not in re.sub(r"--subnet 192\.168\.10\b", "", both(r)), both(r)
+
+    @pytest.mark.skipif(not PWSH, reason="pwsh not installed")
+    def test_ps1_select_mode_does_not_find_a_camera_on_the_neighbouring_range(self) -> None:
+        r = run_ps1(
+            self.WINDOWS_NEIGHBOURING_RANGE, "-Subnet", "192.168.1", "-Mac", "3c:84:6a:11:22:33"
+        )
+        assert r.returncode == 1, r.stdout + r.stderr
+        out = r.stdout + r.stderr
+        assert "Camera at" not in out, out

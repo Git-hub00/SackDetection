@@ -36,8 +36,13 @@
   list everything instead.
 
 .PARAMETER Subnet
-  First three octets to sweep. 192.168.137 is Windows Internet Connection Sharing;
-  192.168.1 and 192.168.0 are most routers, and many cameras' factory static.
+  First three octets to sweep. Omit it and the range is taken from this machine's own
+  address -- this script runs on the machine that has to reach the camera, so that is the
+  only evidence available. If this machine is on more than one range the script REFUSES and
+  asks which, because a counting server normally has one leg on the camera network and one
+  on the office network and nothing here knows which side the camera is on.
+  For reference when you do name one: 192.168.1 and 192.168.0 are most routers and many
+  cameras' factory static; 192.168.137 is Windows Internet Connection Sharing.
 
 .NOTES
   Written after a one-line version of this returned `http://1`.
@@ -60,10 +65,22 @@
   `0:15:5d:1:2:3`. Stripping separators alone turns that into eight digits, which matches
   nothing and, in a listing, prints back as a MAC that does not exist.
 
-  NOT VERIFIED BY RUNNING. No Windows machine was available. `bash -n` has no PowerShell
-  equivalent here, so what is checked is the twin comparison in
-  backend/tests/test_find_camera_twins.py and nothing more. Treat the first run on a real
-  Windows machine as the test, and fix this file if it is wrong.
+  WHAT IS VERIFIED BY RUNNING, AND WHAT IS NOT. This block said "NOT VERIFIED BY RUNNING"
+  until 23 Aug, and that is no longer true: PowerShell 7.4.6 runs this file under
+  backend/tests/test_find_camera_twins.py, which parses it, drives list mode and select
+  mode against captured `arp -a` output through the SACK_FAKE_ARP_TABLE hook, asserts every
+  line it prints as written, refuses a MAC typo and an empty -Mac, reads its failures off
+  stderr, derives the subnet from a fixed set of host addresses, and compares the real
+  NormMac against the real norm_mac on twenty spellings.
+
+  Running it found a defect three review rounds of reading it had not: a camera that had
+  moved was reported as two devices, and select mode named whichever address `arp` listed
+  first.
+
+  STILL NOT VERIFIED: this file has never run on Windows. The ping sweep and the live
+  `arp -a` read are the parts pwsh-on-Linux cannot exercise, and `Get-NetAdapterStatistics`
+  does not exist off Windows. Treat the first run on a real Windows machine as the test for
+  those, and fix this file if it is wrong.
 #>
 
 param(
@@ -71,7 +88,16 @@ param(
   # camera hard-coded into everyone else's tool, and would report "not found" for the rest
   # of the world.
   [string]$Mac = "",
-  [string]$Subnet = "192.168.137",
+  # EMPTY BY DEFAULT, FOR THE SAME REASON THE MAC IS. This was "192.168.137" -- the range
+  # Windows Internet Connection Sharing hands out, i.e. the range this script was written
+  # on with one camera plugged into a laptop. It is one site's network hard-coded into
+  # everyone else's tool, and it is worse than the MAC default was: with an empty MAC the
+  # tool lists everything and you see the truth, but with the wrong subnet it sweeps a range
+  # where nothing lives and reports "Nothing answered on 192.168.137.1-254". An operator
+  # whose camera is on 192.168.1.108 reads that as "the camera is unreachable".
+  # Empty means "work it out from this machine's own addresses, and refuse rather than
+  # guess" -- see the derivation below.
+  [string]$Subnet = "",
   [string]$CameraUser = "admin",
   # A guess, and deliberately the same guess the .sh twin makes. See the note above.
   [string]$StreamPath = "/video/live?channel=1&subtype=1"
@@ -184,6 +210,122 @@ if ($Mac) {
     Say "either case, or twelve run-together hex digits. It is printed on the camera's"
     Say "own label, and on its web page under Setting > Network > TCP/IP."
     Say "Or drop -Mac and this lists every device it finds."
+    exit 1
+  }
+}
+
+# ---------------------------------------------------------------------------- SUBNET
+# WHICH RANGE TO SWEEP, when -Subnet was not given. Deliberately the same three-way answer
+# as the .sh twin: exactly one range on this machine -> sweep it and say where the number
+# came from; more than one -> REFUSE and ask; none -> REFUSE and say why.
+#
+# The refusal on more than one is the point. `Get-NetRoute` would hand back the DEFAULT
+# route, which on a dual-homed counting server is the OFFICE leg -- the wrong one,
+# confidently. Nothing on this machine knows which leg the camera is on.
+#
+# .NET rather than Get-NetIPAddress: `GetAllNetworkInterfaces` is present on every
+# PowerShell, including pwsh on Linux and macOS, and needs no module. Get-NetIPAddress is
+# Windows-only, so a test could not have run this path.
+#
+# TEST HOOK: SACK_FAKE_HOST_IP, addresses separated by spaces or commas. Same contract as
+# SACK_FAKE_ARP_TABLE -- loud, and a test asserts the real path still runs with it unset.
+function SweepableAddress($ip) {
+  if ($ip -match '^(127\.|169\.254\.|0\.)') { return $false }
+  # First octet 224 and up: multicast and reserved, which also covers 255.255.255.255. That
+  # was a separate clause until the twin rule forbidding a `.255` filter caught it -- and
+  # that rule is right, because `.255` is a real host address on any prefix shorter than /24.
+  $first = [int]($ip -split '\.')[0]
+  if ($first -ge 224) { return $false }
+  return $true
+}
+
+function HostAddresses {
+  $fake = $env:SACK_FAKE_HOST_IP
+  if ($fake) { return @($fake -split '[,\s]+' | Where-Object { $_ }) }
+  $out = New-Object System.Collections.ArrayList
+  # Own scope for the preference: a down or virtual adapter throws on GetIPProperties(),
+  # and under `$ErrorActionPreference = "Stop"` at the top of this file one bad adapter
+  # would kill the whole script rather than being skipped.
+  $ErrorActionPreference = "Continue"
+  try {
+    foreach ($nic in [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) {
+      if ($nic.OperationalStatus -ne 'Up') { continue }
+      try {
+        foreach ($ua in $nic.GetIPProperties().UnicastAddresses) {
+          if ($ua.Address.AddressFamily -eq 'InterNetwork') {
+            [void]$out.Add($ua.Address.ToString())
+          }
+        }
+      } catch { continue }
+    }
+  } catch { }
+  return @($out)
+}
+
+# The distinct /24s. Two addresses on one /24 are not a question worth asking.
+function HostSubnets {
+  $seen = New-Object System.Collections.Generic.HashSet[string]
+  foreach ($a in @(HostAddresses)) {
+    if ($a -notmatch '^\d{1,3}(\.\d{1,3}){3}$') { continue }
+    if (-not (SweepableAddress $a)) { continue }
+    [void]$seen.Add(($a -replace '\.\d+$', ''))
+  }
+  return @($seen | Sort-Object)
+}
+
+# AN EXPLICIT EMPTY -Subnet IS A MISTAKE, NOT A REQUEST TO DERIVE. `-Subnet
+# "$env:CAMERA_SUBNET"` with that variable unset is the shape this arrives in, and falling
+# through to the derivation would sweep a range the operator never asked for and never saw
+# named. `-not $Subnet` cannot tell "" from absent, so the binding is asked instead -- the
+# same distinction the .sh twin makes for an empty --mac and an empty --subnet, and the .ps1
+# was the half that did not make it.
+if ($PSBoundParameters.ContainsKey('Subnet') -and -not $Subnet) {
+  Bad "-Subnet was given an empty value."
+  Say "Omit -Subnet entirely to derive it from this machine."
+  exit 1
+}
+
+$subnetSource = "given"
+if (-not $Subnet) {
+  if ($env:SACK_FAKE_HOST_IP) {
+    Say "*** SACK_FAKE_HOST_IP is set: the range below is not this machine. Test mode. ***"
+    [Console]::Error.WriteLine("  *** SACK_FAKE_HOST_IP is set: test mode. ***")
+  }
+  # @() AT THE CALL SITE, not just inside the function. `return @($x)` unrolls on the way
+  # out, so a single-element array arrives as a scalar string -- and `$candidates[0]` on a
+  # string is its first CHARACTER, which turned 192.168.1 into "1" and then swept "1.1-254".
+  # This is the exact trap this file's own .NOTES block was written about, and it caught this
+  # code anyway. Found by running it; no reading of it would have.
+  $candidates = @(HostSubnets)
+  if ($candidates.Count -eq 1) {
+    # `[0]` under `Count -eq 1` is the only element, so `[0]` and `[-1]` are the same
+    # value and no fixture can tell them apart -- a mutation to `[-1]` survives, and
+    # correctly so. Recorded rather than given a test that could not fail. What IS tested is
+    # that a single candidate yields the whole range and not its first character, which is
+    # the mistake this line actually made.
+    $Subnet = $candidates[0]
+    $subnetSource = "derived"
+    Say "No -Subnet given, so sweeping the range this machine is on: $Subnet.1-254"
+  } elseif ($candidates.Count -gt 1) {
+    Bad "This machine is on $($candidates.Count) ranges, and only you know which one the camera is on."
+    Say "Nothing here can tell them apart -- a counting server usually has one leg on the"
+    Say "camera network and one on the office network, and sweeping the office one would"
+    Say "report the camera missing when it is fine. So: pick one."
+    Write-Host ""
+    foreach ($c in $candidates) { Say "  .\ops\find-camera.ps1 -Subnet $c" }
+    Write-Host ""
+    Say "If you do not know, the camera is on the same range as the switch it is plugged"
+    Say "into. Its factory static is often 192.168.1.108."
+    exit 1
+  } else {
+    Bad "No ordinary IPv4 address was found on any adapter that is up."
+    Say "Either the cable is out, or DHCP has not answered yet -- which shows up as a"
+    Say "169.254.x.x address, and that is not a range any camera is on. Check:"
+    Say "  Get-NetIPAddress -AddressFamily IPv4"
+    Say "  Get-NetAdapter"
+    Write-Host ""
+    Say "Or name the range yourself, if you know it:"
+    Say "  .\ops\find-camera.ps1 -Subnet 192.168.1"
     exit 1
   }
 }
@@ -357,6 +499,19 @@ if (-not $Want) {
   if ($rows.Count -eq 0) {
     Write-Host ""
     Bad "Nothing answered on $Subnet.1-254."
+    # WHERE THE RANGE CAME FROM CHANGES THE ANSWER. If the operator named it, the likeliest
+    # explanation is that they named the wrong one. If it was derived from this machine's
+    # own address then the range is certainly right and it is genuinely empty, and sending
+    # that operator away to re-check a number they never typed wastes the trip.
+    if ($subnetSource -eq "derived") {
+      Say "That range came from this machine's own address, so it is the right range and"
+      Say "nothing on it answered. The camera is either not powered, not plugged into this"
+      Say "network, or still booting (about 90 seconds from power-on)."
+    } else {
+      Say "You named that range. If the camera is on a different one this sweep could not"
+      Say "have seen it -- omit -Subnet and this machine's own range is used."
+    }
+    OtherSubnetHint
     NotFoundAdvice
     exit 1
   }

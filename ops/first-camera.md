@@ -1044,6 +1044,14 @@ cost, not a fault.
   `ops/DEPLOY.md` §7.
 * **Nothing on any screen says the counts are not production-valid.** That is an open
   decision, not an oversight.
+* **If you are the owner of the first camera this project met, change its password.** Its
+  password was committed to this repository as a default in the operator scripts, so every
+  copy of this tool carried it. The scripts are fixed and their defaults are empty now, but
+  the password is in the git history and cannot be taken back out of the clones that
+  already exist. **The scrub closed the recurrence, not the exposure — only changing it on
+  the camera does that.** The stack has no login of its own (see the bullet above), so on
+  that camera the password is the only thing in front of its video. Details and the steps:
+  [`docs/security-verdict.md`](../docs/security-verdict.md) R-24.
 
 ---
 
