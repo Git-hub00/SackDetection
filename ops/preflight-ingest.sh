@@ -108,11 +108,21 @@
 #      `authentication failed`, and concludes the warning is false.
 #
 #      So check 3 cannot certify the running server, only the file.
-#      `backend/tests/test_compose.py` covers the other half by asserting that NO compose
-#      file in the repository passes mediamtx an `MTX_AUTH*` setting in `environment:` —
-#      docker-compose.yml AND every overlay, because the documented GPU invocation is
-#      `-f docker-compose.yml -f docker-compose.gpu.yml` and a control that reads only
-#      the base file is a control the documentation routes operators around.
+#      `backend/tests/test_compose.py` covers the other half, twice: once as a sweep of
+#      every `docker-compose*.yml` in the repository, and once against what
+#      `docker compose config` RESOLVES for each documented invocation — which is the one
+#      that matters, because the documented GPU invocation is
+#      `-f docker-compose.yml -f docker-compose.gpu.yml` and a control that reads only the
+#      base file is a control the documentation routes operators around.
+#
+#      WHAT THAT RESOLVED SWEEP ACTUALLY COVERS, since the count is easy to inflate: the
+#      overlays are discovered, and the profiles are the ones docker-compose.yml declares
+#      plus the default of naming none. Today that is ONE overlay and ONE declared profile
+#      (`ingest`, on `mediamtx`), so FOUR resolutions, two of which contain mediamtx at
+#      all. It is not eight: `gpu` is an overlay FILE, not a compose profile, so
+#      `COMPOSE_PROFILES=gpu` and `gpu,ingest` resolve identically to `` and `ingest`.
+#      Counting those spellings separately is how a four-case check gets reported as an
+#      eight-case one.
 #   2. It does not judge the password. Length, reuse and rotation are the generator's
 #      rules, not this script's.
 #   3. It does not test `ips:` allow-lists, so it neither credits nor faults a config
@@ -183,9 +193,10 @@ usage() { printf 'Usage: ./ops/preflight-ingest.sh [--allow-anonymous]\n' >&2
 # Refusing to interpret is the only reading with no silent case. Exit 4, not 3, because
 # nothing about the host was examined — the CALL is wrong.
 ALLOW_ANON=0
+ALLOW_ANON_FROM=''
 case "${INGEST_ALLOW_ANONYMOUS-}" in
     ''|0) ;;
-    1)    ALLOW_ANON=1 ;;
+    1)    ALLOW_ANON=1; ALLOW_ANON_FROM='INGEST_ALLOW_ANONYMOUS=1 in the environment' ;;
     *)    printf 'INGEST_ALLOW_ANONYMOUS must be exactly 1 (acknowledge anonymous\n' >&2
           printf 'publishing) or 0/unset (do not). It is set to something else, so this\n' >&2
           printf 'script will not guess which you meant on a port with no login in front\n' >&2
@@ -196,7 +207,7 @@ esac
 case "${1:-}" in
     '') ;;
     -h|--help) usage; exit 0 ;;
-    --allow-anonymous) ALLOW_ANON=1 ;;
+    --allow-anonymous) ALLOW_ANON=1; ALLOW_ANON_FROM='--allow-anonymous on the command line' ;;
     *) printf 'unknown argument %s\n' "$1" >&2; usage; exit 4 ;;
 esac
 [ "$#" -le 1 ] || { usage; exit 4; }
@@ -602,6 +613,26 @@ else
     # .env in its own words. Duplicating that as a hard stop would put a third message
     # on the same failure.
     printf '  --      no .env at %s; compose will refuse the variables itself\n' "$env_file"
+fi
+
+# THE ACKNOWLEDGEMENT IS STATED ON EVERY PASS, including the passes it changed nothing
+# about. It is read from the environment, and an EXPORTED variable does not expire: set
+# once for a deliberate `--open` deploy, it is still set for the next deploy from that
+# shell, and for every deploy from a profile or unit file that exported it. So the run
+# where it silently matters is a LATER run, on a config nobody meant to open, and the
+# version of this script that printed nothing unless it was exercised gave the operator
+# no way to notice. A clean pass is the only place that state is ever visible, so it is
+# named there.
+if [ "$ALLOW_ANON" -eq 1 ]; then
+    printf '\n  %s!!%s      ANONYMOUS-PUBLISH ACKNOWLEDGEMENT IS IN FORCE (%s).\n' \
+        "$C_RED" "$C_OFF" "$ALLOW_ANON_FROM"
+    printf '          It PERMITS: a config that grants `publish` to user `any` is\n'
+    printf '          accepted instead of refused, and the check that every declared path\n'
+    printf '          has a publish grant is skipped.\n'
+    printf '          It does NOT excuse a missing, empty or unparseable config, a\n'
+    printf '          placeholder credential, or a publish grant with no user name.\n'
+    printf '          It PERSISTS: an exported variable applies to every later run in the\n'
+    printf '          same shell. If it was meant for one deploy, unset it now.\n'
 fi
 
 # The old last line was "Port 1935 will start with the credentials in ops/mediamtx.yml",

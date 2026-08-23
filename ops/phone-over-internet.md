@@ -225,11 +225,19 @@ port 1935**: restrict the ingest rule to the publisher's address, and re-check i
 that address changes (§1).
 
 > **What the preflight does not tell you.** It reads the config **file**. MediaMTX also
-> takes configuration from its environment and the environment wins — measured, an
-> `MTX_AUTHINTERNALUSERS_0_USER=any` variable makes an anonymous publish succeed against
-> an otherwise fully authenticated config. `docker-compose.yml` passes no such variable
-> and a test asserts it stays that way, but a clean preflight is a statement about the
-> file on disk at that moment, not a certificate for the running server.
+> takes configuration from its environment and the environment wins — measured against
+> `mediamtx:1.9.3`, **two** variables together
+> (`MTX_AUTHINTERNALUSERS_0_USER=any` *and*
+> `MTX_AUTHINTERNALUSERS_0_PERMISSIONS_0_ACTION=publish`) make an anonymous publish
+> succeed against an otherwise fully authenticated config. The user variable **alone**
+> does not: the environment form *appends* a list entry rather than replacing the list,
+> and an appended entry is inert until it carries a `publish` permission of its own — so
+> on its own it gives `authentication failed`, which is why the one-variable recipe this
+> paragraph used to publish read as a false alarm. No compose file in this repository
+> passes an `MTX_AUTH*` variable and a test asserts that for every file *and* for what
+> `docker compose` resolves for each documented invocation, the GPU overlay included. A
+> clean preflight is still a statement about the file on disk at that moment, not a
+> certificate for the running server.
 
 **Windows:** there is no PowerShell twin of that script. Use `.\ops\check-ingest.ps1`
 (§6), which reports the same three states of `ops\mediamtx.yml` — missing, a directory,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import shutil
 import subprocess
@@ -11,6 +12,7 @@ import yaml
 
 from tests.ingestutil import (
     GOOD_PASS,
+    PREFLIGHT_MISUSED,
     Render,
     default_render,
     live_env,
@@ -36,6 +38,143 @@ BACKEND_SERVICES = {
 
 def _compose() -> dict:
     return yaml.safe_load((REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8"))
+
+
+def compose_files() -> list[Path]:
+    """Every compose file in the repository root, base first, then overlays by name.
+
+    DISCOVERED rather than listed, because the control this feeds read
+    `docker-compose.yml` and nothing else, and the file that walked through it —
+    `docker-compose.gpu.yml` — is named in the README's own GPU instructions. A hard-coded
+    list is a list that a new overlay is absent from on the day it is added.
+    """
+    base = REPO_ROOT / "docker-compose.yml"
+    found = sorted(REPO_ROOT.glob("docker-compose*.yml"))
+    return [base, *(path for path in found if path != base)]
+
+
+def environment_keys(service: object) -> list[str]:
+    """The variable NAMES one compose service's `environment:` sets, either form.
+
+    Compose accepts a mapping (`KEY: value`) and a list (`- KEY=value`, or a bare `- KEY`
+    that inherits from the host). Names only: one of these values IS the publish password
+    once a real `.env` is the env file, and a test that puts a value in an assertion
+    message writes it into CI output.
+    """
+    if not isinstance(service, dict):
+        return []
+    environment = service.get("environment") or {}
+    if isinstance(environment, dict):
+        return [str(key) for key in environment]
+    if isinstance(environment, list):
+        return [str(entry).split("=", 1)[0].strip() for entry in environment]
+    return []
+
+
+def declared_profiles() -> set[str]:
+    """Every profile name any service in `docker-compose.yml` puts itself behind."""
+    names: set[str] = set()
+    for service in (_compose().get("services") or {}).values():
+        if isinstance(service, dict):
+            for profile in service.get("profiles") or []:
+                names.add(str(profile))
+    return names
+
+
+#: The three ideas whose CO-OCCURRENCE is the false claim: the variable guard, a verb of
+#: protection, and the config file as the thing protected. Kept as word groups rather than
+#: as sentences because the version of this check that pinned two exact phrases caught a
+#: verbatim revert and nothing else.
+_GUARD_WORDS = ("${var:?", ":?", "guard", "interpolat")
+_PROTECT_WORDS = ("prevent", "stop", "protect", "ensure", "guarantee", "cover")
+_OBJECT_WORDS = ("directory", "folder", "file exist", "mediamtx.yml", "fabricat")
+
+#: A sentence end followed by whitespace. Not a bare `.`: this prose is full of
+#: `ops/preflight-ingest.sh` and `mediamtx.yml`, and splitting on every dot would cut
+#: filenames in half and hide a claim in the pieces.
+_SENTENCE_BREAK = re.compile(r"(?<=[.!?])\s+")
+
+
+def comment_spans(text: str) -> list[str]:
+    """Every SENTENCE, and every adjacent sentence PAIR, in the comments of `text`.
+
+    Contiguous `#` lines are one paragraph, joined with the markers and the line wrapping
+    removed; a bare `#` ends the paragraph, which is how this file separates them. The
+    result is what the comment SAYS rather than how it happens to be wrapped — the
+    per-line version of this let a two-line paraphrase through, because a YAML comment
+    breaks wherever the column limit falls.
+
+    Pairs are included because a claim also splits across a full stop, and a pair is the
+    widest span that does not put two unrelated sentences of a long paragraph together.
+    """
+    paragraphs: list[str] = []
+    current: list[str] = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        body = stripped[1:].strip() if stripped.startswith("#") else ""
+        if body:
+            current.append(body)
+        elif current:
+            paragraphs.append(" ".join(current))
+            current = []
+    if current:
+        paragraphs.append(" ".join(current))
+
+    spans: list[str] = []
+    for paragraph in paragraphs:
+        sentences = [s for s in _SENTENCE_BREAK.split(paragraph) if s]
+        spans.extend(sentences)
+        spans.extend(
+            f"{first} {second}" for first, second in zip(sentences, sentences[1:], strict=False)
+        )
+    return spans
+
+
+def claims_the_guard_guards_the_file(span: str) -> bool:
+    """Does this span credit the `${VAR:?}` guards with protecting the config file?
+
+    The property, not the wording: a span that talks about the variable guards AND about
+    protecting AND about the file or a directory is making the claim that caused this
+    ticket, whatever words it uses.
+    """
+    lowered = " ".join(span.lower().split())
+    return (
+        any(word in lowered for word in _GUARD_WORDS)
+        and any(word in lowered for word in _PROTECT_WORDS)
+        and any(word in lowered for word in _OBJECT_WORDS)
+    )
+
+
+def resolve_compose(overlay: Path | None, profile: str | None) -> dict:
+    """`docker compose config` for one documented invocation, parsed.
+
+    The merge is done by COMPOSE, not by this file. Re-implementing overlay merging here
+    would put the test's idea of how `-f` composes between the reader and the answer, and
+    the whole reason this test exists is that a merged-in setting was missed.
+    """
+    command = ["docker", "compose", "--env-file", str(REPO_ROOT / ".env.example")]
+    command += ["-f", str(REPO_ROOT / "docker-compose.yml")]
+    if overlay is not None:
+        command += ["-f", str(overlay)]
+    if profile is not None:
+        command += ["--profile", profile]
+    command += ["config", "--format", "json"]
+    done = subprocess.run(  # noqa: S603
+        command,
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert done.returncode == 0, (
+        "`docker compose config` could not resolve "
+        f"{' '.join(command[3:])}, so the auth-setting sweep below could not run at all "
+        f"— a security check that cannot execute must fail, not skip:\n{done.stderr}"
+    )
+    parsed = json.loads(done.stdout)
+    assert isinstance(parsed, dict), type(parsed)
+    return parsed
 
 
 def is_gitignored(relative: str) -> bool:
@@ -1049,8 +1188,21 @@ class TestTheIngestConfigIsARealPrecondition:
 
         So `ops/preflight-ingest.sh` reading the config file can never certify the running
         server; it says so in its own pass message. This test covers the half the preflight
-        cannot: compose must not hand MediaMTX an auth setting that silently overrides the
-        file the preflight just checked.
+        cannot: no compose file in this repository may hand MediaMTX an auth setting that
+        silently overrides the file the preflight just checked.
+
+        EVERY compose file, not `docker-compose.yml`. The version of this check that
+        shipped read the base file alone, and a mutation that put
+        `MTX_AUTHINTERNALUSERS_0_USER: any` in `docker-compose.gpu.yml` passed a green
+        suite — while the documented GPU invocation is
+        `-f docker-compose.yml -f docker-compose.gpu.yml`, so the hole sat exactly where
+        the documentation sends operators. The companion test below asserts the same
+        property against what `docker compose` actually RESOLVES for each documented
+        invocation; this one is the file-level sweep, and it needs no Docker.
+
+        THE FAMILY, not one member. Narrowing the prefix to `MTX_AUTHMETHOD` was itself a
+        surviving mutation: `authInternalUsers`, `authHTTPAddress` and `authJWTJWKS` are
+        all reachable as `MTX_AUTH*` and each one is sufficient on its own.
 
         `MTX_PUBLISH_USER` / `MTX_PUBLISH_PASS` are present and are NOT such settings —
         no `publishUser`/`publishPass` parameter exists in MediaMTX 1.x, which is the
@@ -1058,15 +1210,91 @@ class TestTheIngestConfigIsARealPrecondition:
         starts normally with both set and ignores them. They are here as a compose-level
         `:?` precondition on `.env`, nothing more.
         """
-        env = self._mediamtx().get("environment", {}) or {}
-        keys = list(env) if isinstance(env, dict) else [str(e).split("=")[0] for e in env]
-        for key in keys:
-            assert not key.upper().startswith("MTX_AUTH"), (
-                f"mediamtx is passed {key} in its environment. MediaMTX reads "
-                "configuration from the environment and the environment OVERRIDES the "
-                "config file, so this silently replaces the publish authentication that "
-                "ops/preflight-ingest.sh just verified in ops/mediamtx.yml"
-            )
+        files = compose_files()
+        assert REPO_ROOT / "docker-compose.yml" in files, files
+        for path in files:
+            parsed = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+            for name, service in (parsed.get("services") or {}).items():
+                for key in environment_keys(service):
+                    assert not key.upper().startswith("MTX_AUTH"), (
+                        f"{path.name} passes {key} to the {name} service. MediaMTX reads "
+                        "configuration from the environment and the environment OVERRIDES "
+                        "the config file, so this silently replaces the publish "
+                        "authentication that ops/preflight-ingest.sh just verified in "
+                        "ops/mediamtx.yml"
+                    )
+
+    def test_no_documented_invocation_resolves_to_a_mediamtx_auth_setting(self) -> None:
+        """The same property asked of the merged result rather than of the files.
+
+        A per-file sweep answers "does any file contain this". The question that decides
+        whether port 1935 is safe is "does the stack an operator is TOLD to start contain
+        this after compose has merged every `-f`", and those differ: compose merges
+        `environment:` key by key across overlays, so a setting can arrive from a file the
+        base never mentions. This runs `docker compose config` — the real merge — for each
+        documented invocation and scans every service in the result.
+
+        WHAT THIS ACTUALLY COVERS, stated because the count is easy to inflate. The
+        overlays are DISCOVERED (`docker-compose*.yml` minus the base), and the profiles
+        are the ones `docker-compose.yml` itself declares, plus the default of naming
+        none. Today that is one overlay and one declared profile — `ingest`, on
+        `mediamtx` — so four resolutions, of which two contain `mediamtx` at all. It is
+        NOT "eight combinations": `gpu` is an OVERLAY FILE, not a compose profile, so
+        `--profile gpu` selects nothing and `COMPOSE_PROFILES=gpu` resolves identically to
+        naming no profile at all. Counting those spellings as separate coverage is how a
+        four-case test gets reported as an eight-case one. A new overlay or a new
+        `profiles:` value is picked up here without editing this test.
+
+        `.env.example` is the env file, because it is committed and it is what
+        `docs/LOCAL-SETUP.md` tells an operator to copy — so this resolves on a fresh
+        checkout, needs no `.env`, and cannot read a developer's real credentials. Only
+        variable NAMES are ever put in a failure message.
+        """
+        base = REPO_ROOT / "docker-compose.yml"
+        overlays = [path for path in compose_files() if path != base]
+        assert overlays, (
+            "no overlay files were discovered, so this test resolved only the base file "
+            "and the GPU invocation the documentation publishes went unchecked"
+        )
+        profiles = declared_profiles()
+        assert "ingest" in profiles, (
+            f"docker-compose.yml declares no `ingest` profile ({sorted(profiles)}); the "
+            "mediamtx service is the whole subject of this test and a resolution that "
+            "omits it asserts nothing"
+        )
+
+        saw_mediamtx = False
+        for overlay in [None, *overlays]:
+            for profile in [None, *sorted(profiles)]:
+                resolved = resolve_compose(overlay, profile)
+                services = resolved.get("services") or {}
+                if "mediamtx" in services:
+                    saw_mediamtx = True
+                where = (
+                    " ".join(
+                        filter(
+                            None,
+                            [
+                                overlay.name if overlay else "",
+                                f"--profile {profile}" if profile else "",
+                            ],
+                        )
+                    )
+                    or "docker-compose.yml alone"
+                )
+                for name, service in services.items():
+                    for key in environment_keys(service):
+                        assert not key.upper().startswith("MTX_AUTH"), (
+                            f"`docker compose config` for [{where}] resolves {key} onto "
+                            f"the {name} service. MediaMTX reads configuration from the "
+                            "environment and the environment OVERRIDES the config file, "
+                            "so this silently replaces the publish authentication that "
+                            "ops/preflight-ingest.sh just verified in ops/mediamtx.yml"
+                        )
+        assert saw_mediamtx, (
+            "no resolution contained the mediamtx service, so this test passed without "
+            "looking at the container the assertion is about"
+        )
 
     def test_the_generator_still_writes_the_file_compose_reads(self, tmp_path: Path) -> None:
         """The two halves have to agree. A fix that moved the mount without moving the
@@ -1386,6 +1614,226 @@ class TestTheIngestConfigIsARealPrecondition:
             f"empty:\n{result.output}"
         )
 
+    def test_the_acknowledgement_variable_refuses_every_spelling_but_one(
+        self, tmp_path: Path
+    ) -> None:
+        """`INGEST_ALLOW_ANONYMOUS` decides whether an internet-facing port may run with
+        no publish password. It used to be `case ... in 1|true|TRUE|yes|YES)`, and only
+        `1` was ever tested.
+
+        A list of accepted spellings is a list that other spellings are silently ABSENT
+        from: `True`, `Yes`, `on`, `y` and `2` all read as OFF under that case, and an
+        operator who typed one believed they had acknowledged. Two ways to be wrong, and
+        the dangerous one is a typo read as ON. So the contract is EXACTLY `1` for on and
+        `0`/unset for off, and anything else is exit 4 — the CALL is wrong, nothing about
+        the host was examined, and refusing to interpret is the only reading with no
+        silent case.
+
+        Exit 4 and not 3 is the load-bearing part of the assertion. Both are non-zero, so
+        a test that only checked "did not pass" would go green on a script that read
+        `true` as OFF and then refused for some entirely different reason.
+        """
+        good = default_render(tmp_path / "render")
+        misuses = (
+            "true",
+            "TRUE",
+            "True",
+            "yes",
+            "YES",
+            "Yes",
+            "on",
+            "y",
+            "2",
+            "01",
+            " 1",
+            "1 ",
+            "-1",
+        )
+        # Numbered, not slugged from the value: `" 1"` and `"1 "` slug to the same name,
+        # and the second run then reuses the first run's tree instead of building its own.
+        for index, value in enumerate(misuses):
+            result = preflight(
+                tmp_path / f"misuse-{index}",
+                config=good.text,
+                env=live_env(),
+                extra_env={"INGEST_ALLOW_ANONYMOUS": value},
+            )
+            assert result.returncode == PREFLIGHT_MISUSED, (
+                f"INGEST_ALLOW_ANONYMOUS={value!r} exited {result.returncode}, not "
+                f"{PREFLIGHT_MISUSED}. Every spelling but `1` and `0` has to be refused as "
+                "a misuse; read as OFF it is a silent no-op an operator believes in, and "
+                f"read as ON it waves anonymous publishing through:\n{result.output}"
+            )
+
+        # And the two that ARE the contract still work, or this is a blanket refusal.
+        for value in ("0", ""):
+            result = preflight(
+                tmp_path / f"off-{value or 'empty'}",
+                config=good.text,
+                env=live_env(),
+                extra_env={"INGEST_ALLOW_ANONYMOUS": value},
+            )
+            assert result.returncode == 0, (
+                f"INGEST_ALLOW_ANONYMOUS={value!r} means OFF and a fully authenticated "
+                f"config still has to pass:\n{result.output}"
+            )
+
+    def test_a_misspelled_acknowledgement_never_opens_the_port(self, tmp_path: Path) -> None:
+        """The direction that matters. Whatever the script does with a value it does not
+        recognise, it must not be "treat it as the acknowledgement" — that is anonymous
+        publishing waved through by a typo."""
+        opened = render_ok(tmp_path / "render", live_env(), "--open")
+        for value in ("true", "yes", "TRUE", "on", "2"):
+            result = preflight(
+                tmp_path / f"open-{value}",
+                config=opened.text,
+                env=live_env(),
+                extra_env={"INGEST_ALLOW_ANONYMOUS": value},
+            )
+            assert result.returncode != 0, (
+                f"INGEST_ALLOW_ANONYMOUS={value!r} was read as the acknowledgement and an "
+                f"anonymous-publish config passed the gate:\n{result.output}"
+            )
+
+    def test_the_acknowledgement_is_reported_on_every_pass_it_is_in_force_for(
+        self, tmp_path: Path
+    ) -> None:
+        """It PERSISTS. It is read from the environment, and an exported variable does not
+        expire: set once for a deliberate `--open` deploy, it is still set for the next
+        deploy from that shell, and for every deploy from a profile or unit file that
+        exported it.
+
+        So the run where it silently matters is a LATER run, on a config nobody meant to
+        open — and the version of this script that printed nothing unless the
+        acknowledgement was actually exercised gave the operator no way to notice. This
+        asserts the notice on a FULLY AUTHENTICATED config, which is the pass where the
+        acknowledgement changed nothing and is therefore invisible.
+        """
+        good = default_render(tmp_path / "render")
+        held = preflight(
+            tmp_path / "in-force",
+            config=good.text,
+            env=live_env(),
+            extra_env={"INGEST_ALLOW_ANONYMOUS": "1"},
+        )
+        assert held.returncode == 0, held.output
+        assert "IN FORCE" in held.output, (
+            "the acknowledgement was in force on a passing run and the run said nothing "
+            f"about it, which is how it stays set for deploys nobody meant it for:\n{held.output}"
+        )
+        assert "INGEST_ALLOW_ANONYMOUS" in held.output, (
+            "the notice does not name the variable, so an operator cannot find what to "
+            f"unset:\n{held.output}"
+        )
+        assert "PERSISTS" in held.output or "unset" in held.output, (
+            "the notice does not say that an exported value stays set for later runs. "
+            f"That persistence is the whole reason it is printed:\n{held.output}"
+        )
+        assert "skipped" in held.output.lower() or "PERMITS" in held.output, (
+            "the notice does not say what the acknowledgement permits, so it reads as a "
+            f"warning with no content:\n{held.output}"
+        )
+
+        # The other half: a run with no acknowledgement must not print one. A notice on
+        # every pass regardless of state is a notice that carries no information.
+        clean = preflight(tmp_path / "clean", config=good.text, env=live_env())
+        assert clean.returncode == 0, clean.output
+        assert "IN FORCE" not in clean.output, (
+            f"a run with no acknowledgement claims one is in force:\n{clean.output}"
+        )
+
+        # And it names WHERE it came from, because the two channels are found in different
+        # places: an exported variable, or an argument in whatever invoked the script.
+        flagged = preflight(
+            tmp_path / "flag", "--allow-anonymous", config=good.text, env=live_env()
+        )
+        assert flagged.returncode == 0, flagged.output
+        assert "--allow-anonymous" in flagged.output, (
+            "the notice does not distinguish the command-line flag from the environment "
+            f"variable, so it sends the operator looking in the wrong place:\n{flagged.output}"
+        )
+
+    def test_a_publish_grant_with_no_user_name_is_refused_and_told_the_truth(
+        self, tmp_path: Path
+    ) -> None:
+        """`user: ""` with a `publish` permission, both halves of it.
+
+        Dropping this branch is a mutation that SURVIVED: with it gone the empty-name
+        entry falls through to "a named user with a password" and `user: "" pass: <real>`
+        is read as an AUTHENTICATED publisher, so the config passes.
+
+        And the message it used to carry was false for half the shape. Measured against
+        bluenviron/mediamtx:1.9.3, verdict read from the SERVER LOG both times because
+        ffmpeg exits 0 on a publish the server refused at the auth layer:
+
+          user: ""  pass: ""       anonymous publish ACCEPTED
+                                   `is publishing to path 'phone/live'`
+          user: ""  pass: <real>   anonymous publish REFUSED
+                                   `closed: authentication failed`
+
+        The two halves behave OPPOSITELY and the old single message asserted the first
+        outcome for both. Both are refused — the generator writes neither — but a security
+        message nobody can calibrate against is the fault this ticket is about, so each
+        half is now told the truth about itself.
+        """
+
+        def config(password: str) -> str:
+            return (
+                "authMethod: internal\n"
+                "authInternalUsers:\n"
+                '  - user: ""\n'
+                f"    pass: {password}\n"
+                "    permissions:\n"
+                "      - action: publish\n"
+                "        path: phone/live\n"
+                "paths:\n  phone/live:\n"
+            )
+
+        wide_open = preflight(tmp_path / "open", config=config('""'), env=live_env())
+        assert wide_open.refused, (
+            "a publish grant with no user name and no password was accepted. Measured, "
+            f"that config accepts an anonymous publish:\n{wide_open.output}"
+        )
+        assert "NO USER NAME" in wide_open.output, (
+            f"the refusal does not name the shape it found:\n{wide_open.output}"
+        )
+        assert "ACCEPTED" in wide_open.output, (
+            "the empty-name-empty-password half does accept an anonymous publish and the "
+            f"message has to say so — that is what decides urgency:\n{wide_open.output}"
+        )
+
+        with_password = preflight(tmp_path / "pass", config=config(GOOD_PASS), env=live_env())
+        assert with_password.refused, (
+            "a publish grant with no user name was accepted as an authenticated "
+            f"publisher:\n{with_password.output}"
+        )
+        assert "NO USER NAME" in with_password.output, (
+            f"the refusal does not name the shape it found:\n{with_password.output}"
+        )
+        assert "REFUSED" in with_password.output, (
+            "the empty-name-with-password half is REFUSED by the server, and this message "
+            "must not repeat the other half's claim that an anonymous publish is "
+            f"accepted:\n{with_password.output}"
+        )
+        assert "is publishing to path" not in with_password.output, (
+            "this message asserts the accepted-publish outcome for the half that the "
+            "server refuses. That is the false statement this test exists for:\n"
+            f"{with_password.output}"
+        )
+
+        # Scoped, not a --force: the acknowledgement covers a deliberate `--open` render,
+        # which writes `user: any`. It does not cover a shape no generator emits.
+        acknowledged = preflight(
+            tmp_path / "ack",
+            config=config('""'),
+            env=live_env(),
+            extra_env={"INGEST_ALLOW_ANONYMOUS": "1"},
+        )
+        assert acknowledged.refused, (
+            "INGEST_ALLOW_ANONYMOUS waved through a nameless publish grant, which makes "
+            f"it the blanket --force it must not become:\n{acknowledged.output}"
+        )
+
     def test_a_publish_grant_with_an_empty_password_is_refused(self, tmp_path: Path) -> None:
         """A named user with no password. The user name is rendered into this file and
         printed by ops/check-ingest.ps1, so it is not a secret."""
@@ -1626,6 +2074,11 @@ class TestTheIngestConfigIsARealPrecondition:
         looked: it described a protection that did not exist, next to code that looked
         like it.
 
+        THE MECHANISM THE CLAIM CONTRADICTS: `${VAR:?}` fires on UNSET OR EMPTY and on
+        nothing else, so a non-empty placeholder defeats it entirely and it cannot test
+        for a file at all. That is the original SAC-93 defect, and any comment crediting
+        `:?` with protecting the config file is false however it is worded.
+
         THE LITERAL-STRING VERSION OF THIS TEST WAS NOT ENOUGH, and the way it failed is
         worth keeping in view because it is this ticket's own shape a third time. It
         pinned two exact phrases, so it caught a verbatim revert and nothing else: any
@@ -1634,44 +2087,49 @@ class TestTheIngestConfigIsARealPrecondition:
         folder" — sailed through a green suite. A guard against one spelling of a
         sentence is not a guard against the belief the sentence encodes.
 
-        So both halves are checked: the known phrasings stay refused, AND no comment
-        anywhere near the `:?` guards may attribute file-or-directory protection to them,
-        whatever words it uses.
-        """
-        compose = (REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
-        for claim in (
-            "prevents Docker silently creating a DIRECTORY",
-            "checked before any mount happens",
-        ):
-            assert claim not in compose, (
-                f"docker-compose.yml claims {claim!r} again. `:?` fires only on unset or "
-                "empty and cannot test for a file"
-            )
+        THEN THE PROPERTY CHECK WAS PER-LINE, and a TWO-LINE PARAPHRASE walked straight
+        through it: put the guard on one comment line and the protection on the next and
+        no single line carries all three ideas. A YAML comment wraps wherever the column
+        limit falls, so line boundaries are typography — they are not where the meaning
+        divides. So the span is now the SENTENCE, rebuilt from the contiguous comment
+        paragraph with the `#` markers and the wrapping removed, plus each pair of
+        ADJACENT sentences, which is where a claim split across a full stop lands.
 
-        # The property, not the wording. Any comment line that talks about the variable
-        # guards AND about the config file's existence in the same breath is making the
-        # claim that caused this ticket, however it is phrased.
-        guard_words = ("${var:?", ":?", "guard", "interpolat")
-        protect_words = ("prevent", "stop", "protect", "ensure", "guarantee", "cover")
-        object_words = ("directory", "folder", "file exist", "mediamtx.yml", "fabricat")
-        offenders = []
-        for number, line in enumerate(compose.splitlines(), start=1):
-            stripped = line.strip()
-            if not stripped.startswith("#"):
-                continue
-            lowered = stripped.lower()
-            if (
-                any(word in lowered for word in guard_words)
-                and any(word in lowered for word in protect_words)
-                and any(word in lowered for word in object_words)
+        Sentence-and-pair rather than the whole paragraph on purpose. A paragraph here
+        runs to five or six sentences and this file legitimately explains at length what
+        the guards do NOT do — "file existence is ops/preflight-ingest.sh and the
+        `command:` above" sits four sentences away from the `:?` that it is contrasted
+        with. At paragraph width that true sentence and the guard co-occur, so the check
+        would fail on the very text that fixed the defect, and a check that fires on the
+        correct wording is a check somebody deletes.
+
+        Every compose file, for the same reason the auth-setting sweep above reads every
+        compose file: an overlay is a place a comment can live too.
+        """
+        for path in compose_files():
+            compose = path.read_text(encoding="utf-8")
+            for claim in (
+                "prevents Docker silently creating a DIRECTORY",
+                "checked before any mount happens",
             ):
-                offenders.append(f"  {number}: {stripped}")
-        assert not offenders, (
-            "a comment in docker-compose.yml credits the `:?` variable guards with "
-            "protecting the config FILE. They fire on unset or empty and cannot test for "
-            "a file at all — that is the belief this ticket exists to remove:\n"
-            + "\n".join(offenders)
-        )
+                assert claim not in compose, (
+                    f"{path.name} claims {claim!r} again. `:?` fires only on unset or "
+                    "empty and cannot test for a file"
+                )
+
+            offenders = [
+                f"  {span}"
+                for span in comment_spans(compose)
+                if claims_the_guard_guards_the_file(span)
+            ]
+            assert not offenders, (
+                f"a comment in {path.name} credits the `:?` variable guards with "
+                "protecting the config FILE. They fire on unset or empty and cannot test "
+                "for a file at all — that is the belief this ticket exists to remove. If "
+                "the sentence is the TRUE one about what they cannot do, keep it in its "
+                "own paragraph and name the check that does cover the file, the way the "
+                "note above `command:` does:\n" + "\n".join(offenders)
+            )
 
     def test_the_release_note_does_not_state_the_breach_unconditionally(self) -> None:
         """F5. `docs/release-notes.md` asserted the directory -> anonymous-publish outcome

@@ -159,11 +159,18 @@ its credentials** — so the script refuses both and only the operator can say w
 with `INGEST_ALLOW_ANONYMOUS=1`. Turning a silent state into a stated one is the point.
 
 **What it still cannot tell you, now said out loud in the passing message.** MediaMTX also
-takes configuration from its environment, and the environment wins: measured, adding
-`MTX_AUTHINTERNALUSERS_0_USER=any` to a container running the fully authenticated config
-makes an anonymous publish succeed. The preflight reads a **file**. A new test asserts that
-the `mediamtx` service passes no `MTX_AUTH*` variable, which covers the half the preflight
-cannot see; nothing covers a change made between that exit and the container start.
+takes configuration from its environment, and the environment wins: measured against
+`mediamtx:1.9.3`, adding **both** `MTX_AUTHINTERNALUSERS_0_USER=any` **and**
+`MTX_AUTHINTERNALUSERS_0_PERMISSIONS_0_ACTION=publish` to a container running the fully
+authenticated config makes an anonymous publish succeed. The user variable alone does
+not — the environment form appends a list entry instead of replacing the list, so it
+gives `authentication failed` — and the one-variable recipe printed here before was a true
+warning stated wrongly, which is a warning that gets dismissed. The preflight reads a
+**file**. Tests assert that **no** compose file in the repository passes an `MTX_AUTH*`
+variable, and that nothing `docker compose` resolves for a documented invocation does
+either — the base file alone was the earlier check, and the documented GPU invocation is
+`-f docker-compose.yml -f docker-compose.gpu.yml`, so an overlay was the way past it.
+Nothing covers a change made between that exit and the container start.
 
 The check parses the config with a real YAML parser and **refuses anything it cannot read
 as authenticated** — including a host with no PyYAML, where the answer is unknown rather
