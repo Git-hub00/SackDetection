@@ -25,6 +25,17 @@ honestly be signed off by the agent that wrote the code:
    configured bind is `0.0.0.0`, so the firewall is the control.
 3. **NFR-601 — worker privacy under the DPDP Act 2023.** Needs legal review of
    indefinite retention of identifiable vehicle/worker images (FR-1308, OQ-09).
+4. **R-24 — a camera password was committed to this repository (added 2026-08-23).**
+   Needs the owner to **change the password on the camera**. Not a decision like the
+   three above — an action, and nothing in this repository can perform it. SAC-84
+   scrubbed the working tree and both defaults are empty with tests that fail if any
+   default of that shape returns, but the password is in the git history and in every
+   clone already taken. **The scrub closed the recurrence, not the exposure.** Written
+   up as R-24 in [`docs/security-verdict.md`](docs/security-verdict.md), with the same
+   sentence in [`ops/first-camera.md`](ops/first-camera.md) §10 where an operator meets
+   it. That document's §4 had asserted *"No credentials in the repository"*, unqualified,
+   for the whole life of the file; the claim had been made by reading the settings model,
+   and the credential was in a shell script nobody thought to grep.
 
 ## Note on G4 (per-PR review gates)
 
@@ -33,6 +44,33 @@ recorded per ticket in `programs/sack-detection/reviews/`, not in this ledger. T
 rule enforced throughout: **an author never approves or merges its own change**, and a
 review that reaches three rounds without convergence is parked with a decision memo
 rather than merged.
+
+### The gate is being performed and cannot be recorded (2026-08-23) · **owner decision**
+
+**This repository's GitHub credential resolves to `Gowtham-SML`, who is the author of
+every pull request in it.** GitHub therefore refuses both review states outright:
+
+```
+Can not request changes on your own pull request
+```
+
+`APPROVE` is refused identically. Five reviewers hit this independently on PRs #21,
+#22, #23, #24 and #26, and each recorded it as `BLOCKED CAPABILITY` rather than working
+around it. Reviews are posted as `COMMENT` with the verdict in capitals on the first
+line and the block declared in the body.
+
+Two consequences, and they pull in opposite directions:
+
+* **The no-self-approval rule is enforced by GitHub itself**, which is stronger than
+  enforcement by convention. Nothing can accidentally self-approve here.
+* **An approving review cannot be recorded at all**, so merging any of these PRs would
+  be merging with zero approving reviews on the pull request — the gate would have been
+  performed and the record would not show it. That is precisely the shape of defect this
+  ledger exists to catch, so no PR is being merged while it stands.
+
+**Only the owner can resolve this**, with a second account or a review app. Raised at
+09:25 UTC on 23 August and unanswered at the time of writing. Silence is not approval:
+nothing is merged.
 
 ### Review record for PR #7
 
@@ -654,6 +692,157 @@ on this camera's own frames.
 | Tickets | [SAC-62](https://sharpmindlabs.atlassian.net/browse/SAC-62) · [SAC-63](https://sharpmindlabs.atlassian.net/browse/SAC-63) |
 | Independent review | **NOT PERFORMED** — standing deviation. What backs it: the Blocker was reproduced against real footage before the fix, both fixes were verified by restoring the fault, and the model comparison was scored against a tally verified frame by frame. |
 | Gate impact | **G1 unaffected** — no requirement changed. **G5/G6 unchanged.** G6's package is materially better informed: the release notes can now state a measured count error on real footage instead of "unvalidated". |
+
+## Six pull requests, four verdicts of do-not-merge, and a laptop's network in everybody's copy (2026-08-23)
+
+**Nothing merged in this round.** Six pull requests are open, four have had an independent
+review, and all four reviews said do not merge. That is the honest headline, and it is
+recorded before the findings because the findings are what justify it.
+
+| PR | Ticket | Verdict | State |
+|---|---|---|---|
+| #21 | SAC-84, SAC-85 | round 3 **park**, round 4 **do not merge** (3 blockers), round 5 in progress | fixed at `1561c18`, unreviewed |
+| #22 | camera-kind selector | **do not merge** — the previous fix *introduced* a wrong answer | fix round running |
+| #23 | FS-604 lost counts | **do not merge** — 2 blockers | fix round running |
+| #24 | SAC-89, SAC-92 | fixed at `7d8a02d` | first review running |
+| #25 | — | **closed**, superseded by #27: it carried two commits belonging to SAC-84 | closed |
+| #26 | packaging bundle | **do not merge** — 2 blockers | fix round running |
+| #27 | completeness audit | — | first review running |
+
+### The finding this round is named after
+
+`ops/find-camera.sh` and `ops/find-camera.ps1` both carried `SUBNET="192.168.137"`.
+**192.168.137.1 is the gateway Windows Internet Connection Sharing hands out** — it is the
+range these scripts were written on, with one camera plugged into a laptop. One site's
+network, in every other site's copy of the tool.
+
+It is worse than the MAC default SAC-84 was raised to remove, and the difference is
+instructive. With an empty MAC the tool lists everything and the operator sees the truth.
+With the wrong *range* it sweeps somewhere nothing lives and prints
+
+```
+  X  Nothing answered on 192.168.137.1-254.
+```
+
+which an operator whose camera is sitting on 192.168.1.108 reads as *"the camera is
+broken"*. A wrong result, stated confidently, with nothing surfacing the fact — the
+standard this project is audited against, produced by a default nobody had questioned.
+
+**The test that should have caught it exempted it on purpose, and wrote down why:**
+
+> Deliberately narrow: SUBNET and CAMERA_USER keep their defaults. Sweeping the wrong
+> subnet costs a second attempt …
+
+It does not cost a second attempt. That sentence is now quoted inside the test that
+replaces it, because it was written down, believed, and wrong — and a rule scoped by a
+piece of reasoning is only as good as the reasoning.
+
+Both twins now derive the range or refuse: **exactly one /24 on this machine → sweep it and
+say where the number came from; more than one → refuse and list them; none → refuse.** The
+refusal is the load-bearing half. A counting server is normally dual-homed — one leg on the
+camera VLAN, one on the office network — and `ip route get` would return the default route,
+which is the office leg. Nothing on the machine knows which side the camera is on, so the
+operator is asked rather than told something false. `CAMERA_USER="admin"` keeps its default:
+it is the factory username on nearly every CCTV camera, it is not a secret, and a wrong one
+produces an authentication failure that says so.
+
+### What running a file does that reading it cannot
+
+PowerShell 7.4.6 was installed this round, which removed the constraint behind PR #21's
+round-three *park with a decision memo* verdict: for three rounds one twin was executed and
+the other was only ever asserted against by reading its source.
+
+The `.ps1` was then run for the first time, and **the reviewer's G1 — a camera that has
+moved reported as two devices — was still live on it.** Round three had fixed that on the
+`.sh` only; the check covering the `.ps1` half read the source, found the lines present, and
+passed. One command found what three review rounds of reading had not.
+
+Four more defects in this round's own new code, each found the same way:
+
+* a missing trailing newline **dropped the last address**, because `while read` exits
+  without running its body on a final line with no newline — one address became zero
+  candidates and the script claimed the machine had no address at all;
+* `return @($x)` unrolls on the way out of a PowerShell function, so a single-element array
+  arrives as a string and `$candidates[0]` is its **first character** — 192.168.1 became
+  `1`, and it swept `1.1-254`. **The file's own `.NOTES` block is a warning about exactly
+  this trap**, and the new code fell into it anyway;
+* *"no IPv4 address"* was reported on a host that has one and merely has no `ip` and no
+  `ifconfig` to read it with — this host. A tool that cannot look must say it cannot look;
+* the two twins **disagreed about whether the machine has an address**, because the `.ps1`
+  reads them through .NET and needs no external command. `hostname -I` is now a third
+  reader on the `.sh`, with a test that runs the script under a sandboxed `PATH` holding
+  only that one, so the reader cannot be deleted by accident.
+
+**The same shape appeared independently in PR #26.** `ops/package.ps1` had never been run
+either. Executed, it exits 1 on Linux at line 313 — `Get-Item` throws on a dot-prefixed
+name without `-Force`, so it reports a 10,961-byte `.env.example` as not existing — and
+`Get-ChildItem -File -Recurse` without `-Force` silently skips dotfiles, so the `.ps1`
+builds a **187-file** bundle where the `.sh` builds **189**, missing `.env.example` and
+`frontend/.dockerignore`. **Its own `Verify-Bundle` printed success on that short
+manifest.** A bundle that is missing something, whose verifier says it is complete, is the
+worst defect this round found: it cannot ever detect that `.env.example` arrived damaged.
+
+Twelve of the fifteen source-only tests in `test_packaging.py` cover that one never-executed
+script, and four of four mutations against them survive.
+
+### A fifth dead guard, in the commit that removed the fourth
+
+A guard that cannot be the reason anything is rejected has now been found five times in this
+repository. This round's instance was **added by the commit that removed the previous one**:
+a check meant to stop `docs/LOCAL-SETUP.md` re-asserting *"every mutation an independent
+reviewer aimed at it is killed"* scanned **lines** and exempted any line containing *"was
+false"*. The file is a Markdown table, so the whole row — the claim and an unrelated
+retraction together, 2,366 characters — is one line, and the exemption swallowed the claim
+it was written to catch. It was case-sensitive too. Re-adding the banned sentence survived
+the mutation.
+
+It now splits on sentence and table-cell boundaries, with five tests asserting that it fires
+on four spellings, fires when the claim shares a row with an unrelated retraction, and does
+**not** fire on the retraction itself — because a rule that banned the correction could only
+be satisfied by deleting it.
+
+### Figures, and three claims of mine that were false
+
+* `backend/tests/test_find_camera_twins.py`: **268 passed**, exit 0, up from 163. All
+  sixteen of round four's mutations killed by exit code, including six on `.ps1` output
+  that had survived.
+* **"Dead on arrival on any modern PowerShell."** Wrong. Measured on 7.4.6:
+  `$PSNativeCommandUseErrorActionPreference` defaults to **False**, so a failing native
+  command does not terminate under `"Stop"`. The scoping in that file is a hardening, not
+  a rescue.
+* **"All sixteen of the reviewer's mutations are killed"**, said in a commit message, a PR
+  body and to the owner. Four of them had never been in the list I checked, because the
+  review summary named them without describing them, and I reported the list as complete.
+  Round three confirmed three still survived.
+* **"Seven lost sacks"** in the pilot. They are retry rows — six inside 69 seconds on one
+  session, `extra=null` on all — so the true figure is **between 2 and 7, and the stored
+  data cannot say which** (SAC-91).
+
+### Tickets raised this round
+
+| Key | What |
+|---|---|
+| SAC-84 | the committed camera credential and MAC; now also the subnet default |
+| SAC-85 | `-VmHost` had a default that relays an operator's camera to whatever it names |
+| SAC-86 | **the gate ledger cited a verification document that was never written** — still open, and the pass itself is still not performed |
+| SAC-87 | analysis throughput is a fixed budget cameras divide: 4 vCPU, no GPU, the 4.0 fps floor met only by one camera at native resolution; three cameras gave 0.09–0.55 fps and **zero sacks over ~40 minutes** |
+| SAC-88 | silent primary demotion, and `session_id=0` on an ACTIVE load |
+| SAC-89 | a troubleshooting guide organised by what the operator sees |
+| SAC-90 | the pilot deployment is 14 commits behind |
+| SAC-91 | one lost sack announced as six |
+| SAC-92 | **a load that starts while Redis is down is counted into nowhere and no screen says so.** §3.5(b) had said a Redis outage leaves counts safe; that holds only for a load already open when the worker started. A truck arriving *during* the outage leaves the gated sink at `NO_SESSION`, every commit returns `shadow`, and `_count_contradicts_states` suppresses the on-video banner for exactly this case |
+
+### Gate impact
+
+**G4 cannot be recorded** — see the note above; that is the round's blocking item and only
+the owner can clear it. **G5 gains a fourth open condition (R-24)** and one of its
+statements was false rather than merely incomplete. **G6 is unaffected**: `docs/release-notes.md`
+gained a `## v2.0-pilot` section and it is marked **NOT RELEASED**. **G7 remains
+unreachable.** Nothing here advances NFR-204: no accuracy figure changed and no detector
+changed. SAC-77 remains the quiet disaster underneath all of it — every check run on this
+repository, `main` included, dies in 1–4 seconds with `runner_id: 0` and no steps, so
+**nothing in this project has ever been verified by CI**, and every figure in this entry is
+from a local run.
 
 ## The fifth way a zero gets explained, and the state a camera is actually in (2026-08-21, later)
 
