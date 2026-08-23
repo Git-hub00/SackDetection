@@ -115,14 +115,20 @@ Then edit `.env`. Two entries have no working defaults on purpose:
   be at least 8 characters.
 - `POSTGRES_PASSWORD` **and** `DATABASE_URL` both carry the database password, and
   not written the same way: `POSTGRES_PASSWORD` is literal, `DATABASE_URL` is a URL
-  so `: / ? # @ %` are worth percent-encoding there as a habit. `/`, `?` and `#` genuinely
-  end the authority and MUST be encoded; a raw `@` or `:` in fact parses correctly (the
-  authority splits at the LAST `@`) — an earlier version of this line said a raw `@` breaks it,
-  and that was measured and disproven. Encoding everything is still the advice, because it is
-  free and the rule is easier to remember than the exception. A raw `/`, `?` or `#` makes every service
-  report `failed to resolve host`, which looks like a network fault and is not one.
-  The simplest fix is a password of letters and digits only. `.env.example` has the
-  full table.
+  so `: / ? # @ %` must be percent-encoded there. A raw `@` makes every service
+  report `failed to resolve host '...@postgres'`, which looks like a network fault and
+  is not one: SQLAlchemy splits the credentials off at the **first** `@`, so the rest of
+  the password is read as the host name. Measured —
+  `make_url("postgresql+psycopg://user:Admin@sack123@postgres:5432/db")` returns
+  `host='sack123@postgres'`. `%` has to be encoded too (`%25`), because `make_url`
+  percent-*decodes* what it hands back: `%` followed by two hex digits becomes a different
+  character, so `%40` in the password arrives as `@`. `:`, `/`, `?` and `#` do parse
+  correctly inside a `DATABASE_URL` password; encode them anyway, because one rule beats a
+  rule with exceptions. **A camera RTSP URL is the opposite case and not this rule** — there
+  the authority splits at the *last* `@`, so a raw `@` parses correctly while `/`, `?` and
+  `#` end the authority (`docs/release-notes.md`).
+  The simplest fix for both is a password of letters and digits only. `.env.example` has
+  the full table.
 
 Create the media root **before** the first `up` — containers run as uid 10001, and a
 bind mount Docker auto-creates is root-owned, which breaks every media write:

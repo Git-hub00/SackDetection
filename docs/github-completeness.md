@@ -14,42 +14,67 @@ first method is trustworthy.
 258 path references considered: markdown links (a reader clicks these), bind mounts in
 compose, `source`d files, and paths passed to scripts.
 
-**That number is not independently re-derivable and should not be read as one.** A reviewer
-running its own sweep counted **133** in the same stated categories, and 1,634 with a broader
-definition. The gap is "paths passed to scripts", which this document never defined precisely
-enough to reproduce. What *is* reproducible, and what matters, is the outcome: **one real
-finding**, and it reproduces exactly. Bare filenames inside prose are
+**That number is not independently re-derivable and should not be read as one.** Two
+independent re-runs disagree with it and with each other: one counted **133** in the three
+stated categories and **1,634** on a broader match, the other **134** and **1,558**. The gap
+is "paths passed to scripts" and, for the larger pair, "a broader match" — neither of which
+this document ever defined precisely enough to reproduce, which is why three sweeps produce
+three answers. **No reference *count* in this document is authoritative, including 258.** What
+is authoritative is the *outcome*, and the tree it was measured on: **two real findings** on
+`origin/main` at `2d96fc7`. Each has been reproduced by somebody other than the author of the
+row — SAC-86 by re-running the `git log` quoted below (re-run again for this revision, which is
+how the correction under it was found), SAC-93 by a reviewer re-running the compose and
+`docker run` commands quoted in its own section. Bare filenames inside prose are
 excluded on purpose — `` `sources.py` `` in a sentence is not a claim that a file sits at that
 path, and a first version of this check that counted them reported 68 "findings" of which 66
 were English.
 
-### One real finding
+### Two real findings
 
-**`programs/sack-detection/reviews/SAC-13-verification.md` does not exist and never has.**
+**The first: `programs/sack-detection/reviews/SAC-13-verification.md` did not exist when this
+was written, on any branch.** The second is **SAC-93**, which arrived from a row in the
+not-a-defect table below and has its own section further down.
 
 `GATES.md` and `programs/sack-detection/reviews/SAC-13-decision-memo.md` both link to it, and
 both describe it as a targeted verification pass that "checks each fix against the specific
 claim its commit makes, including mutation testing where a claim could be proven false".
 
 ```
-$ git log --all --oneline -- '*SAC-13-verification*'
+$ git log --all --oneline -- '*SAC-13-verification*'      # when this was written
 $
 ```
 
-No output on any branch. This is worse than a broken link. SAC-13 hit the three-round review
-cap, and the memo asks a human to approve **on the stated basis that the post-round-3 fixes
-never received an adversarial review round** — offering the verification pass as one of the
-two things done instead of one. One of those two things was never done. Tracked as **SAC-86**,
+No output on any branch, at that point. This is worse than a broken link. SAC-13 hit the
+three-round review cap, and the memo asks a human to approve **on the stated basis that the
+post-round-3 fixes never received an adversarial review round** — offering the verification
+pass as one of the two things done instead of one. One of those two things was never done. Tracked as **SAC-86**,
 which asks for the pass to be *performed* and the record *corrected*, not for the link to be
 quietly fixed.
 
-### Four references examined and found not to be defects
+**Since written, SAC-86 has been acted on and this finding is no longer current on every
+branch.** The file now exists on `origin/sac86-verification`, added by `da5a0eb` and carried
+to that branch's head `ada2035`:
 
-Recorded so nobody re-investigates them.
+```
+$ git log --all --oneline -- '*SAC-13-verification*'
+da5a0eb SAC-86: perform the verification pass that two documents said had been performed
+$ git ls-tree -r --name-only origin/sac86-verification | grep SAC-13-verification
+programs/sack-detection/reviews/SAC-13-verification.md
+```
+
+It is **not** on `origin/main`, which is the tree this audit is about and where `GATES.md`'s
+link is still dangling, so the finding stands for `main` and closes when that branch merges.
+The unqualified "no output on any branch" does not, and is corrected here rather than left to
+read as current.
+
+### Four references examined — three are not defects, and the fourth was this audit's own mistake
+
+Recorded so nobody re-investigates them. The count of *non-defects* here is **three**; the
+fourth row is the second real finding above.
 
 | Reference | Why it is fine |
 |---|---|
-| `ops/mediamtx.yml` — from `docker-compose.yml` | ~~Guarded by `${MTX_PUBLISH_USER:?}` / `${MTX_PUBLISH_PASS:?}`, so a clone that has not run the generator fails before any mount happens.~~ **WRONG, and it is this audit's one real mistake — see the correction below (SAC-93).** |
+| `ops/mediamtx.yml` — from `docker-compose.yml` | ~~Guarded by `${MTX_PUBLISH_USER:?}` / `${MTX_PUBLISH_PASS:?}`, so a clone that has not run the generator fails before any mount happens.~~ **WRONG. It is this table's own defect — the row was reasoned about rather than run — and is the second real finding; see the correction below (SAC-93).** |
 | `ops/env.example` — from `.github/workflows/ci.yml` | CI asserts this file does **not** exist. There is one env template and it is `.env.example`, because that is the path `README.md`, `ops/install.md` and `ops/DEPLOY.md` all tell an operator to copy. The reference is a guard against the wrong one coming back. |
 | `ops/make-ingest-config` — from `docker-compose.yml` | A comment naming the script pair without an extension. Both `.sh` and `.ps1` are committed. |
 | `ops/bin` — from `ops/get-mediamtx.sh` | That script's own second line says the directory is untracked, and the script creates it. |
@@ -106,7 +131,8 @@ document pointing nowhere.
 | `docker compose -f docker-compose.yml --profile ingest config -q` | **PASS** |
 | `docker compose -f docker-compose.yml -f docker-compose.gpu.yml config -q` | **PASS** |
 | `docker-compose.gpu.yml` **alone** | **fails, correctly** — `service "camera-workers" has neither an image nor a build context specified`. It is an overlay. Every document that names it uses both `-f` flags; checked. |
-| `frontend/package-lock.json` committed | **PASS** — lockfileVersion 3, **239 packages** plus the root entry (240 objects in `packages`), so `npm ci` is possible |
+| `frontend/package-lock.json` committed | **PASS** — lockfileVersion 3, **239 packages** plus the root entry (240 objects in `packages`) |
+| `npm ci` resolves that lockfile | **PASS** — `npm ci --dry-run --no-audit --no-fund` in `frontend/` exits 0 and prints `added 239 packages` (239 `add` lines, no `node_modules` written). Row restored after being deleted for being unrun; the measurement is attached because "works" without one is what got it deleted. Two scope notes: **`--dry-run` resolves the lockfile, it does not install**, and this one row was run in a clean `git worktree` checkout rather than a `git archive` extraction — `frontend/` is byte-identical between the two, but the procedure differs from every other row here. |
 | Alembic chain | **PASS** — 11 migrations, one root, exactly one head (`f1b3d76c8e59`), no forks, every `down_revision` naming a migration that exists |
 | Both detectors `config/config.yaml` names are committed | **PASS** — `models/coco-context-yolov8m.onnx`, `models/sack-detector-cuval-v1.onnx` |
 | No secret in the committed `config/config.yaml` | **PASS** — no secret-shaped key at all. MinIO credentials come only from `MINIO_ACCESS_KEY` / `MINIO_SECRET_KEY`; `backend/app/core/settings.py:333-334` reads them from the environment and `object_store.py:222` names both variables when they are absent |
@@ -159,8 +185,8 @@ exit code 2
 ```
 
 A collection error interrupts the run, so the consequence is not "a smaller suite" but **no
-suite at all**. `training/` is 346 MB of the 552 MB tracked, so excluding it is exactly what a
-bundle wants to do — and that has to be stated wherever the bundle is documented rather than
+suite at all**. `training/` is 346 MiB of the 552 MiB tracked, so excluding it is exactly what
+a bundle wants to do — and that has to be stated wherever the bundle is documented rather than
 left for somebody to trip over. The first version of this section said "cannot run the full
 suite", which understated it.
 
@@ -202,19 +228,32 @@ statement is that four sibling directories are load-bearing for the backend test
 
 ## Repository size, since it decides what packaging can do
 
-| | Size | Files |
-|---|---|---|
-| `training/` | 346.4 MB | 8,818 |
-| `models/` | 200.9 MB | 12 |
-| `backend/` | 2.4 MB | 153 |
-| everything else | **1.9 MiB** | **136** |
-| **tracked total** | **551.6 MB** | **9,118** |
+Every row below is one tree — `origin/main` at `2d96fc7`, which is what this audit was run
+against and what this PR branches from — so the columns sum. **The unit is MiB**, 2²⁰ bytes,
+because these are `git ls-tree -r -l` blob-byte totals divided by 1048576; an earlier version of
+this table labelled the same numbers MB, which they are not. The tracked total in decimal MB is
+**578.4**.
 
-**The total was challenged and it holds.** A reviewer measured 9,122 files / 551.7 MB. Re-derived
-here from `git ls-tree -r -l origin/main`, summing blob sizes: **9,118 files, 551.6 MiB** — and
-9,119 on this branch, which adds exactly one file (this document). Recorded because a figure that
-survives a challenge is worth as much as one that is corrected by it, and because the tracked-vs-working-tree
-distinction this section opens with is precisely where such counts diverge.
+| | Size (MiB) | Files |
+|---|---|---|
+| `training/` | 346.37 | 8,818 |
+| `models/` | 200.89 | 12 |
+| `backend/` | 2.44 | 153 |
+| everything else | 1.88 | 135 |
+| **tracked total** | **551.58** | **9,118** |
+
+**This branch is two files larger than that**: `docs/github-completeness.md` (this document) and
+`backend/tests/test_documented_claims.py`. On the branch, `backend/` is **154** files and
+everything else **136**, for **9,120 files / 551.64 MiB**. `docs/release-notes.md` carries the
+same table and the same pair of numbers; a previous version of this PR had one document saying
+135 and the other 136, and a total row that did not add up.
+
+**The total was challenged and it holds.** A reviewer measured 9,122 files / 551.7 MB; the size
+agrees to rounding once its unit is read as MiB, the file count does not. Re-derived here from
+`git ls-tree -r -l origin/main`, summing blob sizes: **9,118 files, 551.58 MiB**. Recorded
+because a figure that survives a challenge is worth as much as one that is corrected by it, and
+because the tracked-vs-working-tree distinction this section opens with is precisely where such
+counts diverge.
 
 `models/` is deliberately committed — `models/README.md` records why, per file: without the
 weights a fresh clone starts a stack whose detector has nothing to load, and "counts nothing"
@@ -222,4 +261,6 @@ becomes indistinguishable from "not set up yet", which is the failure this proje
 avoid. `training/dataset/synth/` is **4,400** JPEGs (and 4,400 label files) that no deployment
 needs, and is the bulk of why a clone is expensive. **Two figures in this paragraph were wrong
 when written:** it said "3,200-odd", and it said a clone costs 1.3 GB with history — `.git`
-here measures **533 MB**, so the 1.3 GB was neither measured nor reproducible.
+measured **533 MiB** when that was written, so the 1.3 GB was neither measured nor reproducible.
+That figure is a `du` of a working checkout and drifts with every fetch, unlike the `ls-tree`
+totals above; it is quoted as of writing, not as a property of the repository.

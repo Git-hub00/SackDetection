@@ -140,51 +140,73 @@ PowerShell 7.3+ turns a native non-zero exit into a terminating error while "Sto
 so the first unanswered address killed the script before the ARP table was ever read. Its own
 sibling script already documents this trap and scopes `Continue` around it.
 
-### A claim that had been repeated for days, and is false
+### A claim that had been repeated for days, and is false — for RTSP, and only for RTSP
 
-An unencoded `@` in a camera password does **not** break an RTSP URL. Measured:
+An unencoded `@` in a **camera** password does **not** break an **RTSP** URL. Measured with
+`urllib.parse.urlsplit`:
 
-| password | result |
+| password in `rtsp://user:PASSWORD@10.0.0.5:554/s1` | result |
 |---|---|
-| `Pass@12345` | parses correctly — userinfo splits at the **last** `@` |
-| `Mill/North` | `ValueError: Port could not be cast to integer value as 'Mill'` |
+| `Pass@12345` | parses correctly — `urllib` splits the userinfo at the **last** `@`; `hostname='10.0.0.5'` |
+| `Mill/North` | authority ends at the `/`: `hostname='user'`, password `None` |
 | `Mill?North` | same |
 | `Mill#North` | same |
 
-`/`, `?` and `#` end the authority; `@` and `:` do not. Encoding is still right, for a
-different reason. Separately verified: a URL parser does not percent-decode the password it
-returns — ffmpeg does the decoding, and a Digest `response=` is MD5 over the decoded value.
+In an RTSP URL, then: `/`, `?` and `#` end the authority; `@` and `:` do not. Encoding is
+still right, for a different reason. Separately verified: `urllib` does **not**
+percent-decode the password it returns (`Pass%4012345` comes back verbatim) — ffmpeg does
+the decoding, and a Digest `response=` is MD5 over the decoded value.
 
-**"and is corrected in all of them" was a verification claim nobody performed, and it was
-false.** Six sites still stated the disproven mechanism when a reviewer went looking:
+**A `DATABASE_URL` is the opposite case, and generalising the table above to it was this
+change's own worst error.** SQLAlchemy's `make_url` splits the userinfo at the **first**
+`@`, not the last. Measured on the same tree, SQLAlchemy 2.0.52:
 
-| | |
+| `DATABASE_URL` password | `make_url(...)` result |
 |---|---|
-| `README.md:118` | *"so `: / ? # @ %` must be percent-encoded there. A raw `@` makes every service…"* |
-| `ops/DEPLOY.md:111` | *"`@` becomes `%40`. Leave a raw `@` and every service…"* |
-| `ops/DEPLOY.md:404` | a troubleshooting row attributing a resolve failure to a raw `@` |
-| `docs/LOCAL-SETUP.md:458` | *"A raw `@` makes the host…"* |
-| `backend/alembic/env.py:28-30` | *"A password containing `@`, `:` or `/` MUST be percent-encoded"* |
-| this file, an earlier section | the same claim, above the correction that disproves it |
+| `Admin@sack123` (raw) | `host='sack123@postgres'`, `password='Admin'` — **broken**, and this is the `failed to resolve host '…@postgres'` seen on the pilot VM |
+| `Admin%40sack123` | `host='postgres'`, `password='Admin@sack123'` — correct |
+| `Admin:sack123`, `Admin/sack123`, `Admin?sack123`, `Admin#sack123` (raw) | `host='postgres'` in every case; the password comes back verbatim — they parse **fine** |
+| `Admin%40sack` intended literally | `password='Admin@sack'` — `make_url` percent-**decodes**, the reverse of `urllib`, so a literal `%` must be written `%25` |
 
-The fifth is the one worth dwelling on: **the sentence said the claim had reached "comments,
-commit messages and a ticket" and had been corrected in all of them — and one of the
-uncorrected sites is a code comment.** The sentence names the category it fails in.
+So the two schemes disagree on every character that matters, and a rule measured on one is
+not a rule about the other.
 
-All six are corrected in this change. The advice they gave was harmless — encoding `@` costs
-nothing and is still the safe habit — but the *reason* given was disproven by the table
-directly above, and leaving six copies of a disproven mechanism in the tree is this project's
-recurring defect rather than a typo. What they say now is what was measured: `/`, `?` and `#`
-break the authority and must be encoded; `@` and `:` parse correctly but encoding everything
-is the habit worth keeping.
+**What was actually wrong, and what the correction broke.** The claim *"corrected in all of
+them"* was a verification claim nobody performed — that part stands. But the list of six
+sites conflated the two schemes: five of the six were `DATABASE_URL` prose, where the
+first-`@` rule makes them **right**, and only the sixth (an earlier section of this file,
+about camera passwords) was a genuine instance. The commit that "corrected" all six turned
+five correct statements into wrong ones — including `ops/DEPLOY.md`'s troubleshooting table,
+where a symptom that only a raw `@` produces was given a cause that explicitly ruled a raw
+`@` out, sending an operator away from the actual fix.
+
+| site | what it says now |
+|---|---|
+| `README.md`, the `.env` bullet | the DSN rule: raw `@` breaks it, first-`@` split, `%` → `%25`, `:` `/` `?` `#` parse but encode anyway |
+| `ops/DEPLOY.md` §2 | the same, with the `make_url` result quoted |
+| `ops/DEPLOY.md` §8 troubleshooting row | symptom `failed to resolve host '…@postgres'` → cause **raw `@`** → fix `%40` |
+| `docs/LOCAL-SETUP.md`, the `.env` warning | the same, and names `app/core/db.py` as the guard |
+| `backend/alembic/env.py`, `database_url()` docstring | the same, plus why the `%` escape then trips ConfigParser |
+| this file, the RTSP section above | scoped to RTSP and `urllib`, with the DSN contrast stated |
+
+All five DSN sites now agree with `backend/app/core/db.py`, whose `_UNESCAPED_CREDENTIAL`
+message has said *"everything after the FIRST one is read as the host"* since `44b58d4`
+introduced the `check_database_url` guard, and with `backend/tests/test_database_url.py`, whose 12 tests were
+written from the live incident. `backend/tests/test_documented_claims.py` is added in this
+change to pin it: it re-derives the split rule from `make_url` itself and fails if any of
+those five sites, or the guard, ever states the other scheme's rule again. A comment saying
+"do not do this again" is what was there before, and it did not hold.
 
 ### The gate ledger cited a verification document that was never written
 
 `GATES.md` and the SAC-13 decision memo both linked to
 `programs/sack-detection/reviews/SAC-13-verification.md` and described it as a targeted
 verification pass "including mutation testing where a claim could be proven false".
-`git log --all -- '*SAC-13-verification*'` returns nothing: the file has never existed in any
-branch.
+`git log --all -- '*SAC-13-verification*'` returned nothing when this was written: the file had
+never existed in any branch. **That has since changed and the past tense is deliberate** — the
+pass has been performed, and the file now exists on `origin/sac86-verification` (added by
+`da5a0eb`, head `ada2035`). It is not on `origin/main`, so `GATES.md`'s link is still dangling
+there and the finding closes when that branch merges, not now.
 
 This is the most serious class of defect in this project's own terms, in the artefact that
 exists to prevent it. SAC-13 hit the three-round review cap, and the memo asks a human to
@@ -250,9 +272,13 @@ working tree carries untracked build output that would make an absent file look 
 
 **Method A**, every path the tree references: 258 references considered — markdown links,
 compose bind mounts, sourced files, script arguments. **That 258 is not re-derivable**: it counts
-references the sweep marked as it went, and an independent re-run got 134 in the three stated
-categories and 1,558 on a broader match. Treat it as "the sweep looked at this many", not as a
-property of the tree. **Two** real findings: SAC-86 above, and **SAC-93 — see the correction
+references the sweep marked as it went, and two independent re-runs disagree with it and with
+each other — 133 / 1,634 and 134 / 1,558 for the three stated categories and a broader match
+respectively. "A broader match" was never defined, so three sweeps give three answers.
+**No reference count here is authoritative**; the authoritative measurement is the findings, on
+the `git archive` extraction of `origin/main` at `2d96fc7`, and it agrees with
+`docs/github-completeness.md`, which carries the same statement. **Two** real findings: SAC-86
+above, and **SAC-93 — see the correction
 below.** Three others examined and recorded as *not* defects so nobody re-investigates them:
 `ops/env.example` is a CI assertion that the file does *not* exist; `ops/make-ingest-config` is a
 comment naming a script pair without an extension; `ops/bin` is documented as untracked by the
@@ -274,9 +300,13 @@ corrected here rather than quietly:
   are 14 roots, and `torch` and `ultralytics` are declared **nowhere** — not in any
   `requirements*.txt`, not in `pyproject.toml`, not in a Dockerfile. The unscoped sentence was
   the exact claim the companion audit retracted, reprinted here as though it had not been.
-* **"so `npm ci` works"** was not run. The lockfile's presence and version were checked; the
-  install was not. The clause is removed rather than softened, because "works" is a claim about
-  an execution that did not happen.
+* **"so `npm ci` works"** was not run when it was written — the lockfile's presence and version
+  were checked and the claim was removed rather than softened, because "works" is a claim about
+  an execution that did not happen. It has since been run, so it is back with its measurement
+  attached and its scope stated: `npm ci --dry-run --no-audit --no-fund` in `frontend/` exits
+  **0** and prints `added 239 packages`, with 239 `add` lines, writing no `node_modules`. That
+  resolves the whole lockfile against the registry; it does not prove the install itself, which
+  is still not claimed.
 * **The `${MTX_PUBLISH_USER:?}` guard does not do what this section said it does.** See below.
 
 ### SAC-93 — the ingest server can start with no publish password
@@ -308,19 +338,29 @@ Two commands settle it: `stat -c '%F' /opt/sackcount/ops/mediamtx.yml` and
 One trap Method B surfaced: `backend/tests/test_export_parity.py` puts `training/` on
 `sys.path`, so **a deployment bundle that excludes `training/` gets no backend test suite at
 all** — pytest treats the failed import as a collection error, interrupts the run and exits 2,
-so the consequence is not a smaller suite but zero tests. And `training/` is 346 MB of the
-552 MB tracked, so excluding it is exactly what a bundle wants to do. `test_palette_parity.py`
+so the consequence is not a smaller suite but zero tests. And `training/` is 346 MiB of the
+552 MiB tracked, so excluding it is exactly what a bundle wants to do. `test_palette_parity.py`
 reaches outside the same way, for `frontend/`.
 
 ### Repository size, since it decides what packaging can do
 
-| | Size | Files |
+Every row is one tree — `origin/main` at `2d96fc7` — so the columns sum. **The unit is MiB**,
+2²⁰ bytes: these are `git ls-tree -r -l` blob-byte totals divided by 1048576, and an earlier
+version of this table labelled them MB. The total in decimal MB is **578.4**.
+
+| | Size (MiB) | Files |
 |---|---|---|
-| `training/` | 346.4 MB | 8,818 |
-| `models/` | 200.9 MB | 12 |
-| `backend/` | 2.4 MB | 153 |
-| everything else | ~1.9 MB | 135 |
-| **tracked total** | **551.6 MB** | **9,118** |
+| `training/` | 346.37 | 8,818 |
+| `models/` | 200.89 | 12 |
+| `backend/` | 2.44 | 153 |
+| everything else | 1.88 | 135 |
+| **tracked total** | **551.58** | **9,118** |
+
+The branch carrying this release note adds two files — `docs/github-completeness.md` and
+`backend/tests/test_documented_claims.py` — making `backend/` **154** and everything else
+**136**, for **9,120 files / 551.64 MiB**. `docs/github-completeness.md` carries the same table
+and the same pair of numbers, deliberately: an earlier version of this PR had the two documents
+disagreeing by one file and a total row that did not add up.
 
 `models/` is committed on purpose and `models/README.md` records why per file: without the
 weights a fresh clone starts a stack whose detector has nothing to load, and "counts nothing"
@@ -343,19 +383,48 @@ nothing in the dashboard saying so.
 wrong** — the second version was the flattering one, and it survived because nobody checked the
 mechanism it invoked.
 
-The retry-queue argument does not apply to these rows, and their own message says so. Every one
-reads *"…: session is not open"*, which is the **`refused`** path at
-`backend/app/services/events.py:245`. `refused` is never retried, by design and in writing —
-the status docstring at `events.py:83-86` says *"Distinct from `failed` because failed events
-are retried, and a finalised session never reopens — retrying would grow the queue with events
-that can never land."* Measured against the code: `_on_commit_failed` is the only writer to
-`_retry_queue`, it is called from exactly one site (`vision/pipeline.py:830`), and that site is
-`elif commit.status == "failed"`. **There is no `refused` branch feeding the retry queue.**
+The retry-queue argument does not apply to these rows, and their own message says so. The
+argument this line used to give for that was **false and is replaced**: it claimed
+`_on_commit_failed` is the only writer to `_retry_queue`. It is not. `_drain_retry_queue`
+writes it too, at `backend/app/vision/pipeline.py:1021`, and its catch-all `else` at
+1019–1020 keeps any draft whose retry comes back anything other than `committed` or
+`duplicate` — **including `refused`**. Such a draft is re-committed on every frame, and each
+re-commit reaches `events.py:245` and writes another row with the same text. So *"one refusal,
+one alert"* is not categorically true, and a derivation that rests on it proves nothing.
 
-So "one lost sack can raise one row per frame" describes a path these rows did not take. The
-FSM emits each event once, the sink refuses it once, and one alert is written. **Seven rows are
-seven counts that were not stored**, and the six inside 69 seconds are six separate refusals
-rather than one sack retried six times.
+**Seven survives on different evidence, which this document already had.** The wording of the
+rows settles it:
+
+* All seven read *"Event write failed — count unchanged: session is not open"*. That string is
+  produced in exactly one place — `_raise_system_alert` at `events.py:406`, formatting
+  `f"Event write failed — count unchanged: {exc}"` — and the only caller that passes
+  `RuntimeError("session is not open")` is the `refused` path at `events.py:245`, which
+  returns `CommitResult(status="refused")` on the next line.
+* A draft can only enter `_retry_queue` through the append at `pipeline.py:977-978`, inside
+  `_on_commit_failed`, whose only call site is `elif commit.status == "failed"` at
+  `pipeline.py:829-830`.
+* **A `failed` commit always writes a differently worded alert.** Each of the three
+  `status="failed"` returns in `events.py` (193, 305, 318) is preceded by
+  `_raise_system_alert` carrying an `invalid event type` `ValueError`, an `IntegrityError`, or
+  the driver's own exception — never the string `session is not open`. `_on_commit_failed`
+  then writes a second alert of its own, *"Event write failed — count unchanged. commit failed
+  for … queued for retry (N pending)"*, and `_drain_retry_queue` writes a third wording while
+  the queue is non-empty, *"N count event(s) still unwritten — the displayed total is behind
+  the counted total"* (`pipeline.py:1022-1030`).
+
+None of those wordings appears in the table. So no draft was ever in the retry queue during
+this window, the per-frame re-commit loop never started, and the seven rows are seven
+independent refusals — the six inside 69 seconds included. The *intent* is that `refused` is
+never retried: the status docstring at `events.py:81-83` says *"Distinct from `failed` because
+failed events are retried, and a finalised session never reopens — retrying would grow the
+queue with events that can never land"*. The `else` at 1019–1020 is where the code does not
+honour that. It is worth a ticket of its own; it is not what these seven rows are.
+
+**Reading the pilot's alert table is outside what these sessions can do**, so the count of
+seven is quoted from the operator-visible dashboard as originally recorded, not re-queried
+here. What is re-derived above is the *mechanism* that makes seven rows mean seven refusals.
+`SELECT message, started_at FROM alerts WHERE code='SYSTEM' ORDER BY started_at` settles the
+wording claim on the VM in one command.
 
 `extra` **is** `null` on every row, and that remains a real defect — SYSTEM alerts do not record
 which of the ten-odd conditions raised them, and `_raise_system_alert` writes no `extra` at all.

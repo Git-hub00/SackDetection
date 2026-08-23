@@ -455,13 +455,18 @@ Five lines need real values for a local run:
 
 > **The database password is written twice, and not the same way both times.**
 > `POSTGRES_PASSWORD` takes it literally. `DATABASE_URL` is a URL, so `: / ? # @ %` in
-> the password is worth percent-encoding there (`@` → `%40`). Measured: a raw `@` or `:`
-> parses correctly — the authority splits at the LAST `@` — while `/`, `?` and `#` end it and
-> must be encoded. Encode all of them; the earlier claim that a raw `@` breaks it was wrong.
-> A raw `/`, `?` or `#` makes the host
-> read as `<rest-of-password>@postgres` and every service reports `failed to resolve
-> host`, which looks like a network fault and is not one. **A password of letters and
-> digits only avoids the entire subject.** `.env.example` has the full table.
+> the password must be percent-encoded there (`@` → `%40`, `%` → `%25`). A raw `@` makes
+> the host read as `<rest-of-password>@postgres` and every service reports `failed to
+> resolve host`, which looks like a network fault and is not one. Measured, because this
+> line has been wrong in both directions: `make_url("postgresql+psycopg://user:Admin@sack123@postgres:5432/db")`
+> returns `host='sack123@postgres'` — **SQLAlchemy splits the credentials off at the first
+> `@`, not the last**, which is the whole reason `app/core/db.py` refuses a host containing
+> one. `:`, `/`, `?` and `#` in a `DATABASE_URL` password do parse correctly; encode them
+> anyway, one rule beats a rule with exceptions. A camera RTSP URL behaves the *opposite*
+> way — `urllib` splits at the last `@`, so there a raw `@` parses correctly and `/`, `?`,
+> `#` are what end the authority — and a correction that carried the RTSP result across to this
+> paragraph was wrong. **A password of letters and digits only avoids the entire subject.**
+> `.env.example` has the full table.
 
 ### `cp .env.example .env` on its own makes `docker compose config` pass — and the stack still will not work
 

@@ -107,14 +107,16 @@ that the stack refuses to start without:
 Also set `MEDIA_ROOT=/data` and `TZ` for the site.
 
 > **The database password is written twice and not the same way both times.**
-> `POSTGRES_PASSWORD` takes it literally. `DATABASE_URL` is a URL, so `@ : / # %` must
-> be percent-encoded there — `@` becomes `%40`. (Measured: `@` and `:` actually parse
-> correctly, because the authority splits at the LAST `@`; it is `/`, `?` and `#` that break it.
-> Encode all of them anyway — free, and one rule beats a rule with exceptions.) Leave a raw `/`,
-> `?` or `#` and every service
-> reports `failed to resolve host 'rest-of-password@postgres'`, which reads as a
-> broken network and is not one. **A password of letters and digits only avoids the
-> whole subject.**
+> `POSTGRES_PASSWORD` takes it literally. `DATABASE_URL` is a URL, so `@ : / ? # %` must
+> be percent-encoded there — `@` becomes `%40` and `%` becomes `%25`. Leave a raw `@` and
+> every service reports `failed to resolve host 'rest-of-password@postgres'`, which reads
+> as a broken network and is not one. (Measured, because this paragraph has been wrong in
+> both directions: SQLAlchemy splits the credentials off at the **first** `@`, so
+> `make_url("postgresql+psycopg://user:Admin@sack123@postgres:5432/db")` returns
+> `host='sack123@postgres'`. `:`, `/`, `?` and `#` in the password do parse correctly here;
+> encode them anyway. A camera RTSP URL is the opposite case — `urllib` splits at the *last*
+> `@` — and a correction that carried that result across to this paragraph was wrong.)
+> **A password of letters and digits only avoids the whole subject.**
 
 There are no default credentials anywhere in this stack, deliberately. `docker
 compose` will refuse to start and name the variable it wants; `ops/deploy.sh` refuses
@@ -404,7 +406,7 @@ down this table.
 | `.env not found` / a credential missing | `.env` absent or incomplete | `cp .env.example .env` and fill it in (§2) |
 | `still has a placeholder password` | `REPLACE_ME` left in `.env` | Set real values. This stack has no other credentials |
 | `MINIO_SECRET_KEY is shorter than 8 characters` | MinIO refuses it | Use ≥ 8 characters. Otherwise minio never becomes healthy and the whole stack waits on it |
-| Every service reports `failed to resolve host '...@postgres'` | A raw `/`, `?` or `#` in the password inside `DATABASE_URL` — **not** a raw `@`, which parses correctly; that attribution was wrong and is corrected in §2 | Percent-encode the password: `/` → `%2F`, `?` → `%3F`, `#` → `%23`, and `@` → `%40` as a habit (§2) |
+| Every service reports `failed to resolve host '...@postgres'` | A raw `@` in the password inside `DATABASE_URL`: SQLAlchemy splits the credentials off at the **first** `@`, so the rest of the password is read as the host — which is how an `@` gets inside the host name in that message (§2) | Percent-encode it: `@` → `%40`, and `%` → `%25` if the password has one (§2) |
 | `health.db is false` | api cannot reach PostgreSQL | `docker compose logs postgres`; check `DATABASE_URL` names `postgres:5432` and the password matches `POSTGRES_PASSWORD`. Changing `POSTGRES_PASSWORD` after the first start does **not** change the running database — see §9 |
 | `health.redis is false` | Redis unreachable | `docker compose logs redis`; `REDIS_URL=redis://redis:6379/0` |
 | `session-manager is not beating` / `camera-supervisor is not beating` | The worker is dead or crash-looping | `docker compose logs --tail=100 session-manager camera-workers`. A config key the image does not know about crash-loops every backend service on purpose, rather than ignoring it |
