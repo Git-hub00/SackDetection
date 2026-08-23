@@ -78,13 +78,27 @@ could be falsified; it is deliberately not a substitute for a review round.
 > sweep of the committed tree, not by anybody reading either document.
 >
 > The pass has now been performed, on 23 August, against the code as it stands today
-> rather than as it stood at SAC-13. Three of the four fixes hold. **The fourth turned up
-> a live finding**: of the ten FS-601 alert codes, `BELOW_FLOOR` still has no producer, so
-> that condition is shown on the live banner and never enters the Alerts queue or history.
-> Ten mutations, ten killed by exit code; the pass itself is committed as
-> `backend/tests/test_sac13_verification.py` so it runs on every future change rather than
-> being a transcript. Two weaknesses **inside the pass** were found by mutating it and are
-> recorded in it.
+> rather than as it stood at SAC-13. Three of the four fixes hold. **The fourth holds for
+> three of the codes it covered**: of the ten FS-601 alert codes, `BELOW_FLOOR`,
+> `CAMERA_OFFLINE` and `POOR_VIEW` still have no producer, so those conditions are shown
+> live and never enter the Alerts queue or history. That is **not a new finding** — all
+> three are already recorded in `SAC-15-round-1.md:50-57` — and this ledger said "a live
+> finding" about one code because the pass's first scanner counted a `Literal[...]`
+> annotation and a dict key as producers for the other two.
+> **12 behaviour mutations, 12 killed, each by a named test that runs production code.**
+> The pass itself is committed as `backend/tests/test_sac13_verification.py` so it runs on
+> every future change rather than being a transcript.
+>
+> **A second correction, 23 August (SAC-86 round 2).** The first version of this pass
+> claimed "every check is by execution" and **one check in twenty-five was** — 18 read
+> source text with a regex, 4 asserted a constant, 2 could not fail at all, and five
+> behaviour-breaking mutations survived at exit 0. The sentence "ten mutations, ten killed"
+> above was written from that run and was not true of it. Every test in the pass now
+> declares what it is (`EXECUTES` / `INSPECTS` / `CONSTANT` / `SCANNER` / `GATE` /
+> `SELFCHECK`) and the file asserts its own tally: **12 executing, 11 inspecting, 3
+> constant, 3 other.** Four weaknesses inside the pass were found by mutating it and are
+> recorded in it, including a self-check whose AST walk could not see `async def` tests —
+> which is how a declared count that had been corrected *downwards* was still not measured.
 >
 > The memo's central caution is unchanged and is not addressed by this: the four
 > post-round-3 fixes have still never had an adversarial review round.

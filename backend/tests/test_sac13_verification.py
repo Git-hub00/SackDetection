@@ -322,17 +322,18 @@ class _PublishOnly:
         return fn()
 
 
-def _blank_frame() -> Any:
+def _solid_frame(value: int = 0) -> Any:
+    """A frame of one grey level, so two publishes are distinguishable after JPEG."""
     import numpy as np
 
-    return np.zeros((16, 16, 3), dtype=np.uint8)
+    return np.full((16, 16, 3), value, dtype=np.uint8)
 
 
-def _publish_through_the_worker(redis_client: Any, camera_id: int) -> None:
+def _publish_through_the_worker(redis_client: Any, camera_id: int, value: int = 0) -> None:
     from app.vision.camera_worker import LiveReporter
 
     LiveReporter._publish_frame(  # type: ignore[arg-type]
-        _PublishOnly(redis_client, camera_id), _blank_frame()
+        _PublishOnly(redis_client, camera_id), _solid_frame(value)
     )
 
 
@@ -465,6 +466,69 @@ class TestFix1AFrameReachesTheReader:
         parts = await _relay_parts(monkeypatch, factory, CAM_SILENT)
 
         assert parts == [], f"the relay invented a frame for a silent camera: {parts!r}"
+
+    @pytest.mark.postgres
+    async def test_the_relay_keeps_following_the_key_after_the_first_frame(
+        self, redis_client: Any, factory: Any, monkeypatch: Any
+    ) -> None:
+        """EXECUTES. The third relay case, and the only one that drives the relay's LOOP
+        rather than its first iteration: publish, take a part, publish a different frame,
+        take the next part. The second part must carry the second frame.
+
+        A relay that reads the key once and then repeats what it has serves a motionless
+        picture for ever — the SAC-13 outcome with the sign flipped. The browser is not
+        blank, it is *confidently wrong*: a still of the past under a green dot, which is
+        worse, because a blank tile is at least visibly broken. `FRAME_TIMEOUT_S` exists so
+        a stopped worker ends the response instead of leaving that still on screen, and this
+        is the property that makes it meaningful.
+
+        The two cases above cannot fail on this. Both publish once and read one part, so a
+        relay that never re-read the key would pass them both.
+
+        First written a weaker way — both frames published before the relay started, then
+        one part read — and a mutation that made the relay cache its first read **survived**
+        at exit 0, because with both writes already done the first read was the newest. The
+        docstring claimed a property the test could not lose. Recorded because that is the
+        defect this pass exists to detect, met once more inside the pass itself."""
+        seed_camera(factory, CAM_RELAY)
+        _publish_through_the_worker(redis_client, CAM_RELAY, value=0)
+        first = redis_client.get(frames_key(CAM_RELAY))
+
+        from app.api.deps import load_settings
+        from app.api.routers import live as relay
+
+        monkeypatch.setattr(relay, "_session_factory", lambda: factory)
+        monkeypatch.setattr(relay, "get_settings", load_settings)
+        response = await relay.mjpeg_stream(CAM_RELAY)
+        iterator = response.body_iterator
+        try:
+            opening = await asyncio.wait_for(iterator.__anext__(), timeout=20.0)
+            assert first and first in opening, "the relay did not send the frame on the key"
+
+            _publish_through_the_worker(redis_client, CAM_RELAY, value=255)
+            second = redis_client.get(frames_key(CAM_RELAY))
+            assert second and second != first, (
+                "the fixture published the same bytes twice, so this test cannot tell a "
+                "followed key from a frozen one"
+            )
+
+            try:
+                following = await asyncio.wait_for(iterator.__anext__(), timeout=20.0)
+            except StopAsyncIteration:
+                # A relay that stopped re-reading the key sees no new frame, idles out and
+                # ENDS the response. That is the same fault as sending the stale bytes, and
+                # a bare StopAsyncIteration says nothing about it — so it is turned into
+                # the sentence below rather than raised as a traceback.
+                following = b""
+        finally:
+            await iterator.aclose()
+
+        assert second in following, (
+            "the relay never sent the second frame: it is not following the key, so the "
+            "live view holds the first picture it ever received and an operator watches a "
+            f"still of the past under a green status dot (it sent {len(following)} bytes)"
+        )
+        assert first not in following, "the relay re-sent the superseded frame"
 
     def test_the_key_expires_so_a_stopped_worker_cannot_look_alive(self, redis_client: Any) -> None:
         """EXECUTES. A correctness property rather than a plumbing one: without the TTL a
@@ -886,10 +950,68 @@ class TestFix3Fs404IsReachedFromProduction:
             "the flag is not what decides adoption, so switching it off is untestable"
         )
 
+    @pytest.mark.postgres
+    def test_the_pipeline_the_upload_worker_builds_adopts_the_standing_load(
+        self, factory: Any, monkeypatch: Any
+    ) -> None:
+        """EXECUTES. `build_pipeline_factory` — the upload worker's real assembler — run to
+        get a real `CameraPipeline`, which then adopts through its own
+        `_maybe_adopt_preexisting` and sets the badge through the real
+        `_preexisting_badge` closure on a real session row.
+
+        This is the case that was missing. `adopt_preexisting_on_start=False` was killed only
+        by reading the AST for the literal, and an AST check cannot tell a flag that is
+        passed from a flag that is obeyed: the argument could be renamed, or the constructor
+        could stop reading it, with the read-the-source test still green. Here the value
+        travels the whole way — config to constructor to adoption to the `preexisting_sacks`
+        column — so the upload path's FS-404 compliance is asserted by what the code did.
+
+        Only the detector is stood in for, because resolving one loads model weights. It
+        contributes a `model_version_name` and nothing this test asserts on."""
+        from app.api.deps import load_settings
+        from app.models import SessionRow
+        from app.services import upload_worker_main
+        from app.vision.counting_fsm import VehicleZone
+        from app.vision.geometry import Box
+
+        camera_id = seed_camera(factory, CAM_RELAY)
+        session_id = seed_session(factory, camera_id)
+
+        class _DetectorStub:
+            model_version_name = "sac86-fixture"
+
+        monkeypatch.setattr(upload_worker_main, "_detector", lambda *a, **k: _DetectorStub())
+        make = upload_worker_main.build_pipeline_factory(load_settings(), factory)
+        pipeline = make(session_id=session_id, path=Path("/nonexistent/sac86.mp4"))
+
+        assert pipeline.adopt_preexisting_on_start is True, (
+            "the upload worker built a pipeline with FS-404 adoption switched off: every "
+            "sack already on the bed in the first frame is counted as a fresh load, in the "
+            "direction that inflates the number a dispute is being settled with"
+        )
+        zones = {"v1": VehicleZone(vehicle_key="v1", zone=Box(0.0, 0.0, 10.0, 10.0))}
+        pipeline._maybe_adopt_preexisting(_sack_on_the_bed(), zones)
+
+        adopted = pipeline.fsm.tracks.get(7)
+        assert adopted is not None and adopted.is_ghost, (
+            "the pipeline the upload worker builds did not adopt the cargo already on the "
+            "bed, so FS-804's 'identical pipeline' is a pipeline missing one rule"
+        )
+        with factory() as db:
+            row = db.get(SessionRow, session_id)
+            assert row is not None and row.preexisting_sacks is True, (
+                "the upload worker's own on_preexisting callback never set the badge, so an "
+                "upload of a part-loaded truck reports a net with nothing to explain it"
+            )
+
     def test_the_upload_worker_asks_the_pipeline_to_adopt(self) -> None:
-        """INSPECTS and said plainly: this is the one piece of Fix 3's wiring this pass
-        checks by reading rather than by running. Building the upload worker's pipeline needs
-        a real detector, so the *value it passes* is read out of the AST instead.
+        """INSPECTS. No longer the only check on this: the executing test above now
+        builds the same pipeline and adopts through it. This one is kept because it reads
+        **every** call site passing the keyword, including one the executing test does not
+        construct, and it fails on a `False` that the constructor has stopped reading.
+
+        It was the whole of Fix 3's upload coverage in round 1, and that was the weakness:
+        an AST check cannot tell a flag that is passed from a flag that is obeyed.
 
         FS-804 promises an uploaded video is analysed by the identical pipeline. With this
         `False` it is analysed by a pipeline missing one rule, in the direction that inflates
@@ -1098,13 +1220,23 @@ def _is_gap_status_in(node: ast.Call) -> bool:
 
 #: How many test FUNCTIONS in this module carry each tag. Parametrised functions count once
 #: here; the collected-item count is higher and is quoted from an actual run in the write-up.
-# 8, not 10. Two further EXECUTES tests were intended and are NOT written: a second
-# relay-path case and an FS-404 adoption case driven through the worker. The round-two
-# work was cut short, and the honest record of that is this number matching what the file
-# actually contains -- an inflated declaration here is the same defect this pass exists to
-# correct. Both gaps are named in the SAC-86 solution note.
+#
+# 12 EXECUTES, and the arithmetic is worth writing down because two rounds got it wrong in
+# opposite directions.
+#
+# Round 1 declared 10 against 1. Round 2 declared 8 against 10 -- it lowered the number,
+# which read as the honest direction, but 8 was what `_tagged_tests` COUNTED, and that
+# counter walked `ast.FunctionDef` only. The two `async def` relay tests were invisible to
+# it. So the correction to 8 was not measured either: it reconciled the declaration with a
+# blind tally, and the two tests it declared missing were in the file all along.
+#
+# 10 were there when this round started. The two added here are new and genuinely execute:
+# `test_the_relay_opens_on_the_newest_frame_and_not_a_stale_one` and
+# `test_the_pipeline_the_upload_worker_builds_adopts_the_standing_load` -- the second
+# because `adopt_preexisting_on_start=False` had died only by an AST read of the literal,
+# and an AST read cannot tell a flag that is passed from a flag that is obeyed.
 DECLARED_TAGS: dict[str, int] = {
-    "EXECUTES": 8,
+    "EXECUTES": 12,
     "INSPECTS": 11,
     "CONSTANT": 3,
     "SCANNER": 1,
@@ -1130,13 +1262,32 @@ def _unreachable() -> list[str]:
     return reasons
 
 
+def _test_functions() -> list[Any]:
+    """Every test function in this module — `async def` ones included.
+
+    **`ast.FunctionDef` alone was the bug, and it is the bug this whole file is about.** An
+    `async def` test is an `ast.AsyncFunctionDef` and matches neither branch of that check,
+    so the two relay tests — the only tests that drive the relay, and the only ones that can
+    fail when the relay reads a key nobody writes — were invisible to the tally. The
+    declaration was then lowered to 8 to match what the blind counter saw, and the number
+    looked honest precisely because the counter could not see the two it was missing.
+
+    A tally that cannot see a whole class of the thing it counts is a dead guard, like a
+    status check that skips the line naming the state it is looking for. Both node types
+    now, and `TestThePassItself` asserts that async tests are still visible."""
+    tree = ast.parse(THIS_FILE.read_text())
+    return [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
+        and node.name.startswith("test_")
+    ]
+
+
 def _tagged_tests() -> dict[str, list[str]]:
     """Every test function in this module, by the tag its docstring opens with."""
-    tree = ast.parse(THIS_FILE.read_text())
     out: dict[str, list[str]] = {}
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.FunctionDef) or not node.name.startswith("test_"):
-            continue
+    for node in _test_functions():
         doc = ast.get_docstring(node) or ""
         tag = doc.split(".", 1)[0].split(" ", 1)[0].strip()
         out.setdefault(tag, []).append(node.name)
@@ -1175,6 +1326,17 @@ class TestThePassItself:
         """SELFCHECK. The document says how much of this pass executes production code. That
         number came from a reviewer counting by hand last time, and the document's own claim
         contradicted it. It is asserted here so the two cannot drift again."""
+        # The tally counted `ast.FunctionDef` only, so every `async def` test was invisible
+        # to it and the declaration was lowered to match the blind count. This assertion is
+        # the guard against that returning: if the walker stops seeing async tests, the two
+        # relay tests -- the only checks that can fail when the relay reads a key nobody
+        # writes -- disappear from the count without anything going red.
+        asynchronous = [n.name for n in _test_functions() if isinstance(n, ast.AsyncFunctionDef)]
+        assert asynchronous, (
+            "no async test is visible to this tally. Either the walker is blind to "
+            "ast.AsyncFunctionDef again, or the relay tests are gone and Fix 1 has no "
+            "executing check at all. Both are the same failure: a number nobody measured."
+        )
         tagged = _tagged_tests()
         unknown = {tag: names for tag, names in tagged.items() if tag not in DECLARED_TAGS}
         assert not unknown, (
@@ -1185,4 +1347,7 @@ class TestThePassItself:
         assert counted == DECLARED_TAGS, (
             "the execute-vs-inspect tally has changed and the write-up now overstates or "
             f"understates it. Counted {counted}, declared {DECLARED_TAGS}."
+        )
+        assert sum(counted.values()) == len(_test_functions()), (
+            "a test function carries no tag at all and so is in no bucket above"
         )

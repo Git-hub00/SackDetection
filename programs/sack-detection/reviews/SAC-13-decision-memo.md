@@ -78,12 +78,23 @@ Two things were done instead of a fourth round, and neither is a substitute for 
 > would erase the fault instead of recording it.
 >
 > The pass has now been performed — 23 August, against the code as it stands today, not
-> as it stood at SAC-13. Three of the four fixes hold. The fourth turned up a live
-> finding: `BELOW_FLOOR` is in the FS-601 catalogue and no module produces it, so that
-> condition appears on the live banner and never reaches the Alerts queue or history. Ten
-> mutations, ten killed by exit code. The pass is committed as
-> `backend/tests/test_sac13_verification.py` rather than left as a transcript, and two
-> weaknesses inside the pass itself were found by mutating it and are recorded in it.
+> as it stood at SAC-13. Three of the four fixes hold. The fourth holds for three of the
+> codes it covered: `BELOW_FLOOR`, `CAMERA_OFFLINE` and `POOR_VIEW` are in the FS-601
+> catalogue and no module writes an `alerts` row for any of them, so those conditions
+> appear live and never reach the Alerts queue or history. **12 behaviour mutations, 12
+> killed, each by a named test that runs production code.** The pass is committed as
+> `backend/tests/test_sac13_verification.py` rather than left as a transcript.
+>
+> **A correction to this correction, same day (SAC-86 round 2), because it repeated the
+> fault it was written about.** The paragraph above first said "a live finding:
+> `BELOW_FLOOR`" and "ten mutations, ten killed by exit code". Neither was measured. The
+> finding is three codes, not one — the pass's first scanner counted a `Literal[...]`
+> annotation and a dict key as producers — and it is **not new**: all three are already
+> recorded in `SAC-15-round-1.md:50-57`. The mutation figure came from a run in which
+> **one check in twenty-five executed production code** while the write-up said "every
+> check is by execution", and five behaviour-breaking mutations survived at exit 0. Every
+> test in the pass now declares whether it executes or only reads, the file asserts that
+> tally against itself, and the five survivors are killed by named executing tests.
 >
 > **The second:** *"The full CI sequence runs clean"* was never true of CI. SAC-77
 > establishes that every check run on this repository — `main` included — completes in
