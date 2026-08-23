@@ -72,6 +72,54 @@ Two consequences, and they pull in opposite directions:
 09:25 UTC on 23 August and unanswered at the time of writing. Silence is not approval:
 nothing is merged.
 
+### The eight open PRs and what each review round actually found (2026-08-23, 14:50 UTC)
+
+Recorded here because the reviews themselves cannot be recorded on GitHub as approvals
+(the blocker above), so this table is the only place a reader can see that the gate ran.
+Every verdict below was reached by an agent that did not write the code under review.
+
+| PR | Branch | Head | Round | Verdict | The blocker, in one sentence |
+|---|---|---|---|---|---|
+| #21 | `scrub-committed-credentials` | `c4f5c1c` | 5 | **not yet reviewed** | — |
+| #22 | `verify-packaging` | `a53dc84` | 3 | **REQUEST CHANGES** | `well_formed` is a tautology for `KIND_RTSP`, and the round-three commit fixed one row while regressing four against `main`. |
+| #23 | `fs604-alert-surface` | `f6166c8` | 3 | **REQUEST CHANGES** | The new alert identity keys on `draft.vehicle_label`, which is one constant per session, so the deduplication is inert in production. |
+| #24 | `operator-troubleshooting` | `7d8a02d` | — | fix restarting | Previous attempt was killed mid-edit; the partial work is quarantined on `sac89-wip-salvage` rather than discarded. |
+| #26 | `packaging-bundle` | `778e37e` | 2 | **REQUEST CHANGES** | `refuse_secrets` omits `*/.env.*`, so `backend/.env.production` ships inside the bundle, gets written into `MANIFEST.txt`, and `--verify` declares the bundle good. |
+| #27 | `github-completeness-audit-clean` | `a588886` | 2 | **not yet re-reviewed** | — |
+| #28 | `sac86-verification` | `da5a0eb` | 1 | **not yet reviewed** | — |
+| #29 | `sac93-ingest-guard` | `5f70d29` | 1 | **REQUEST CHANGES** | The preflight checks that the mediamtx config *exists* rather than that it *carries credentials*, so a config with no `authInternalUsers` passes at exit 0 while the script prints that credentials are in force. |
+
+Four of those five verdicts share one shape, and it is worth naming because it has now
+appeared in four different subsystems in a single day: **a check that inspects a
+description of a thing rather than the thing itself.** PR #29 checks a file's existence
+and reports on its contents. PR #22 compares a string against itself and calls the
+comparison a proof. PR #23 keys identity on a label that production sets once. PR #26
+writes a manifest that blesses whatever it was handed and then verifies the bundle
+against that manifest. In each case the check passes, the operator is told the thing is
+fine, and the thing is not fine — which is this project's standing review lens: *the
+system produces a wrong or incomplete result and nothing surfaces that fact.*
+
+Two of the five reviews also found a defect **introduced by the commit that fixed the
+previous round**, and this is the more uncomfortable finding. On PR #22 the round-three
+fix tightened one side of a two-sided guard: tightening made the guard fire less often,
+which released more addresses to the fallback, so an operator who mistypes `rtsp://` as
+`rtp://` and selects the phone camera is now told *"the address itself does not need
+changing."* That row was honest on `main` and is wrong on the branch. A fix round is not
+a monotonic improvement, and a round-N review must therefore compare against `main` as
+well as against round N−1 — round three on PR #22 was the first review in this project
+to do that, and it is the only reason the regression was seen at all.
+
+**PR #22 and PR #23 are now on round four, which is past the three-round cap in §12.**
+Both are proceeding on the explicit ground that each round has found a *different*
+defect rather than failing to converge on the same one. If either round-four review
+returns a do-not-merge on the blocker it was launched to fix, the PR is parked with a
+decision memo for the owner instead of a fifth round.
+
+One measurement worth keeping, from PR #26: its round-two review ran the full suite for
+the first time in that PR's life — **2051 passed, 8 skipped, exit 0**, and green again
+under a different random seed — and all five mutations that had survived round one now
+die. So the fix round did work; the blocker it left is a different hole in the same wall.
+
 ### Review record for PR #7
 
 Eight independent reviews ran against this branch, each by an agent that did not write
