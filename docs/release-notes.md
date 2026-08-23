@@ -92,6 +92,217 @@ the two have to be tied together or the check expires silently.**
 
 ---
 
+## v2.0-pilot — packaging for sites that are not this one (SAC-84 … SAC-90)
+
+> **NOT RELEASED. Nothing in this section is merged.** The work is on four branches under
+> independent review (#21, #22, #23, #24) plus two more not yet raised. Two of the four reviews
+> have come back **do not merge**, and were right. This section is written now because the
+> findings are worth recording whether or not the fixes land tonight, and because the version
+> table at the top of this document still reads `1.9-pilot` — it gets bumped when the merges
+> happen, not when the work is done.
+
+Written because the product is being packaged for sites that are not this one, with cameras of
+makes this project has never seen. Every entry below is the same question asked somewhere
+different: **if somebody who has never seen this repository takes it to their own machine and
+their own cameras, what breaks?**
+
+### Two things that were true of every copy of this software
+
+**One site's camera password was committed** in three files, in both its raw and its
+URL-encoded form. It is still in git history — removing it from HEAD does not un-leak it, and
+the camera's password needs changing.
+
+**One site's camera MAC was the DEFAULT** of `--mac` in both `find-camera` twins, which is
+worse than the leak: anybody at any other site who ran the script with no arguments was told
+their camera was not on the network when it was.
+
+`find-camera` now **lists every device that answered** when given no MAC, each with its
+hardware address and its three URLs, and says out loud that not everything listed is a camera.
+That is the first thing somebody with four cameras on a wall and no labels read off actually
+needs; narrowing by MAC is the second step. Every spelling of a MAC is accepted, including
+macOS's abbreviated `0:15:5d:1:2:3` form and a stray leading, trailing or doubled separator.
+
+`push-camera.ps1` no longer defaults its ingest host to one installation's public address. It
+prompts. A default there did not merely fail to find something — it sent the operator's camera
+video to somebody else's server.
+
+### Three wrong answers, each found by running the code rather than reading it
+
+| What it printed | Why |
+|---|---|
+| `OK 192.168.1.20   (80:00:00:48:fe:80)` | A fixed six-octet pattern sliced the first six off a twenty-octet InfiniBand link address and printed the slice beside a real IP — selectable by it, and writable onto a label. A hardware address that does not exist, stated as fact. |
+| `OK 3 device(s) answered on 192.168.137` above three addresses on other subnets | The ARP table belongs to the machine, not to the sweep. Every machine that runs this project has a Docker bridge on 172.17.x, so this was not an edge case. Exit 0, with the not-found advice suppressed because the count was not zero. |
+| `Nothing answered on 192.168.1.1-254.` with the camera right there | A filter dropped every address ending `.255`. On a /23 or a /16 that is an ordinary host — the tool hiding the thing it exists to find, and reading as a dead camera. |
+
+The PowerShell twin was **dead on arrival on any modern Windows**: it set
+`$ErrorActionPreference = "Stop"` and then pinged 254 addresses that are *designed* to fail.
+PowerShell 7.3+ turns a native non-zero exit into a terminating error while "Stop" is in force,
+so the first unanswered address killed the script before the ARP table was ever read. Its own
+sibling script already documents this trap and scopes `Continue` around it.
+
+### A claim that had been repeated for days, and is false
+
+An unencoded `@` in a camera password does **not** break an RTSP URL. Measured:
+
+| password | result |
+|---|---|
+| `Pass@12345` | parses correctly — userinfo splits at the **last** `@` |
+| `Mill/North` | `ValueError: Port could not be cast to integer value as 'Mill'` |
+| `Mill?North` | same |
+| `Mill#North` | same |
+
+`/`, `?` and `#` end the authority; `@` and `:` do not. Encoding is still right, for a
+different reason. The false claim had reached comments, commit messages and a ticket, and is
+corrected in all of them. Separately verified: a URL parser does not percent-decode the
+password it returns — ffmpeg does the decoding, and a Digest `response=` is MD5 over the
+decoded value.
+
+### The gate ledger cited a verification document that was never written
+
+`GATES.md` and the SAC-13 decision memo both linked to
+`programs/sack-detection/reviews/SAC-13-verification.md` and described it as a targeted
+verification pass "including mutation testing where a claim could be proven false".
+`git log --all -- '*SAC-13-verification*'` returns nothing: the file has never existed in any
+branch.
+
+This is the most serious class of defect in this project's own terms, in the artefact that
+exists to prevent it. SAC-13 hit the three-round review cap, and the memo asks a human to
+approve **on the stated basis that the post-round-3 fixes never received an adversarial review
+round** — offering the verification pass as one of the two things done instead. One of those
+two things was never done. Tracked as SAC-86, which asks for the pass to be *performed* and the
+record *corrected*, not for the link to be quietly fixed.
+
+### Analysis throughput is a fixed budget cameras divide
+
+Measured on 4 vCPU with no GPU, three real sources added through the dashboard by clicking.
+The reliable-counting floor is **4.0 fps**.
+
+| Cameras | Categories | per-camera fps | aggregate |
+|---|---|---|---|
+| 1 | all four (the dialog's default) | 1.4 – 1.7 | ~1.6 |
+| 2 | all four | 0.55 / 0.60 | ~1.15 |
+| 3 | all four | 0.55 / **0.09** / 0.50 | ~1.14 |
+| 3 | sacks only | 0.93 / 1.00 / 0.93 | **~2.86** |
+| 1 | sacks only, native 352×288 | 4.07 – 5.31 | ~4.7 |
+
+Going from one camera to three did not raise the total at all. **Three loads ran about forty
+minutes and each counted 0 sacks**, with `session_camera_counts` holding zero rows — not even
+cross-check figures to compare. The detector was demonstrably drawing boxes on sacks; the state
+machine never got two consecutive looks to confirm on.
+
+Two levers, both measured: the dialog ticks all four categories by default, loading a 99 MB
+second model — **+319 ms per frame**, and unticking gave **2.5×**. And native resolution beat
+720p, 4.7 against 3.1.
+
+**On four cores the working configuration is one camera, sacks only, at native resolution.**
+Sizing belongs before installation, not after a shift of zeros.
+
+To the system's credit it never lied about any of it — per-camera banners, `SYSTEM` backlog
+alerts and "nothing is being counted" all fired correctly. One wording gap: *"counts may be
+low"* understates *counted 0 of roughly 40*.
+
+### Half the supported camera kinds could not be added from the only screen that adds cameras
+
+`AddCameraDialog` sent no `kind`, so the API's `RTSP` default applied to everything. Typing a
+phone's address exactly as the dialog's own help text instructs produced:
+
+```
+127.0.0.1:8081 could not be opened: that address has no host in it to dial …
+Check the address as typed
+```
+
+The address is valid. It is valid for `IPWEBCAM`. **The refusal blamed the operator for the one
+thing they got right**, and that — rather than the missing field — was the substance of the
+defect. Reproduced on the deployed system, not only on a branch.
+
+### What is verified, and by what
+
+Every claim above was produced by running something whose output can be quoted. Nothing here
+rests on CI, because **CI has never executed on this repository** — **233** workflow runs at the time of writing, every one
+dead in about four seconds with `created_at == run_started_at` and logs returning 404, on `main`
+as well. Every job reports `failure` with zero steps executed. That is SAC-77 and it needs one
+billing action from a GitHub organisation owner.
+
+Is everything a fresh clone needs actually committed? Checked twice, by two methods sharing no
+code, against a `git archive` extraction of `origin/main` rather than the working tree — the
+working tree carries untracked build output that would make an absent file look present.
+
+**Method A**, every path the tree references: 258 references considered — markdown links,
+compose bind mounts, sourced files, script arguments. One real finding (SAC-86 above). Four
+others examined and recorded as *not* defects so nobody re-investigates them: `ops/mediamtx.yml`
+is gitignored on purpose and guarded by `${MTX_PUBLISH_USER:?}`; `ops/env.example` is a CI
+assertion that the file does *not* exist; `ops/make-ingest-config` is a comment naming a script
+pair without an extension; `ops/bin` is documented as untracked by the script that creates it.
+
+**Method B**, the tree exercised: every committed `.py` compiles; `docker compose config -q`
+validates for the base profile, the `ingest` profile and the GPU file used as an overlay, from
+`.env.example` alone; `frontend/package-lock.json` is present at lockfileVersion 3 with 240
+packages so `npm ci` works; the Alembic chain is a single linear 11-step chain with exactly one
+head; both detectors `config/config.yaml` names are committed; that file carries no secret, and
+MinIO credentials come only from the environment; all 12 third-party import roots are declared.
+
+One trap Method B surfaced: `backend/tests/test_export_parity.py` puts `training/` on
+`sys.path`, so **a deployment bundle that excludes `training/` gets no backend test suite at
+all** — pytest treats the failed import as a collection error, interrupts the run and exits 2,
+so the consequence is not a smaller suite but zero tests. And `training/` is 346 MB of the
+552 MB tracked, so excluding it is exactly what a bundle wants to do. `test_palette_parity.py`
+reaches outside the same way, for `frontend/`.
+
+### Repository size, since it decides what packaging can do
+
+| | Size | Files |
+|---|---|---|
+| `training/` | 346.4 MB | 8,818 |
+| `models/` | 200.9 MB | 12 |
+| `backend/` | 2.4 MB | 153 |
+| everything else | ~1.9 MB | 135 |
+| **tracked total** | **551.6 MB** | **9,118** |
+
+`models/` is committed on purpose and `models/README.md` records why per file: without the
+weights a fresh clone starts a stack whose detector has nothing to load, and "counts nothing"
+becomes indistinguishable from "not set up yet".
+
+### The pilot deployment
+
+Healthy, and fourteen commits behind. Running `aeefb5d`; frontend image built 21 August. Four
+of the missing commits change what the operator sees or whether counting works at all —
+including the one that makes a traced truck bed take effect without restarting the worker.
+Tracked as SAC-90; a redeploy restarts the stack and drops the live publish, so the owner picks
+the moment.
+
+Counting itself works there. Load 23 counted 10 sacks over 135 seconds with a per-camera figure
+and one crossing declined at confidence 0.52 rather than guessed. But the alert table holds
+**7 red `SYSTEM` alerts** — *"Event write failed — count unchanged: session is not open"* — with
+nothing in the dashboard saying so.
+
+**How many sacks that is, is unknown, and an earlier version of this line said seven.** The
+retry queue re-attempts every queued draft once per frame and the alert has no throttle, so one
+lost sack can raise one row per frame; six of these rows fall inside 69 seconds on one session,
+which is the retry pattern rather than six sacks. `extra` is `null` on every row, so the field
+that would carry the track id and settle it was never populated. The honest reading is **between
+2 and 7 lost sacks, and the stored data cannot say which** — tracked as SAC-91.
+
+Port 1935 is internet-facing and being scanned: five distinct hosts in 24 hours, one probing six
+times in 47 seconds with malformed handshakes. All failed; the publish password is the only
+thing stopping them. Risk R-06 is no longer theoretical.
+
+### On method
+
+Four PRs went out for independent review in parallel. Between them the reviewers ran 33
+mutations of their own choosing against code that already had a green suite, and **15 survived**
+— fifteen ways to break the product that the tests could not detect. Nine shared one shape:
+
+> the assertion checked that a string was **present**, when the defect was in the value that
+> string was built from. `assert f"@{ip}:554" in output` passes with the port changed to 5544,
+> with the camera user emptied, and with the wrong stream path.
+
+Both "rule not instance" tests were defeated mechanically — one matched double-quoted literals
+only, so re-adding the same value in single quotes reinstated the defect with the suite green;
+the other was parametrized over two of the four scripts, which is how one of them kept its
+default. And a rule that forbade *routable* host defaults still allowed a documentation address,
+which exposed the rule as the wrong rule: the defect was never "the default is a real address",
+it was "there is a default".
+
 ## v1.9-pilot — the zero stops blaming a truck it threw away itself (SAC-78)
 
 One change, and it is a correction to something the system was *saying* rather than to
