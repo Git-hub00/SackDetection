@@ -260,12 +260,18 @@ def run_package_ps1(
     )
 
 
-def twin_verify(twin: str, target: Path) -> subprocess.CompletedProcess[str]:
+def twin_verify(twin: str, target: Path | str) -> subprocess.CompletedProcess[str]:
     """`--verify DIR` on one twin, `-Verify DIR` on the other. The flags are spelled
-    differently; what they have to detect is identical, which is the point."""
+    differently; what they have to detect is identical, which is the point.
+
+    `Path | str`, not `Path`, and that is load-bearing: `str(Path("/a/b/")) == "/a/b"`, so a
+    caller wanting to hand the script a trailing separator cannot route it through `Path`.
+    A mutation of the trailing-slash fix SURVIVED against a version of this helper that took
+    only `Path` — the test believed it was passing `bundle/` and was passing `bundle`."""
+    arg = target if isinstance(target, str) else str(target)
     if twin == "sh":
-        return run_package("--verify", str(target))
-    return run_package_ps1("-Verify", str(target))
+        return run_package("--verify", arg)
+    return run_package_ps1("-Verify", arg)
 
 
 def twin_build(
@@ -945,7 +951,7 @@ class TestVerifyActuallyDetectsDamage:
         it lands on is the stranger at the far end who re-transfers 169 MB and gets the
         identical answer."""
         copy = self._copy(bundle, tmp_path)
-        done = twin_verify(twin, Path(str(copy) + "/"))
+        done = twin_verify(twin, f"{copy}/")
         out = done.stdout + done.stderr
         assert done.returncode == 0, f"{twin} failed on a trailing slash:\n{out}"
         assert "UNLISTED" not in out, f"{twin} reported phantom unlisted files:\n{out}"
