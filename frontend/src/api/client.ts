@@ -54,6 +54,18 @@ export interface SessionSummary {
   last_count_at: string | null
   alert_count: number
   unreviewed_alert_count: number
+  /**
+   * FS-305. The server's sentence saying a count on this load could not be saved, so the
+   * total is lower than what was counted — or `null` when there is nothing to say.
+   *
+   * Rendered VERBATIM, for the reason `Caveats.tsx` and `CameraBanners.tsx` give: the
+   * words are the value, and a second version of them here would give the mill two
+   * accounts of one fact and the count sheet a third.
+   *
+   * `null` on every clean load, which is the load-bearing half. A page that marks every
+   * load trains the mill to scroll past the mark.
+   */
+  count_integrity: string | null
   /** Some window of this session went unwatched — the count may be incomplete. */
   has_unverified_gap: boolean
   /**
@@ -107,8 +119,19 @@ export interface Alert {
   session_id: number | null
   camera_id: number | null
   code: string
+  /**
+   * `red` or `orange`, from the FS-601 catalogue.
+   *
+   * **Two values, and they cannot say everything that matters.** `CAMERA_OFFLINE` and a
+   * failed count write are both `red`, and they are not the same claim: one says sacks
+   * may have gone unseen, the other says a sack WAS seen and its total is short. The
+   * distinction lives in `code` and in `message`, never in this field — so nothing here
+   * may treat red as one meaning.
+   */
   severity: string
   message: string
+  /** The FS-601 catalogue's heading for `code`, built server-side. Rendered verbatim. */
+  banner: string
   started_at: string
   ended_at: string | null
   evidence_asset_id: number | null
@@ -744,7 +767,21 @@ export type LiveMessage =
       ts: string
     }
   | { t: 'session'; session_id: number; status: SessionStatus }
-  | { t: 'alert'; id: number; code: string; severity: string; camera_id: number | null; session_id: number | null }
+  // `event` is what the server calls this: `opened` for a new incident, `updated` when an
+  // open one's text changed (a disk going from "will stop at 95%" to "has STOPPED"), and
+  // `closed` when the condition ended. All three change what the banner strip should be
+  // showing, which is why the consumer refetches on any of them rather than only on
+  // `opened` — a banner that will not clear is as misleading as one that never appeared.
+  | {
+      t: 'alert'
+      event?: 'opened' | 'updated' | 'closed'
+      id: number
+      code: string
+      severity: string
+      message?: string
+      camera_id: number | null
+      session_id: number | null
+    }
   | { t: 'camera'; camera_id: number; status: CameraStatus; analysis_fps?: number }
   | { t: 'upload'; upload_id: number; status: string; progress: number; eta_seconds: number | null }
 

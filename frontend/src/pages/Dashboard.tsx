@@ -8,11 +8,17 @@
  *
  * **When nothing is being counted there is no live section at all** — not an empty card,
  * not a placeholder. An empty state where a picture should be is a thing to scroll past.
+ *
+ * FS-602's banner strip sits above all of it, because a condition that is true right now
+ * changes how to read every figure below it. It is above the running loads and not beside
+ * them for a reason: a camera that is offline affects a load whether or not that load has a
+ * card on this screen, and a storage alert is about the site rather than any truck.
  */
 
 import { useCallback, useRef } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { api } from '../api/client'
+import { AlertBanners } from '../components/AlertBanners'
 import { BarChart } from '../components/BarChart'
 import { LiveLoadCard } from '../components/LiveLoadCard'
 import { CountingPill } from '../components/CountingPill'
@@ -21,6 +27,7 @@ import { LoadActionDialogs, finishedWords, useLoadActions } from '../components/
 import { Btn, Card, CardBody, CardHead, EmptyBecause, Pill, Stat } from '../components/ui'
 import { useToast } from '../components/Toast'
 import { isoDayShort, figure, hhmm, loadCount, nfmt, plural } from '../format'
+import { useActiveAlerts } from '../hooks/useAlerts'
 import { useCameras } from '../hooks/useCameras'
 import { useFetch, useInterval } from '../hooks/useFetch'
 import { REFETCH_THROTTLE_MS, useRunningLoads } from '../hooks/useLoads'
@@ -44,6 +51,7 @@ export function Dashboard() {
     [resyncKey],
   )
   const running = useRunningLoads()
+  const active = useActiveAlerts()
 
   // The day total includes the load being counted, so it has to move with it. A figure
   // frozen at the value it had when the page was drawn sits inches from a live count that
@@ -94,6 +102,11 @@ export function Dashboard() {
           <Btn onClick={() => navigate('/cameras')}>Cameras</Btn>
         </div>
       </div>
+
+      {/* Above the figures, not under them. `error` is passed rather than swallowed: an
+          empty strip is a claim that nothing is wrong, and that claim must not be made on
+          the strength of a request that failed. */}
+      <AlertBanners alerts={active.data ?? []} error={active.error} />
 
       {running.loads.map((load) => (
         <LiveLoadCard

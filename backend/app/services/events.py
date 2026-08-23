@@ -24,6 +24,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.models import Alert, CountEvent, SessionRow
+from app.services.count_integrity import COUNT_WRITE_FAULT
 from app.services.counts import (
     final_count_sql,
     record_camera_count,
@@ -418,7 +419,24 @@ class EventCommitter(CommitSink):
                         # not an ongoing condition. Left open, every transient blip
                         # added a red banner that nothing could ever clear, and a run
                         # of them buried the conditions that were still true.
+                        #
+                        # This is also why a banner strip cannot be the surface for
+                        # this fault: FS-602 renders `ended_at IS NULL`, so this row
+                        # is invisible there by design. It reaches a person through
+                        # the load's own page (`count_integrity`) and the FS-604
+                        # review queue, which is what `unreviewed` is for.
                         ended_at=draft.ts,
+                        # The structural marker `count_integrity` keys on, so the
+                        # load's sentence does not depend on parsing the message
+                        # above. `type` and `track_id` are here because a reviewer
+                        # reading the queue needs to know WHICH count went missing,
+                        # and this row is the only record of it — the event never
+                        # landed, so there is nothing in `count_events` to join to.
+                        extra={
+                            "fault": COUNT_WRITE_FAULT,
+                            "event_type": str(draft.type),
+                            "track_id": draft.track_id,
+                        },
                     )
                 )
                 session.commit()

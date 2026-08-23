@@ -581,3 +581,71 @@ a.nav-item,a.btn,a.linklike{text-decoration:none}
 .card-body.topline{border-top:1px solid var(--border)}
 /* Consecutive rows in a card, ruled between rather than around. */
 .ruled + .ruled{border-top:1px solid var(--border)}
+
+/* ============================================================
+   FS-602's banner strip.
+
+   The prototype has no banner, so these are React-shell rules like
+   the block above — and the colours are not invented here either.
+   `docs/ux-design.md` §2 fixes the two severity tokens the FSD's
+   alert catalogue uses:
+
+     status-critical (red)  #dc2626 — CAMERA_OFFLINE, MISSING_VIDEO,
+                                      STORAGE/SYSTEM
+     status-warn (orange)   #ea580c — UNCERTAIN_*, POOR_VIEW,
+                                      BELOW_FLOOR
+
+   `--warn` already exists for the orange PILL and is a text colour
+   picked for contrast on a pale chip; a banner is a filled band, so
+   it needs the band's own pair. The dark values are the same hues
+   lifted for contrast on a dark ground, derived the way `--warn`'s
+   dark value was — the light hue is the source, and the ground
+   decides how far it moves.
+
+   `--unknown` is not decoration: a severity the client does not
+   recognise must not be painted as either of the two it knows.
+   Rendering an unrated condition in the soft colour is exactly the
+   mistake `AlertService.spec_for` refuses on the way in.
+   ============================================================ */
+:root{
+  --danger:#b3261e; --danger-bg:#fdeceb; --danger-edge:#dc2626;
+  --caution:#a2450d; --caution-bg:#fdf0e6; --caution-edge:#ea580c;
+}
+[data-theme="dark"]{
+  --danger:#ff9a92; --danger-bg:#2c1615; --danger-edge:#dc2626;
+  --caution:#f0a86a; --caution-bg:#2b1a10; --caution-edge:#ea580c;
+}
+/* Stacked, newest on top, with the strip itself carrying the gap so a single banner
+   sits exactly where the first of five would. */
+.banners{display:grid;gap:var(--s2);margin-bottom:var(--s4)}
+.banner{
+  display:flex;gap:var(--s3);align-items:flex-start;padding:10px var(--s4);
+  border-radius:var(--r);font-size:var(--sm);border:1px solid transparent;
+  /* The left edge is the severity at a glance from across an office, which is the
+     distance a mill dashboard is read from. */
+  border-left-width:4px
+}
+/* An OUTLINED disc, not a filled one. `background:currentColor` with `color` set on the
+   same element resolves both against the same value — measured in Chromium: a white glyph
+   on a white disc, an empty circle where the severity mark should be. The ring inherits
+   the banner's colour instead, so the mark is legible on either ground and there is still
+   a non-colour signal (`!` vs `?`) as `ux-design.md` §7 requires. */
+.banner-mark{
+  flex:none;width:18px;height:18px;border-radius:50%;display:flex;align-items:center;
+  justify-content:center;font-weight:var(--w-semi);font-size:var(--xs);line-height:1;
+  border:1.5px solid currentColor;background:transparent;color:inherit
+}
+/* `grid` so the heading and the detail sentence stack rather than running together as
+   one sentence — the same reason `.stack-notes` is a grid. */
+.banner-text{display:grid;gap:2px;min-width:0}
+.banner-detail{color:inherit;opacity:.85;overflow-wrap:anywhere}
+.banner--red{color:var(--danger);background:var(--danger-bg);border-left-color:var(--danger-edge)}
+.banner--orange{color:var(--caution);background:var(--caution-bg);border-left-color:var(--caution-edge)}
+.banner--unknown{color:var(--text-muted);background:var(--n100);border-left-color:var(--border-strong)}
+/* The count-integrity sentence on a load, and the pill on its row. Not a banner: it is a
+   fact about a finished load rather than a condition that is true now, and it sits under
+   the figure it is about in the furniture the other caveats use. It is the one caveat that
+   earns the severity colour, because it is the only one that says the number above it is
+   WRONG rather than saying what the number does not cover. */
+.stat-note.short-count{color:var(--danger);font-weight:var(--w-med)}
+.pill--short{color:var(--danger);background:var(--danger-bg)}

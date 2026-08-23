@@ -17,7 +17,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, model_validator
 
 
 def _selection_list(value: object) -> object:
@@ -300,6 +300,17 @@ class AlertOut(Model):
     code: str
     severity: str
     message: str
+    #: The FS-601 catalogue's heading for this code — the words FS-602's table quotes,
+    #: built server-side for the reason `CameraOut.banners` is: every surface then says
+    #: the same thing about the same condition, and the browser cannot hold a second,
+    #: staler copy of the catalogue. `message` is this row's own detail underneath it.
+    #:
+    #: Empty for a code the catalogue does not know rather than raising: an alert row is
+    #: a record of something that went wrong, and refusing to serve the whole list
+    #: because one row has an unrecognised code would take away every OTHER diagnosis on
+    #: the screen. `AlertService.spec_for` already refuses unknown codes on the way IN,
+    #: which is where a typo can still be fixed.
+    banner: str = ""
     started_at: datetime
     ended_at: datetime | None = None
     evidence_asset_id: int | None = None
@@ -310,6 +321,27 @@ class AlertOut(Model):
     #: reaches the reviewer looking complete, which is the BR-19 claim it exists to
     #: prevent.
     extra: dict | None = None
+
+    @model_validator(mode="after")
+    def _fill_banner(self) -> AlertOut:
+        """Look the FS-601 heading up from `code`, unless a caller supplied one.
+
+        On the model rather than at the four `AlertOut.model_validate` call sites. A fifth
+        site added later would otherwise ship `banner: ""` and the banner strip would
+        render a blank line — the shape of failure this whole change exists to close, one
+        layer in. Here it cannot be forgotten.
+
+        The import is function-local for the reason `camera_worker.build_pipeline`'s are:
+        this module is otherwise pure pydantic, and importing a service at module scope
+        would pull the ORM in behind it wherever a schema is imported.
+        """
+        if not self.banner:
+            from app.services.alerts import CATALOGUE
+
+            spec = CATALOGUE.get(self.code)
+            if spec is not None:
+                self.banner = spec.banner
+        return self
 
 
 class GapOut(Model):
@@ -382,6 +414,22 @@ class SessionSummary(Model):
     #: without a second request per session (FS-706).
     alert_count: int = 0
     unreviewed_alert_count: int = 0
+    #: FS-305 · the load's own count-integrity sentence, or NULL when there is nothing to
+    #: say. Composed by `services.count_integrity` from this load's SYSTEM alerts.
+    #:
+    #: **On the LIST payload and not only the detail one**, and that placement is the
+    #: point. `Caveats.tsx` records the gap it closes: the two coverage flags travel on
+    #: the list precisely so a day of loads can be scanned without opening each one, and
+    #: `notes` — which carries the comparable facts — is detail-only, so a row in the
+    #: table cannot know. A load whose total is short by one deserves the stronger of
+    #: those two treatments, not the weaker: somebody scanning yesterday's loads for the
+    #: one that disagrees with the weighbridge is the person this field is for.
+    #:
+    #: Derived, so no migration and no column: it is read from the `alerts` rows that
+    #: already exist, by the same one grouped query `alert_count` uses. A stored column
+    #: would be a second copy of a fact the alerts table already holds, and the two would
+    #: eventually disagree about whether a load is short.
+    count_integrity: str | None = None
     #: Whether any window of this session went unwatched (FS-1103/BR-19). A history
     #: row for an incomplete count must not look identical to a clean one, and the
     #: flag has to travel with the LIST payload — an operator scanning a day of loads

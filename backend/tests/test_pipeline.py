@@ -339,6 +339,30 @@ class FailingSink:
         return CommitResult(status="failed")
 
 
+class FailAndThenDuplicateSink:
+    """Refuses the first draft, then claims every draft is already stored.
+
+    The shape a dropped connection leaves behind: the write landed, the caller saw a
+    failure, the draft went on FSD §13's retry queue, and the replay hits the dedup
+    constraint. `EventCommitter` answers `duplicate` for exactly this.
+    """
+
+    commits_events = True
+
+    def __init__(self) -> None:
+        self.attempts: list[Any] = []
+        self.failures = 0
+
+    def commit(self, draft: Any):
+        from app.services.events import CommitResult
+
+        self.attempts.append(draft)
+        if self.failures == 0:
+            self.failures += 1
+            return CommitResult(status="failed")
+        return CommitResult(status="duplicate")
+
+
 class DuplicateSink:
     """A committing sink that claims every event is already stored."""
 
@@ -497,6 +521,39 @@ class TestCommitFailureIsNotForgotten:
         result = pipeline.run()
         assert result.commit_failures > 0
         assert all(r.status == "failed" for r in result.commit_results)
+
+    def test_a_retried_draft_that_was_already_durable_does_not_move_the_count(
+        self, tmp_path: Path, factory: Any
+    ) -> None:
+        """The half of retry safety the database cannot enforce.
+
+        FS-304's UNIQUE is what stops a replay committing twice, and `test_alert_surface.py`
+        proves that against real PostgreSQL. But the burned-in NET is a SECOND counter,
+        carried in this process and advanced from each outcome — so a drain that treated
+        `duplicate` as one more sack would draw a total one too high over the video, which
+        is the evidence an operator shows at the gate.
+
+        A double count is the one error nothing downstream can detect: a total that is too
+        high has no alert, no note and no gap to explain it. So the claim "the retry is
+        safe" has to hold for both counters, and this is the one a mutation reached — adding
+        `loaded += 1` to the duplicate branch broke no test in the suite.
+        """
+        sink = FailAndThenDuplicateSink()
+        pipeline, session_id, _ = _build(scenarios.CLEAN_LOAD, tmp_path, factory, sink=sink)
+        result = pipeline.run()
+
+        assert sink.failures == 1, "one draft was refused, so one was queued"
+        assert result.retries_succeeded >= 1, "and the queue re-attempted it"
+        assert _durable_counts(factory, session_id) == (0, 0), "this sink stores nothing"
+        # The pipeline's own counter must agree with the database, not with how many times
+        # it asked. `_counters` is what `OverlayInput.net` is drawn from and there is no
+        # public reader for it; reaching in is deliberate rather than widening the
+        # production surface for a test. `opening_counters` is (0, 0) here, so a duplicate
+        # counted as a commit shows up directly as a non-zero NET over an empty session.
+        loaded, removed = pipeline._counters  # noqa: SLF001
+        assert (loaded, removed) == (0, 0), (
+            f"a replay of an already-durable draft moved the burned-in count to {loaded - removed}"
+        )
 
     def test_a_duplicate_from_a_committing_sink_is_reported(
         self, tmp_path: Path, factory: Any

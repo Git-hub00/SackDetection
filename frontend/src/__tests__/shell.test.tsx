@@ -47,17 +47,22 @@ const base = (over: Record<string, unknown> = {}) => ({
 })
 
 describe('the rail', () => {
-  it('offers the four screens, in two groups', async () => {
+  it('offers the five screens, in two groups', async () => {
     api = fakeApi(base())
     mount(<App />)
     const rail = document.querySelector('.rail') as HTMLElement
     expect(within(rail).getByText('Counting')).toBeInTheDocument()
     expect(within(rail).getByText('Setup')).toBeInTheDocument()
     const items = [...rail.querySelectorAll('.nav-item')].map((n) => n.textContent?.trim())
-    expect(items?.length).toBe(4)
+    // Five since FS-604's review queue joined them: Dashboard, Cameras, Loads, Alerts,
+    // Settings. Alerts is FS-701's screen 5 and the only consumer the alert queue has.
+    expect(items?.length).toBe(5)
     expect(items.some((t) => t?.startsWith('▤ Dashboard'))).toBe(true)
+    expect(items.some((t) => t?.startsWith('⚠ Alerts'))).toBe(true)
     expect(items.some((t) => t?.startsWith('⚙ Settings'))).toBe(true)
-    await waitFor(() => expect(rail.querySelectorAll('.nav-count')).toHaveLength(2))
+    // Three counts now: cameras, loads, and the unreviewed queue — which shows its 0
+    // rather than withholding it, because "nothing to look at" is a fact worth stating.
+    await waitFor(() => expect(rail.querySelectorAll('.nav-count')).toHaveLength(3))
   })
 
   it('counts the cameras and the loads beside their names', async () => {
@@ -357,13 +362,45 @@ describe('starting and finishing a load, from the dashboard', () => {
 })
 
 describe('what the shell never shows', () => {
-  it('has no banner strip, no storage badge and no model name', async () => {
+  it('has no storage badge and no model name', async () => {
     api = fakeApi(base())
     const { view } = mount(<App />)
     await screen.findByRole('heading', { name: 'Dashboard' })
     const words = (view.container.textContent ?? '').toLowerCase()
-    for (const banned of ['model', 'accuracy', 'bring-up', 'calibrat', 'storage', 'alert'])
+    // The withdrawn interface, and it is still withdrawn: the detector picker, every
+    // accuracy figure, the bring-up warning, the calibration editor and the storage meter
+    // were taken out of the UI on instruction (see `docs/release-notes.md`), and this is
+    // what stops one of them coming back through a neighbouring change.
+    //
+    // `alert` USED TO BE ON THIS LIST and is not any more. It was never a withdrawn
+    // feature: FS-601's alert row survived SAC-57 explicitly ("The alert ROW stays, and
+    // this is deliberate"), the queue is FS-604 and the rail item is FS-701's screen 5.
+    // It was on the list because at the time nothing in `src/` fetched `/api/alerts` at
+    // all — so this assertion was describing an absence rather than protecting a decision,
+    // and it would have failed the moment the missing consumer was written. Which it did.
+    for (const banned of ['model', 'accuracy', 'bring-up', 'calibrat', 'storage'])
       expect(words).not.toContain(banned)
+    // FS-602's strip is `role="status"`, deliberately not `role="alert"`: a banner that
+    // persists for as long as a condition is true must not interrupt a screen reader
+    // mid-sentence every time the list is re-read.
     expect(view.container.querySelector('[role="alert"]')).toBeNull()
+  })
+
+  it('says nothing about alerts when there are none', async () => {
+    // The other half of the assertion that was removed above, kept as its own test rather
+    // than lost with it. A quiet mill must not gain a banner, a badge with a message in it,
+    // or any sentence about alerts beyond the rail item's own name and its zero. The old
+    // blanket ban could not express this, because it could not tell the rail item from a
+    // banner.
+    api = fakeApi(base({ '/api/alerts': [] }))
+    const { view } = mount(<App />)
+    await screen.findByRole('heading', { name: 'Dashboard' })
+    expect(view.container.querySelector('.banners')).toBeNull()
+    expect(view.container.querySelector('.banner')).toBeNull()
+    const rail = document.querySelector('.rail') as HTMLElement
+    const alerts = within(rail).getByRole('link', { name: /Alerts/ })
+    // The rail item and its zero, and nothing else. `0` is the honest answer for a quiet
+    // mill; `null` would be the answer if the queue could not be read.
+    await waitFor(() => expect(alerts.textContent?.trim()).toBe('⚠ Alerts0'))
   })
 })

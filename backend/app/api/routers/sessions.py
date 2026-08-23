@@ -54,6 +54,7 @@ from app.schemas.api import (
     SessionStartIn,
     SessionSummary,
 )
+from app.services import count_integrity
 from app.services.counts import (
     SACK_EVENT_COLUMN,
     LoadCount,
@@ -162,6 +163,7 @@ def list_sessions(
     )
     ids = [row.id for row in rows]
     counts = _alert_counts(db, ids)
+    integrity = _count_integrity(db, ids)
     unverified = _unverified_sessions(db, ids)
     # SAC-67. One query for the page's per-camera tallies, then the resolution in Python —
     # the SAME function the detail endpoint calls, so a row in the table and the page it
@@ -171,6 +173,7 @@ def list_sessions(
     for row in rows:
         summary = SessionSummary.model_validate(_CountedLoad(row, resolved[int(row.id)].count))
         summary.alert_count, summary.unreviewed_alert_count = counts.get(row.id, (0, 0))
+        summary.count_integrity = integrity.get(row.id)
         summary.has_unverified_gap = row.id in unverified
         items.append(summary)
     return SessionPage(items=items, page=Page(total=int(total), page=page, per_page=per_page))
@@ -219,6 +222,50 @@ def _alert_counts(db: Session, session_ids: list[int]) -> dict[int, tuple[int, i
         .group_by(Alert.session_id)
     ).all()
     return {int(sid): (int(total), int(unreviewed)) for sid, total, unreviewed in rows if sid}
+
+
+def _count_integrity(db: Session, session_ids: list[int]) -> dict[int, str]:
+    """The count-integrity sentence per session, for the sessions that have one.
+
+    FS-305. A count that was decided and could not be written leaves the load's total
+    lower than what the cameras counted, and until this existed no screen said so — the
+    row was written, `GET /api/alerts` served it, and nothing read it.
+
+    One query for the whole page, like `_alert_counts` above and for the same reason: the
+    History screen shows a page of loads and a per-row query there is the difference
+    between a page that loads and one that times out on a year of them.
+
+    The SQL narrows to SYSTEM to keep the result small — a History page of 50 loads with
+    uncertainties on them would otherwise load every one of those rows to throw them away.
+    It is deliberately **not** the correctness guard, and a mutation says so: removing this
+    `where` breaks no test, because `count_integrity.is_count_write_failure` checks the code
+    again in Python and that check is what the tests pin. The doubled guard is the pattern
+    `counting_region.py` states in its case 4 — the belt is here because the braces are one
+    edit from being cut — and naming which of the two is load-bearing is the point of
+    writing it down.
+
+    What the correctness guard buys: a load's uncertainties never reach this sentence. Those
+    say an event inside the count is doubtful; this says the count is short. Collapsing them
+    would put "check the weighbridge" on every ambiguous crossing, and a mark on every load
+    is worth exactly what no mark is worth.
+    """
+    if not session_ids:
+        return {}
+    rows = (
+        db.execute(select(Alert).where(Alert.session_id.in_(session_ids), Alert.code == "SYSTEM"))
+        .scalars()
+        .all()
+    )
+    grouped: dict[int, list[Alert]] = {}
+    for row in rows:
+        if row.session_id is not None:
+            grouped.setdefault(int(row.session_id), []).append(row)
+    found = {}
+    for session_id, alerts in grouped.items():
+        said = count_integrity.sentence(alerts)
+        if said is not None:
+            found[session_id] = said
+    return found
 
 
 def _event_out(event: CountEvent) -> CountEventOut:
@@ -313,6 +360,11 @@ def _session_detail(db: Session, row: SessionRow) -> SessionDetail:
     )
     total, unreviewed = _alert_counts(db, [session_id]).get(session_id, (0, 0))
     detail.alert_count, detail.unreviewed_alert_count = total, unreviewed
+    # Through the same function the list endpoint calls, not a second derivation here. A
+    # row in the loads table and the page it opens saying different things about whether
+    # one load's total is short is the fault SAC-67 spent a ticket on for the count
+    # itself; there is no reason to rebuild it for this.
+    detail.count_integrity = _count_integrity(db, [session_id]).get(session_id)
     # LOAD and REMOVE only, and the filter is load-bearing rather than tidy.
     #
     # `count_events` also holds HUMAN, VEHICLE and ANIMAL rows — one per individual, written

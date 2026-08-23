@@ -104,6 +104,51 @@ export const FLAGGED_EVENT_NOTE_KINDS = [
   'COUNTS_FLAGGED_AS_DOUBTFUL',
 ]
 
+/**
+ * The fifth fact, and the only one that says the number is WRONG rather than saying what it
+ * does not cover — FS-305.
+ *
+ * A sack crossed, the FSM decided it, and the `count_events` insert failed. The count is
+ * short by it. Everything that should have said so existed: a red SYSTEM alert row, served
+ * by `GET /api/alerts` and carried on `SessionDetail.alerts` — and **nothing in the browser
+ * fetched either**, so the sack was counted, the total was low, and the figure an operator
+ * acted on looked exactly like a figure that was right. Of every failure in this product
+ * that is the one ranked worst, because nobody goes looking for a wrong number that does not
+ * announce itself.
+ *
+ * ## Why this one is red when the four above it are not
+ *
+ * The rule at the top of this file — "No red, no banner, no exclamation, and nothing about
+ * how wrong the number might be" — was written against a **precision figure and a quality
+ * badge**: a judgement about how good the counting is. A gap and a pre-loaded truck are
+ * facts about what was watched, and they belong in the ordinary voice because the number
+ * they sit under is still a measurement of what the cameras saw.
+ *
+ * This is not that. The cameras saw the sack, the system decided it, and then lost it. The
+ * total is not a complete measurement of what was observed — it is smaller than what was
+ * observed, by a known mechanism. FS-601 rates that `red` and `ux-design.md` §1.3 requires
+ * degradation to carry a persistent visual marker, so it gets the severity colour the alert
+ * itself has. It is the only caveat that does, and no other may take it: a colour that means
+ * "this number is wrong" and is also used for "have a look at this" means neither.
+ *
+ * ## The words, and the silence
+ *
+ * The sentence is the server's, verbatim (`app/services/count_integrity.py`), for the reason
+ * every other sentence on this page is: two versions of one fact is worse than one.
+ *
+ * `null` on every clean load, and that is the load-bearing half. Not "0 counts were lost",
+ * not a green tick. A page that marks every load trains the mill to scroll past the mark,
+ * and then the one that matters is invisible for the same reason it was before.
+ */
+export const SHORT_COUNT_SHORT = 'total may be short'
+
+/** Full sentence, for a load's own page. */
+export function CountIntegrity({ load }: { load: SessionSummary }) {
+  const said = load.count_integrity
+  if (said === null || said.trim() === '') return null
+  return <span className="stat-note short-count">{said}</span>
+}
+
 export const countNotes = (load: SessionDetail): SessionNote[] =>
   (load.notes ?? []).filter(
     (note) => COUNT_NOTE_KINDS.includes(note.kind) && note.message.trim() !== '',
@@ -183,9 +228,21 @@ export function FlaggedCountNotes({ load }: { load: SessionDetail }) {
  * on the list payload.
  */
 export function LoadCaveatPills({ load }: { load: SessionSummary }) {
-  if (!hasCaveats(load)) return null
+  // The short-count pill is outside `hasCaveats` on purpose: that helper is the two
+  // coverage flags, and widening it would put this pill through a predicate whose name
+  // says something else. A load can be short with neither flag set.
+  if (!hasCaveats(load) && load.count_integrity === null) return null
   return (
     <>
+      {/* First, and the only red one. A row whose total is known to be lower than what was
+          counted must not be scannable as a clean row — somebody looking for the load that
+          disagrees with the weighbridge is exactly who this pill is for. */}
+      {load.count_integrity !== null && (
+        <>
+          {' '}
+          <Pill tone="short">{SHORT_COUNT_SHORT}</Pill>
+        </>
+      )}
       {load.has_unverified_gap && (
         <>
           {' '}

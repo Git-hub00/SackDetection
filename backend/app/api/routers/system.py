@@ -13,6 +13,7 @@ Two things here are load-bearing rather than plumbing:
 
 from __future__ import annotations
 
+import json
 import shutil
 from datetime import UTC, datetime
 from pathlib import Path
@@ -900,7 +901,9 @@ def list_alerts(
 
 
 @alerts_router.post("/{alert_id}/review", response_model=AlertOut)
-def review_alert(alert_id: int, db: Session = DbSession) -> AlertOut:
+def review_alert(
+    alert_id: int, db: Session = DbSession, settings: Settings = AppSettings
+) -> AlertOut:
     row = db.get(Alert, alert_id)
     if row is None:
         raise HTTPException(status_code=404, detail="alert not found")
@@ -908,7 +911,49 @@ def review_alert(alert_id: int, db: Session = DbSession) -> AlertOut:
         row.reviewed_at = datetime.now(UTC)
         db.commit()
         db.refresh(row)
+        _announce_review(settings, row)
     return AlertOut.model_validate(row)
+
+
+def _announce_review(settings: Settings, row: Alert) -> None:
+    """Tell every open dashboard that this row has left the FS-604 queue.
+
+    `open_alert` and `close_alert` publish; this did not, so the queue's own count went
+    stale on every screen the moment somebody ticked a row. Measured in a browser: the
+    rail badge read 3 while the list under it showed 2 — two answers to one question with
+    nothing to say which was current, which is the fault this product keeps correcting.
+
+    `event: "reviewed"` rather than reusing `closed`. They are different facts, and the
+    banner strip must not treat this as a condition ending: a camera somebody has ticked is
+    still offline, and that confusion is the exact one `list_alerts` carries a comment
+    about.
+
+    Best effort, like `_announce_assignment`: the stamp is durable either way, every client
+    polls, and an operator ticking an alert must not get a 500 because Redis blinked.
+    """
+    from app.core.redisbus import make_redis
+    from app.services.alerts import WS_ALERTS_CHANNEL
+
+    try:
+        make_redis(settings.redis_url).publish(
+            WS_ALERTS_CHANNEL,
+            json.dumps(
+                {
+                    "t": "alert",
+                    "event": "reviewed",
+                    "id": int(row.id),
+                    "code": row.code,
+                    "severity": row.severity,
+                    "message": row.message,
+                    "camera_id": row.camera_id,
+                    "session_id": row.session_id,
+                    "started_at": row.started_at.isoformat() if row.started_at else None,
+                    "ended_at": row.ended_at.isoformat() if row.ended_at else None,
+                }
+            ),
+        )
+    except Exception as exc:  # noqa: BLE001 - the stamp is durable; this is promptness
+        log.warning("alert_review_publish_failed", alert_id=int(row.id), error=str(exc))
 
 
 # ── Media ──────────────────────────────────────────────────────────────────

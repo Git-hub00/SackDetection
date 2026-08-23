@@ -1,0 +1,525 @@
+/**
+ * The alert surface, on screen — FS-602, FS-604, and row 2j.
+ *
+ * `grep -rln "api/alerts" src/` used to find the client function and no caller. Every
+ * SYSTEM write failure, every counting uncertainty, every camera outage period, the clock
+ * skew and the storage alert were served end to end on the wire and read by nothing, so a
+ * load could be short by a sack and no screen said it.
+ *
+ * These tests are written to the harness's two rules: assert on what is RENDERED, and never
+ * on "the mock was called". Even the question a surface ASKS — `active` or `unreviewed` — is
+ * asserted through the screen: the fixture answers the two with two different lists, so a
+ * surface that asks the wrong one renders the wrong words. Answering one of those questions
+ * with the other is precisely the fault `system.py` records.
+ */
+
+import { screen, waitFor, within } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import css from '../index.css?raw'
+import { AlertBanners, newestFirst, severityWords } from '../components/AlertBanners'
+import { LoadTable } from '../components/LoadTable'
+import { Alerts } from '../pages/Alerts'
+import { Dashboard } from '../pages/Dashboard'
+import { LoadDetail } from '../pages/LoadDetail'
+import { alert, area, at, detail, fakeApi, load, mount, page, Refuse } from './harness'
+
+afterEach(() => {
+  vi.unstubAllGlobals()
+  vi.restoreAllMocks()
+})
+
+/** The sentence the server composes for a load that lost a count. */
+const SHORT =
+  'A sack counted on this load could not be saved, so this total may be lower than what ' +
+  'was counted. Check it against the weighbridge before you use this figure, and see ' +
+  'Alerts for what failed and when.'
+
+/**
+ * An `/api/alerts` fixture that answers the two questions DIFFERENTLY.
+ *
+ * The harness passes the query string to a route function for exactly this — "one path
+ * answers several questions here" — and it is what lets these tests assert on the screen
+ * rather than on a recorded request. A surface that asked the wrong question gets the wrong
+ * list back and renders it, which is a visible failure instead of a mock assertion.
+ */
+const alertsByQuestion =
+  (active: unknown[], unreviewed: unknown[]) => (_body: unknown, search: string) =>
+    search.includes('active') ? active : unreviewed
+
+// ── FS-602, the banner strip ───────────────────────────────────────────────
+
+describe('the banner strip says what is wrong right now', () => {
+  it('renders the server sentence for a camera that is down', async () => {
+    fakeApi({ '/api/alerts': [alert()] })
+    mount(<Dashboard />)
+    // The FS-601 catalogue heading, verbatim — the words the FSD's own table quotes.
+    expect(
+      await screen.findByText(/Camera Offline — Sack Count May Be Incomplete/),
+    ).toBeInTheDocument()
+    // And the row's own detail under it, which is the half that says WHICH camera.
+    expect(
+      screen.getByText('Main gate — loading side has sent nothing since 06:31.'),
+    ).toBeInTheDocument()
+  })
+
+  it('shows nothing at all when nothing is wrong', async () => {
+    // A clean mill gets no strip: not an empty box, not "all clear". An empty state where
+    // a warning would go is a thing to scroll past, and then the real one is too.
+    fakeApi({ '/api/alerts': [] })
+    const { view } = mount(<Dashboard />)
+    await screen.findByText('Sacks loaded today')
+    expect(view.container.querySelector('.banners')).toBeNull()
+    expect(view.container.querySelector('.banner')).toBeNull()
+  })
+
+  it('says so when the alerts could not be read, instead of looking clear', async () => {
+    // An empty strip is a claim that nothing is wrong. That claim must not be made on the
+    // strength of a request that failed — the `EmptyBecause` rule, on a surface whose
+    // normal state is silence.
+    fakeApi({ '/api/alerts': new Refuse(503, 'the database is not answering') })
+    mount(<Dashboard />)
+    expect(
+      await screen.findByText(/Alerts could not be read: the database is not answering/),
+    ).toBeInTheDocument()
+    expect(screen.getByText(/Counting itself is not affected/)).toBeInTheDocument()
+  })
+
+  it('shows what is still happening, not what nobody has read', async () => {
+    // The property `system.py` carries a scar about: driving the strip off `unreviewed`
+    // removed the "Camera Offline — Sack Count May Be Incomplete" banner from a camera
+    // that was still down, because somebody had ticked it.
+    //
+    // Asserted through a fixture that answers the two questions with two different lists,
+    // so a strip that asked the wrong one renders the wrong words rather than merely
+    // failing a mock check.
+    const stillDown = alert({ id: 1, banner: 'Camera Offline — Sack Count May Be Incomplete' })
+    const overAndUnread = alert({
+      id: 2,
+      banner: 'System error — counts may be affected',
+      ended_at: at('06:41'),
+    })
+    fakeApi({ '/api/alerts': alertsByQuestion([stillDown], [overAndUnread]) })
+    mount(<Dashboard />)
+    expect(await screen.findByText(/Camera Offline/)).toBeInTheDocument()
+    expect(screen.queryByText(/System error/)).toBeNull()
+  })
+
+  it('clears on a condition ENDING, not only on a new one starting', async () => {
+    // The claim `useAlerts.ts` makes, now tested. A strip that only listened for `opened`
+    // would keep the "Camera Offline" banner up after the camera came back — a banner
+    // nothing can clear is as misleading as one that never appeared, and the server
+    // publishes `closed` and `reviewed` as well as `opened`.
+    let down = true
+    fakeApi({ '/api/alerts': () => (down ? [alert()] : []) })
+    const { socket } = mount(<Dashboard />)
+    expect(await screen.findByText(/Camera Offline/)).toBeInTheDocument()
+
+    down = false
+    socket.emit({
+      t: 'alert',
+      event: 'closed',
+      id: 1,
+      code: 'CAMERA_OFFLINE',
+      severity: 'red',
+      camera_id: 1,
+      session_id: null,
+    })
+    await waitFor(() => expect(screen.queryByText(/Camera Offline/)).toBeNull())
+  })
+
+  it('follows a condition whose words changed under the same row', async () => {
+    // `updated`, which is a disk going from "recording will stop at 95%" to "recording has
+    // STOPPED" — one episode, one row, and only the second half has a consequence. A strip
+    // that ignored this event would keep announcing the harmless version for ever.
+    let words = 'Storage at 90%, recording will stop at 95%.'
+    fakeApi({
+      '/api/alerts': () => [
+        alert({ id: 5, code: 'STORAGE', banner: 'Storage nearly full', message: words }),
+      ],
+    })
+    const { socket } = mount(<Dashboard />)
+    expect(await screen.findByText(/recording will stop/)).toBeInTheDocument()
+
+    words = 'Storage at 95%, recording and uploads have STOPPED.'
+    socket.emit({
+      t: 'alert',
+      event: 'updated',
+      id: 5,
+      code: 'STORAGE',
+      severity: 'red',
+      camera_id: null,
+      session_id: null,
+    })
+    expect(await screen.findByText(/have STOPPED/)).toBeInTheDocument()
+    expect(screen.queryByText(/recording will stop/)).toBeNull()
+  })
+
+  it('carries the severity in words as well as in colour', () => {
+    // `ux-design.md` §7: alerts never rely on colour alone. A red-green blindness or a
+    // monochrome screen must lose nothing.
+    mount(
+      <AlertBanners
+        alerts={[
+          alert({ id: 1, severity: 'red' }),
+          alert({ id: 2, severity: 'orange', code: 'POOR_VIEW', banner: 'Poor Camera View' }),
+        ]}
+      />,
+    )
+    expect(screen.getByText(/Serious ·/)).toBeInTheDocument()
+    expect(screen.getByText(/Warning ·/)).toBeInTheDocument()
+    expect(document.querySelector('.banner--red')).not.toBeNull()
+    expect(document.querySelector('.banner--orange')).not.toBeNull()
+  })
+
+  it('will not paint a severity it does not know as the gentler of the two', () => {
+    // The mistake `AlertService.spec_for` refuses on the way in: a code defaulting to
+    // orange renders a red condition as a soft warning. Refused on the way out too.
+    mount(<AlertBanners alerts={[alert({ severity: 'puce' })]} />)
+    expect(document.querySelector('.banner--orange')).toBeNull()
+    expect(document.querySelector('.banner--unknown')).not.toBeNull()
+    expect(screen.getByText(/Unrated ·/)).toBeInTheDocument()
+  })
+
+  it('puts the newest condition first', () => {
+    const older = alert({ id: 1, started_at: at('06:00'), banner: 'Older thing' })
+    const newer = alert({ id: 2, started_at: at('07:00'), banner: 'Newer thing' })
+    expect(newestFirst([older, newer]).map((a) => a.id)).toEqual([2, 1])
+  })
+
+  it('falls back to the code when the catalogue heading is missing', () => {
+    // A server older than `banner` must not render a blank line — which reads as a message
+    // that failed to load rather than as a condition nobody named.
+    mount(<AlertBanners alerts={[alert({ banner: '' })]} />)
+    expect(screen.getByText(/CAMERA_OFFLINE/)).toBeInTheDocument()
+  })
+
+  it('does not print the same sentence twice', () => {
+    mount(<AlertBanners alerts={[alert({ message: 'Same words', banner: 'Same words' })]} />)
+    expect(screen.getAllByText('Serious · Same words')).toHaveLength(1)
+    expect(document.querySelector('.banner-detail')).toBeNull()
+  })
+
+  it('names both severities in words that are not the colour', () => {
+    expect(severityWords('red').word).toBe('Serious')
+    expect(severityWords('orange').word).toBe('Warning')
+    expect(severityWords('mauve').word).toBe('Unrated')
+  })
+})
+
+// ── FS-604, the review queue ───────────────────────────────────────────────
+
+describe('the review queue', () => {
+  const lostCount = alert({
+    id: 9001,
+    code: 'SYSTEM',
+    severity: 'red',
+    banner: 'System error — counts may be affected',
+    message: 'Event write failed — count unchanged: connection reset by peer',
+    session_id: 1042,
+    started_at: at('06:41'),
+    // Closed as written: the write failed at an instant. This is why no banner can carry
+    // it and why this screen is one of its only two surfaces.
+    ended_at: at('06:41'),
+    extra: null,
+  })
+
+  it('shows what nobody has read, including a condition that has ended', async () => {
+    // The other half of the pair above, and the reason the queue exists: a write failure
+    // is written CLOSED, so it can never be on the banner strip. If this screen asked
+    // `active` it would be empty exactly when it mattered most.
+    const stillDown = alert({ id: 1, banner: 'Camera Offline — Sack Count May Be Incomplete' })
+    fakeApi({ '/api/alerts': alertsByQuestion([stillDown], [lostCount]) })
+    mount(<Alerts />)
+    expect(await screen.findByText(/Event write failed — count unchanged/)).toBeInTheDocument()
+    expect(screen.queryByText(/Camera Offline/)).toBeNull()
+  })
+
+  it('lists a lost count with the load it belongs to', async () => {
+    fakeApi({ '/api/alerts': [lostCount] })
+    mount(<Alerts />)
+    expect(await screen.findByText(/Event write failed — count unchanged/)).toBeInTheDocument()
+    // The load is a link, because settling the dispute means opening it.
+    expect(screen.getByRole('link', { name: 'L-1042' })).toHaveAttribute('href', '/loads/1042')
+  })
+
+  it('says all clear when the queue is genuinely empty', async () => {
+    fakeApi({ '/api/alerts': [] })
+    mount(<Alerts />)
+    expect(await screen.findByText('No unreviewed alerts — all clear.')).toBeInTheDocument()
+  })
+
+  it('does not say all clear when a filter is what emptied the list', async () => {
+    // Two different facts. "All clear" is a claim about the mill and must not be made
+    // because somebody typed in the search box.
+    fakeApi({ '/api/alerts': [lostCount] })
+    mount(<Alerts />)
+    await screen.findByText(/Event write failed/)
+    await userEvent.type(screen.getByLabelText('Search alerts'), 'a lorry from Chennai')
+    expect(await screen.findByText('No alerts match what you searched for.')).toBeInTheDocument()
+    expect(screen.queryByText('No unreviewed alerts — all clear.')).toBeNull()
+  })
+
+  it('never says the queue is empty because the read failed', async () => {
+    fakeApi({ '/api/alerts': new Refuse(503, 'the database is not answering') })
+    mount(<Alerts />)
+    expect(
+      await screen.findByText('The alerts could not be read: the database is not answering'),
+    ).toBeInTheDocument()
+    expect(screen.queryByText('No unreviewed alerts — all clear.')).toBeNull()
+  })
+
+  it('marks one reviewed and re-reads the queue from the server', async () => {
+    let reviewed = false
+    fakeApi({
+      '/api/alerts': () => (reviewed ? [] : [lostCount]),
+      'POST /api/alerts/9001/review': () => {
+        reviewed = true
+        return { ...lostCount, reviewed_at: at('09:00') }
+      },
+    })
+    mount(<Alerts />)
+    await userEvent.click(await screen.findByRole('button', { name: 'Mark reviewed' }))
+    // Gone because the SERVER says it is gone, not because the row was hidden locally. A
+    // row hidden here with `reviewed_at` still NULL would return on the next poll, which
+    // reads as the button having quietly failed.
+    expect(await screen.findByText('No unreviewed alerts — all clear.')).toBeInTheDocument()
+  })
+
+  it('does not leave the rail badge contradicting the list it opens', async () => {
+    // Measured in a browser and it was wrong: ticking a row took the list from 3 to 2 and
+    // left the badge reading 3. Two answers to one question, inches apart, with nothing to
+    // say which was current.
+    //
+    // Both readers ask the same question, so both must move together. The socket is not
+    // what does it here — this is the tab that made the change, and it must not contradict
+    // itself while the news goes round the houses.
+    let reviewed = false
+    fakeApi({
+      '/api/alerts': () => (reviewed ? [] : [lostCount]),
+      '/api/sessions': page([]),
+      'POST /api/alerts/9001/review': () => {
+        reviewed = true
+        return { ...lostCount, reviewed_at: at('09:00') }
+      },
+    })
+    const { App } = await import('../App')
+    mount(<App />, { route: '/alerts' })
+    const rail = document.querySelector('.rail') as HTMLElement
+    const badge = within(rail).getByRole('link', { name: /Alerts/ })
+    await waitFor(() => expect(badge.textContent?.trim()).toBe('⚠ Alerts1'))
+
+    await userEvent.click(await screen.findByRole('button', { name: 'Mark reviewed' }))
+    await screen.findByText('No unreviewed alerts — all clear.')
+    await waitFor(() => expect(badge.textContent?.trim()).toBe('⚠ Alerts0'))
+  })
+
+  it('keeps the row and says why when marking it reviewed fails', async () => {
+    fakeApi({
+      '/api/alerts': [lostCount],
+      'POST /api/alerts/9001/review': new Refuse(503, 'the database is not answering'),
+    })
+    mount(<Alerts />)
+    await userEvent.click(await screen.findByRole('button', { name: 'Mark reviewed' }))
+    expect(
+      await screen.findByText(/could not be marked as looked at: the database is not answering/),
+    ).toBeInTheDocument()
+    // Still in the list, which is the truth: nothing was stamped.
+    expect(screen.getByText(/Event write failed/)).toBeInTheDocument()
+  })
+
+  it('filters by type without hiding what else is in the queue', async () => {
+    const view = alert({ id: 9002, code: 'POOR_VIEW', banner: 'Poor Camera View' })
+    fakeApi({ '/api/alerts': [lostCount, view] })
+    mount(<Alerts />)
+    await screen.findByText(/Event write failed/)
+    await userEvent.selectOptions(screen.getByLabelText('Type of alert'), 'POOR_VIEW')
+    expect(screen.queryByText(/Event write failed/)).toBeNull()
+    expect(screen.getByText(/Poor Camera View/)).toBeInTheDocument()
+    // The footer says what is on screen out of what was read, so "no match" can never be
+    // mistaken for "no such alert".
+    expect(screen.getByText(/Showing 1 of 2 unreviewed/)).toBeInTheDocument()
+  })
+
+  it('says which conditions are still happening', async () => {
+    fakeApi({ '/api/alerts': [lostCount, alert({ id: 9003 })] })
+    mount(<Alerts />)
+    await screen.findByText(/Event write failed/)
+    // The open outage says so; the closed write failure does not. An operator deciding
+    // what to do about a row needs to know whether it is over.
+    expect(screen.getAllByText(/still happening/)).toHaveLength(1)
+  })
+
+  it('names the site rather than a camera for a site-wide alert', async () => {
+    fakeApi({
+      '/api/alerts': [alert({ camera_id: null, code: 'STORAGE', banner: 'Storage nearly full' })],
+    })
+    mount(<Alerts />)
+    expect(await screen.findByText(/The whole site/)).toBeInTheDocument()
+  })
+})
+
+// ── Row 2j: the load whose total is short ──────────────────────────────────
+
+describe("a load whose total is short says so on its own page", () => {
+  it('renders the server sentence above every other caveat', async () => {
+    fakeApi({
+      '/api/sessions/1042': detail({ id: 1042, count_integrity: SHORT, alert_count: 1 }),
+    })
+    mount(<LoadDetail />, { route: '/loads/1042', path: '/loads/:id' })
+    const said = await screen.findByText(SHORT)
+    expect(said).toBeInTheDocument()
+    // The figure is not softened, hidden or recomputed. The count stays the count and the
+    // fact sits beside it — the standard every other caveat on this page is held to.
+    expect(document.querySelector('.stat-value')).toHaveTextContent('412')
+    // The one caveat that carries the severity, because it is the only one saying the
+    // number above it is wrong rather than saying what it does not cover.
+    expect(said).toHaveClass('short-count')
+    expect(said).toHaveClass('stat-note')
+  })
+
+  it('leaves a load whose total is whole completely unmarked', async () => {
+    // The half most likely to be broken by an over-eager fix. A page that marks every load
+    // is worth exactly what a page that marks none is worth, which is where this started.
+    fakeApi({ '/api/sessions/1042': detail({ id: 1042 }) })
+    const { view } = mount(<LoadDetail />, { route: '/loads/1042', path: '/loads/:id' })
+    await screen.findByText('Sacks loaded on this truck')
+    expect(view.container.querySelector('.short-count')).toBeNull()
+    expect(view.container.textContent).not.toContain('weighbridge')
+  })
+
+  it('does not mark a load that merely has alerts on it', async () => {
+    // An uncertainty is a flag on an event INSIDE the count; this mark says the count is
+    // short. A page driven off `alert_count` would put "check the weighbridge" on every
+    // ambiguous carry.
+    fakeApi({
+      '/api/sessions/1042': detail({
+        id: 1042,
+        alert_count: 4,
+        unreviewed_alert_count: 4,
+        count_integrity: null,
+      }),
+    })
+    const { view } = mount(<LoadDetail />, { route: '/loads/1042', path: '/loads/:id' })
+    await screen.findByText('Sacks loaded on this truck')
+    expect(view.container.querySelector('.short-count')).toBeNull()
+  })
+
+  it('keeps the coverage sentence and the short-count sentence as two separate facts', async () => {
+    // A load can be both: some footage missing AND a count lost. They answer different
+    // questions and are rendered as two sentences, in the order that puts the stronger
+    // claim first.
+    fakeApi({
+      '/api/sessions/1042': detail({
+        id: 1042,
+        count_integrity: SHORT,
+        has_unverified_gap: true,
+      }),
+    })
+    const { view } = mount(<LoadDetail />, { route: '/loads/1042', path: '/loads/:id' })
+    await screen.findByText(SHORT)
+    expect(screen.getByText('Some footage from this load is missing.')).toBeInTheDocument()
+    const notes = [...view.container.querySelectorAll('.stat-note')].map((n) => n.textContent)
+    expect(notes.indexOf(SHORT)).toBeLessThan(
+      notes.indexOf('Some footage from this load is missing.'),
+    )
+  })
+})
+
+describe('the loads table', () => {
+  it('marks a row whose total is short', () => {
+    mount(
+      <LoadTable
+        rows={[load({ id: 1042, count_integrity: SHORT })]}
+        areas={[area()]}
+        onOpen={() => {}}
+      />,
+    )
+    // A row that is short must not be scannable as a clean one — somebody looking for the
+    // load that disagrees with the weighbridge will not open each one to find out.
+    expect(screen.getByText('total may be short')).toBeInTheDocument()
+    expect(document.querySelector('.pill--short')).not.toBeNull()
+  })
+
+  it('leaves a clean row clean', () => {
+    mount(<LoadTable rows={[load({ id: 1042 })]} areas={[area()]} onOpen={() => {}} />)
+    expect(screen.queryByText('total may be short')).toBeNull()
+    expect(document.querySelector('.pill--short')).toBeNull()
+  })
+
+  it('shows how many flags on a row nobody has looked at, and nothing when none', () => {
+    // FS-604: "Session records and history rows display their unreviewed-alert count until
+    // zero." Until zero: a column of noughts trains the eye to stop reading the column.
+    mount(
+      <LoadTable
+        rows={[
+          load({ id: 1042, unreviewed_alert_count: 3 }),
+          load({ id: 1043, unreviewed_alert_count: 0 }),
+        ]}
+        areas={[area()]}
+        onOpen={() => {}}
+      />,
+    )
+    expect(screen.getByText('3 to look at')).toBeInTheDocument()
+    expect(screen.queryByText('0 to look at')).toBeNull()
+  })
+})
+
+describe('the severity mark is actually visible', () => {
+  it('does not paint the disc with the colour it paints the glyph', () => {
+    // Measured in Chromium and it was wrong: `background:currentColor` beside `color` on
+    // one element resolves both against the same value, so the mark rendered as a white
+    // glyph on a white disc — an empty circle where the severity signal should be.
+    //
+    // Asserted on the shipped stylesheet text, and here is why: jsdom does not resolve
+    // `currentColor` in `getComputedStyle`, so a computed-style assertion would have passed
+    // over the bug it exists to catch. That is a vacuous test, and the same compromise
+    // `theme.test.tsx` makes for `backdrop-filter` — stated rather than hidden.
+    const rule = css.slice(css.indexOf('.banner-mark{'))
+    const body = rule.slice(0, rule.indexOf('}'))
+    expect(body).not.toContain('background:currentColor')
+    // The ring is what makes it legible on either ground, so its absence is the regression.
+    expect(body).toContain('border:1.5px solid currentColor')
+  })
+
+  it('gives the two severities different glyphs, so colour is never the only signal', () => {
+    // `ux-design.md` §7: alerts never rely on colour alone.
+    expect(severityWords('red').mark).not.toBe(severityWords('orange').mark)
+    mount(<AlertBanners alerts={[alert({ severity: 'red' })]} />)
+    expect(document.querySelector('.banner-mark')?.textContent).toBe('!')
+  })
+})
+
+describe('the rail', () => {
+  it('counts what the Alerts screen holds, not what is still happening', async () => {
+    // `ux-design.md` §3 puts the unreviewed count on this badge. A badge counting active
+    // conditions would show 1 and open an empty queue whenever somebody had already ticked
+    // a condition that was still true — a badge that lies about its own destination.
+    fakeApi({
+      '/api/alerts': [alert({ id: 1 }), alert({ id: 2, ended_at: at('07:00') })],
+      '/api/sessions': page([]),
+    })
+    const { App } = await import('../App')
+    mount(<App />)
+    const rail = document.querySelector('.rail') as HTMLElement
+    await waitFor(() =>
+      expect(within(rail).getByRole('link', { name: /Alerts/ }).textContent?.trim()).toBe(
+        '⚠ Alerts2',
+      ),
+    )
+  })
+
+  it('shows no count rather than a zero when the queue could not be read', async () => {
+    fakeApi({
+      '/api/alerts': new Refuse(503, 'the database is not answering'),
+      '/api/sessions': page([]),
+    })
+    const { App } = await import('../App')
+    mount(<App />)
+    const rail = document.querySelector('.rail') as HTMLElement
+    const alerts = within(rail).getByRole('link', { name: /Alerts/ })
+    // A 0 here would claim there is nothing to look at, which is a different statement
+    // from "this could not be read" — the distinction the rest of the rail already makes.
+    await waitFor(() => expect(alerts.textContent?.trim()).toBe('⚠ Alerts'))
+  })
+})

@@ -67,7 +67,16 @@ export function Stat({
   )
 }
 
-export type Tone = 'live' | 'done' | 'off' | 'idle'
+/**
+ * `short` is the only tone that says the number beside it is WRONG.
+ *
+ * The other four describe a state — counting, finished, idle, offline. This one is for a
+ * load whose total is known to be lower than what the cameras counted (FS-305), and it
+ * carries the FS-601 `red` severity because a row that is short must not be scannable as a
+ * clean one. It is deliberately not reused for anything else: a tone that means "wrong
+ * number" and is also used for "needs a look" means neither.
+ */
+export type Tone = 'live' | 'done' | 'off' | 'idle' | 'short'
 
 export function Pill({
   tone,

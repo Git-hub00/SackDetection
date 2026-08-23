@@ -1,9 +1,18 @@
 /**
  * The shell: the top bar, the rail, and the screen inside it.
  *
- * Four screens and nothing else, in the order the work happens — Dashboard, Cameras, Loads,
- * then Setup on its own. The rail carries a count beside Cameras and Loads because "how many
- * loads are there" is asked far more often than it is worth a click.
+ * Five screens and nothing else, in the order the work happens — Dashboard, Cameras, Loads,
+ * Alerts, then Setup on its own. The rail carries a count beside Cameras and Loads because
+ * "how many loads are there" is asked far more often than it is worth a click.
+ *
+ * **Alerts is FS-701's screen 5 and it carries the unreviewed count** — `ux-design.md` §3:
+ * "Alerts (badge: unreviewed count)". FS-602 words its badge as a count of ACTIVE alerts;
+ * this one counts what the screen it opens actually holds, and that is the deliberate
+ * reading. A badge showing 1 that leads to an empty queue — an active condition somebody
+ * has already ticked — is a badge that lies about its own destination, and `system.py`
+ * already carries the scar from answering one of these two questions with the other. The
+ * active conditions get the surface FS-602 gives them: the banner strip on the live view,
+ * which is unmissable and does not need a number to be counted from across the room.
  *
  * The three things in the top right are, in order: the theme control, the mill's name with
  * the clock under it, and the initials circle that opens the name editor. They are the same
@@ -15,7 +24,9 @@ import { NavLink, Route, Routes, useLocation } from 'react-router-dom'
 import { api } from './api/client'
 import { SiteName } from './components/SiteName'
 import { ThemeControl } from './components/ThemeControl'
+import { useUnreviewedAlerts } from './hooks/useAlerts'
 import { useFetch, useInterval } from './hooks/useFetch'
+import { Alerts } from './pages/Alerts'
 import { Cameras } from './pages/Cameras'
 import { CameraDetail } from './pages/CameraDetail'
 import { Dashboard } from './pages/Dashboard'
@@ -58,6 +69,10 @@ export function App() {
 
   const cameras = useFetch(() => api.cameras(), [resyncKey])
   const loads = useFetch(() => api.sessions({ type: 'LIVE', per_page: 1 }), [resyncKey])
+  // The queue is polled and pushed by the hook itself, so the rail's badge moves without
+  // waiting for RAIL_POLL_MS below. It is the one rail count that is not a convenience: a
+  // flag nobody has read is the thing this badge exists to stop being invisible.
+  const queue = useUnreviewedAlerts()
   useInterval(() => {
     cameras.reload()
     loads.reload()
@@ -89,6 +104,15 @@ export function App() {
             <NavItem to="/" end icon="▤" label="Dashboard" />
             <NavItem to="/cameras" icon="◉" label="Cameras" count={cameras.data?.length ?? null} />
             <NavItem to="/loads" icon="▦" label="Loads" count={loads.data?.page.total ?? null} />
+            {/* No count while the queue is unknown, and 0 is a real answer that is worth
+                showing: "nothing to look at" is a fact an operator wants, and it is not the
+                same as a failed read. `NavItem` already renders 0 and withholds null. */}
+            <NavItem
+              to="/alerts"
+              icon="⚠"
+              label="Alerts"
+              count={queue.data === null ? null : queue.data.length}
+            />
           </div>
           <div className="nav-group">
             <div className="nav-heading">Setup</div>
@@ -102,6 +126,7 @@ export function App() {
             <Route path="/cameras/:id" element={<CameraDetail />} />
             <Route path="/loads" element={<Loads />} />
             <Route path="/loads/:id" element={<LoadDetail />} />
+            <Route path="/alerts" element={<Alerts />} />
             <Route path="/settings" element={<Settings />} />
             <Route
               path="*"
