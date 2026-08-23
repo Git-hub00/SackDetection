@@ -3,7 +3,8 @@
 # port 1935 is published to the internet.
 #
 #   ./ops/preflight-ingest.sh          exit 0 = safe to start the ingest profile
-#   INGEST_ALLOW_ANONYMOUS=1 ...       accept a deliberate `make-ingest-config --open`
+#   INGEST_ALLOW_ANONYMOUS=1 ...       accept a deliberate `make-ingest-config --open`.
+#                                      EXACTLY `1` (or `0`/unset for off) — see below.
 #
 # Run automatically by ops/deploy.sh whenever a run deploys the ingest profile, and by
 # hand before a raw `docker compose --profile ingest up` — ops/phone-over-internet.md §2.
@@ -44,6 +45,7 @@
 #   - `authInternalUsers` key absent      -> built-in permissive defaults    REFUSE
 #   - a `publish` grant to user `any`     -> anonymous publishing            REFUSE*
 #   - a `publish` grant with empty pass   -> a user name is not a password   REFUSE
+#   - a `publish` grant with NO user name -> measured, see below             REFUSE
 #   - no `publish` grant for a path       -> that path cannot be published   REFUSE
 #   - every declared path has a publish grant from a named user with a
 #     non-empty password                                                    PASS
@@ -55,25 +57,88 @@
 #     INGEST_ALLOW_ANONYMOUS=1 or --allow-anonymous. That acknowledgement is the point:
 #     it turns a silent state into a stated one.
 #
+# THE NO-USER-NAME SHAPE (`user: ""` with a `publish` permission) gets its own verdict
+# because folding it into the `user: any` message MISSTATED WHAT THE SERVER DOES, and a
+# security message that cannot be calibrated against is the fault this ticket is about.
+# Measured against bluenviron/mediamtx:1.9.3, verdict taken from the SERVER LOG both
+# times because ffmpeg exits 0 on a publish the server refused at the auth layer:
+#
+#   user: ""  pass: ""       anonymous publish ACCEPTED
+#                            `INF [RTMP] [conn ...] is publishing to path 'phone/live'`
+#   user: ""  pass: <real>   anonymous publish REFUSED
+#                            `INF [RTMP] [conn ...] closed: authentication failed`
+#
+# So the two halves of that shape behave OPPOSITELY, and the old single message asserted
+# the first outcome for both. Both are refused — the generator writes neither, so
+# reaching either means the file was produced some other way — but each is now told the
+# truth about itself. The empty/empty half is real anonymous publishing and is NOT
+# offered the acknowledgement: INGEST_ALLOW_ANONYMOUS is scoped to a deliberate `--open`
+# render, which writes `user: any`, and widening it to cover a shape no generator emits
+# would make it the blanket --force it must not become.
+#
+# REQUIREMENT: python3 WITH PyYAML. Check 3 parses the config with a real YAML parser,
+# and a check that cannot run must not report success — so a host that has neither is
+# REFUSED (exit 3) rather than waved through. That makes PyYAML a HARD PREREQUISITE for
+# deploying the ingest profile, so it is stated where an operator meets it:
+# ops/phone-over-internet.md §2 and docs/LOCAL-SETUP.md.
+#
+#   Debian/Ubuntu:  apt install python3-yaml        pip:  pip install PyYAML
+#
 # WHAT THIS SCRIPT CANNOT ESTABLISH, stated because the last version of it over-claimed:
 #
-#   1. It reads the CONFIG FILE. MediaMTX also takes configuration from the
-#      environment, and env wins: measured, adding MTX_AUTHINTERNALUSERS_0_USER=any to
-#      a container running the fully authenticated config above makes an anonymous
-#      publish succeed. Check 3 therefore cannot certify the running server, only the
-#      file. `backend/tests/test_compose.py` covers the other half by asserting the
-#      mediamtx service passes no MediaMTX auth setting in `environment:`.
+#   1. It reads the CONFIG FILE. MediaMTX also takes configuration from the environment,
+#      and the environment WINS over the file. The recipe that reproduces that is TWO
+#      variables, not one — measured against bluenviron/mediamtx:1.9.3 running the fully
+#      authenticated config above:
+#
+#        -e MTX_AUTHINTERNALUSERS_0_USER=any
+#            closed: authentication failed        <- the user variable ALONE does nothing
+#
+#        -e MTX_AUTHINTERNALUSERS_0_USER=any \
+#        -e MTX_AUTHINTERNALUSERS_0_PERMISSIONS_0_ACTION=publish
+#            INF [RTMP] [conn 172.17.0.1:54110] is publishing to path 'phone/live',
+#            1 track (H264)                      <- anonymous publish ACCEPTED
+#
+#      MECHANISM: for a list setting like authInternalUsers the environment form APPENDS
+#      an entry rather than replacing the list. Proved two ways: the file's own credential
+#      still worked alongside the injected one, and an injected `probeuser` could not
+#      publish. An appended entry is inert until it carries a `publish` permission of its
+#      own, which is why the second variable is the load-bearing one. Publishing the
+#      one-variable recipe is worse than publishing nothing: an operator tries it, sees
+#      `authentication failed`, and concludes the warning is false.
+#
+#      So check 3 cannot certify the running server, only the file.
+#      `backend/tests/test_compose.py` covers the other half by asserting that NO compose
+#      file in the repository passes mediamtx an `MTX_AUTH*` setting in `environment:` —
+#      docker-compose.yml AND every overlay, because the documented GPU invocation is
+#      `-f docker-compose.yml -f docker-compose.gpu.yml` and a control that reads only
+#      the base file is a control the documentation routes operators around.
 #   2. It does not judge the password. Length, reuse and rotation are the generator's
 #      rules, not this script's.
 #   3. It does not test `ips:` allow-lists, so it neither credits nor faults a config
-#      whose real control is the network.
+#      whose real control is the network. No test covers them either.
 #   4. It reads the file that is on disk NOW. Nothing stops that file changing between
-#      this exit and the container start.
+#      this exit and the container start; that window is uncovered.
+#
+# RESIDUAL RISK left standing after every check here passes, recorded rather than implied:
+#
+#   * The environment channel is MITIGATED, NOT CLOSED. The repository's compose files
+#     are checked. A `docker run` by hand, a variable exported into the environment
+#     `docker compose` is invoked from, or a compose file added outside this repository
+#     are not, and cannot be from here.
+#   * MTX_PUBLISH_PASS is in the container's environment, so it is readable with
+#     `docker inspect` by anyone who can reach the Docker socket. PRE-EXISTING and not
+#     changed by this ticket: that variable is a compose-level `:?` precondition on .env,
+#     and the password reaches MediaMTX through the rendered YAML, not through it.
+#   * Only the owner can determine whether the pilot VM is currently in the broken state,
+#     and only the owner can restrict port 1935 in the cloud security group. Nothing in
+#     this repository can see or change either.
 #
 # EXIT CODES, so callers and tests can tell the cases apart rather than grep the text:
 #   0  every check passed
 #   3  a precondition failed — nothing was changed, the message says what to run
-#   4  called wrongly (bad argument, or the repository layout is not what it expects)
+#   4  called wrongly (bad argument, an INGEST_ALLOW_ANONYMOUS value that is not `1` or
+#      `0`, or the repository layout is not what it expects)
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -95,14 +160,38 @@ ok()   { printf '  %sOK%s      %s\n' "$C_GRN" "$C_OFF" "$*"; }
 die()  { printf '\n%sREFUSED%s %s\n\n  Fix:  %s\n\n' "$C_RED" "$C_OFF" "$1" "$2" >&2
          printf 'Port 1935 was NOT started. Nothing on this host was changed.\n' >&2
          exit 3; }
-usage() { printf 'Usage: ./ops/preflight-ingest.sh [--allow-anonymous]\n' >&2; }
+usage() { printf 'Usage: ./ops/preflight-ingest.sh [--allow-anonymous]\n' >&2
+          printf '       INGEST_ALLOW_ANONYMOUS=1|0   (exactly that; anything else is exit 4)\n' >&2; }
 
 # Acknowledgement for a deliberate `make-ingest-config --open` render. Also readable from
 # the environment, because ops/deploy.sh runs this script with no arguments and the gate
 # block there is deliberately kept to "read REPO_ROOT and COMPOSE_PROFILES and nothing
 # else" — an env var reaches it without reopening that block.
+#
+# THE CONTRACT IS EXACTLY `1` OR `0`, and anything else is a MISUSE (exit 4) rather than
+# a silent reading. This started as `1|true|TRUE|yes|YES`, and every value in a list like
+# that is a value some other spelling is silently absent from: `True`, `Yes`, `on`, `y`
+# all read as OFF, and only `1` was ever tested. Two ways to be wrong, and this variable
+# decides whether an internet-facing port may run with no password:
+#
+#   read a typo as ON   -> anonymous publishing waved through by accident. Unacceptable.
+#   read a typo as OFF  -> an operator who believes they acknowledged is refused. Safe,
+#                          but they cannot tell a refusal-for-that-reason from any other,
+#                          and the documented spelling is `1` everywhere, so a value
+#                          that is not `1` is more likely a mistake than an intention.
+#
+# Refusing to interpret is the only reading with no silent case. Exit 4, not 3, because
+# nothing about the host was examined — the CALL is wrong.
 ALLOW_ANON=0
-case "${INGEST_ALLOW_ANONYMOUS:-0}" in 1|true|TRUE|yes|YES) ALLOW_ANON=1 ;; esac
+case "${INGEST_ALLOW_ANONYMOUS-}" in
+    ''|0) ;;
+    1)    ALLOW_ANON=1 ;;
+    *)    printf 'INGEST_ALLOW_ANONYMOUS must be exactly 1 (acknowledge anonymous\n' >&2
+          printf 'publishing) or 0/unset (do not). It is set to something else, so this\n' >&2
+          printf 'script will not guess which you meant on a port with no login in front\n' >&2
+          printf 'of it. No check was run and nothing was started.\n' >&2
+          exit 4 ;;
+esac
 
 case "${1:-}" in
     '') ;;
@@ -272,8 +361,17 @@ for i, u in enumerate(users):
             continue
         target = scalar(perm.get("path")).strip() or "*"
         # MediaMTX treats the literal user `any` as "no credential required".
-        if name.lower() == "any" or name == "":
+        #
+        # `user: ""` is SPLIT BY ITS PASSWORD rather than folded in with `any`, because
+        # measured against 1.9.3 the two halves behave oppositely — empty/empty accepts an
+        # anonymous publish, empty/real refuses one. One tag for both made the message
+        # false for whichever half the file was actually in. See the header.
+        if name.lower() == "any":
             print("ANONPUB %s" % target)
+        elif name == "" and pw == "":
+            print("NONAMEOPEN %s" % target)
+        elif name == "":
+            print("NONAMEPASS %s" % target)
         elif pw == "":
             print("EMPTYPASSPUB %s" % target)
         else:
@@ -362,6 +460,45 @@ $(printf '%s\n' "$empty_pass_pub" | sed 's/^/    /')
 
   A user name is not a secret — it is rendered into this file and printed by
   ops/check-ingest.ps1. Anyone who knows it can publish." \
+        "$GEN_SH        (Windows: $GEN_PS1)"
+fi
+
+# `user: ""` with a `publish` grant. Two verdicts, because the server gives two answers
+# and the single message this replaces asserted the first one for both cases.
+noname_open="$(auth_line NONAMEOPEN | awk '{print $2}')"
+if [ -n "$noname_open" ]; then
+    die "ops/mediamtx.yml grants publish through an entry with NO USER NAME AND NO
+  PASSWORD (\`user: \"\"\`, \`pass: \"\"\`), on:
+
+$(printf '%s\n' "$noname_open" | sed 's/^/    /')
+
+  Measured against mediamtx:1.9.3, verdict read from the server log: an ffmpeg publish
+  with no credentials at all is ACCEPTED — 'is publishing to path'. So this is anonymous
+  publishing, written in a shape the generator never emits.
+
+  It is refused outright and not offered INGEST_ALLOW_ANONYMOUS, which acknowledges a
+  deliberate '$GEN_SH --open' render — that writes \`user: any\`, not a nameless entry.
+  Re-render rather than acknowledge: a config nothing in this repository produces is one
+  nobody can tell you the rest of." \
+        "$GEN_SH        (Windows: $GEN_PS1)"
+fi
+
+noname_pass="$(auth_line NONAMEPASS | awk '{print $2}')"
+if [ -n "$noname_pass" ]; then
+    die "ops/mediamtx.yml grants publish through an entry with NO USER NAME but a
+  non-empty password, on:
+
+$(printf '%s\n' "$noname_pass" | sed 's/^/    /')
+
+  Measured against mediamtx:1.9.3, verdict read from the server log: an anonymous publish
+  against this shape IS REFUSED — 'closed: authentication failed' — so unlike the
+  no-name-no-password case the port is not open to strangers, and this message does not
+  claim it is.
+
+  It is still refused. The generator never writes a nameless entry, so the file was
+  produced some other way and this check cannot tell you what else in it was changed;
+  ops/check-ingest.ps1 also prints the user name as the value to configure on the
+  publisher, and there is none to print." \
         "$GEN_SH        (Windows: $GEN_PS1)"
 fi
 
