@@ -193,10 +193,24 @@ export const FLAGGED_EVENT_NOTE_KINDS = [
  */
 export const SHORT_COUNT_SHORT = 'total may be short'
 
-/** Whether this load is currently saying its total is short. One predicate, so eight
- *  surfaces cannot disagree about which loads are marked. */
+/**
+ * Whether this load is currently saying its total is short. One predicate, so eight
+ * surfaces cannot disagree about which loads are marked.
+ *
+ * `typeof === 'string'` and not `!== null`, and that is not style. `undefined !== null` is
+ * true, so the old test walked straight into `undefined.trim()` and **threw** — and because
+ * this predicate is now on eight surfaces, one absent field took the Dashboard, Loads, the
+ * load's own page and the camera screen to a white screen with 0 bytes of body text. Round
+ * one of the review found this line printing an empty pill; the fix for that turned the
+ * empty pill into four blank screens.
+ *
+ * A payload without the field is reachable: this repo ships `sackcount-api:previous`, so a
+ * rolling upgrade serves one for as long as the old container is answering. The right
+ * behaviour there is the one a load with a whole total gets — no mark — because an API that
+ * does not know whether a count was lost has not said that one was.
+ */
 export const isShort = (load: SessionSummary): boolean =>
-  load.count_integrity !== null && load.count_integrity.trim() !== ''
+  typeof load.count_integrity === 'string' && load.count_integrity.trim() !== ''
 
 /**
  * Full sentence, wherever a load's total is printed.

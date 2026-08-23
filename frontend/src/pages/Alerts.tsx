@@ -42,7 +42,12 @@
 
 import { useMemo, useState } from 'react'
 import { Link } from 'react-router-dom'
-import { COUNT_WRITE_FAULT, api, type Alert } from '../api/client'
+import {
+  COUNT_WRITE_FAULT,
+  COUNT_WRITE_MESSAGE_PREFIX,
+  api,
+  type Alert,
+} from '../api/client'
 import { severityWords } from '../components/AlertBanners'
 import { Btn, Card, CardBody, CardHead, Chip, EmptyBecause, Pill } from '../components/ui'
 import { dayIndex, dayLabel, dayShort, hhmm, loadRef } from '../format'
@@ -73,11 +78,22 @@ const codesIn = (alerts: Alert[]): string[] => [...new Set(alerts.map((a) => a.c
  * The same structural marker `count_integrity.is_count_write_failure` keys on, and the same
  * `code === 'SYSTEM'` guard for the same reason: SYSTEM covers three unrelated faults, so
  * the marker alone is not the fault, and an uncertainty carrying it must not be dressed as
- * a lost count. Read here rather than re-derived from the message, because the message ends
- * in a driver's exception and matching on it is what a rewording silently breaks.
+ * a lost count.
+ *
+ * **And the same message-prefix fallback**, which this used to be missing (review Mo2). The
+ * rows that fallback exists for — `extra` NULL, written before the marker did — are the
+ * pilot's own six, and they are the case where the load's page says *"At least one sack …
+ * see Alerts for what failed and when"* and pointed at a queue rendering a generic red
+ * SYSTEM row: no mark, no "which sack", no "still not saved". A sentence that names a screen
+ * has to be answerable on that screen, or it is the SAC-81 disease with an extra click.
+ *
+ * The prefix is the SERVER's constant, imported rather than retyped, so a rewording cannot
+ * leave the two ends recognising different sets of rows.
  */
 const isLostCount = (alert: Alert): boolean =>
-  alert.code === 'SYSTEM' && alert.extra?.fault === COUNT_WRITE_FAULT
+  alert.code === 'SYSTEM' &&
+  (alert.extra?.fault === COUNT_WRITE_FAULT ||
+    alert.message.startsWith(COUNT_WRITE_MESSAGE_PREFIX))
 
 /**
  * WHICH sack this row is about, in words — the consumer `extra.track_id` never had.

@@ -186,6 +186,9 @@ class EventCommitter(CommitSink):
 
         Returns ``duplicate`` (idempotent no-op) when the (session, camera,
         track, type) quadruple was already committed — the FS-304 guarantee.
+        ``duplicate`` is not by itself a statement that THIS sack is stored: where the
+        stored row belongs to a different vehicle the count was dropped, and this writes
+        the alert saying so rather than clearing one (review B1).
         On any other failure the count is unchanged, a SYSTEM alert row is
         written (best effort, separate transaction), and ``failed`` returns;
         the caller must not advance its own state past the failure.
@@ -320,13 +323,35 @@ class EventCommitter(CommitSink):
                 track_id=draft.track_id,
                 type=draft.type,
             )
-            # SAC-91. `duplicate` is FS-304 stating this event IS durably stored — the
-            # first attempt landed while the caller saw a failure, or another retry got
-            # there. Either way the count is in the database and the load must stop
-            # saying it is short. This is the answer `_drain_retry_queue` gets most often
-            # on a recovered draft, so leaving it out would leave the flag standing on
-            # exactly the loads that recovered.
-            self._resolve_system_alert(draft)
+            # SAC-91, corrected by review B1. `duplicate` says a row exists for the
+            # table's ``(session, camera, track, type)``. It does NOT say that THIS
+            # crossing was stored, and the difference is a dropped sack:
+            #
+            # * Same sack — the ordinary recovery. The first attempt landed while the
+            #   caller saw a failure, or another retry got there. The count is durable and
+            #   the load must stop saying it is short. This is the answer
+            #   `_drain_retry_queue` gets most often on a recovered draft, so leaving it
+            #   out would leave the flag standing on exactly the loads that recovered.
+            # * Different sack — one sack moved between two trucks. The FSM's key is
+            #   ``(track, vehicle, type)`` and the table's is not, so the engine decides a
+            #   new event and the constraint refuses it. `SackPipeline` says of this exact
+            #   answer that it "drops a real count. Never treated as benign." Clearing the
+            #   flag on it took a load that was short by two and made all eight surfaces
+            #   read clean — row 2j, rebuilt by the fix for row 2j.
+            #
+            # So the stored row is asked which sack it is, and only its own sack's loss is
+            # resolved. A drop RAISES instead, which is also what closes 2l: until now that
+            # row was the pipeline's alert alone, which no load sentence claims.
+            if self._durable_row_is_this_sack(draft):
+                self._resolve_system_alert(draft)
+            else:
+                self._raise_system_alert(
+                    draft,
+                    RuntimeError(
+                        "suppressed as a duplicate of another sack on the same track "
+                        f"({draft.vehicle_label}) — this count was not stored"
+                    ),
+                )
             return CommitResult(status="duplicate")
         except Exception as exc:
             session.rollback()
@@ -426,11 +451,20 @@ class EventCommitter(CommitSink):
     def _outstanding_alert_query(self, draft: EventDraft) -> Any:
         """The still-unresolved count-write alert for THIS sack, if one was already written.
 
-        Keyed on the FS-304 dedup quadruple — session, camera, event type, track — because
-        that is the definition of "the same event" everywhere else in this file. The UNIQUE
-        constraint on `count_events` would refuse a second insert for this quadruple as a
-        duplicate; a second ALERT row for it is the same claim in the other direction, and
-        reporting one lost sack as several is the SAC-91 defect.
+        Keyed on session, camera, event type, track **and vehicle** — what the counting
+        engine calls one event. Reporting one lost sack as several is the SAC-91 defect, and
+        folding on the table's FS-304 quadruple alone closed it in one direction and opened
+        it in the other (review B1): ``(session, camera, track, type)`` is what the database
+        calls one event, and the FSM's key is ``(track, vehicle, type)``. Those differ for
+        one sack moved between two trucks, which `SackPipeline` documents as reachable and
+        as *dropping a real count* — so on the table's key alone, one sack's write landing
+        cleared another sack's loss, and two sacks lost on one track coalesced into one row
+        and were reported as one.
+
+        The vehicle is therefore part of the key at BOTH ends. A row from a build that did
+        not record it is not matched here and so is never cleared by a later commit: an
+        unattributable row is exactly the row a guess about would drop a sack from the
+        total, and `count_integrity`'s floor form exists to state it honestly instead.
 
         ``resolved_at IS NULL`` is part of the key, not a filter over the answer. A sack
         that failed, was recovered by a retry, and then failed again on a later crossing is
@@ -447,11 +481,57 @@ class EventCommitter(CommitSink):
             Alert.extra["fault"].astext == COUNT_WRITE_FAULT,
             Alert.extra[count_integrity.EVENT_TYPE].astext == str(draft.type),
             Alert.extra[count_integrity.TRACK_ID].astext == str(draft.track_id),
+            Alert.extra[count_integrity.VEHICLE].astext == draft.vehicle_label,
             Alert.extra[count_integrity.RESOLVED_AT].astext.is_(None),
         )
         if draft.camera_id is None:
             return query.where(Alert.camera_id.is_(None))
         return query.where(Alert.camera_id == draft.camera_id)
+
+    def _durable_row_is_this_sack(self, draft: EventDraft) -> bool:
+        """Is the `count_events` row that refused this insert THIS sack's — review B1.
+
+        The only question a `duplicate` answer leaves open, and the one that decides whether
+        the load's total is whole. The constraint fired on ``(session, camera, track, type)``;
+        the engine decided an event on ``(track, vehicle, type)``. So the stored row is read
+        and its ``vehicle_label`` compared: equal means this crossing is durable, different
+        means the durable row is a different sack and this decided count was dropped.
+
+        **A read that cannot answer returns False**, which raises the alert rather than
+        clearing one. The direction is deliberate: a load wrongly marked short sends somebody
+        to a weighbridge, and a load wrongly marked whole is a wrong number with nothing on
+        screen to say so — the failure this whole area exists to end. Where the record cannot
+        settle it, say so rather than guess in the direction that hides a lost sack.
+        """
+        try:
+            with self._factory() as session:
+                query = select(CountEvent.vehicle_label).where(
+                    CountEvent.session_id == draft.session_id,
+                    CountEvent.track_id == draft.track_id,
+                    CountEvent.type == draft.type,
+                )
+                # `is_(None)` rather than a truthiness test, for the reason the dedup
+                # constraint uses NULLS NOT DISTINCT: an upload or catch-up draft carries no
+                # camera, and `== None` would match nothing at all.
+                if draft.camera_id is None:
+                    query = query.where(CountEvent.camera_id.is_(None))
+                else:
+                    query = query.where(CountEvent.camera_id == draft.camera_id)
+                stored = session.execute(query).scalars().first()
+        except Exception as exc:  # noqa: BLE001 - unreadable means unproven, see above
+            log.warning("duplicate_owner_unreadable", session_id=draft.session_id, error=str(exc))
+            return False
+        if stored is None:
+            # The constraint fired and no row is there to own it. Whatever happened, this
+            # count's durability is not established, so it is not asserted.
+            log.warning(
+                "duplicate_without_a_stored_row",
+                session_id=draft.session_id,
+                track_id=draft.track_id,
+                type=str(draft.type),
+            )
+            return False
+        return bool(stored == draft.vehicle_label)
 
     def _raise_system_alert(self, draft: EventDraft, exc: Exception) -> None:
         """One row per lost sack, updated on every re-attempt — SAC-91.
@@ -540,6 +620,10 @@ class EventCommitter(CommitSink):
                             "fault": COUNT_WRITE_FAULT,
                             count_integrity.EVENT_TYPE: str(draft.type),
                             count_integrity.TRACK_ID: draft.track_id,
+                            # The fourth part of the identity, and the one the table's own
+                            # key does not have. Without it two crossings of one track are
+                            # one sack to this file and one sack to `count_integrity`.
+                            count_integrity.VEHICLE: draft.vehicle_label,
                             count_integrity.ATTEMPTS: 1,
                             "last_attempt_at": draft.ts.isoformat(),
                         },
@@ -561,10 +645,11 @@ class EventCommitter(CommitSink):
         — that the total "*is* smaller than what was observed, by a known mechanism". Once
         the retry lands, it is not.
 
-        Called on `committed` and on `duplicate`. Duplicate is FS-304 saying the event is
-        already stored — either the first attempt landed while this caller saw a failure, or
-        another retry got there — and in both cases the count is in the database, which is
-        the only question this answers.
+        Called on `committed`, and on a `duplicate` whose stored row is proved to be this
+        same sack (`_durable_row_is_this_sack`) — the first attempt landed while this caller
+        saw a failure, or another retry got there. It is NOT called for a duplicate whose
+        stored row belongs to a different sack: that answer is a dropped count, not
+        durability, and treating it as durability is review B1.
 
         The ROW is kept and stamped rather than deleted or closed. FS-604 says nothing
         auto-expires from the queue, and "a write failed and the retry recovered it" is an

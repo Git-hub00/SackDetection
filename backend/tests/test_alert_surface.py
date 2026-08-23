@@ -124,12 +124,19 @@ def _seed(factory: Any, *, loaded: int = 9) -> tuple[int, int]:
         return int(camera.id), int(row.id)
 
 
-def _draft(session_id: int, camera_id: int | None, *, track: int = 4, type_: str = "LOAD"):
+def _draft(
+    session_id: int,
+    camera_id: int | None,
+    *,
+    track: int = 4,
+    type_: str = "LOAD",
+    vehicle: str = "Vehicle 1",
+):
     return EventDraft(
         session_id=session_id,
         camera_id=camera_id,
         track_id=track,
-        vehicle_label="Vehicle 1",
+        vehicle_label=vehicle,
         type=type_,  # type: ignore[arg-type]
         ts=TS,
         confidence=0.9,
@@ -145,6 +152,7 @@ def _lost_sack(
     type_: str = "LOAD",
     at: datetime = TS,
     resolved_at: str | None = None,
+    vehicle: str | None = "Vehicle 1",
 ) -> int:
     """One count-write alert row, shaped exactly as `_raise_system_alert` writes it.
 
@@ -159,6 +167,11 @@ def _lost_sack(
         count_integrity.TRACK_ID: track,
         count_integrity.ATTEMPTS: 1,
     }
+    # Defaults to `_draft`'s own vehicle so a row written here and a draft committed there
+    # are the same sack. `vehicle=None` writes the shape a build older than review B1's fix
+    # produced, which is a row that cannot be attributed to a crossing.
+    if vehicle is not None:
+        extra[count_integrity.VEHICLE] = vehicle
     if resolved_at is not None:
         extra[count_integrity.RESOLVED_AT] = resolved_at
     with factory() as db:
@@ -873,3 +886,454 @@ class TestReplayingAFailedDraftCannotDoubleCount:
         assert (rows[1].extra or {}).get(count_integrity.RESOLVED_AT) is None
         assert said is not None
         assert said.startswith("A sack counted on this load could not be saved"), said
+
+
+class TestADuplicateIsNotAlwaysProofTheCountIsStored:
+    """Review B1 — the fix for a correct total flagged short opened a short total flagged
+    nothing.
+
+    `duplicate` says a row exists for the table's ``(session, camera, track, type)``. The
+    counting engine decides an event on ``(track, vehicle, type)``, and `SackPipeline` says
+    of exactly this answer that it "drops a real count. Never treated as benign." Clearing
+    the load's short-count flag on it produced a load short by two whose page, table, camera
+    screen, live card, running card, Finish dialog, grid tile and count sheet all read clean.
+
+    **Every test here commits a DIFFERENT draft from the one whose loss is on the record**,
+    and that is the whole reason it can see the defect: on the same draft the count really is
+    durable, so right and wrong produce the same value. `test_a_duplicate_answer_clears_the_
+    flag_too` is that same-draft case and still passes, unchanged — the two together are the
+    distinction the code now makes.
+    """
+
+    def test_a_duplicate_owned_by_another_sack_leaves_the_load_saying_it_is_short(
+        self, factory: Any
+    ) -> None:
+        """One sack moved between two trucks: the second is decided, refused and lost.
+
+        The sequence, all against real PostgreSQL:
+
+        1. ``Vehicle 1`` on track 5 is decided and its write fails — the load correctly says
+           a sack could not be saved.
+        2. ``Vehicle 1``'s retry lands. One sack stored, one still lost.
+        3. ``Vehicle 2`` crosses on the same track. The FSM calls it new; the constraint
+           refuses it as a duplicate; the count is dropped.
+
+        Two decided sacks, one stored. The load must still say so.
+        """
+        camera_id, session_id = _seed(factory, loaded=0)
+        committer = EventCommitter(factory, SpyPublisher())
+        first = _draft(session_id, camera_id, track=5, vehicle="Vehicle 1")
+        second = _draft(session_id, camera_id, track=5, vehicle="Vehicle 2")
+
+        _refuse_count_events(factory)
+        assert committer.commit(second).status == "failed"
+        _allow_count_events(factory)
+        # A different sack's write landing. This is the answer that used to clear the row
+        # above, because the identity did not include which vehicle the sack was going onto.
+        assert committer.commit(first).status == "committed"
+        # And the retry for the sack that was lost, which the table now refuses.
+        assert committer.commit(second).status == "duplicate"
+
+        with factory() as db:
+            stored = list(db.execute(select(CountEvent.track_id, CountEvent.vehicle_label)).all())
+            loaded = db.execute(
+                select(SessionRow.loaded_count).where(SessionRow.id == session_id)
+            ).scalar_one()
+            rows = list(db.execute(select(Alert)).scalars())
+            said = count_integrity.sentence(rows)
+        assert stored == [(5, "Vehicle 1")], "only the first truck's sack is in the table"
+        assert loaded == 1, "two sacks were decided and the total is 1"
+        assert said is not None, "the load lost a sack and every surface would read clean"
+        assert said.startswith("A sack counted on this load could not be saved"), said
+
+    def test_the_dropped_duplicate_files_its_own_loss_when_nothing_was_on_the_record(
+        self, factory: Any
+    ) -> None:
+        """Row 2l, closed. A suppression the engine thought was new is a LOW total.
+
+        `docs/failure-messages.md` left 2l open on the reasoning that this channel is for a
+        count-write fault and never for "a sack counted twice". A suppressed count is not a
+        sack counted twice — it is a sack counted once and stored zero times, which is this
+        channel exactly. Before the fix the only trace was a pipeline note and a SYSTEM row
+        no load sentence claimed.
+        """
+        camera_id, session_id = _seed(factory, loaded=0)
+        committer = EventCommitter(factory, SpyPublisher())
+
+        stored = _draft(session_id, camera_id, track=6, vehicle="Truck A")
+        dropped = _draft(session_id, camera_id, track=6, vehicle="Truck B")
+        assert committer.commit(stored).status == "committed"
+        assert committer.commit(dropped).status == "duplicate"
+
+        with factory() as db:
+            rows = list(db.execute(select(Alert)).scalars())
+            said = count_integrity.sentence(rows)
+        assert len(rows) == 1
+        assert (rows[0].extra or {})[count_integrity.VEHICLE] == "Truck B", (
+            "the row names the sack that was dropped, not the one that was stored"
+        )
+        assert (rows[0].extra or {}).get(count_integrity.RESOLVED_AT) is None
+        assert said is not None
+        assert said.startswith("A sack counted on this load could not be saved"), said
+
+    def test_one_sacks_write_landing_does_not_clear_another_sacks_loss(self, factory: Any) -> None:
+        """The same root cause on the `committed` path, which is reachable on its own.
+
+        The identity is what is wrong, not only the branch that reads it: a `committed`
+        answer for ``Vehicle 1`` on track 5 cleared ``Vehicle 2``'s outstanding loss on
+        track 5, with no duplicate involved at all.
+        """
+        camera_id, session_id = _seed(factory, loaded=0)
+        committer = EventCommitter(factory, SpyPublisher())
+        # The lost sack is on the record before the other one is even attempted.
+        _lost_sack(factory, session_id, track=5, camera_id=camera_id, vehicle="Vehicle 2")
+
+        assert (
+            committer.commit(_draft(session_id, camera_id, track=5, vehicle="Vehicle 1")).status
+            == "committed"
+        )
+
+        with factory() as db:
+            rows = list(db.execute(select(Alert)).scalars())
+        assert (rows[0].extra or {}).get(count_integrity.RESOLVED_AT) is None, (
+            "a different sack's success is not this sack's recovery"
+        )
+        assert count_integrity.sentence(rows) is not None
+
+    def test_two_sacks_lost_on_one_track_are_two_sacks(self, factory: Any) -> None:
+        """Coalescing on the table's quadruple folded them into one row and one sack.
+
+        The undercount of the undercount, on the one screen that exists to state it.
+        """
+        camera_id, session_id = _seed(factory)
+        _refuse_count_events(factory)
+        committer = EventCommitter(factory, SpyPublisher())
+
+        for vehicle in ("Vehicle 1", "Vehicle 2"):
+            assert (
+                committer.commit(_draft(session_id, camera_id, track=8, vehicle=vehicle)).status
+                == "failed"
+            )
+        _allow_count_events(factory)
+
+        with factory() as db:
+            rows = list(db.execute(select(Alert)).scalars())
+            said = count_integrity.sentence(rows)
+        assert len(rows) == 2, "two crossings of one track are two sacks, not two attempts"
+        assert said is not None
+        assert said.startswith("2 sacks counted on this load could not be saved"), said
+
+
+class TestTheSqlNarrowingAndThePythonGuardAgree:
+    """Review Mi3. The page's alert read is bounded, and the bound is not a second rule.
+
+    A `where` that narrows to count-write failures is a copy of
+    `count_integrity.is_count_write_failure`, and this repository has already been bitten
+    once by two copies of one rule with neither pinned — a mutation deleting either survived
+    the whole suite. So the copy is allowed to exist and is held to selecting EXACTLY what
+    the predicate accepts, over rows built for every way the two could drift apart.
+
+    The direction that matters is the SQL dropping a row Python would accept: that is a load
+    that silently stops saying its total is short.
+    """
+
+    def test_the_same_rows_either_way(self, factory: Any) -> None:
+        from app.api.routers.sessions import _COUNT_WRITE_CLAUSE
+
+        _, session_id = _seed(factory)
+        #: (label, code, extra, message) — every way the two expressions could drift.
+        cases: list[tuple[str, str, dict | None, str]] = [
+            ("marker", "SYSTEM", {"fault": count_integrity.COUNT_WRITE_FAULT}, "anything"),
+            ("legacy, no extra", "SYSTEM", None, "Event write failed — count unchanged: reset"),
+            ("system, unrelated", "SYSTEM", {"clip": "partial"}, "storage is filling up"),
+            ("system, other fault", "SYSTEM", {"fault": "storage_low"}, "the disk is nearly full"),
+            (
+                "uncertainty carrying the marker",
+                "UNCERTAIN_CROSSING",
+                {"fault": count_integrity.COUNT_WRITE_FAULT},
+                "a carry could not be judged",
+            ),
+            (
+                "uncertainty carrying the message too",
+                "UNCERTAIN_CROSSING",
+                None,
+                "Event write failed — count unchanged: reset",
+            ),
+            ("camera offline", "CAMERA_OFFLINE", None, "nothing since 06:31"),
+        ]
+        with factory() as db:
+            for index, (_label, code, extra, message) in enumerate(cases):
+                db.add(
+                    Alert(
+                        session_id=session_id,
+                        code=code,
+                        severity="red",
+                        message=message,
+                        started_at=TS + timedelta(seconds=index),
+                        ended_at=TS + timedelta(seconds=index),
+                        extra=extra,
+                    )
+                )
+            db.commit()
+
+        with factory() as db:
+            everything = list(db.execute(select(Alert)).scalars())
+            by_python = {
+                row.id for row in everything if count_integrity.is_count_write_failure(row)
+            }
+            by_sql = set(db.execute(select(Alert.id).where(_COUNT_WRITE_CLAUSE)).scalars().all())
+        assert len(by_python) == 2, "the marker row and the legacy row, and nothing else"
+        assert by_sql == by_python, (
+            "the SQL narrowing and the Python guard must select the same rows — a row the "
+            "narrowing drops is a load that stops saying its total is short"
+        )
+
+    def test_a_page_of_loads_reads_only_the_rows_that_can_carry_this_fault(
+        self, factory: Any
+    ) -> None:
+        """The bound itself: the uncertainties on a busy load are not read to be discarded."""
+        from app.api.routers.sessions import _COUNT_WRITE_CLAUSE
+
+        camera_id, session_id = _seed(factory)
+        with factory() as db:
+            for index in range(40):
+                db.add(
+                    Alert(
+                        session_id=session_id,
+                        camera_id=camera_id,
+                        code="UNCERTAIN_CROSSING",
+                        severity="amber",
+                        message=f"a carry could not be judged ({index})",
+                        started_at=TS + timedelta(seconds=index),
+                        ended_at=None,
+                    )
+                )
+            db.commit()
+        _lost_sack(factory, session_id, track=3, camera_id=camera_id)
+
+        with factory() as db:
+            selected = list(db.execute(select(Alert).where(_COUNT_WRITE_CLAUSE)).scalars())
+            said = count_integrity.sentence(selected)
+        assert len(selected) == 1, "41 rows on the load, one of them this fault"
+        assert said is not None
+        assert said.startswith("A sack counted on this load could not be saved"), said
+
+
+class TestTheFloorNeverStatesMoreThanTheRecordSupports:
+    """Review Mo1. An identity-less row cannot be shown to be a DIFFERENT sack.
+
+    `len(identified) + 1` reported three identified sacks plus one legacy row as *"At least
+    4"*. The record supports "at least 3": that fourth row may be a fourth sack, or it may be
+    one of the three seen again from a build that did not record which. Overstating a
+    shortfall is the same defect as understating one — a number the stored rows cannot
+    support, in the colour reserved for "this is wrong".
+    """
+
+    def test_three_identified_plus_one_legacy_row_says_at_least_three(self, factory: Any) -> None:
+        camera_id, session_id = _seed(factory)
+        for track in (11, 12, 13):
+            _lost_sack(factory, session_id, track=track, camera_id=camera_id)
+        with factory() as db:
+            db.add(
+                Alert(
+                    session_id=session_id,
+                    camera_id=camera_id,
+                    code="SYSTEM",
+                    severity="red",
+                    message="Event write failed — count unchanged: connection reset",
+                    started_at=TS + timedelta(seconds=9),
+                    ended_at=TS + timedelta(seconds=9),
+                    extra=None,
+                )
+            )
+            db.commit()
+            rows = list(db.execute(select(Alert)).scalars())
+            missing = count_integrity.outstanding(rows)
+            said = count_integrity.sentence(rows)
+        assert (missing.sacks, missing.exact) == (3, False)
+        assert said is not None
+        assert said.startswith("At least 3 sacks counted on this load could not be saved"), said
+        assert "At least 4" not in said
+        assert "and the record does not say how many" in said
+
+    def test_a_legacy_row_on_its_own_is_still_a_floor_of_one(self, factory: Any) -> None:
+        """The floor is still at least one: a row saying a write failed says a sack was lost,
+        and the honest form of "I cannot count them" is not zero."""
+        _, session_id = _seed(factory)
+        with factory() as db:
+            db.add(
+                Alert(
+                    session_id=session_id,
+                    code="SYSTEM",
+                    severity="red",
+                    message="Event write failed — count unchanged: connection reset",
+                    started_at=TS,
+                    ended_at=TS,
+                    extra=None,
+                )
+            )
+            db.commit()
+            rows = list(db.execute(select(Alert)).scalars())
+            missing = count_integrity.outstanding(rows)
+            said = count_integrity.sentence(rows)
+        assert (missing.sacks, missing.exact) == (1, False)
+        assert said is not None
+        assert said.startswith("At least one sack counted on this load could not be saved"), said
+
+
+class TestTheSentenceIsAboutTheCountAndNotAboutTheBookkeeping:
+    """Review M3. `resolved_at` is a stored description of durability; the count is the fact.
+
+    `_resolve_system_alert` is a separate, best-effort transaction after the count commits,
+    wrapped in `except Exception: log.warning(...)`. Two reachable ways for it not to run: the
+    worker dies between the two transactions, or the write fails — and the most likely cause
+    of that is the very database unhealthiness that produced the original failure, since a
+    flapping database can accept the count insert and refuse the alert update moments later.
+
+    Round one's F2 was "a load whose total is CORRECT is marked red, permanently". Stamping
+    `resolved_at` narrowed it to "…whenever one more write succeeds". The API's serialiser now
+    reads `count_events` — the durable thing, joinable on the identity the row already carries
+    — so the class is closed rather than narrowed.
+
+    Driven through `_count_integrity`, which is the function BOTH endpoints call (the list
+    payload and the detail one), so this is the sentence a browser is served and not a
+    re-derivation of it. The `client` fixture is deliberately not used here: it migrates the
+    same database this module's `engine` fixture wipes per test, and two owners of one schema
+    is a flaky suite.
+    """
+
+    def test_a_recovered_count_whose_stamp_never_landed_stops_flagging_the_load(
+        self, factory: Any
+    ) -> None:
+        """The exact shape the review reproduced: the sack IS stored, the stamp is absent."""
+        from app.api.routers.sessions import _count_integrity
+
+        camera_id, session_id = _seed(factory, loaded=0)
+        committer = EventCommitter(factory, SpyPublisher())
+        draft = _draft(session_id, camera_id, track=77)
+
+        _refuse_count_events(factory)
+        assert committer.commit(draft).status == "failed"
+        _allow_count_events(factory)
+        # The count lands and the bookkeeping transaction does not run at all — the worker
+        # dying between the two, which is the failure this is about.
+        original = committer._resolve_system_alert  # noqa: SLF001
+        committer._resolve_system_alert = lambda _draft: None  # type: ignore[method-assign]
+        try:
+            assert committer.commit(draft).status == "committed"
+        finally:
+            committer._resolve_system_alert = original  # type: ignore[method-assign]
+
+        with factory() as db:
+            rows = list(db.execute(select(Alert)).scalars())
+            events = db.execute(sa.select(sa.func.count(CountEvent.id))).scalar_one()
+            loaded = db.execute(
+                select(SessionRow.loaded_count).where(SessionRow.id == session_id)
+            ).scalar_one()
+            served = _count_integrity(db, [session_id])
+        assert events == 1, "the sack IS stored"
+        assert loaded == 1, "the total is CORRECT"
+        assert (rows[0].extra or {}).get(count_integrity.RESOLVED_AT) is None, (
+            "and the bookkeeping stamp is absent, which is the whole scenario"
+        )
+        # The row on its own still says outstanding — that is what makes the join necessary,
+        # and what the previous behaviour served to every one of the eight surfaces.
+        assert count_integrity.sentence(rows) is not None
+        assert served.get(session_id) is None, (
+            "the payload an operator reads asked the database, not the row"
+        )
+
+    def test_a_sack_that_really_is_missing_is_not_reconciled_away(self, factory: Any) -> None:
+        """The half an over-eager join would break, and the one that matters.
+
+        Two crossings of one track on two trucks: one stored, one dropped. Matching on the
+        FS-304 quadruple would find the stored row and clear the lost one — review B1 arriving
+        through the read path instead of the write path.
+        """
+        from app.api.routers.sessions import _count_integrity
+
+        camera_id, session_id = _seed(factory, loaded=0)
+        committer = EventCommitter(factory, SpyPublisher())
+
+        _refuse_count_events(factory)
+        assert (
+            committer.commit(_draft(session_id, camera_id, track=5, vehicle="Vehicle 2")).status
+            == "failed"
+        )
+        _allow_count_events(factory)
+        assert (
+            committer.commit(_draft(session_id, camera_id, track=5, vehicle="Vehicle 1")).status
+            == "committed"
+        )
+
+        with factory() as db:
+            served = _count_integrity(db, [session_id])
+        said = served.get(session_id)
+        assert said is not None, "one sack of the two is not stored and nothing said so"
+        assert said.startswith("A sack counted on this load could not be saved"), said
+
+    def test_a_row_that_cannot_name_its_sack_is_never_reconciled(self, factory: Any) -> None:
+        """A legacy row has no identity to look up, so the join cannot clear it.
+
+        Clearing it would need a guess, and the guess that clears is the one that drops a sack
+        from a total with nothing on screen to say so. The floor form says the record does not
+        settle it, which is the honest answer.
+        """
+        from app.api.routers.sessions import _count_integrity
+
+        camera_id, session_id = _seed(factory, loaded=0)
+        committer = EventCommitter(factory, SpyPublisher())
+        assert committer.commit(_draft(session_id, camera_id, track=5)).status == "committed"
+        with factory() as db:
+            db.add(
+                Alert(
+                    session_id=session_id,
+                    camera_id=camera_id,
+                    code="SYSTEM",
+                    severity="red",
+                    message="Event write failed — count unchanged: connection reset",
+                    started_at=TS,
+                    ended_at=TS,
+                    extra=None,
+                )
+            )
+            db.commit()
+            served = _count_integrity(db, [session_id])
+        said = served.get(session_id)
+        assert said is not None
+        assert said.startswith("At least one sack counted on this load could not be saved"), said
+
+    def test_the_join_runs_over_the_named_sacks_and_not_a_loads_event_log(
+        self, factory: Any
+    ) -> None:
+        """Bounded, and bounded by the thing that makes it rare.
+
+        A clean load asks `count_events` nothing at all, and a flagged one asks only about the
+        tracks its own rows name — not for its event log, which is the unbounded read Mi3
+        closed on the alert side.
+        """
+        from app.api.routers.sessions import _durable_sacks
+
+        camera_id, session_id = _seed(factory, loaded=0)
+        committer = EventCommitter(factory, SpyPublisher())
+        for track in range(200, 260):
+            assert committer.commit(_draft(session_id, camera_id, track=track)).status == (
+                "committed"
+            )
+
+        with factory() as db:
+            assert _durable_sacks(db, {session_id: []}) == {}, "a clean load asks nothing"
+            rows = [
+                row
+                for row in db.execute(select(Alert)).scalars()
+                if count_integrity.is_count_write_failure(row)
+            ]
+            assert rows == [], "sixty clean commits, no count-write rows"
+
+        _lost_sack(factory, session_id, track=205, camera_id=camera_id)
+        with factory() as db:
+            grouped = {session_id: list(db.execute(select(Alert)).scalars())}
+            found = _durable_sacks(db, grouped)
+        assert found == {session_id: {(camera_id, "LOAD", 205, "Vehicle 1")}}, (
+            "one identity asked about, one durable answer — not sixty events"
+        )

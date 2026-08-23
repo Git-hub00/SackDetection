@@ -163,6 +163,9 @@ export interface Alert {
     fault?: string
     event_type?: string
     track_id?: number
+    /** Which vehicle the sack was going onto. Part of the sack's identity, because the
+     *  counting engine's key is (track, vehicle, type) and the table's is not. */
+    vehicle?: string
     attempts?: number
     resolved_at?: string | null
   } | null
@@ -171,6 +174,15 @@ export interface Alert {
 /** Written into `extra.fault` by the count-write failure path. Mirrors
  *  `app/services/count_integrity.COUNT_WRITE_FAULT`; the name is the wire contract. */
 export const COUNT_WRITE_FAULT = 'count_write_failed'
+
+/** What a count-write failure's message has always begun with. Mirrors
+ *  `app/services/count_integrity.COUNT_WRITE_MESSAGE_PREFIX`.
+ *
+ *  The fallback for rows written before `extra.fault` existed — `extra` NULL on every one of
+ *  them in the pilot's own table. Declared here, beside the marker, so the load's sentence
+ *  and the FS-604 queue recognise the same set of rows: they did not, and the queue was the
+ *  half that could not see the legacy rows the sentence pointed it at. */
+export const COUNT_WRITE_MESSAGE_PREFIX = 'Event write failed'
 
 export interface Gap {
   id: number
@@ -800,13 +812,21 @@ export type LiveMessage =
     }
   | { t: 'session'; session_id: number; status: SessionStatus }
   // `event` is what the server calls this: `opened` for a new incident, `updated` when an
-  // open one's text changed (a disk going from "will stop at 95%" to "has STOPPED"), and
-  // `closed` when the condition ended. All three change what the banner strip should be
-  // showing, which is why the consumer refetches on any of them rather than only on
-  // `opened` — a banner that will not clear is as misleading as one that never appeared.
+  // open one's text changed (a disk going from "will stop at 95%" to "has STOPPED"),
+  // `closed` when the condition ended, and `reviewed` when somebody ticked a row. The first
+  // three change what the banner strip should be showing, which is why the consumer
+  // refetches on any of them rather than only on `opened` — a banner that will not clear is
+  // as misleading as one that never appeared; `reviewed` changes the rail badge and the
+  // queue, which is why `_announce_review` publishes it.
+  //
+  // `reviewed` was missing from this union while the server published it (round one's F12,
+  // round two's Mi2). Harmless in effect, because the hook keys on `t` alone — and wrong
+  // about its own wire, so `tsc` would have REJECTED a correct `message.event === 'reviewed'`
+  // check. A type that forbids the true statement is the shape of defect this file's own
+  // `extra` block was just widened to end.
   | {
       t: 'alert'
-      event?: 'opened' | 'updated' | 'closed'
+      event?: 'opened' | 'updated' | 'closed' | 'reviewed'
       id: number
       code: string
       severity: string

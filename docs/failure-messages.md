@@ -145,7 +145,7 @@ nothing else.
 | 2i | The live feed goes quiet | Kill Redis; the socket stays open and mute | `CountingPill` stops calling the count current and says when the last one landed. The watchdog makes silence measurable. | **PASS** — the best-handled failure in the product | — |
 | 2j | A count event cannot be written | Break the `count_events` insert | A `SYSTEM` alert row *"Event write failed — count unchanged: …"*. **The frontend consumes no alerts at all** (§5b), so: the sack was counted, the write failed, the total is low by one, and no screen says so. | **FAIL** — silent wrong count · **closed, see §10 (23 Aug 2026)** | **P1** |
 | 2k | A presence sighting cannot be written | Same | Pipeline note *"a human seen on track 4 could not be recorded — the human count is low by one"*. Written to `result.notes`, which on the live path nothing persists. | **FAIL** — silent | P2 |
-| 2l | A count is suppressed as a duplicate the engine thought was new | One sack moved between two trucks | `SYSTEM` alert *"… count not stored"* → §5b → nowhere | **FAIL** — silent | P2 |
+| 2l | A count is suppressed as a duplicate the engine thought was new | One sack moved between two trucks | `SYSTEM` alert *"… count not stored"*, **and the load's own sentence**: the suppressed count is one the engine decided and the table refused, so the total is short by it and every one of the eight surfaces says so | **FAIL** — silent · **closed, see §10 (23 Aug 2026)** | P2 |
 | 2m | Timezone `TZ` is not a real timezone | `TZ=Asia/Kolkatta` | 503 *"the plant timezone TZ='Asia/Kolkatta' is not a timezone this system knows …; today's figures would be computed on the wrong day boundary, so they are not being computed at all"* | **PASS** — refuses rather than silently using UTC, which in a +05:30 yard would file a shift under the wrong day | — |
 | 2n | The count sheet download | Always available | Built in the browser from data already on screen; cannot fail against the network | **PASS** | — |
 | 2o | *Download clip* when the file is gone from the volume | Unmount or hand-delete the media volume; the `media_assets` row survives | `<a href download>` on `/api/media/{id}`. A 410 *"the media file is no longer on disk"* is a JSON body the browser will not show — Chromium reports a failed download with no reason. Retention deletes the row with the file, so this is the unmounted-volume and hand-deleted case, not the ordinary one. | **FAIL** — silent | P2 |
@@ -359,10 +359,16 @@ that had no caveat while the header of `Caveats.tsx` asserted it did.
   settle how many, rather than counting rows.
 * **A retry that succeeded left the load flagged for ever**, over a total that was by then
   correct. `EventCommitter` now stamps `extra["resolved_at"]` when the count becomes durable
-  (on `committed`, and on `duplicate`, which is FS-304 saying it already was), and the sentence
-  is derived from what is **outstanding** rather than from what ever failed. The row stays in
-  the FS-604 queue with its resolution on it, because FS-604 says nothing auto-expires and a
-  write that failed and recovered is an episode a reviewer should see.
+  (on `committed`, and on a `duplicate` whose stored row is proved to be **this** sack), and
+  the sentence is derived from what is **outstanding** rather than from what ever failed. The
+  row stays in the FS-604 queue with its resolution on it, because FS-604 says nothing
+  auto-expires and a write that failed and recovered is an episode a reviewer should see.
+
+  The qualification on `duplicate` is not a detail — see 2l below. And because a stamp written
+  by a best-effort second transaction can simply not be written at all, the API's sentence is
+  reconciled against `count_events` at read time: an outstanding row whose sack is durably
+  stored is a recovered one, whatever the bookkeeping says. The surface reads the count, not a
+  description of the count.
 
 **Rows above that this supersedes:**
 
@@ -377,11 +383,26 @@ that had no caveat while the header of `Caveats.tsx` asserted it did.
 * **§5's framing sentence** — *"whole diagnostic channels that exist end-to-end on the wire and
   have no consumer"* — still holds for 5a, 5c and 5d, which are unchanged and still have none.
 * **§8's first two bullets** (*"5b, the alert queue (P1 for row 2j)"* and *"2j/2k/2l at the
-  source"*) are closed for 2j. **2k and 2l are not**: a presence sighting that cannot be
-  written still goes to `result.notes`, which nothing on the live path persists, and a
-  duplicate suppression the engine thought was new still writes a SYSTEM row that no load
-  sentence claims — `count_integrity` recognises the count-write fault only, deliberately, so
-  a load is never told its total is short because a sack was counted twice.
+  source"*) are closed for 2j **and now for 2l**. **2k is not**: a presence sighting that
+  cannot be written still goes to `result.notes`, which nothing on the live path persists.
+
+  **2l's earlier declination described the opposite failure and is withdrawn.** It read:
+  *"`count_integrity` recognises the count-write fault only, deliberately, so a load is never
+  told its total is short because a sack was counted twice."* A sack counted twice is an
+  over-count, and 2l is not that. 2l is a count the engine decided and the table **refused**:
+  `pipeline.py` says of that answer that it "drops a real count. Never treated as benign", so
+  the total is too LOW by it, which is precisely what this channel is for. The sentence was
+  written about a fault in the other direction and then used to decline a fault in this one.
+
+  The same confusion had produced a live defect on the write side, found by round two of the
+  review (B1): `EventCommitter` treated a `duplicate` as proof the count was stored, cleared
+  the load's short-count flag on it, and a load short by two read clean on all eight surfaces.
+  It is closed by asking the stored row **which sack it is** — the table's key is `(session,
+  camera, track, type)` and the engine's is `(track, vehicle, type)`, and the difference is
+  exactly one sack moved between two trucks. A duplicate that belongs to a different sack now
+  raises the count-write alert instead of clearing one, which is what closes 2l as a
+  by-product: the fault already wrote a SYSTEM row that no load sentence claimed, and now the
+  load says its total is short.
 
 **Not closed, and not attempted here:** 2o (the clip download), 3h (naming Postgres on
 screen), 5a, 5c and 5d. §8's reasoning for each still stands.
