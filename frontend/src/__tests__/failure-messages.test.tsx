@@ -24,7 +24,14 @@
 import { render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { ApiError, NO_RESPONSE, NO_RESPONSE_MESSAGE, api } from '../api/client'
+import {
+  ApiError,
+  NO_RESPONSE,
+  NO_RESPONSE_MESSAGE,
+  api,
+  refusalMessage,
+  type CameraKind,
+} from '../api/client'
 import { CameraBanners } from '../components/CameraBanners'
 import { CameraTile } from '../components/CameraTile'
 import { CameraDetail } from '../pages/CameraDetail'
@@ -390,5 +397,94 @@ describe('an upload refusal keeps the sentence underneath the headline', () => {
       }),
     )
     await expect(api.uploadFile(file())).rejects.toThrow(/cannot reach the counting system/)
+  })
+})
+
+/**
+ * The same defect a third time, and the shape that had never been handled at all.
+ *
+ * FastAPI answers a bad FIELD with an ARRAY: `{"detail": [{"loc": ["body","kind"], "msg":
+ * "Input should be 'RTSP' or 'IPWEBCAM'", …}]}`. In JavaScript `typeof [] === 'object'`, so
+ * the array walked straight into the object branch, found no `.detail` and no `.error`, and
+ * left the status line standing. Measured against a real refusal from `POST /api/cameras`:
+ *
+ * | what the operator saw | what the server said |
+ * |---|---|
+ * | `422 Unprocessable Entity` | `Input should be 'RTSP' or 'IPWEBCAM'` |
+ *
+ * Every case in this file is one server diagnosis thrown away by the client, and this was
+ * the third instance of that in `api/client.ts` alone — the first being SAC-81's `error`
+ * before `detail`, the second the copy of it in `uploadFile`. Both call sites now share one
+ * `refusalMessage`, so these assertions cover both.
+ */
+describe('a refused FIELD says which field and what it should be', () => {
+  const fastapi = (status: number, detail: unknown) =>
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => ({
+        ok: false,
+        status,
+        statusText: 'Unprocessable Entity',
+        json: async () => ({ detail }),
+      })),
+    )
+
+  it('reads the array shape FastAPI validation errors arrive in', () => {
+    expect(
+      refusalMessage([
+        {
+          type: 'literal_error',
+          loc: ['body', 'kind'],
+          msg: "Input should be 'RTSP' or 'IPWEBCAM'",
+          input: 'WEBCAM',
+        },
+      ]),
+    ).toBe("kind: Input should be 'RTSP' or 'IPWEBCAM'")
+  })
+
+  it('names every field that was refused, rather than the first one', () => {
+    expect(
+      refusalMessage([
+        { loc: ['body', 'kind'], msg: "Input should be 'RTSP' or 'IPWEBCAM'" },
+        { loc: ['body', 'stream_url'], msg: 'String should have at least 1 character' },
+      ]),
+    ).toBe(
+      "kind: Input should be 'RTSP' or 'IPWEBCAM'; " +
+        'stream_url: String should have at least 1 character',
+    )
+  })
+
+  it('falls back to the status line when the array carries no sentence', () => {
+    // An empty or unrecognisable array must not become an empty message: a blank refusal is
+    // worse than a status code, because it reads as success.
+    expect(refusalMessage([])).toBeNull()
+    expect(refusalMessage([{ type: 'literal_error' }])).toBeNull()
+  })
+
+  it('reaches a caller as the message and not as 422 Unprocessable Entity', async () => {
+    fastapi(422, [{ loc: ['body', 'kind'], msg: "Input should be 'RTSP' or 'IPWEBCAM'" }])
+    await expect(
+      api.createCamera({
+        name: 'Phone',
+        area_id: 1,
+        stream_url: '192.168.1.42:8080',
+        is_primary: false,
+        // The unknown kind this route refuses. Typed through `as` because the client's own
+        // type already forbids it — the refusal being tested is the SERVER's.
+        kind: 'WEBCAM' as CameraKind,
+      }),
+    ).rejects.toThrow(/Input should be 'RTSP' or 'IPWEBCAM'/)
+  })
+
+  it('leaves the string and object shapes reading exactly as they did', async () => {
+    // The two shapes that already worked must not be traded for the one that did not.
+    expect(refusalMessage('area_id does not exist')).toBe('area_id does not exist')
+    expect(refusalMessage({ error: 'the stream could not be opened', detail: 'push it here' })).toBe(
+      'push it here',
+    )
+    expect(refusalMessage({ error: 'the stream could not be opened' })).toBe(
+      'the stream could not be opened',
+    )
+    expect(refusalMessage(null)).toBeNull()
   })
 })

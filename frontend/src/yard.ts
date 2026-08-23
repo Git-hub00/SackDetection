@@ -93,7 +93,17 @@ export const runningAt = <T extends SessionSummary>(loads: T[], areaId: number):
  * RTSP, and three for a phone (`/video`, `/videofeed`, then the RTSP endpoint). A count
  * that drifts from that list only makes the wait on screen wrong, never the request.
  */
-export const KIND_WORDS: Record<string, string> = {
+/**
+ * Keyed by `CameraKind` and not by `string`, so a kind added to the API and not to this
+ * table is a compile error rather than a dropdown quietly one option short. It moved here
+ * from `CameraDetail` typed `Record<string, string>`, which is what let the dialog offer
+ * fewer kinds than the server accepts without anything failing.
+ *
+ * The same strings live in `KIND_WORDS` in `backend/app/vision/sources.py`, because a
+ * refusal that says "change the kind of camera to X" has to name the option the operator is
+ * looking at. `backend/tests/test_camera_sources.py` fails if the two stop matching.
+ */
+export const KIND_WORDS: Record<CameraKind, string> = {
   RTSP: 'CCTV camera over RTSP',
   IPWEBCAM: 'Phone running the IP Webcam app',
 }

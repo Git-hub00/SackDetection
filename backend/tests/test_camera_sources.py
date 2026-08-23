@@ -58,6 +58,8 @@ from app.vision.sources import (
     FIXES,
     KIND_IPWEBCAM,
     KIND_RTSP,
+    KIND_WORDS,
+    KINDS,
     NO_LISTENER,
     NOT_DECODABLE,
     NOT_VIDEO,
@@ -70,13 +72,16 @@ from app.vision.sources import (
     Attempt,
     Failure,
     Resolution,
+    accepts,
     candidate_urls,
     connect_only,
     failure_detail,
+    kind_that_accepts,
     parse_endpoint,
     redacted,
     resolve_source,
     without_credentials,
+    wrong_kind_advice,
 )
 from app.vision.stream import RtspSource, Sampler, is_mjpeg_url, probe_mjpeg, probe_stream
 
@@ -1480,6 +1485,126 @@ class TestTheNewSentencesCarryNoCredential:
         )
 
 
+class TestAnAddressThatIsRightForTheOtherKind:
+    """FS-106. The refusal must not blame the address when the KIND is what is wrong.
+
+    Measured on the deployed API before this fix — the dialog's default path, which is the
+    one every operator meets first:
+
+        POST /api/cameras {"stream_url": "127.0.0.1:8081", "kind": "RTSP"} -> 422
+        "127.0.0.1:8081 could not be opened: that address has no host in it to dial
+         (the decoder said: the stream could not be opened). Check the address as typed —
+         this server could not turn it into a host and port to dial."
+
+    Three sentences, all three about the address, and the address is exactly what the same
+    dialog's help text tells operators to type for a phone. The owner's ticket is this:
+    *"if i gave this rtsp link directly in the add camera section in that deployed systems
+    project the camers should connect to the project and detect and no terminal run
+    needed"*. Sending the kind from the browser was half of it; the other half is that
+    picking the wrong option must produce a sentence about the OPTION.
+
+    The asymmetry below is the point, and it is what makes this more than a string test: an
+    address that is dialable as the kind that was chosen must keep its own diagnosis, because
+    the pilot's most likely failure — a camera on the mill's LAN, unreachable from Azure —
+    is a perfectly formed RTSP URL, and answering it with "that looks like a phone address"
+    would trade one misdirection for a worse one.
+    """
+
+    def _refusal(self, kind: str, address: str) -> str:
+        """The sentence the API would put in its 422, with nothing dialled."""
+        resolution = resolve_source(
+            kind, address, connect_timeout_s=QUICK_CONNECT_S, decode=_undecodable()
+        )
+        assert resolution.ok is False
+        return resolution.detail
+
+    def test_a_phone_address_typed_as_rtsp_names_the_kind_to_pick(self) -> None:
+        detail = self._refusal(KIND_RTSP, "127.0.0.1:8081")
+
+        # The two kinds are asserted in their PLACES, not merely present. Both names appear
+        # in this sentence — one as what was tried, one as what to pick — so an assertion
+        # that only looked for the name would pass with the two swapped, which is a refusal
+        # sending the operator to the option they already had.
+        assert f'dial as "{KIND_WORDS[KIND_RTSP]}"' in detail
+        assert f'change "What kind of camera" to "{KIND_WORDS[KIND_IPWEBCAM]}"' in detail
+        assert "127.0.0.1:8081" in detail, "and the address quoted so they know which one"
+
+    def test_it_does_not_send_them_back_to_the_address_that_was_right(self) -> None:
+        """The whole defect. Every sentence below is advice about the address."""
+        detail = self._refusal(KIND_RTSP, "192.168.1.42:8080")
+
+        assert "Check the address as typed" not in detail
+        assert "has no host in it to dial" not in detail
+        assert "does not need changing" in detail
+
+    def test_the_candidate_that_failed_is_still_reported(self) -> None:
+        """The advice changes; the evidence does not. `attempts` rides into the 422 body and
+        is what an on-call engineer reads, so the parse-level finding must survive."""
+        resolution = resolve_source(
+            KIND_RTSP, "192.168.1.42:8080", connect_timeout_s=QUICK_CONNECT_S, decode=_undecodable()
+        )
+
+        assert resolution.attempts[0].failure == UNRESOLVED
+        assert "no host in it to dial" in resolution.attempts[0].detail
+
+    def test_an_unreachable_rtsp_camera_keeps_its_own_advice(self, dead_port: int) -> None:
+        """`rtsp://cam/1` IS a complete IP Webcam address (host `cam`, port 8080 assumed).
+
+        A check that only asked "would another kind take this?" would answer every refused
+        CCTV camera with "that is a phone address" — and would replace the push-route
+        sentence, which is the pilot's most likely failure, with a falsehood.
+        """
+        unreachable = self._refusal(KIND_RTSP, f"rtsp://{BLACKHOLE}:554/ch1")
+        refused = self._refusal(KIND_RTSP, f"rtsp://127.0.0.1:{dead_port}/ch1")
+
+        for detail in (unreachable, refused):
+            assert KIND_WORDS[KIND_IPWEBCAM] not in detail
+        assert PUSH_ROUTE_DOC in unreachable
+        assert "RTSP is switched on in the camera" in refused
+
+    def test_an_address_no_kind_can_use_is_still_the_addresss_fault(self) -> None:
+        """`None` from `wrong_kind_advice` has to mean "say what you were going to say"."""
+        detail = self._refusal(KIND_RTSP, "file:///etc/hostname")
+
+        assert "no host in it to dial" in detail
+        assert "Check the address as typed" in detail
+        assert KIND_WORDS[KIND_IPWEBCAM] not in detail
+
+    def test_it_works_in_the_other_direction_too(self) -> None:
+        """Not an RTSP special case: a full RTSP URL chosen as a phone is the same defect.
+
+        `parse_endpoint` refuses credentials — right for a phone, useless as advice when the
+        operator has typed a CCTV URL and picked the wrong option.
+        """
+        advice = wrong_kind_advice(KIND_IPWEBCAM, "rtsp://cctv:s3cret@10.0.0.5:554/ch1")
+
+        assert advice is not None
+        assert f'dial as "{KIND_WORDS[KIND_IPWEBCAM]}"' in advice
+        assert f'change "What kind of camera" to "{KIND_WORDS[KIND_RTSP]}"' in advice
+        assert "s3cret" not in advice, "a refusal must never echo a credential"
+
+    def test_it_is_driven_off_the_kinds_the_module_has(self) -> None:
+        """`accepts` and `kind_that_accepts` are the whole mechanism, and both read `KINDS`.
+
+        A kind added to `KINDS` is considered by the suggestion the day it is added. A
+        hard-coded pair here would have to be remembered, and the thing being fixed is
+        precisely a pair of kinds that was remembered in one place and not another.
+        """
+        assert accepts(KIND_RTSP, "rtsp://cam/1") is True
+        assert accepts(KIND_RTSP, "192.168.1.42:8080") is False
+        assert accepts(KIND_IPWEBCAM, "192.168.1.42:8080") is True
+        assert accepts("NOT_A_KIND", "192.168.1.42:8080") is False, "unknown kind, not a 500"
+        assert kind_that_accepts("192.168.1.42:8080", other_than=KIND_RTSP) == KIND_IPWEBCAM
+        # Every kind is reachable as a suggestion — otherwise a kind exists that nobody can
+        # ever be told to pick.
+        suggestable = {
+            kind_that_accepts(address, other_than=other)
+            for other in KINDS
+            for address in ("192.168.1.42:8080", "rtsp://cctv:s3cret@10.0.0.5:554/ch1")
+        }
+        assert set(KINDS) <= suggestable | {None}
+
+
 class TestTheScreenPromisesTheWaitTheProbeSpends:
     """Criterion 6 · FS-106. `Adding…` for 13 s with nothing moving reads as a hang.
 
@@ -1504,7 +1629,19 @@ class TestTheScreenPromisesTheWaitTheProbeSpends:
 
     #: A sample address per kind, in the shape that kind accepts. `candidate_urls` builds a
     #: phone's list by parsing host and port, so a bare `host:port` is what it needs there.
+    #:
+    #: Checked against `KINDS` by `test_every_kind_the_backend_has_is_covered_here` rather
+    #: than trusted: a kind missing from this table would otherwise silently drop out of
+    #: every loop below, which is the failure this whole class exists to catch, one level up.
     SAMPLE = {KIND_RTSP: "rtsp://cam/1", KIND_IPWEBCAM: "192.168.1.42:8080"}
+
+    def _worded(self) -> dict[str, str]:
+        """`KIND_WORDS` from `yard.ts`, as `{kind: label}` — the same regex-not-parser trade."""
+        text = self.YARD.read_text(encoding="utf-8")
+        block = re.search(r"KIND_WORDS: Record<CameraKind, string> = \{(.*?)\}", text, re.S)
+        if block is None:
+            return {}
+        return dict(re.findall(r"([A-Z][A-Z0-9_]*):\s*'([^']*)'", block.group(1)))
 
     def _candidates(self) -> dict[str, int]:
         """`KIND_CANDIDATES` from `yard.ts`, as `{kind: count}`.
@@ -1540,10 +1677,42 @@ class TestTheScreenPromisesTheWaitTheProbeSpends:
             f"nothing recognisable in {self.DIALOGS.name}: found {sorted(declared)}"
         )
         candidates = self._candidates()
-        assert set(candidates) == {
-            KIND_RTSP,
-            KIND_IPWEBCAM,
-        }, f"nothing recognisable in {self.YARD.name}: found {sorted(candidates)}"
+        # `set(KINDS)`, NOT the two literals this asserted before. With the literals written
+        # out, adding a third kind to `sources.py` left this test — and the whole backend
+        # suite — passing while the dialog could offer two of the three kinds the API
+        # accepts, which is the exact defect this PR fixes and the exact defect its own test
+        # could not see. The single source of truth is `KINDS`, so a kind that reaches the
+        # backend and not the screen fails here until the screen offers it.
+        assert set(candidates) == set(KINDS), (
+            f"{self.YARD.name} offers {sorted(candidates)}; the backend accepts "
+            f"{sorted(KINDS)}. A kind the API takes and the dialog cannot offer is a "
+            "camera nobody can add."
+        )
+
+    def test_every_kind_the_backend_has_is_covered_here(self) -> None:
+        """The loops below iterate `SAMPLE`, so `SAMPLE` has to be every kind there is.
+
+        Without this, a third kind added to `sources.py` would simply not appear in
+        `SAMPLE`, every parity loop would skip it, and the file would go green on two thirds
+        of the truth — a test that passes by not looking.
+        """
+        assert set(self.SAMPLE) == set(KINDS), (
+            f"no sample address for {sorted(set(KINDS) - set(self.SAMPLE))}: the parity "
+            "assertions below would skip that kind entirely"
+        )
+
+    def test_the_words_for_each_kind_are_the_same_on_both_sides(self) -> None:
+        """`sources.KIND_WORDS` and `yard.ts`'s must match, exactly and in both directions.
+
+        Not decoration: `wrong_kind_advice` tells an operator to change "What kind of camera"
+        to a named option, and the name it uses comes from the backend table. If the screen
+        calls it something else, the refusal names an option that is not on the screen —
+        which is the same defect as naming an address that was never wrong.
+        """
+        assert self._worded() == KIND_WORDS, (
+            f"{self.YARD.name} says {self._worded()}; sources.py says {KIND_WORDS}"
+        )
+        assert set(KIND_WORDS) == set(KINDS), "every kind needs words before it can be offered"
 
     def test_the_screen_and_the_probe_agree_about_both_timeouts(self) -> None:
         declared = self._declared()

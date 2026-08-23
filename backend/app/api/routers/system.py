@@ -388,33 +388,14 @@ def create_camera(
     and **stores the URL that answered**, because those endpoints differ between builds of
     the app and a hard-coded guess fails as a blank screen rather than as an error.
     """
-    from app.vision.sources import AddressError, resolve_source
-
     if db.get(LoadingArea, body.area_id) is None:
         raise HTTPException(status_code=422, detail="area_id does not exist")
-    try:
-        resolution = resolve_source(body.kind, body.stream_url)
-    except AddressError as exc:
-        # The address cannot even be turned into an endpoint — a missing host, a port that
-        # is not a number, credentials on a phone that cannot carry them. A 422 naming
-        # which, rather than a probe of something that was never a URL.
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-    if not resolution.ok:
-        raise HTTPException(
-            status_code=422,
-            detail={
-                "error": "the stream could not be opened",
-                # SAC-68 · FS-101. Every candidate that was tried and how each one failed,
-                # with the fix named first. `ops/usb-to-cloud.md` records "cannot reach the
-                # camera" with no detail as the message that wasted hours.
-                "detail": resolution.detail,
-                "attempts": [attempt.as_dict() for attempt in resolution.attempts],
-                # Kept in the payload — empty when nothing decoded — because clients read
-                # this key to show what the probe saw, and dropping it would be a silent
-                # change to a response shape that is already in use.
-                "probe": resolution.probe,
-            },
-        )
+    # `_resolve_or_422`, not a second copy of it. This route had its own inline
+    # resolve-and-422 — byte-identical in behaviour to the helper written to stop exactly
+    # that — and the copy is how the two would come to refuse the same camera in different
+    # words. The helper carries the same 422 body (`error`, `detail`, `attempts`, `probe`,
+    # all four of which clients read) and the same reasoning for it.
+    resolution = _resolve_or_422(body.kind, body.stream_url)
     probe = resolution.probe
     row = Camera(
         name=body.name,
@@ -753,7 +734,7 @@ def _resolve_or_422(kind: str, address: str) -> Resolution:
     reasons and say so in the same words. Three copies of this would drift, and the one
     that drifted would be the one an operator meets while a phone is switched off.
     """
-    from app.vision.sources import AddressError, resolve_source
+    from app.vision.sources import AddressError, resolve_source, wrong_kind_advice
 
     try:
         resolution = resolve_source(kind, address)
@@ -761,7 +742,16 @@ def _resolve_or_422(kind: str, address: str) -> Resolution:
         # Raised rather than silently dropped for credentials on an IP Webcam address:
         # the app cannot carry a password on the stream, so dropping them would produce a
         # 401 further down with nothing to connect it to.
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
+        #
+        # `wrong_kind_advice` first, for the same reason `failure_detail` consults it
+        # first: `str(exc)` is a sentence about the address, and the address is not what is
+        # wrong when the *other* kind would have taken it as typed. A full
+        # `rtsp://user:pass@cam/1` chosen as a phone is refused here for carrying a
+        # password, which is true of a phone and useless as advice — the operator picked
+        # the wrong option in one dropdown (FS-106).
+        raise HTTPException(
+            status_code=422, detail=wrong_kind_advice(kind, address) or str(exc)
+        ) from exc
     if not resolution.ok:
         raise HTTPException(
             status_code=422,

@@ -82,6 +82,19 @@ KIND_RTSP = "RTSP"
 KIND_IPWEBCAM = "IPWEBCAM"
 KINDS = (KIND_RTSP, KIND_IPWEBCAM)
 
+#: What each kind is CALLED on the screen that adds a camera — the exact strings in
+#: `KIND_WORDS` in `frontend/src/yard.ts`, pinned to them by a test.
+#:
+#: Duplicated across the stack on purpose. A refusal that says "change the kind of camera"
+#: has to name the option the operator is looking at, and "IPWEBCAM" is not on the screen
+#: anywhere: the dropdown says *Phone running the IP Webcam app*. Telling somebody to pick a
+#: value they cannot find is the same class of defect as telling them to check an address
+#: that was never wrong.
+KIND_WORDS: dict[str, str] = {
+    KIND_RTSP: "CCTV camera over RTSP",
+    KIND_IPWEBCAM: "Phone running the IP Webcam app",
+}
+
 #: IP Webcam's own default port. Every screenshot in `ops/` shows `:8080`, and an
 #: operator who types only an IP means this.
 DEFAULT_IPWEBCAM_PORT = 8080
@@ -463,6 +476,81 @@ def candidate_urls(kind: str, address: str) -> list[str]:
     urls = [f"http://{endpoint}{path}" for path in IPWEBCAM_MJPEG_PATHS]
     urls.append(f"rtsp://{endpoint}{IPWEBCAM_RTSP_PATH}")
     return urls
+
+
+def accepts(kind: str, address: str) -> bool:
+    """Whether `address` is a **complete** address for `kind` — one this server can dial.
+
+    Not "does it look plausible": every candidate this kind would build has to come out
+    with a host and a port to dial. That is the same question `connect_only` asks, asked
+    without dialling anything, so a `True` here and a refusal later cannot disagree about
+    the shape of the address.
+
+    An unknown kind is `False` rather than an exception, because the only caller is working
+    out what to *suggest* and a suggestion is not worth a 500.
+    """
+    try:
+        urls = candidate_urls(kind, address)
+    except AddressError:
+        return False
+    return bool(urls) and all(_dial_target(url)[2] is None for url in urls)
+
+
+def kind_that_accepts(address: str, *, other_than: str) -> str | None:
+    """The kind whose address shape this string actually fits, if it fits another one.
+
+    Driven off `KINDS`, so a kind added to this module is considered here the day it is
+    added rather than the day somebody remembers this function exists.
+    """
+    return next(
+        (kind for kind in KINDS if kind != other_than and accepts(kind, address)),
+        None,
+    )
+
+
+def wrong_kind_advice(kind: str, address: str) -> str | None:
+    """The refusal to give when the address is fine and the KIND is what is wrong.
+
+    The defect this exists for, measured on the deployed API: `POST /api/cameras` with
+    `{"stream_url": "127.0.0.1:8081", "kind": "RTSP"}` answered
+
+        127.0.0.1:8081 could not be opened: that address has no host in it to dial …
+        Check the address as typed — this server could not turn it into a host and port
+        to dial.
+
+    Every clause of that is about the address, and the address parses perfectly well — as
+    the other kind of camera, the one the *same dialog's help text* tells operators to
+    type that way. So the operator was sent to re-read the one thing that was right, and
+    the field that was actually wrong was never mentioned. A refusal must never blame the
+    address when the address is valid for a kind this system supports.
+
+    `None` when no other kind accepts it either — then the address really is the problem
+    and whatever the caller was going to say is the honest thing to say.
+
+    The wording is deliberately conditional ("if that is what this camera is"). A bare
+    `host:port` is *also* what an RTSP URL with its `rtsp://` dropped looks like, and this
+    cannot tell those apart; what it can do is name the kind that would accept it and stop
+    claiming the address is wrong. Every candidate and its own failure still rides in
+    `attempts`, so nothing is hidden — only the advice changes.
+    """
+    # The kind that was tried gets asked FIRST, and a `True` here ends it. `rtsp://cam/1`
+    # is also a complete IP Webcam address (host `cam`, port 8080 assumed), so a version of
+    # this that only asked "would another kind take it?" would answer an unreachable CCTV
+    # camera with "that is a phone address" — replacing the push-route advice, which is the
+    # pilot's most likely failure, with a sentence that is simply untrue. The address is
+    # only the wrong SHAPE when the kind that was chosen cannot dial it at all.
+    if accepts(kind, address):
+        return None
+    other = kind_that_accepts(address, other_than=kind)
+    if other is None or kind not in KIND_WORDS:
+        return None
+    tried, suggested = KIND_WORDS[kind], KIND_WORDS[other]
+    return (
+        f'{redacted(address.strip())} is not an address this server can dial as "{tried}", '
+        f'but it is a complete address for "{suggested}". If that is what this camera is, '
+        f'change "What kind of camera" to "{suggested}" and add it again — the address '
+        "itself does not need changing."
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -961,9 +1049,21 @@ def failure_detail(kind: str, address: str, attempts: tuple[Attempt, ...]) -> st
     `RTSP_FIXES` and keyed on what `connect_only` established after the decode failed —
     which is the difference between "check the password" and "this server cannot reach
     that network at all, push the stream to it instead".
+
+    **Every one of those fixes is advice about the address, so none of them may be given
+    when the address is not what is wrong.** `wrong_kind_advice` is consulted first and
+    names the kind that would have accepted this exact string; only if no kind would does
+    the address get blamed. See that function for the measurement.
     """
     if not attempts:
         return f"No address could be built for {address!r}."
+    # Before any of the per-failure advice, because all of it is advice about the ADDRESS
+    # and this is the case where the address is not what is wrong. `wrong_kind_advice`
+    # returns `None` unless another kind would accept this exact string, so a genuinely
+    # broken address still gets the sentences below (FS-106).
+    misdirected = wrong_kind_advice(kind, address)
+    if misdirected is not None:
+        return misdirected
     if kind != KIND_IPWEBCAM:
         first = attempts[0]
         text = f"{redacted(first.url)} could not be opened: {first.detail}."

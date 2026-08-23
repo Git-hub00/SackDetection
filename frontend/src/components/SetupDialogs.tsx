@@ -75,9 +75,75 @@ export const EXAMPLE_ADDRESS: Record<CameraKind, string> = {
   IPWEBCAM: '192.168.1.42:8080',
 }
 
+/**
+ * What to type in the address field, one sentence per kind, each quoting its own example.
+ *
+ * A table rather than a ternary in the markup, and each sentence built around
+ * `EXAMPLE_ADDRESS[kind]` rather than repeating the address as prose, so the example and the
+ * advice cannot come apart: swapping these two sentences swaps the examples with them and a
+ * test sees it. The bug this dialog exists to fix was one kind being described by the other
+ * kind's wording, so that swap is the mutation worth being immune to.
+ *
+ * **RTSP is deliberately wider than "a CCTV camera".** `backend/app/vision/sources.py` calls
+ * this kind "an ordinary CCTV camera, **or the ingest server a phone pushes to**", and it is
+ * the server's own advice for the pilot's most likely failure: the counting stack is in
+ * Azure, the camera is on the mill's cable, and no address on that cable is reachable from
+ * here however correct it is — so the stream gets pushed to an ingest server and THAT URL is
+ * what goes in this field (`ops/first-camera.md §0b`). A help sentence that says only "the
+ * CCTV camera" tells the operator meeting that failure that this field is not for them.
+ */
+export const KIND_HELP: Record<CameraKind, string> = {
+  RTSP:
+    `The RTSP address in full — e.g. ${EXAMPLE_ADDRESS.RTSP}. Either the CCTV camera ` +
+    'itself, or the ingest server the stream is pushed to when this server cannot reach ' +
+    'the camera directly.',
+  IPWEBCAM:
+    `The phone's address and port, as the IP Webcam app shows them at the bottom of its ` +
+    `screen — e.g. ${EXAMPLE_ADDRESS.IPWEBCAM}. The addresses that app uses are tried in ` +
+    'turn and the one that answers is kept.',
+}
+
 /** The worst case the operator waits: one probe per candidate, both stages of each. */
 export function probeBudgetS(candidates: number): number {
   return candidates * (PROBE_DECODE_TIMEOUT_S + PROBE_CONNECT_TIMEOUT_S)
+}
+
+/**
+ * The wait, and the phases that make it up — **derived from the count, never typed out.**
+ *
+ * The sentence this replaces said, for a phone: *"up to about 33s: 8s to read a picture out
+ * of it, then 3s more to work out why if none came"*. Two things wrong with it, and the
+ * second is the one that matters:
+ *
+ * 1. **8 + 3 ≠ 33.** The total moved with the kind and the breakdown did not, so the
+ *    numbers on screen did not add up — which is how an operator decides the screen is
+ *    guessing and stops reading it.
+ * 2. **Those phases are the RTSP flow.** For a phone the classify pass never runs at all:
+ *    `resolve_source` inspects each candidate BEFORE decoding it (an IP Webcam endpoint that
+ *    answered 401 must not be handed to a decoder), so a phone's wait is *per address* —
+ *    answer, then give up a picture — three times over. Describing it as one decode followed
+ *    by one why-did-it-fail check was a description of a different code path.
+ *
+ * So the shape of the sentence follows the candidate count, and every number in it comes out
+ * of the same two constants the total does. A test parses the seconds back out and checks
+ * they reconcile with `probeBudgetS`, because a breakdown that does not add up to the total
+ * is the defect and only arithmetic catches it.
+ */
+export function probeWords(candidates: number): string {
+  const budget = probeBudgetS(candidates)
+  if (candidates === 1) {
+    // One address, and the second phase happens only after the first has failed — the
+    // decode, then the dial that works out why nothing came back (`connect_only`).
+    return (
+      `up to about ${budget}s: ${PROBE_DECODE_TIMEOUT_S}s to read a picture out of it, ` +
+      `then ${PROBE_CONNECT_TIMEOUT_S}s more to work out why if none came`
+    )
+  }
+  return (
+    `up to about ${budget}s: ${candidates} addresses are tried one after another, and each ` +
+    `can take ${PROBE_CONNECT_TIMEOUT_S}s to answer and ${PROBE_DECODE_TIMEOUT_S}s more ` +
+    `to give up a picture`
+  )
 }
 
 /**
@@ -97,10 +163,8 @@ function WhileProbing({ address, kind }: { address: string; kind: CameraKind }) 
     <Note>
       Trying {/* As typed, and already on screen in the field above — this is the same
                  value two lines up, not a second place it is published. */}
-      <b>{address.trim() || 'that address'}</b> — {elapsed}s so far. Opening a camera takes
-      up to about {probeBudgetS(KIND_CANDIDATES[kind])}s: {PROBE_DECODE_TIMEOUT_S}s to read a
-      picture out of it, then {PROBE_CONNECT_TIMEOUT_S}s more to work out why if none came.
-      It has not stopped.
+      <b>{address.trim() || 'that address'}</b> — {elapsed}s so far. Opening this camera takes{' '}
+      {probeWords(KIND_CANDIDATES[kind])}. It has not stopped.
     </Note>
   )
 }
@@ -230,11 +294,7 @@ export function AddCameraDialog({
           Which sentence applies is decided by the field above rather than left for the
           operator to work out, because the two are not interchangeable: a bare host:port
           is not an RTSP URL, and typing one under the wrong kind is refused. */}
-      <p className="sub">
-        {draft.kind === 'IPWEBCAM'
-          ? "The phone's address and port, as the IP Webcam app shows them — e.g. 192.168.1.42:8080. The addresses that app uses are tried in turn and the one that answers is kept."
-          : 'The RTSP address from the CCTV camera, in full — e.g. rtsp://192.168.1.70/stream1.'}
-      </p>
+      <p className="sub">{KIND_HELP[draft.kind]}</p>
       <div style={{ marginTop: 'var(--s3)' }}>
         <span className="field-label">What should it count?</span>
         <div style={{ marginTop: 'var(--s2)' }}>

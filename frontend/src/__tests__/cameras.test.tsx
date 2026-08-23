@@ -11,11 +11,14 @@
 import { act, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import type { CameraKind } from '../api/client'
 import { CameraTile } from '../components/CameraTile'
 import { PerCameraPane } from '../components/PerCamera'
+import { EXAMPLE_ADDRESS, probeBudgetS, probeWords } from '../components/SetupDialogs'
 import { CameraDetail } from '../pages/CameraDetail'
 import { Cameras } from '../pages/Cameras'
 import { CAMERA_POLL_MS, CAMERA_REFETCH_THROTTLE_MS } from '../hooks/useCameras'
+import { KIND_CANDIDATES, KIND_WORDS } from '../yard'
 import {
   area,
   areaToday,
@@ -240,6 +243,10 @@ describe('the cameras screen', () => {
    * selector that renders and is then dropped on the way out is the exact failure this
    * replaces.
    */
+  /** The sentence under the address field. Found by the `e.g.` every version of it carries,
+   *  so the query does not depend on the wording that is under test. */
+  const helpText = () => screen.getByText(/e\.g\./).textContent ?? ''
+
   const addAt = async (point: string) => {
     api = fakeApi({
       '/api/areas': [area(), area({ id: 2, name: 'Rear yard' })],
@@ -278,6 +285,42 @@ describe('the cameras screen', () => {
         stream_url: '192.168.1.42:8080',
       }),
     )
+  })
+
+  /**
+   * The help under the address field describes THE CHOSEN KIND, and only it.
+   *
+   * Asserted on content rather than against `KIND_HELP` itself, because the mutation worth
+   * being immune to is the two sentences being swapped — and a test that compares the
+   * rendered text to the table entry passes happily while the table is wrong. So each kind is
+   * pinned to something only that kind can honestly say: a full `rtsp://` URL for one, the
+   * app's own name for the other.
+   */
+  it('explains the address shape of the kind that is chosen, and not the other one', async () => {
+    await addAt('2')
+
+    expect(helpText()).toContain(EXAMPLE_ADDRESS.RTSP)
+    expect(helpText()).toContain('CCTV')
+    expect(helpText()).not.toContain('IP Webcam')
+
+    await userEvent.selectOptions(screen.getByLabelText('What kind of camera'), 'IPWEBCAM')
+    expect(helpText()).toContain(EXAMPLE_ADDRESS.IPWEBCAM)
+    expect(helpText()).toContain('IP Webcam app')
+    expect(helpText()).not.toContain('rtsp://')
+  })
+
+  /**
+   * `RTSP` covers the push route, and the help text has to say so.
+   *
+   * `sources.py` calls this kind "an ordinary CCTV camera, **or the ingest server a phone
+   * pushes to**", and the server's own advice for the pilot's most likely failure — a camera
+   * on the mill's cable, unreachable from the VM this stack runs on — is to push the stream
+   * to an ingest server and put THAT URL in this field. Help text naming only "the CCTV
+   * camera" tells the operator meeting that failure they are on the wrong screen.
+   */
+  it('does not describe RTSP more narrowly than the kind actually is', async () => {
+    await addAt('2')
+    expect(helpText()).toMatch(/ingest|pushed/)
   })
 
   /** A phone's address typed under the wrong kind and then corrected must survive the
@@ -322,9 +365,10 @@ describe('the cameras screen', () => {
  * lasts, and afterwards the server's specific sentence rather than its generic headline.
  */
 describe('adding a camera says what it is waiting for, and then what went wrong', () => {
-  const openTheForm = async (address: string) => {
+  const openTheForm = async (address: string, kind?: CameraKind) => {
     mount(<Cameras />)
     await userEvent.click(await screen.findByRole('button', { name: '+ Add a camera' }))
+    if (kind) await userEvent.selectOptions(screen.getByLabelText('What kind of camera'), kind)
     const field = screen.getByLabelText('Camera address')
     await userEvent.clear(field)
     await userEvent.type(field, address)
@@ -372,6 +416,55 @@ describe('adding a camera says what it is waiting for, and then what went wrong'
     } finally {
       vi.useRealTimers()
     }
+  })
+
+  /**
+   * The wait a PHONE is quoted is the wait a phone spends — three addresses, not one.
+   *
+   * Nothing rendered this for a phone before, and two independent errors lived in the gap.
+   * The total was already per-kind, so a phone was correctly told 33s; the breakdown beside
+   * it was not, and said *"8s to read a picture out of it, then 3s more"*. 8 + 3 is 11. A
+   * screen whose numbers do not add up is a screen an operator stops believing, and those
+   * two phases are the RTSP flow anyway: for a phone the classify pass never runs, because
+   * `resolve_source` inspects each candidate BEFORE decoding it.
+   */
+  const budgetOf = (kind: CameraKind) => probeBudgetS(KIND_CANDIDATES[kind])
+
+  it('quotes a phone the wait a phone spends, with a breakdown that adds up to it', async () => {
+    api = fakeApi({
+      '/api/areas': [area()],
+      '/api/cameras': [camera()],
+      '/api/sessions': sessionsRoute([]),
+      'POST /api/cameras': new Hang(),
+    })
+    await openTheForm('192.168.1.42:8080', 'IPWEBCAM')
+
+    // 33s = three addresses x (3s connect + 8s decode). Computed from the constants the
+    // backend parity test pins, so a changed timeout does not have to be edited in here —
+    // but a phone quoted the RTSP figure fails.
+    const said = screen.getByText(/up to about/).textContent ?? ''
+    expect(said).toContain(`up to about ${budgetOf('IPWEBCAM')}s`)
+    expect(said).not.toContain(`up to about ${budgetOf('RTSP')}s`)
+    // And the phases: three addresses tried in turn, which is what makes 33 out of 11.
+    expect(said).toContain(`${KIND_CANDIDATES.IPWEBCAM} addresses`)
+  })
+
+  /**
+   * The breakdown reconciles with the total, for every count — checked as arithmetic.
+   *
+   * The defect was numbers that did not add up, so the assertion is the sum and not the
+   * string: the seconds are parsed back out of the sentence and have to come to the bound
+   * `probeBudgetS` states. A sentence that quotes one kind's phases beside another kind's
+   * total cannot survive this, however it is worded.
+   */
+  it.each([1, 2, 3])('states a wait its own phases add up to (%i addresses)', (candidates) => {
+    const words = probeWords(candidates)
+    const [stated, ...phases] = [...words.matchAll(/(\d+(?:\.\d+)?)s/g)].map((m) => Number(m[1]))
+
+    expect(stated).toBe(probeBudgetS(candidates))
+    expect(phases.length).toBeGreaterThan(0)
+    // Each address costs the phases once, and there are `candidates` of them.
+    expect(phases.reduce((a, b) => a + b, 0) * candidates).toBe(stated)
   })
 
   it('shows the sentence that says WHICH failure it was, not the one that fits all of them', async () => {
@@ -937,6 +1030,67 @@ describe('a phone is a camera like any other', () => {
     )
     expect(screen.getByText('Waiting for a truck')).toBeInTheDocument()
     expect((view.container.textContent ?? '').toLowerCase()).not.toContain('below')
+  })
+})
+
+/**
+ * Correcting the kind of a camera that is already on the system.
+ *
+ * `CameraPatch.kind` has been accepted by the API since SAC-65/SAC-68 and **nothing in this
+ * app ever sent it**. That gap has rows behind it: until the add dialog started sending a
+ * kind, the API applied its `RTSP` default to every camera, so every phone added from the
+ * browser before this build is stored as a CCTV camera and probed as one fixed URL. Without a
+ * control here the only way to correct one is to remove the camera and add it again, which
+ * throws away its calibration and its place in the loads it has already counted — to change
+ * one enum.
+ */
+describe('correcting what kind of camera a row is', () => {
+  const stored = camera({ id: 1, name: 'Weighbridge phone', kind: 'RTSP' })
+
+  const openCamera = async (routes: Record<string, unknown> = {}) => {
+    api = fakeApi({
+      '/api/areas': [area()],
+      '/api/cameras': [stored],
+      '/api/sessions': sessionsRoute([]),
+      ...routes,
+    })
+    mount(<CameraDetail />, { route: '/cameras/1', path: '/cameras/:id' })
+    await screen.findByText('This camera')
+  }
+
+  it('sends the new kind, and only that field', async () => {
+    await openCamera({ 'PUT /api/cameras/1': (body: unknown) => camera({ ...(body as object) }) })
+    const select = screen.getByLabelText('What kind of camera')
+    expect(select).toHaveValue('RTSP')
+
+    await userEvent.selectOptions(select, 'IPWEBCAM')
+
+    // Exactly `{kind}`: the API refuses a field its schema does not know, so spreading the
+    // fetched camera in here would be a 422 rather than a save.
+    await waitFor(() => expect(api.bodyOf('PUT /api/cameras/1')).toEqual({ kind: 'IPWEBCAM' }))
+    expect(screen.getByRole('status')).toHaveTextContent(KIND_WORDS.IPWEBCAM)
+  })
+
+  it('offers every kind the API has, so no camera is stuck as the wrong one', async () => {
+    await openCamera()
+    expect(
+      [...screen.getByLabelText('What kind of camera').querySelectorAll('option')].map(
+        (option) => option.textContent,
+      ),
+    ).toEqual(Object.values(KIND_WORDS))
+  })
+
+  it('keeps the stored kind showing and says why when the write is refused', async () => {
+    await openCamera({ 'PUT /api/cameras/1': new Refuse(409, 'a load is open on this camera') })
+    await userEvent.selectOptions(screen.getByLabelText('What kind of camera'), 'IPWEBCAM')
+
+    await waitFor(() =>
+      expect(screen.getByText('a load is open on this camera')).toBeInTheDocument(),
+    )
+    // Still RTSP, because the stored row never changed. A control that keeps the value it
+    // failed to save is how an operator ends up sure a phone is being probed as a phone.
+    expect(screen.getByLabelText('What kind of camera')).toHaveValue('RTSP')
+    expect(screen.getByRole('status')).toHaveTextContent(/still a/)
   })
 })
 
