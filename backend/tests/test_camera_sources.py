@@ -1649,6 +1649,30 @@ class TestAMistypedAddressIsReportedAsMistyped:
         "rtsp:/192.168.1.42:8080",
         "10.0.0.5:",
         "rtsp ://10.0.0.5:554/ch1",
+        # ── The four rows the `well_formed` fix itself broke ─────────────────
+        #
+        # Every one of these was honest on `main` and honest under the `accepts`
+        # rule, and every one of them was answered "the address itself does not
+        # need changing" by the commit that introduced `well_formed`. They are
+        # here because they are the round-three defect, and they belong in this
+        # tuple for the same reason the first thirteen do: they are typos.
+        #
+        #   rtp://    - `rtsp` with a letter dropped, the likeliest typo of the
+        #               scheme there is, and `rtp` is not a scheme this module
+        #               streams: `inspect_endpoint` files everything that is not
+        #               http/https under RTSP, so a wrong scheme was *dialled*
+        #               as RTSP and thereby looked like a working one.
+        #   rstp://   - the same letter dropped somewhere else.
+        #   http://…?x=1 - a phone URL with a stray query string. Not a
+        #               CCTV-over-RTSP address by any reading, and the query
+        #               means it is not the phone's own endpoint either.
+        #   rtsp://…:0/… - a port of 0. `_dial_target` reads 0 as falsy and
+        #               substitutes 554, so the operator is told an address they
+        #               did not type is fine; measured, it dials 10.0.0.5:554.
+        "rtp://10.0.0.5:554/ch1",
+        "rstp://10.0.0.5:554/ch1",
+        "http://10.0.0.5:8080?x=1",
+        "rtsp://10.0.0.5:0/ch1",
     )
 
     #: Well-formed addresses for the other kind, which must KEEP the advice: the ticket's
@@ -1663,32 +1687,93 @@ class TestAMistypedAddressIsReportedAsMistyped:
     )
 
     def _refusal(self, kind: str, address: str) -> str:
-        resolution = resolve_source(
-            kind, address, connect_timeout_s=QUICK_CONNECT_S, decode=_undecodable()
-        )
+        """The sentence the operator reads, for any (kind, address) — including the ones
+        that never reach a probe.
+
+        Routed through `unusable_address_detail` rather than reimplementing its choice,
+        because some of these rows raise out of `resolve_source` before anything is
+        dialled: `rtsp:10.0.0.5:554/ch1` as a phone is an `AddressError` from
+        `parse_endpoint`, and on the API that becomes the 422 body this function returns.
+        Once `kind` is a parameter, half the table takes that path, and a helper that only
+        knew the probe path would have skipped exactly those rows.
+        """
+        from app.api.routers.system import unusable_address_detail
+
+        try:
+            resolution = resolve_source(
+                kind, address, connect_timeout_s=QUICK_CONNECT_S, decode=_undecodable()
+            )
+        except AddressError as exc:
+            return unusable_address_detail(kind, address, exc)
         assert resolution.ok is False
         return resolution.detail
 
+    @pytest.mark.parametrize("kind", KINDS)
     @pytest.mark.parametrize("typed", MISTYPED)
-    def test_the_refusal_blames_the_address_and_not_the_dropdown(self, typed: str) -> None:
-        detail = self._refusal(KIND_RTSP, typed)
+    def test_the_refusal_blames_the_address_and_not_the_dropdown(
+        self, kind: str, typed: str
+    ) -> None:
+        """**`kind` is a parameter, and that is the round-three defect in one line.**
+
+        This assertion existed and it ran `KIND_RTSP` for all thirteen rows. The code it
+        guards *branches on kind* — `candidate_urls` returns the string as typed for
+        `RTSP` and rebuilds three URLs for `IPWEBCAM` — so a fixture that pins one kind
+        cannot see a rule that is right on one branch and vacuous on the other. It is the
+        same defect class as a fixture more discriminating than production: it could not
+        fail on the bug it exists to catch.
+        """
+        detail = self._refusal(kind, typed)
 
         assert "does not need changing" not in detail, (
-            f"{typed!r} is a typo, and this told the operator it was correct"
+            f"{typed!r} is a typo, and this told the operator it was correct (kind={kind})"
         )
-        assert KIND_WORDS[KIND_IPWEBCAM] not in detail
-        assert "Check the address as typed" in detail, "the honest sentence, kept"
+        # No kind at all may be offered as the fix for a typo. Asserted over `KIND_WORDS`
+        # rather than against the one other kind, so a third kind is covered on the day it
+        # is added rather than the day somebody remembers this test.
+        for words in KIND_WORDS.values():
+            assert f'change "What kind of camera" to "{words}"' not in detail, words
 
     @pytest.mark.parametrize("typed", MISTYPED)
-    def test_no_kind_is_offered_one_of_these_as_its_own_address(self, typed: str) -> None:
+    def test_the_honest_sentence_survives_for_an_address_with_no_host_in_it(
+        self, typed: str
+    ) -> None:
+        """The kept half of the old assertion, scoped to where it is actually true.
+
+        `Check the address as typed` is `_decode_failure`'s wording for a string no host
+        can be got out of. The four rows added in round four *do* name a host — that is
+        why they were dialled and why they were mistaken for good addresses — so they
+        arrive as `unreachable` and get the reachability sentence instead. Asserting the
+        parse-level wording for them would be asserting something false, so this test
+        asks for the honest sentence *of whichever class the row falls in* and neither
+        row class is allowed to praise the address.
+        """
+        detail = self._refusal(KIND_RTSP, typed)
+
+        assert "does not need changing" not in detail
+        assert "Check the address as typed" in detail or "This server cannot reach" in detail, (
+            f"{typed!r} got neither honest sentence: {detail!r}"
+        )
+
+    @pytest.mark.parametrize("kind", KINDS)
+    @pytest.mark.parametrize("typed", MISTYPED)
+    def test_no_kind_is_offered_one_of_these_as_its_own_address(
+        self, kind: str, typed: str
+    ) -> None:
         """The rule, stated where the mutation that swaps it back has to die.
 
         `accepts` is True for most of these as a phone, which is exactly why it cannot be
         the question; `well_formed` is False for every one of them, for both kinds.
+
+        Also parametrised on `kind`, and this is the assertion that fails eight times at
+        `a53dc84`: `well_formed(KIND_RTSP, ·)` was `accepts(KIND_RTSP, ·)` spelt out at
+        length, because `candidate_urls(KIND_RTSP, x) == [x]` makes both of its
+        comparisons compare a string to itself. Four rows × {`well_formed` was True under
+        RTSP, advice was offered under IPWEBCAM} = eight.
         """
-        assert wrong_kind_advice(KIND_RTSP, typed) is None
-        for kind in KINDS:
-            assert well_formed(kind, typed) is False, kind
+        assert wrong_kind_advice(kind, typed) is None, (
+            f"{typed!r} is a typo and this offered advice about the dropdown (kind={kind})"
+        )
+        assert well_formed(kind, typed) is False, kind
 
     @pytest.mark.parametrize("typed", MISTYPED[:3])
     def test_the_parse_it_was_trusting_did_not_name_the_operators_host(self, typed: str) -> None:
