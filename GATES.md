@@ -69,6 +69,26 @@ tests while changing nothing. A targeted verification pass
 checks each fix against its specific claim, including mutation tests where a claim
 could be falsified; it is deliberately not a substitute for a review round.
 
+> **Correction, 23 August 2026 (SAC-86).** The paragraph above was written on 15 August
+> and **the file it links to did not exist until 23 August.** `git log --all -- '*SAC-13-verification*'`
+> returned nothing for eight days. The sentence is left standing rather than rewritten,
+> because what is being repaired is the gate history: **this ledger asserted that a
+> verification pass had been performed, when it had not**, and the memo asked a human to
+> approve partly on that basis. Nothing surfaced it — it was found by a link-resolution
+> sweep of the committed tree, not by anybody reading either document.
+>
+> The pass has now been performed, on 23 August, against the code as it stands today
+> rather than as it stood at SAC-13. Three of the four fixes hold. **The fourth turned up
+> a live finding**: of the ten FS-601 alert codes, `BELOW_FLOOR` still has no producer, so
+> that condition is shown on the live banner and never enters the Alerts queue or history.
+> Ten mutations, ten killed by exit code; the pass itself is committed as
+> `backend/tests/test_sac13_verification.py` so it runs on every future change rather than
+> being a transcript. Two weaknesses **inside the pass** were found by mutating it and are
+> recorded in it.
+>
+> The memo's central caution is unchanged and is not addressed by this: the four
+> post-round-3 fixes have still never had an adversarial review round.
+
 ## Record format
 
 Each verdict row links the package the human saw, quotes the human's reply

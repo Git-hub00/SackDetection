@@ -66,6 +66,36 @@ Two things were done instead of a fourth round, and neither is a substitute for 
   branch-coverage gate on the counting engine, the static security scan, the dependency
   audits, and the frontend build.
 
+> **Correction, 23 August 2026 (SAC-86). Both of those bullets were false when written,
+> and this memo asked a human to approve partly on the strength of them.**
+>
+> **The first:** `SAC-13-verification.md` did not exist. This memo was written on 15
+> August and named a file that was never committed to any branch until 23 August —
+> `git log --all -- '*SAC-13-verification*'` returned nothing for eight days. So of the
+> "two things done instead of a fourth round", one had not been done. The bullet is left
+> standing above rather than rewritten, because the point of this correction is that the
+> gate was asked to weigh a mitigation that did not exist, and rewriting the sentence
+> would erase the fault instead of recording it.
+>
+> The pass has now been performed — 23 August, against the code as it stands today, not
+> as it stood at SAC-13. Three of the four fixes hold. The fourth turned up a live
+> finding: `BELOW_FLOOR` is in the FS-601 catalogue and no module produces it, so that
+> condition appears on the live banner and never reaches the Alerts queue or history. Ten
+> mutations, ten killed by exit code. The pass is committed as
+> `backend/tests/test_sac13_verification.py` rather than left as a transcript, and two
+> weaknesses inside the pass itself were found by mutating it and are recorded in it.
+>
+> **The second:** *"The full CI sequence runs clean"* was never true of CI. SAC-77
+> establishes that every check run on this repository — `main` included — completes in
+> one to four seconds with `runner_id: 0` and no steps, because nothing is checked out.
+> What that bullet described was a **local** run. Nothing in this project has ever been
+> verified by GitHub Actions, and only the owner can change that.
+>
+> **What is unchanged:** the caution at the head of this section. The round-3 fixes and
+> the fixes for the ten later blockers have still never had an independent adversarial
+> review round. The verification pass checks each fix against its own claim; it cannot
+> find what nobody thought to claim.
+
 ## Residual risk, stated plainly
 
 - **~20 MAJOR findings across the five reviews are not fixed.** They are enumerated in
