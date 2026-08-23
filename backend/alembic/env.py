@@ -26,8 +26,12 @@ def database_url() -> str:
         ValueError: invalid interpolation syntax in
         'postgresql+psycopg://user:Admin%40sack123@postgres:5432/db' at position 36
 
-    That is not an edge case. A password containing `@`, `:` or `/` MUST be
-    percent-encoded, because those characters are URL delimiters — so every
+    That is not an edge case. A password containing `/`, `?` or `#` MUST be
+    percent-encoded, because those characters end the URL authority. `@` and `:`
+    are worth encoding too but do NOT break it -- the authority splits at the LAST
+    `@`, measured. An earlier version of this comment said `@` breaks it; that was
+    wrong, and this comment was one of six sites still carrying the disproven
+    version after a release note claimed all of them had been corrected. So every
     operator whose password has one hits it, having been told by the previous
     error to add the escape that causes this one. The message names a position in
     a string they never typed, and it prints their password to the console.

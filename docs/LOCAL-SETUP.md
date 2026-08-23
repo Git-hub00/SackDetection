@@ -455,7 +455,10 @@ Five lines need real values for a local run:
 
 > **The database password is written twice, and not the same way both times.**
 > `POSTGRES_PASSWORD` takes it literally. `DATABASE_URL` is a URL, so `: / ? # @ %` in
-> the password must be percent-encoded there (`@` → `%40`). A raw `@` makes the host
+> the password is worth percent-encoding there (`@` → `%40`). Measured: a raw `@` or `:`
+> parses correctly — the authority splits at the LAST `@` — while `/`, `?` and `#` end it and
+> must be encoded. Encode all of them; the earlier claim that a raw `@` breaks it was wrong.
+> A raw `/`, `?` or `#` makes the host
 > read as `<rest-of-password>@postgres` and every service reports `failed to resolve
 > host`, which looks like a network fault and is not one. **A password of letters and
 > digits only avoids the entire subject.** `.env.example` has the full table.

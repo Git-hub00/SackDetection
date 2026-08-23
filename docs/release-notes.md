@@ -152,10 +152,31 @@ An unencoded `@` in a camera password does **not** break an RTSP URL. Measured:
 | `Mill#North` | same |
 
 `/`, `?` and `#` end the authority; `@` and `:` do not. Encoding is still right, for a
-different reason. The false claim had reached comments, commit messages and a ticket, and is
-corrected in all of them. Separately verified: a URL parser does not percent-decode the
-password it returns — ffmpeg does the decoding, and a Digest `response=` is MD5 over the
-decoded value.
+different reason. Separately verified: a URL parser does not percent-decode the password it
+returns — ffmpeg does the decoding, and a Digest `response=` is MD5 over the decoded value.
+
+**"and is corrected in all of them" was a verification claim nobody performed, and it was
+false.** Six sites still stated the disproven mechanism when a reviewer went looking:
+
+| | |
+|---|---|
+| `README.md:118` | *"so `: / ? # @ %` must be percent-encoded there. A raw `@` makes every service…"* |
+| `ops/DEPLOY.md:111` | *"`@` becomes `%40`. Leave a raw `@` and every service…"* |
+| `ops/DEPLOY.md:404` | a troubleshooting row attributing a resolve failure to a raw `@` |
+| `docs/LOCAL-SETUP.md:458` | *"A raw `@` makes the host…"* |
+| `backend/alembic/env.py:28-30` | *"A password containing `@`, `:` or `/` MUST be percent-encoded"* |
+| this file, an earlier section | the same claim, above the correction that disproves it |
+
+The fifth is the one worth dwelling on: **the sentence said the claim had reached "comments,
+commit messages and a ticket" and had been corrected in all of them — and one of the
+uncorrected sites is a code comment.** The sentence names the category it fails in.
+
+All six are corrected in this change. The advice they gave was harmless — encoding `@` costs
+nothing and is still the safe habit — but the *reason* given was disproven by the table
+directly above, and leaving six copies of a disproven mechanism in the tree is this project's
+recurring defect rather than a typo. What they say now is what was measured: `/`, `?` and `#`
+break the authority and must be encoded; `@` and `:` parse correctly but encoding everything
+is the habit worth keeping.
 
 ### The gate ledger cited a verification document that was never written
 
@@ -228,18 +249,61 @@ code, against a `git archive` extraction of `origin/main` rather than the workin
 working tree carries untracked build output that would make an absent file look present.
 
 **Method A**, every path the tree references: 258 references considered — markdown links,
-compose bind mounts, sourced files, script arguments. One real finding (SAC-86 above). Four
-others examined and recorded as *not* defects so nobody re-investigates them: `ops/mediamtx.yml`
-is gitignored on purpose and guarded by `${MTX_PUBLISH_USER:?}`; `ops/env.example` is a CI
-assertion that the file does *not* exist; `ops/make-ingest-config` is a comment naming a script
-pair without an extension; `ops/bin` is documented as untracked by the script that creates it.
+compose bind mounts, sourced files, script arguments. **That 258 is not re-derivable**: it counts
+references the sweep marked as it went, and an independent re-run got 134 in the three stated
+categories and 1,558 on a broader match. Treat it as "the sweep looked at this many", not as a
+property of the tree. **Two** real findings: SAC-86 above, and **SAC-93 — see the correction
+below.** Three others examined and recorded as *not* defects so nobody re-investigates them:
+`ops/env.example` is a CI assertion that the file does *not* exist; `ops/make-ingest-config` is a
+comment naming a script pair without an extension; `ops/bin` is documented as untracked by the
+script that creates it.
 
 **Method B**, the tree exercised: every committed `.py` compiles; `docker compose config -q`
 validates for the base profile, the `ingest` profile and the GPU file used as an overlay, from
-`.env.example` alone; `frontend/package-lock.json` is present at lockfileVersion 3 with 240
-packages so `npm ci` works; the Alembic chain is a single linear 11-step chain with exactly one
-head; both detectors `config/config.yaml` names are committed; that file carries no secret, and
-MinIO credentials come only from the environment; all 12 third-party import roots are declared.
+`.env.example` alone; `frontend/package-lock.json` is present at lockfileVersion 3 with **239**
+packages; the Alembic chain is a single linear 11-step chain with exactly one head; both
+detectors `config/config.yaml` names are committed; that file carries no secret, and MinIO
+credentials come only from the environment; **inside `backend/`, all 12 third-party import roots
+are declared.**
+
+Four figures in the paragraph above were wrong in an earlier draft of this section and are
+corrected here rather than quietly:
+
+* **239 packages, not 240.** The lockfile has 240 objects and one of them is the root package.
+* **"all 12 third-party import roots are declared" is true of `backend/` only.** Tree-wide there
+  are 14 roots, and `torch` and `ultralytics` are declared **nowhere** — not in any
+  `requirements*.txt`, not in `pyproject.toml`, not in a Dockerfile. The unscoped sentence was
+  the exact claim the companion audit retracted, reprinted here as though it had not been.
+* **"so `npm ci` works"** was not run. The lockfile's presence and version were checked; the
+  install was not. The clause is removed rather than softened, because "works" is a claim about
+  an execution that did not happen.
+* **The `${MTX_PUBLISH_USER:?}` guard does not do what this section said it does.** See below.
+
+### SAC-93 — the ingest server can start with no publish password
+
+The row above claimed `ops/mediamtx.yml` was safe because compose guards it with
+`${MTX_PUBLISH_USER:?}` / `${MTX_PUBLISH_PASS:?}`. Measured on a clean `git archive` of `main`:
+
+```
+$ cp .env.example .env                    # the documented first step
+$ docker compose -f docker-compose.yml --profile ingest config -q ; echo $?
+0                                          # the guard did NOT fire
+$ docker run --rm -v "$PWD/ops/mediamtx.yml:/mediamtx.yml:ro" alpine:3 /bin/true
+$ stat -c '%F' ops/mediamtx.yml
+directory
+```
+
+`${VAR:?}` fires only on **unset or empty**, and `.env.example` ships non-empty *placeholders*.
+Docker then creates a directory where the config should be, mediamtx mounts it, finds no config,
+and boots on built-in defaults — **no publish authentication on port 1935.** `ops/deploy.sh`
+catches the placeholder case but nothing checks that `ops/mediamtx.yml` exists, so setting a
+real password and forgetting the generator produces the same hole with every check passing.
+
+This release records port 1935 as internet-facing and probed by five hosts in 24 hours, with the
+publish password named as the only thing stopping them. **Whether the pilot is in this state has
+not been established** — reading the deployed filesystem is outside what these sessions can do.
+Two commands settle it: `stat -c '%F' /opt/sackcount/ops/mediamtx.yml` and
+`docker inspect sackdetection-mediamtx-1 --format '{{.State.Status}}'`.
 
 One trap Method B surfaced: `backend/tests/test_export_parity.py` puts `training/` on
 `sys.path`, so **a deployment bundle that excludes `training/` gets no backend test suite at
@@ -275,12 +339,28 @@ and one crossing declined at confidence 0.52 rather than guessed. But the alert 
 **7 red `SYSTEM` alerts** — *"Event write failed — count unchanged: session is not open"* — with
 nothing in the dashboard saying so.
 
-**How many sacks that is, is unknown, and an earlier version of this line said seven.** The
-retry queue re-attempts every queued draft once per frame and the alert has no throttle, so one
-lost sack can raise one row per frame; six of these rows fall inside 69 seconds on one session,
-which is the retry pattern rather than six sacks. `extra` is `null` on every row, so the field
-that would carry the track id and settle it was never populated. The honest reading is **between
-2 and 7 lost sacks, and the stored data cannot say which** — tracked as SAC-91.
+**It is seven. This line said seven, was changed to "between 2 and 7", and the change was
+wrong** — the second version was the flattering one, and it survived because nobody checked the
+mechanism it invoked.
+
+The retry-queue argument does not apply to these rows, and their own message says so. Every one
+reads *"…: session is not open"*, which is the **`refused`** path at
+`backend/app/services/events.py:245`. `refused` is never retried, by design and in writing —
+the status docstring at `events.py:83-86` says *"Distinct from `failed` because failed events
+are retried, and a finalised session never reopens — retrying would grow the queue with events
+that can never land."* Measured against the code: `_on_commit_failed` is the only writer to
+`_retry_queue`, it is called from exactly one site (`vision/pipeline.py:830`), and that site is
+`elif commit.status == "failed"`. **There is no `refused` branch feeding the retry queue.**
+
+So "one lost sack can raise one row per frame" describes a path these rows did not take. The
+FSM emits each event once, the sink refuses it once, and one alert is written. **Seven rows are
+seven counts that were not stored**, and the six inside 69 seconds are six separate refusals
+rather than one sack retried six times.
+
+`extra` **is** `null` on every row, and that remains a real defect — SYSTEM alerts do not record
+which of the ten-odd conditions raised them, and `_raise_system_alert` writes no `extra` at all.
+It just was not the thing standing between us and this answer: the message text already carried
+it. Tracked as SAC-91, and the figure there is **7**.
 
 Port 1935 is internet-facing and being scanned: five distinct hosts in 24 hours, one probing six
 times in 47 seconds with malformed handshakes. All failed; the publish password is the only

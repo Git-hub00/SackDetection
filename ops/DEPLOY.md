@@ -108,7 +108,10 @@ Also set `MEDIA_ROOT=/data` and `TZ` for the site.
 
 > **The database password is written twice and not the same way both times.**
 > `POSTGRES_PASSWORD` takes it literally. `DATABASE_URL` is a URL, so `@ : / # %` must
-> be percent-encoded there — `@` becomes `%40`. Leave a raw `@` and every service
+> be percent-encoded there — `@` becomes `%40`. (Measured: `@` and `:` actually parse
+> correctly, because the authority splits at the LAST `@`; it is `/`, `?` and `#` that break it.
+> Encode all of them anyway — free, and one rule beats a rule with exceptions.) Leave a raw `/`,
+> `?` or `#` and every service
 > reports `failed to resolve host 'rest-of-password@postgres'`, which reads as a
 > broken network and is not one. **A password of letters and digits only avoids the
 > whole subject.**
@@ -401,7 +404,7 @@ down this table.
 | `.env not found` / a credential missing | `.env` absent or incomplete | `cp .env.example .env` and fill it in (§2) |
 | `still has a placeholder password` | `REPLACE_ME` left in `.env` | Set real values. This stack has no other credentials |
 | `MINIO_SECRET_KEY is shorter than 8 characters` | MinIO refuses it | Use ≥ 8 characters. Otherwise minio never becomes healthy and the whole stack waits on it |
-| Every service reports `failed to resolve host '...@postgres'` | Raw `@` in `DATABASE_URL` | Percent-encode it: `@` → `%40` (§2) |
+| Every service reports `failed to resolve host '...@postgres'` | A raw `/`, `?` or `#` in the password inside `DATABASE_URL` — **not** a raw `@`, which parses correctly; that attribution was wrong and is corrected in §2 | Percent-encode the password: `/` → `%2F`, `?` → `%3F`, `#` → `%23`, and `@` → `%40` as a habit (§2) |
 | `health.db is false` | api cannot reach PostgreSQL | `docker compose logs postgres`; check `DATABASE_URL` names `postgres:5432` and the password matches `POSTGRES_PASSWORD`. Changing `POSTGRES_PASSWORD` after the first start does **not** change the running database — see §9 |
 | `health.redis is false` | Redis unreachable | `docker compose logs redis`; `REDIS_URL=redis://redis:6379/0` |
 | `session-manager is not beating` / `camera-supervisor is not beating` | The worker is dead or crash-looping | `docker compose logs --tail=100 session-manager camera-workers`. A config key the image does not know about crash-loops every backend service on purpose, rather than ignoring it |

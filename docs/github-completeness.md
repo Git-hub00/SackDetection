@@ -49,10 +49,49 @@ Recorded so nobody re-investigates them.
 
 | Reference | Why it is fine |
 |---|---|
-| `ops/mediamtx.yml` — from `docker-compose.yml` | Gitignored deliberately: it holds the ingest publish password. Rendered from the committed `ops/mediamtx.template.yml` by `ops/make-ingest-config.*`. Compose guards it with `${MTX_PUBLISH_USER:?}` / `${MTX_PUBLISH_PASS:?}`, so a clone that has not run the generator fails with a readable message **before any mount happens** — which also stops Docker silently creating a *directory* named `mediamtx.yml`. |
+| `ops/mediamtx.yml` — from `docker-compose.yml` | ~~Guarded by `${MTX_PUBLISH_USER:?}` / `${MTX_PUBLISH_PASS:?}`, so a clone that has not run the generator fails before any mount happens.~~ **WRONG, and it is this audit's one real mistake — see the correction below (SAC-93).** |
 | `ops/env.example` — from `.github/workflows/ci.yml` | CI asserts this file does **not** exist. There is one env template and it is `.env.example`, because that is the path `README.md`, `ops/install.md` and `ops/DEPLOY.md` all tell an operator to copy. The reference is a guard against the wrong one coming back. |
 | `ops/make-ingest-config` — from `docker-compose.yml` | A comment naming the script pair without an extension. Both `.sh` and `.ps1` are committed. |
 | `ops/bin` — from `ops/get-mediamtx.sh` | That script's own second line says the directory is untracked, and the script creates it. |
+
+### The one row in the table above that was reasoned about rather than run — and it was wrong
+
+**This is the most serious thing in this document, and this audit filed it as a PASS.**
+
+The row claimed the compose guard stops Docker creating a *directory* named `mediamtx.yml`.
+Measured on a clean `git archive` of `main`, following this document's own Method B:
+
+```
+$ cp .env.example .env                    # the documented first step
+$ docker compose -f docker-compose.yml --profile ingest config -q ; echo $?
+0                                          # the guard did NOT fire
+$ ls ops/mediamtx.yml
+ls: cannot access 'ops/mediamtx.yml': No such file or directory
+$ docker run --rm -v "$PWD/ops/mediamtx.yml:/mediamtx.yml:ro" alpine:3 /bin/true
+$ stat -c '%F' ops/mediamtx.yml
+directory
+```
+
+`${VAR:?}` fires only on **unset or empty**. `.env.example` ships non-empty *placeholders*,
+which are neither — so the guard is inert on the exact path every install document describes.
+Docker then creates a directory, mediamtx mounts it over its config, finds none, and boots on
+built-in defaults: **an RTMP ingest server with no publish password**, on the port this same
+release records as internet-facing and probed by five hosts in 24 hours, with the publish
+password named as the only thing stopping them.
+
+`ops/deploy.sh` does not close it either. Its `REPLACE_ME` scan catches the placeholder case,
+but **nothing anywhere checks that `ops/mediamtx.yml` exists** — `grep -n mediamtx.yml
+ops/deploy.sh` returns nothing. An operator who sets a real, long, random password and forgets
+the generator gets no password at all, and every check in the repository says they did it
+right.
+
+Filed as **SAC-93**. Two things worth naming about how it got here:
+
+* **Every other row in that table was verified by running something. This one was reasoned
+  from the presence of the `:?` syntax** — the exact check-a-description-of-the-thing shape
+  this document was written to look for, committed inside the document looking for it.
+* `docs/LOCAL-SETUP.md` shows `docker compose --profile ingest config --quiet  # exit 0` as
+  the expected result. That is the inert guard presented as a passing check.
 
 ## Method B — the committed tree, exercised
 
@@ -125,8 +164,22 @@ bundle wants to do — and that has to be stated wherever the bundle is document
 left for somebody to trip over. The first version of this section said "cannot run the full
 suite", which understated it.
 
-**And it is not the only such reach.** A reviewer found `backend/tests/test_palette_parity.py`
-does the same thing with `frontend/`: 18 tests with it, 18 failures without.
+**And it is not the only such reach — this document named one of five, and not the largest.**
+`backend/tests/test_palette_parity.py` reaches into `frontend/`: 18 tests with it, 18 failures
+without. A reviewer then parked each sibling directory in turn and counted the *additional*
+failures against a constant baseline:
+
+| parked | extra failures | spread over |
+|---|---|---|
+| `ops/` | **+53** | `test_compose` 42, `test_deploy_preflight` 10, `test_camera_sources` 1 |
+| `frontend/` | **+27** | palette 18, camera_sources 4, upload_alerts 3, unexplained_zero 1, compose 1 |
+| `config/` | +3 | |
+| `.github/` | +2 | |
+
+So the sentence above understated its own finding twice: `frontend/` costs 27 failures across
+five files rather than 18 in one, and **`ops/` — the biggest by a factor of two — was not
+mentioned at all.** The reach is a property of the suite, not of one test file, and the honest
+statement is that four sibling directories are load-bearing for the backend tests.
 
 ## What this does not cover
 
@@ -142,7 +195,9 @@ does the same thing with `frontend/`: 18 tests with it, 18 failures without.
 * **Actually starting the stack from a clone.** Method B validates the compose *definition*;
   it does not bring containers up. Doing that from a pristine extraction is the packaging
   work, and belongs with the bundle rather than here.
-* **The 8,818 files under `training/dataset/`** were excluded from the extraction by size. Their
+* **The 8,802 files under `training/dataset/`** were excluded from the extraction by size.
+  (This said 8,818, which is the count for the whole of `training/` — the label was wrong, not
+  the exclusion.) Their
   presence in the tree is confirmed by `git ls-tree`; their contents are not audited.
 
 ## Repository size, since it decides what packaging can do
@@ -152,11 +207,19 @@ does the same thing with `frontend/`: 18 tests with it, 18 failures without.
 | `training/` | 346.4 MB | 8,818 |
 | `models/` | 200.9 MB | 12 |
 | `backend/` | 2.4 MB | 153 |
-| everything else | ~1.7 MB | 135 |
+| everything else | **1.9 MiB** | **136** |
 | **tracked total** | **551.6 MB** | **9,118** |
+
+**The total was challenged and it holds.** A reviewer measured 9,122 files / 551.7 MB. Re-derived
+here from `git ls-tree -r -l origin/main`, summing blob sizes: **9,118 files, 551.6 MiB** — and
+9,119 on this branch, which adds exactly one file (this document). Recorded because a figure that
+survives a challenge is worth as much as one that is corrected by it, and because the tracked-vs-working-tree
+distinction this section opens with is precisely where such counts diverge.
 
 `models/` is deliberately committed — `models/README.md` records why, per file: without the
 weights a fresh clone starts a stack whose detector has nothing to load, and "counts nothing"
 becomes indistinguishable from "not set up yet", which is the failure this project exists to
-avoid. `training/dataset/synth/` is 3,200-odd JPEGs that no deployment needs, and is the whole
-reason a clone costs 1.3 GB with history.
+avoid. `training/dataset/synth/` is **4,400** JPEGs (and 4,400 label files) that no deployment
+needs, and is the bulk of why a clone is expensive. **Two figures in this paragraph were wrong
+when written:** it said "3,200-odd", and it said a clone costs 1.3 GB with history — `.git`
+here measures **533 MB**, so the 1.3 GB was neither measured nor reproducible.

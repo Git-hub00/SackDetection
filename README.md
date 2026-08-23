@@ -115,7 +115,11 @@ Then edit `.env`. Two entries have no working defaults on purpose:
   be at least 8 characters.
 - `POSTGRES_PASSWORD` **and** `DATABASE_URL` both carry the database password, and
   not written the same way: `POSTGRES_PASSWORD` is literal, `DATABASE_URL` is a URL
-  so `: / ? # @ %` must be percent-encoded there. A raw `@` makes every service
+  so `: / ? # @ %` are worth percent-encoding there as a habit. `/`, `?` and `#` genuinely
+  end the authority and MUST be encoded; a raw `@` or `:` in fact parses correctly (the
+  authority splits at the LAST `@`) — an earlier version of this line said a raw `@` breaks it,
+  and that was measured and disproven. Encoding everything is still the advice, because it is
+  free and the rule is easier to remember than the exception. A raw `/`, `?` or `#` makes every service
   report `failed to resolve host`, which looks like a network fault and is not one.
   The simplest fix is a password of letters and digits only. `.env.example` has the
   full table.
