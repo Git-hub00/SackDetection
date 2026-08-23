@@ -390,7 +390,7 @@ Its verdict is the fastest thing to paste to anyone helping you.
 | `authentication failed` persists after re-rendering | The container was reused and kept the old config | `docker compose --profile ingest up -d --force-recreate mediamtx`, then check the timestamp on `configuration loaded` |
 | `Select-String` on the config prints nothing | You ran it inside the container | Read the host file; the image has no `cat` |
 | `docker compose` errors before starting anything | `MTX_PUBLISH_*` unset in `.env` | Set them, then run the generator. Required in `-Open` mode too, though the values are ignored |
-| `mediamtx` exits immediately | `ops/mediamtx.yml` missing or stale | Run `ops/make-ingest-config` and start again |
+| `mediamtx` exits immediately | `ops/mediamtx.yml` missing or stale | Run `ops/make-ingest-config.sh` (or `ops/make-ingest-config.ps1` on Windows) and start again |
 | MediaMTX log: `path 'phone/live' is not configured` | Old config declaring `phone` only | `git pull`, re-run the generator, `up -d --force-recreate mediamtx` |
 | MediaMTX log: `path 'X' is not configured` for some other X | The URL path and the declared path differ | Both segments joined must equal one of the paths in `MTX_INGEST_PATHS` — the generator prints the list it declared |
 | `authentication failed` on a **second** camera with the right password typed in | `MTX_INGEST_PATHS` is positional and the entries were reordered, so `_2`'s credentials now belong to a different path | Compare the pairing the generator printed against the camera you are pointing where. Nothing validates it — the print is the check |

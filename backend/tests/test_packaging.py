@@ -154,6 +154,21 @@ EXPECTED_DEAD_LINKS = {
     "ops/first-camera.md": {"../GATES.md"},
 }
 
+#: Bare paths that READ like a bundle-relative path, resolve nowhere at all, and are
+#: nonetheless correct. Both are files that must NOT exist:
+#:   * `ops/mediamtx.yml` is the rendered ingest config. It is gitignored, the packagers
+#:     refuse to put it in a bundle, and `ops/deploy.sh` renders it on the target — so
+#:     every document naming it is telling the reader about a file they will create.
+#:   * `backend/.env.production` appears only inside the two packagers' own comments, as
+#:     the example of the credential file that must never be tracked. It is the defect
+#:     those comments describe, not a reference to something the reader should find.
+#: Anything else appearing here is a document pointing at nothing, which is the reference
+#: most likely to strand a stranger — nothing anywhere will resolve it.
+EXPECTED_UNRESOLVABLE = {
+    "backend/.env.production",
+    "ops/mediamtx.yml",
+}
+
 #: The one site-specific literal still shipping, named so it is visible in CI rather than
 #: quietly true. `20.219.133.103` is the pilot Azure VM's public address and it appears
 #: twice in `docs/release-notes.md`, which is a dated historical record of what ran where —
@@ -552,6 +567,54 @@ class TestNoSecretShipsAndNoneBecomesOptional:
                 f"{var} in the shipped .env.example is not a placeholder"
             )
 
+    #: Every shape an env file takes in this repository, at the depths they actually occur.
+    #: `.env` is the one docs/PACKAGING.md §4.3 tells an operator to create; the rest are
+    #: what people write beside it — `.env.production`, `.env.staging`, `ops/.env.local`.
+    ENV_PATHS = (".env", ".env.production", "backend/.env.production", "ops/deep/.env.local")
+
+    @pytest.mark.parametrize("rel", ENV_PATHS)
+    def test_every_env_file_shape_is_gitignored_and_not_merely_refused(self, rel: str) -> None:
+        """The FIRST lock, and it was open. `.gitignore` said `.env` and nothing else, so
+        `backend/.env.production` was not ignored at all — `git check-ignore` exited 1 on it
+        and a plain `git add -A` swept it into the index with no `-f` and no warning. The
+        packager's refusal is the second lock and is asserted separately; this one asserts
+        that a credential file never becomes a tracked file in the first place, because once
+        it is tracked every tool downstream of `git ls-files` has to remember to refuse it.
+        """
+        done = subprocess.run(  # noqa: S603
+            ["git", "check-ignore", "-q", "--no-index", rel],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert done.returncode == 0, (
+            f"{rel} is NOT gitignored (git check-ignore exit {done.returncode}); a plain "
+            "`git add -A` would track a live credential"
+        )
+
+    def test_the_env_template_is_still_visible_to_git(self) -> None:
+        """The other side of widening `.gitignore`: `.env.example` is the one env file that
+        MUST stay tracked, because it is the only thing in the bundle telling a deployer
+        which variables exist. A pattern broad enough to catch `.env.production` is broad
+        enough to swallow the template too, and nothing else here would notice."""
+        done = subprocess.run(  # noqa: S603
+            ["git", "check-ignore", "-q", "--no-index", ".env.example"],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert done.returncode == 1, ".env.example has become gitignored; the template must ship"
+        tracked = subprocess.run(  # noqa: S603
+            ["git", "ls-files", "--", ".env.example"],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert tracked.stdout.strip() == ".env.example"
+
     def test_a_force_added_env_file_is_refused_rather_than_packaged(self, tiny_repo: Path) -> None:
         """`git ls-files` cannot see `.env` because it is gitignored — which is a property
         of a *configuration file somebody can change*. This is the second lock: a
@@ -826,18 +889,90 @@ class TestVerifyActuallyDetectsDamage:
         assert "UNLISTED .env.example" in done.stdout + done.stderr
 
     @pytest.mark.parametrize("twin", TWINS)
-    def test_a_file_the_packager_refuses_to_ship_is_not_called_damage(
+    @pytest.mark.parametrize("kind", ["file", "directory"])
+    def test_an_added_symlink_is_caught(
+        self, twin: str, kind: str, bundle: Path, tmp_path: Path
+    ) -> None:
+        """A symlink is a file the manifest does not name, and `find . -type f` walks straight
+        past one. Measured before the fix, on the same extracted directory: `.sh` said
+        "189 files verified" and exited 0 while `.ps1` said `UNLISTED` and exited 1 — so the
+        documented far-end step, the one a stranger runs on the Linux target, declared a
+        bundle complete with an unaccounted pointer out of it. The directory case is here
+        because fixing only the file case swapped the disagreement round the other way:
+        `find \\( -type f -o -type l \\)` sees a symlinked directory and `Get-ChildItem -File`
+        does not.
+        """
+        copy = self._copy(bundle, tmp_path)
+        target = "/etc/hostname" if kind == "file" else "/etc"
+        (copy / "leaked-pointer").symlink_to(target)
+        done = twin_verify(twin, copy)
+        out = done.stdout + done.stderr
+        assert done.returncode != 0, f"{twin} verified a bundle with a {kind} symlink in it:\n{out}"
+        assert "UNLISTED leaked-pointer" in out, (
+            f"{twin} exited {done.returncode} but not because of the symlink:\n{out}"
+        )
+
+    @pytest.mark.parametrize("twin", TWINS)
+    def test_a_manifested_file_that_became_a_symlink_to_the_right_bytes_is_accepted(
         self, twin: str, bundle: Path, tmp_path: Path
+    ) -> None:
+        """The other direction of the same change, and the reason it is not simply "refuse all
+        symlinks": what the manifest promises is CONTENT. A manifested path replaced by a
+        symlink whose target holds exactly the right bytes has arrived intact, and both twins
+        must say so — otherwise widening the sweep turns a working transfer over a filesystem
+        that de-duplicates into a false alarm at the far end."""
+        copy = self._copy(bundle, tmp_path)
+        victim = copy / "ops" / "nginx.conf"
+        elsewhere = tmp_path / "nginx.conf.real"
+        shutil.copy2(victim, elsewhere)
+        victim.unlink()
+        victim.symlink_to(elsewhere)
+        done = twin_verify(twin, copy)
+        assert done.returncode == 0, (
+            f"{twin} called a symlink to the correct bytes damage:\n{done.stdout}{done.stderr}"
+        )
+
+    @pytest.mark.parametrize("twin", TWINS)
+    def test_a_trailing_slash_on_the_target_is_not_damage(
+        self, twin: str, bundle: Path, tmp_path: Path
+    ) -> None:
+        """`./ops/package.sh --verify dist/sackcount-abc1234/` is what tab-completion types.
+        The `.ps1` cut every relative path with `Substring($rootFull.Length + 1)` against a
+        root that had kept its trailing separator, shifted all 189 of them left by one
+        character, and reported every single one UNLISTED — exit 1, "do not deploy this copy",
+        over a bundle that was perfectly intact. The `.sh` took the same argument without
+        complaint, so this was a third twin disagreement about one directory, and the person
+        it lands on is the stranger at the far end who re-transfers 169 MB and gets the
+        identical answer."""
+        copy = self._copy(bundle, tmp_path)
+        done = twin_verify(twin, Path(str(copy) + "/"))
+        out = done.stdout + done.stderr
+        assert done.returncode == 0, f"{twin} failed on a trailing slash:\n{out}"
+        assert "UNLISTED" not in out, f"{twin} reported phantom unlisted files:\n{out}"
+
+    @pytest.mark.parametrize("twin", TWINS)
+    @pytest.mark.parametrize("rel", [".env", "backend/.env.production", "ops/mediamtx.yml"])
+    def test_a_file_the_packager_refuses_to_ship_is_not_called_damage(
+        self, twin: str, rel: str, bundle: Path, tmp_path: Path
     ) -> None:
         """The bundle-side sweep must not turn `--verify` into a nuisance. An operator who
         has done docs/PACKAGING.md §4.3 has a `.env` in the bundle directory and a rendered
         `ops/mediamtx.yml` beside it. Neither can have arrived in a bundle — the packager
-        refuses to put them in one — so neither is a damaged transfer."""
+        refuses to put them in one — so neither is a damaged transfer.
+
+        `backend/.env.production` is the case that matters now: the --verify side already
+        forgave it while the build side happily PACKAGED it, which is how one tree produced a
+        bundle with a live credential in it and a manifest that blessed the credential. The
+        two sides read one list, and this is that list seen from the verify end."""
         copy = self._copy(bundle, tmp_path)
-        (copy / ".env").write_text("POSTGRES_PASSWORD=whatever-they-typed\n", encoding="utf-8")
-        (copy / "ops" / "mediamtx.yml").write_text("paths: {}\n", encoding="utf-8")
+        victim = copy / rel
+        victim.parent.mkdir(parents=True, exist_ok=True)
+        victim.write_text("POSTGRES_PASSWORD=whatever-they-typed\n", encoding="utf-8")
         done = twin_verify(twin, copy)
-        assert done.returncode == 0, done.stdout + done.stderr
+        assert done.returncode == 0, (
+            f"{twin} called {rel} damage; the build side refuses to ship it, so it cannot "
+            f"have arrived in a bundle:\n{done.stdout}{done.stderr}"
+        )
 
     @pytest.mark.parametrize("twin", TWINS)
     def test_pointing_it_at_the_wrong_directory_says_so(
@@ -943,12 +1078,32 @@ class TestTheTwoPackagersAgree:
         assert "MODE: --no-images (the default)." in sh_out.stdout
         assert "MODE: -NoImages (the default)." in ps1_out.stdout
 
-    def test_both_refuse_a_force_added_env_file(self, tiny_repo: Path) -> None:
+    #: Every depth an env file occurs at. The top-level `.env` is the one the old test
+    #: arranged, and it is why this survived: `refuse_secrets` matched `.env`, `*/.env` and
+    #: `.env.*` but NOT `*/.env.*`, so the only shape it missed was the one no test wrote.
+    ENV_DEPTHS = (".env", "backend/.env.production", "ops/deep/nested/.env.local")
+
+    @pytest.mark.parametrize("rel", ENV_DEPTHS)
+    def test_both_refuse_an_env_file_at_any_depth(self, tiny_repo: Path, rel: str) -> None:
         """Run on both twins, in a throwaway repository, with a real credential in a real
-        force-added `.env`. The refusal must be a refusal — non-zero — and must not print
-        the credential it found."""
+        tracked env file at three different depths.
+
+        `backend/.env.production` is the blocker this round. Measured on one tree before the
+        fix: the `.sh` exited **0** with the file staged, written into `MANIFEST.txt`, and
+        `--verify`-blessed with the credential inside it, while the `.ps1` exited **1** and
+        refused. Three things were wrong at once — a credential left in a tarball, the
+        manifest vouched for it so every signal the operator had said the bundle was clean,
+        and the twins selected different files from one tree, which made the byte-identical
+        guarantee silently conditional on the tree containing no env file.
+
+        The assertion is the refusal's own sentence, naming the path. "Non-zero exit" is not
+        enough and this file has been bitten by that before: a script that crashes for an
+        unrelated reason also exits non-zero, and a test that accepts it passes on the crash
+        instead of on the refusal. So the crash shapes are asserted absent too.
+        """
         secret = "hunter2-do-not-print-me"  # noqa: S105
-        env = tiny_repo / ".env"
+        env = tiny_repo / rel
+        env.parent.mkdir(parents=True, exist_ok=True)
         env.write_text(f"POSTGRES_PASSWORD={secret}\n", encoding="utf-8")
         git = [
             "git",
@@ -959,22 +1114,162 @@ class TestTheTwoPackagersAgree:
             "-c",
             "commit.gpgsign=false",
         ]
-        subprocess.run([*git, "add", "-f", ".env"], cwd=tiny_repo, check=True)  # noqa: S603
+        subprocess.run([*git, "add", "-f", rel], cwd=tiny_repo, check=True)  # noqa: S603
         try:
             for twin in ("sh", "ps1"):
-                done = twin_build(
-                    twin,
-                    tiny_repo / f"dist-env-{twin}",
-                    cwd=tiny_repo,
-                    script_dir=tiny_repo / "ops",
-                )
+                out_dir = tiny_repo / f"dist-env-{rel.replace('/', '_')}-{twin}"
+                done = twin_build(twin, out_dir, cwd=tiny_repo, script_dir=tiny_repo / "ops")
                 out = done.stdout + done.stderr
-                assert done.returncode != 0, f"{twin} packaged a .env: {out}"
-                assert "refusing to package .env" in out, f"{twin}: {out}"
-                assert secret not in out, f"{twin} printed the credential it found"
+                assert done.returncode != 0, f"{twin} packaged {rel}:\n{out}"
+                assert (
+                    f"refusing to package {rel}: it is an environment file and may hold "
+                    "live credentials"
+                ) in out, (
+                    f"{twin} exited {done.returncode}, but not because of the credential in "
+                    f"{rel}:\n{out}"
+                )
+                assert secret not in out, f"{twin} printed the credential it found:\n{out}"
+                for crash in (
+                    "syntax error",
+                    "cannot statx",
+                    "No such file or directory",
+                    "Cannot find path",
+                ):
+                    assert crash not in out, (
+                        f"{twin} did not refuse cleanly; it crashed with {crash!r}:\n{out}"
+                    )
+                staged = list(out_dir.rglob(Path(rel).name)) if out_dir.exists() else []
+                assert staged == [], f"{twin} staged {rel} anyway: {staged}"
         finally:
-            subprocess.run([*git, "rm", "-q", "--cached", ".env"], cwd=tiny_repo, check=True)  # noqa: S603
+            subprocess.run([*git, "rm", "-q", "--cached", rel], cwd=tiny_repo, check=True)  # noqa: S603
             env.unlink()
+
+    #: The one list, seen from the BUILD end. `True` means the packager must refuse to put
+    #: this path in a bundle; `False` means it is ordinary content and must ship.
+    ONE_LIST = (
+        (".env", True),
+        ("backend/.env.production", True),
+        ("ops/mediamtx.yml", True),
+        ("backend/notes.txt", False),
+    )
+
+    @pytest.mark.parametrize(("rel", "refused"), ONE_LIST)
+    def test_the_build_side_refuses_exactly_what_the_verify_side_forgives(
+        self, tiny_repo: Path, tiny_bundle: Path, tmp_path: Path, rel: str, refused: bool
+    ) -> None:
+        """The two halves of `secret_kind` / `Get-SecretKind`, checked against each other by
+        RUNNING them rather than by reading them.
+
+        This is the property that was false. `is_local_edit` on the --verify side listed
+        `*/.env.*` and `refuse_secrets` on the build side did not, under a comment saying
+        they were one list — the third time in this project two lists have claimed to be one
+        and were not. A comment cannot hold that invariant and neither can a test that reads
+        the source, because the two blocks read identically at a glance. So each path is put
+        in front of both ends and the answers are required to be each other's mirror: a path
+        the packager refuses to ship is a path `--verify` must forgive finding, and a path
+        the packager ships is a path `--verify` must report when it is unmanifested.
+        """
+        git = [
+            "git",
+            "-c",
+            "user.email=t@example.com",
+            "-c",
+            "user.name=T",
+            "-c",
+            "commit.gpgsign=false",
+        ]
+        # ── the build end ──────────────────────────────────────────────────────────
+        tracked = tiny_repo / rel
+        tracked.parent.mkdir(parents=True, exist_ok=True)
+        tracked.write_text("POSTGRES_PASSWORD=live-credential\n", encoding="utf-8")
+        subprocess.run([*git, "add", "-f", rel], cwd=tiny_repo, check=True)  # noqa: S603
+        try:
+            for twin in ("sh", "ps1"):
+                out_dir = tiny_repo / f"dist-one-{rel.replace('/', '_')}-{twin}"
+                done = twin_build(twin, out_dir, cwd=tiny_repo, script_dir=tiny_repo / "ops")
+                out = done.stdout + done.stderr
+                if refused:
+                    assert done.returncode != 0, f"{twin} built a bundle containing {rel}:\n{out}"
+                    assert f"refusing to package {rel}" in out, f"{twin}: {out}"
+                else:
+                    assert done.returncode == 0, f"{twin} refused ordinary content {rel}:\n{out}"
+                    assert (sole_bundle_dir(out_dir) / rel).exists(), f"{twin} dropped {rel}"
+        finally:
+            subprocess.run([*git, "rm", "-q", "--cached", rel], cwd=tiny_repo, check=True)  # noqa: S603
+            tracked.unlink()
+
+        # ── the --verify end, same path, same expectation mirrored ────────────────
+        copy = tmp_path / tiny_bundle.name
+        shutil.copytree(tiny_bundle, copy)
+        planted = copy / rel
+        planted.parent.mkdir(parents=True, exist_ok=True)
+        planted.write_text("POSTGRES_PASSWORD=live-credential\n", encoding="utf-8")
+        for twin in ("sh", "ps1"):
+            done = twin_verify(twin, copy)
+            out = done.stdout + done.stderr
+            if refused:
+                assert done.returncode == 0, (
+                    f"{twin} --verify called {rel} damage, but the build side refuses to ship "
+                    f"it, so it cannot have arrived in a bundle:\n{out}"
+                )
+            else:
+                assert done.returncode != 0, (
+                    f"{twin} --verify ignored an unmanifested {rel}; only paths the packager "
+                    f"REFUSES may be forgiven:\n{out}"
+                )
+                assert f"UNLISTED {rel}" in out, f"{twin}: {out}"
+
+    def test_both_ship_a_tracked_path_whose_first_character_is_culture_ignorable(
+        self, tiny_repo: Path
+    ) -> None:
+        """Selection decided which files ship using culture-sensitive comparisons, while every
+        SORT in the `.ps1` was carefully Ordinal. Measured in `pwsh` on this host, with
+        U+00AD SOFT HYPHEN in front of the path:
+
+            $p.StartsWith("training/")                              -> True   (CurrentCulture)
+            $p.StartsWith("training/", [StringComparison]::Ordinal) -> False
+            $p -ceq ".env"  with a soft hyphen in front of $p       -> True   (!)
+            bash: case "$p" in "training/"*)                        -> no match
+
+        `-ceq` is case-sensitive but STILL linguistic, so the fix is not "use -ceq"; it is
+        Ordinal on every path comparison. Demonstrated end to end before the fix, on one
+        throwaway tree containing a directory named U+00AD + "training": the `.sh` wrote 12
+        manifest lines, the `.ps1` wrote 11, and `cmp` exited 1. Two manifests from one tree
+        is exactly the guarantee this branch exists to make true.
+        """
+        soft = "\u00ad"
+        rel = f"{soft}training/x.py"
+        target = tiny_repo / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("x = 1\n", encoding="utf-8")
+        git = [
+            "git",
+            "-c",
+            "user.email=t@example.com",
+            "-c",
+            "user.name=T",
+            "-c",
+            "commit.gpgsign=false",
+        ]
+        subprocess.run([*git, "add", "-f", rel], cwd=tiny_repo, check=True)  # noqa: S603
+        try:
+            manifests: dict[str, bytes] = {}
+            for twin in ("sh", "ps1"):
+                out_dir = tiny_repo / f"dist-ordinal-{twin}"
+                done = twin_build(twin, out_dir, cwd=tiny_repo, script_dir=tiny_repo / "ops")
+                assert done.returncode == 0, done.stdout + done.stderr
+                manifests[twin] = (sole_bundle_dir(out_dir) / "MANIFEST.txt").read_bytes()
+            assert manifests["sh"] == manifests["ps1"], (
+                "the twins disagree about a tree containing an ignorable character; one of "
+                "them is comparing paths linguistically instead of by byte"
+            )
+            assert rel.encode("utf-8") in manifests["sh"], (
+                f"{rel!r} reached neither bundle — both twins excluded it, which would make "
+                "them agree for the wrong reason and hide the defect this test exists for"
+            )
+        finally:
+            subprocess.run([*git, "rm", "-q", "--cached", rel], cwd=tiny_repo, check=True)  # noqa: S603
+            target.unlink()
 
     def test_both_refuse_a_tracked_path_with_a_newline(self, tiny_repo: Path) -> None:
         """The one shape the twins cannot both read: the `.sh` handles NUL-delimited records
@@ -1442,11 +1737,50 @@ class TestNothingSiteSpecificShips:
 class TestTheDocumentAndTheScriptDoNotDrift:
     def test_every_flag_the_script_accepts_is_documented(self) -> None:
         """A packaging doc that omits a flag is survivable. A doc that omits `--with-images`
-        is the reason a bundle reaches an air-gapped machine and cannot be installed."""
-        accepted = set(re.findall(r"^\s+(--[a-z-]+)\)", sh_text(), re.MULTILINE))
-        assert accepted, "no options parsed out of ops/package.sh"
+        is the reason a bundle reaches an air-gapped machine and cannot be installed.
+
+        This used to regex the option parser out of the script's SOURCE — `^\\s+(--[a-z-]+)\\)`
+        — which is the anti-pattern this file opens by naming: it inspected a description of
+        the flags instead of the flags. The script implements `--help`, so the list is
+        available from the thing itself. Every flag `--help` advertises is then PROVED to be
+        one the parser really takes, by handing it to the script and watching it not be
+        rejected, and a flag that does not exist is handed over too — otherwise "accepted"
+        would be a claim about nothing.
+
+        `<flag> --help` is the probe: parsing is left to right, so an unknown option exits 2
+        before it ever reaches `--help`, and a known one is consumed and then prints usage.
+        Nothing is built, so this costs nothing.
+        """
+        helped = run_package("--help")
+        assert helped.returncode == 0, f"--help exited {helped.returncode}: {helped.stderr}"
+        advertised = set(re.findall(r"^\s+(--[a-z-]+)", helped.stdout, re.MULTILINE))
+        assert len(advertised) >= 5, (
+            f"only {sorted(advertised)} parsed out of --help; the Options block has probably "
+            "changed shape and this test has stopped checking anything"
+        )
+
+        def is_accepted(flag: str) -> bool:
+            # Once with no value, once with one, because some of these take an argument and
+            # asking the source which is exactly what this test stopped doing.
+            for probe in ((flag, "--help"), (flag, "probe-value", "--help")):
+                if run_package(*probe).returncode == 0:
+                    return True
+            return False
+
+        rejected = sorted(f for f in advertised if not is_accepted(f))
+        assert rejected == [], (
+            f"--help advertises {rejected}, but the script does not accept them; the help "
+            "text and the parser have drifted apart"
+        )
+
+        # The negative control. Without it, `is_accepted` returning True for everything —
+        # including a flag nobody implemented — would look like a pass.
+        bogus = run_package("--definitely-not-a-real-flag", "--help")
+        assert bogus.returncode != 0, "the script accepted a flag that does not exist"
+        assert "unknown option" in bogus.stdout + bogus.stderr
+
         doc = PACKAGING_DOC.read_text(encoding="utf-8")
-        missing = {flag for flag in accepted if flag not in doc}
+        missing = {flag for flag in advertised if flag not in doc}
         assert missing == set(), f"undocumented flags: {sorted(missing)}"
 
     def test_every_relative_link_in_the_bundle_resolves_or_is_a_documented_casualty(
@@ -1474,8 +1808,15 @@ class TestTheDocumentAndTheScriptDoNotDrift:
     ) -> None:
         """The markdown-link check above only sees `[text](target)`. Most of what a runbook
         points at is a BARE PATH in backticks — `training/evaluate.py`, `GATES.md` — and
-        those are invisible to it. There are 63 of them in this bundle that do not resolve
-        inside it, across 15 files.
+        those are invisible to it.
+
+        This docstring used to name an exact census ("There are 63 of them ... across 15
+        files"). That number has now been wrong three times — 63 written, 64 at the next
+        review, 65 after two comments were added to `ops/package.sh` — because it moves
+        whenever any shipped document is edited, and nothing asserted it. A remembered
+        count that drifts is worse than no count: it reads as a measurement. What is
+        asserted below instead is the property, plus a floor that only fires if the token
+        regex has stopped matching.
 
         Listing them is not the useful assertion; the useful one is that **every single one
         names a path the deny list deliberately excluded.** That distinguishes the two cases
@@ -1543,9 +1884,91 @@ class TestTheDocumentAndTheScriptDoNotDrift:
         )
         # And the sweep has to have found something, or the regex quietly stopped matching
         # and this test became an assertion about nothing.
-        assert sum(len(v) for v in dangling.values()) > 40, (
-            f"the bare-path sweep found only {sum(len(v) for v in dangling.values())} "
-            "references; the token regex has probably stopped matching"
+        found = sum(len(v) for v in dangling.values())
+        assert found >= 50, (
+            f"the bare-path sweep found only {found} references; the token regex has "
+            "probably stopped matching. This floor is a tripwire, not a census: the real "
+            "count sits in the sixties and moves with every documentation edit, so it is "
+            "deliberately not pinned exactly — but the sweep losing a third of its reach "
+            "means it has broken."
+        )
+
+    def test_a_bare_path_that_resolves_nowhere_is_named_rather_than_skipped(
+        self, bundle: Path
+    ) -> None:
+        """The sweep above can only see references that resolve IN THE REPOSITORY. Its filter
+        reads `if not cand or cand not in known_to_repo or cand in known_to_bundle: continue`,
+        so a shipped document naming a path that exists in neither the repository nor the
+        bundle was skipped in silence — and that is the worst of the three cases, because
+        nothing anywhere will ever resolve it. A reader following it has no recourse.
+
+        1,004 path-shaped tokens fall through that filter, and almost all of them are plainly
+        not paths — `up`, `PASS`, `mypy`, `/api/health`, `POOR_VIEW/CAMERA_MOVED`, bare
+        filenames mentioned in prose. Asserting on the raw set would be asserting on noise.
+        So the sweep is narrowed to tokens that READ as a bundle-relative path — they contain
+        a slash and begin with a directory that exists in the bundle — which is the shape a
+        reader will actually try to open, and which resolves nowhere.
+
+        That predicate found three, of which one was a real break on its first run:
+        `ops/phone-over-internet.md`'s troubleshooting table said *"Run `ops/make-ingest-config`
+        and start again"* and no such file exists — the twins are `.sh` and `.ps1`. It had been
+        invisible for the whole life of the sweep. The remaining two are in
+        `EXPECTED_UNRESOLVABLE` with a reason each.
+        """
+        tracked = {
+            q
+            for q in subprocess.run(  # noqa: S603
+                ["git", "ls-files", "-z"],
+                cwd=REPO_ROOT,
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.split("\0")
+            if q
+        }
+
+        def with_parents(paths: set[str]) -> set[str]:
+            out = set(paths)
+            for q in paths:
+                parts = q.split("/")
+                for i in range(1, len(parts)):
+                    out.add("/".join(parts[:i]))
+            return out
+
+        known_to_repo = with_parents(tracked)
+        known_to_bundle = with_parents(bundle_files(bundle))
+        # The bundle's own top-level directories. A token beginning with one of these is
+        # making a promise about this bundle, which is what makes it worth checking.
+        tops = {q.split("/")[0] for q in known_to_bundle if "/" in q}
+        assert tops, "no top-level directories found in the bundle"
+
+        token = re.compile(r"`([^`\n]+)`")
+        pathish = re.compile(r"^[A-Za-z0-9_./-]+$")
+        nowhere: dict[str, set[str]] = {}
+        for f in sorted(bundle.rglob("*")):
+            if not f.is_file() or f.suffix not in {".md", ".sh", ".ps1", ".yml", ".yaml", ".conf"}:
+                continue
+            for m in token.finditer(f.read_text(encoding="utf-8", errors="replace")):
+                raw = m.group(1).strip()
+                if not pathish.match(raw) or raw in {".", "..", "./"}:
+                    continue
+                cand = raw.removeprefix("./").rstrip("/")
+                if not cand or cand in known_to_bundle or cand in known_to_repo:
+                    continue
+                if "/" not in cand or cand.split("/")[0] not in tops:
+                    continue
+                nowhere.setdefault(cand, set()).add(str(f.relative_to(bundle)))
+
+        unexpected = {c: sorted(w) for c, w in nowhere.items() if c not in EXPECTED_UNRESOLVABLE}
+        assert unexpected == {}, (
+            "a shipped document points at a bundle-relative path that exists in neither the "
+            f"bundle nor the repository, so nothing will ever resolve it: {unexpected}"
+        )
+        # A stale exemption is a bug too: it would hide the next real one behind a name that
+        # no longer occurs.
+        assert set(nowhere) == EXPECTED_UNRESOLVABLE, (
+            "EXPECTED_UNRESOLVABLE names something the sweep no longer finds; drop it: "
+            f"{sorted(EXPECTED_UNRESOLVABLE - set(nowhere))}"
         )
 
     def test_the_doc_names_the_real_sizes_and_they_are_still_true(self, bundle: Path) -> None:
