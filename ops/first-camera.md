@@ -878,6 +878,12 @@ The full audit of all 68 failure paths — including the ones with no camera in 
 [`docs/failure-messages.md`](../docs/failure-messages.md); this is the camera half of it,
 turned into actions.
 
+> **If the fault is not obviously about connecting a camera**, use
+> [`docs/TROUBLESHOOTING.md`](../docs/TROUBLESHOOTING.md) instead. It is organised by what
+> is on the screen rather than by subsystem, and it covers the cases this section does not:
+> a count that is wrong rather than absent, a page that will not load, several cameras
+> where only some work, and what a *working* install looks like screen by screen.
+
 ### First: work down the ladder
 
 Each step separates two faults that look the same from the screen.

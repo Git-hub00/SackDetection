@@ -22,6 +22,22 @@ moment, saves the evidence, and routes it to operator review.
 > single difference decides whether you need a relay, and it is the first section of the
 > guide. Cameras on a local stack: §9a.
 
+> ### ➜ Running, but not doing what you expect: [`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md)
+>
+> For somebody at a mill in front of the dashboard, organised by **what they can see**
+> rather than by which subsystem is at fault — a camera that will not connect, a picture
+> with the count stuck at zero, `Camera Offline` on a camera that is plainly on, several
+> cameras where only some work, a count that looks wrong, a page that will not load. Any
+> number of cameras, any mix of makes, direct on the LAN or pushed through the relay.
+>
+> It opens with **what working actually looks like**, screen by screen, because somebody
+> who cannot recognise the working state cannot diagnose the broken one. Every message it
+> quotes is the exact string the code produces, with the file and line of the component
+> that renders it — and where a sentence exists that no screen shows, it says so.
+>
+> Connecting a camera in the first place is [`ops/first-camera.md`](ops/first-camera.md);
+> RTSP addresses by make are [`ops/camera-brands.md`](ops/camera-brands.md).
+
 ## Status: pilot, not production
 
 Read this before quoting anything about accuracy.
