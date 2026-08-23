@@ -147,6 +147,47 @@ configured.
 > confusing way.** See §1a — Windows. Everywhere else in this document, `python3` means
 > `py -3` on Windows.
 
+### The second trap: two people running the suite at once destroy each other's results
+
+**If anything else on this machine might be running `pytest` at the same time, pass
+`--basetemp`.** Pytest's `tmp_path` factory puts its scratch under a per-user directory —
+`/tmp/pytest-of-<user>` — and it *rotates* it, deleting older `pytest-N` directories to keep
+the last few. Two runs by the same user therefore delete each other's temporary files
+mid-flight, and what you get is not a clean failure:
+
+```
+$ python3 -m pytest -q                       # while another run was in progress
+401 errors    FileNotFoundError: [Errno 2] No such file or directory: '/tmp/pytest-of-root/pytest-0'
+
+$ python3 -m pytest -q --basetemp=/some/private/dir/basetemp   # same tree, same commit
+1947 passed, 5 skipped                        # exit 0
+```
+
+Both runs were on the same commit against the same database. **Four hundred and one of those
+errors were an artefact of sharing a directory**, and every one of them is an `ERROR` rather
+than a `FAILED` — a distinction worth learning, because errors mean the test never got to run
+its assertions.
+
+**Why this is worth a section rather than a footnote.** Pytest reports errors with a non-zero
+exit code, exactly as it reports real failures. So if you are mutation-testing — break the
+code, run the suite, and treat a non-zero exit as "the mutation was caught" — **a concurrent
+run makes a mutation that nothing catches look caught.** That is a false negative in the one
+technique this project uses to check whether its tests can fail at all.
+
+It also cost a wrong diagnosis. An earlier episode here produced *"663 errors, identically in
+the baseline and in the mutant"*, and it was written up as being caused by the
+`-p no:randomly` flag, which was in the command line at the time. That was wrong; the flag was
+a coincidence. **The mechanism was this one.** Do not pass `-p no:randomly` — the suite
+genuinely depends on `pytest-randomly` being active — but do not reach for it as an
+explanation either.
+
+The habit that avoids all of it: give every run its own basetemp **and** its own database,
+and tear both down afterwards.
+
+```
+python3 -m pytest -q --basetemp="$MYDIR/basetemp"
+```
+
 ---
 
 ## 1a. Prerequisites per platform, with the commands
