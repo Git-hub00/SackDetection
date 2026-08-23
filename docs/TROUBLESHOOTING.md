@@ -372,6 +372,9 @@ added from the dashboard** — it needs `POST /api/cameras` with `"kind": "IPWEB
 you typed a phone's address into the form and got a refusal naming one address rather than
 three, this is why.
 
+Both halves of that are pinned (§7): PR #22 changes this surface, and when it lands the test
+fails and this paragraph has to be rewritten rather than quietly becoming untrue.
+
 ---
 
 ### 3.2 "Adding the camera just sits there saying `Adding…`"
@@ -1036,8 +1039,29 @@ separate.
 | **the camera's address** (its DHCP lease changed) | `Camera Offline`; `Check this camera now` says *nothing answered* | find the camera again by its hardware address (§3.8) and compare against the address shown on its page (`CameraDetail.tsx:423-428`) — **that field prints the password too, so read it, do not share it** (§1.3, [SAC-96](https://sharpmindlabs.atlassian.net/browse/SAC-96)) | correct the address, then **set a static address in the camera** so it cannot happen again |
 | **the camera's password** (rotated) | `Check this camera now` says *something is listening and would not give up a picture* | `ffprobe` the URL (§4.1) — a `401` names it | update the address with the new password, percent-encoded (§3.1c) |
 | **a service stopped** | every camera Offline, or `No worker is processing this camera` | §4.3 | start it |
-| **the configuration, or the images** | every screen says it could not be read | §3.5(c) | rebuild, or revert the config key |
+| **the configuration, or the images** | every screen says it could not be read | §3.5(c) | rebuild — or revert the config key, with the caveat below |
 | **the camera was knocked** | a picture, and `Poor Camera View — Counting Accuracy May Be Affected` | compare the picture with where it used to point | re-aim it **and re-trace the truck bed**. This is the case that quietly invalidates every count until the bed is redone |
+
+**The caveat on "revert the config key".** §3.5(c) is this host's own state:
+`config/config.yaml` carries `pipeline.max_sack_bed_width_frac` and
+`fsm.exit_continuity_iou`, and the running images predate both. Deleting the two keys does
+get those images booting again, and while they are what is running it is
+**behaviour-neutral** — the shipped values, `0.80` and `0.01`, are exactly the defaults
+those builds already use (`counting_fsm.py:342` and `:275`). Nothing is quietly switched
+off, and an earlier draft of this section said otherwise.
+
+**The hazard runs the other way.** Both keys are **required, with no default, by design**
+(`settings.py:74` and `:95`, where the comments say why: a key that changes the number a
+mill acts on has to stop a process rather than be guessed at). So a config edited to suit
+the stale images makes the next **rebuilt** image refuse to start, naming both keys —
+`config invalid (…): 2 validation errors … Field required`. Verified in this pass by loading
+the shipped config with both keys removed.
+
+So deleting them is a **temporary accommodation to an old image, not a fix.** It fails
+loudly rather than silently, which is the good news — but it fails *after* the rebuild
+everybody expects to put things right. Prefer the rebuild. If you delete them to get
+counting back today, write down that you did, because the next deploy will not boot until
+they are restored.
 
 **Two more, for when nothing was touched at all:**
 
@@ -1473,7 +1497,12 @@ build them**, so the wording is the code's and not a paraphrase.
 That parity is now **mechanical rather than asserted**. `TestEveryQuotedSentenceExistsInTheCode`
 extracts every quoted operator-visible sentence from this file and fails if one of them is not
 in `frontend/src/` or `backend/app/` verbatim, and `TestTheComposedSentencesAreQuotedAsBuilt`
-runs the builders for the sentences that are assembled from f-strings and cannot be grepped.
+runs the builders for the sentences that are assembled from f-strings and cannot be grepped —
+**all ten of them**, compared byte-for-byte against the allow-list that names them, so a
+sentence reworded in the code and left standing here fails, and so does an entry added to that
+list without a builder behind it. Until this pass the list ran two of its ten and excused the
+other eight on its own say-so — the same shape of defect as the uncommitted parity script
+described next.
 An earlier version of this document claimed a parity script had checked 48 strings; the script
 was not committed and the strings were not listed, so the strongest claim in the change was the
 one a reader could not re-run. It is a test now.
@@ -1585,7 +1614,7 @@ trust.
 
 ### The claims that go stale when something else merges, and what stops them silently
 
-Four statements in this document are true of `main` and would become false if another open
+Five statements in this document are true of `main` and would become false if another open
 change lands. A wrong honesty marker discredits every other marker, so each of these is held
 by a test that fails the moment the thing it describes changes — the guide then has to be
 edited in the same commit rather than quietly going wrong.
@@ -1596,6 +1625,7 @@ edited in the same commit rather than quietly going wrong.
 | no screen reads `GET /api/alerts` or `SessionDetail.alerts` (§5) | defined in `client.ts`, no consumer | `test_the_alert_rows_still_reach_no_screen` |
 | nothing *calls* `/api/health` (§4.4) | `client.ts` defines the fetch; no caller. Stated as "nothing calls it", not "nothing fetches it" — the client function is itself in `frontend/src/` | `test_nothing_calls_the_health_endpoint` |
 | `ops/find-camera.*` report one camera rather than listing a subnet, and ship one site's defaults (§3.8) | both twins carry a hard-coded default MAC and a hard-coded `SUBNET` | `test_find_camera_still_reports_one_camera` |
+| the **Add a camera** form always creates an `RTSP` camera, so a phone cannot be added from the dashboard (§3.1) | `Cameras.tsx:41-51` sends no `kind`, and `CameraIn.kind` defaults to `RTSP` (`api.py:126`) | `test_the_add_camera_form_still_cannot_add_a_phone`, which runs the shipped model for the default rather than reading the line cited above, and fails if the form so much as mentions `kind`. **PR #22 changes this surface**, so of the five this is the one most likely to go stale on a merge |
 
 **One document-to-document conflict, named rather than left for a reader to trip over.** The
 low-analysis-rate sentence appears in three documents with three different sets of numbers:

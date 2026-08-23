@@ -39,6 +39,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import tempfile
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -1347,6 +1348,12 @@ def _source_haystack() -> str:
 #: mapped to the builder that produces it, and `TestTheComposedSentencesAreQuotedAsBuilt`
 #: below runs those builders and compares byte-for-byte. This list is the reason that class
 #: exists: a sentence may only be here if something executes its builder.
+#:
+#: That last sentence is enforced and not merely asserted:
+#: `test_every_entry_is_the_output_of_a_builder_this_module_runs` runs the builder behind
+#: every entry below and compares this whole mapping against what they produced. It was
+#: written because the claim used to be true of two of these ten entries and was excused for
+#: the other eight on nothing but this list's own say-so.
 def _by_sentence(*pairs: tuple[str, ...]) -> dict[str, str]:
     """`(builder, *sentence-fragments)` -> `{sentence: builder}`.
 
@@ -1416,11 +1423,11 @@ COMPOSED_SENTENCES = _by_sentence(
         "so this is a count of that part and not of the whole load.",
     ),
     (
-        "frontend/src/format.ts (agreement note)",
+        "app.services.counts (the agreement note)",
         "All 3 cameras counted 340 — they agree.",
     ),
     (
-        "frontend/src/format.ts (agreement note)",
+        "app.services.counts (the agreement note)",
         "Both cameras counted 340 — they agree.",
     ),
 )
@@ -1518,13 +1525,181 @@ class TestEveryQuotedSentenceExistsInTheCode:
         )
 
 
+def _sentences_every_builder_produces() -> dict[str, str]:
+    """Run the builder behind every `COMPOSED_SENTENCES` entry; return `{sentence: builder}`.
+
+    The executable half of that allow-list, in the same shape, so the two can be compared
+    whole. Every builder named below is pure — no database, no ORM row, no camera, no
+    running pipeline — which is what lets all ten be run in one function instead of two
+    being run and eight being described.
+
+    The frame counts and tallies are the guide's own numbers, so each sentence is assembled
+    from the same figures an operator reads in it. That is deliberate: round numbers would
+    hide a thousands separator or a singular/plural going wrong, and those are exactly the
+    details of these sentences that no grep can defend.
+    """
+    import yaml
+    from sqlalchemy.exc import OperationalError
+
+    from app.services.counting_region import LiveLoadReport, RegionReport
+    from app.services.counts import CameraTally, resolve_load_count
+    from app.vision.camera_worker import fault_sentence
+    from app.vision.health import low_rate_banner
+
+    def said(report: RegionReport) -> str:
+        """A report's sentence, refusing the `None` that means "nothing to say".
+
+        Each report below is built to be one of the five states that speak. A `None` here
+        would mean the state was constructed wrong and the entry it was meant to cover is
+        silently uncovered again, so it is an error and not a skip.
+        """
+        message = report.message()
+        assert message is not None, (
+            "this report was constructed to produce a sentence and produced none, so the "
+            "measurements above no longer describe the state they were written for"
+        )
+        return message
+
+    def note(*counts: int) -> str:
+        """The cross-check note for one camera tally per count given."""
+        resolved = resolve_load_count(
+            corrected_count=None,
+            session_net=max(counts),
+            tallies=[
+                CameraTally(camera_id=index, camera_name=f"Camera {index}", net_count=count)
+                for index, count in enumerate(counts, start=1)
+            ],
+        )
+        assert resolved.consolidated is not None, "two or more tallies always consolidate"
+        return resolved.consolidated.note
+
+    analysed, with_sacks, thrown_away, in_shot = 1775, 1770, 900, 430
+
+    config = yaml.safe_load((REPO_ROOT / "config" / "config.yaml").read_text())
+    rate = low_rate_banner(
+        2.1,
+        float(config["pipeline"]["min_analysis_fps"]),
+        float(config["fsm"]["t_confirm_in_s"]),
+    )
+    # The guide quotes the sentence without the exception class the worker appends, which is
+    # the same split `test_the_database_fault_sentence_is_what_the_worker_writes` makes.
+    fault, marker, _ = fault_sentence(
+        OperationalError("SELECT 1", {}, Exception("down"))
+    ).partition(" (OperationalError)")
+    assert marker, "fault_sentence no longer names the exception class"
+
+    return {
+        rate: "app.vision.health.low_rate_banner",
+        fault: "app.vision.camera_worker.fault_sentence",
+        note(340, 328): "app.services.counts (the disagreement note)",
+        note(340, 340): "app.services.counts (the agreement note)",
+        note(340, 340, 340): "app.services.counts (the agreement note)",
+        # No bed marked out and no truck ever detected, on footage full of sacks.
+        said(
+            LiveLoadReport(
+                frames_analysed=analysed,
+                frames_with_region=0,
+                frames_with_sacks=with_sacks,
+                frames_with_sacks_thrown_away=0,
+                frames_with_truck_thrown_away=0,
+                bed_traced=False,
+                camera_named=True,
+            )
+        ): "app.services.counting_region (case 1)",
+        # SAC-76: a bed and a watched part that never meet, so no sack reaches the bed.
+        said(
+            LiveLoadReport(
+                frames_analysed=analysed,
+                frames_with_region=analysed,
+                frames_with_sacks=0,
+                frames_with_sacks_thrown_away=thrown_away,
+                frames_with_truck_thrown_away=0,
+                bed_traced=True,
+                camera_named=True,
+            )
+        ): "app.services.counting_region (case 4, SAC-76)",
+        # SAC-78: no bed, and the watched part shut out the truck one would be derived from.
+        said(
+            LiveLoadReport(
+                frames_analysed=analysed,
+                frames_with_region=0,
+                frames_with_sacks=0,
+                frames_with_sacks_thrown_away=0,
+                frames_with_truck_thrown_away=thrown_away,
+                bed_traced=False,
+                camera_named=True,
+            )
+        ): "app.services.counting_region (case 5, SAC-78)",
+        # Case 1 again on the upload path, whose six words differ — `RegionReport`, and no
+        # camera named, which is the state a live load cannot be in.
+        said(
+            RegionReport(
+                frames_analysed=analysed,
+                frames_with_region=0,
+                frames_with_sacks=with_sacks,
+                frames_with_sacks_thrown_away=0,
+                frames_with_truck_thrown_away=0,
+                bed_traced=False,
+                camera_named=False,
+            )
+        ): "app.services.counting_region (case 1, upload wording)",
+        # A region that came and went: the truck was in shot for part of the load.
+        said(
+            LiveLoadReport(
+                frames_analysed=analysed,
+                frames_with_region=in_shot,
+                frames_with_sacks=in_shot,
+                frames_with_sacks_thrown_away=0,
+                frames_with_truck_thrown_away=0,
+                bed_traced=True,
+                camera_named=True,
+            )
+        ): "app.services.counting_region (partial coverage)",
+    }
+
+
 class TestTheComposedSentencesAreQuotedAsBuilt:
     """The sentences that cannot be grepped, verified by running what builds them.
 
     `COMPOSED_SENTENCES` is an allow-list, and an allow-list with nothing behind it is how a
-    wrong sentence gets past a parity check. These are the entries whose builders live in
-    `backend/app/` and can be called here.
+    wrong sentence gets past a parity check. Every one of its ten entries has a builder in
+    `backend/app/`, and `_sentences_every_builder_produces` runs all ten.
+
+    The two tests under that one are not redundant with it. It proves the guide's sentence
+    is the one the code builds; they prove the further things that make two of these
+    sentences load-bearing — that the rate sentence's numbers come from the shipped config,
+    and that the fault sentence still names its exception class.
     """
+
+    def test_every_entry_is_the_output_of_a_builder_this_module_runs(self) -> None:
+        """The claim above `COMPOSED_SENTENCES`, enforced instead of asserted.
+
+        Compared whole rather than by sentence, so one assertion pins three things: that
+        every entry is something a builder here actually produced, that no sentence was
+        reworded on one side only, and that the builder each entry names is the module that
+        really builds it. The third caught a real error — two entries credited
+        `frontend/src/format.ts` for a sentence assembled in `app.services.counts`, where
+        `PerCamera.tsx` renders only a separate `they agree` pill.
+
+        Before this test, eight of the ten entries were excused from parity with no builder
+        ever called, so rewording one in the guide and in this list together left both guide
+        test files green. A document claiming coverage it does not have is this project's
+        signature defect, and an allow-list is where it hides.
+        """
+        built = _sentences_every_builder_produces()
+        unbuilt = sorted(set(COMPOSED_SENTENCES) - set(built))
+        unlisted = sorted(set(built) - set(COMPOSED_SENTENCES))
+        mislabelled = {
+            sentence: (COMPOSED_SENTENCES[sentence], built[sentence])
+            for sentence in set(built) & set(COMPOSED_SENTENCES)
+            if built[sentence] != COMPOSED_SENTENCES[sentence]
+        }
+        assert built == COMPOSED_SENTENCES, (
+            "COMPOSED_SENTENCES and the builders this module runs have come apart.\n"
+            f"  listed, but no builder here produced them: {unbuilt!r}\n"
+            f"  produced here, but listed nowhere: {unlisted!r}\n"
+            f"  listed against the wrong builder (listed, actual): {mislabelled!r}"
+        )
 
     def test_the_analysis_rate_sentence_is_what_the_shipped_config_produces(
         self, guide_flat: str
@@ -1581,7 +1756,7 @@ class TestTheComposedSentencesAreQuotedAsBuilt:
 
 
 class TestTheMarkersThatGoStaleWhenSomethingElseMerges:
-    """§7's four merge-coupled claims, each held by the thing it describes.
+    """§7's five merge-coupled claims, each held by the thing it describes.
 
     Every one of these is true of `main` and would become false if another open change
     landed. A wrong honesty marker discredits every other marker in the document, and a date
@@ -1650,6 +1825,37 @@ class TestTheMarkersThatGoStaleWhenSomethingElseMerges:
                 "one camera at a time and must be updated"
             )
         assert "hard-coded default MAC" in guide_flat
+
+    def test_the_add_camera_form_still_cannot_add_a_phone(self, guide_flat: str) -> None:
+        """§3.1's one stated limitation, held from both ends.
+
+        The most merge-exposed claim in the document: PR #22 changes exactly this surface,
+        so of the five here this is the one with a named open change already touching it.
+        Both halves are asserted because either one landing alone makes the sentence false —
+        a form that sends `kind` stops the claim being true even if the default never moves,
+        and a default that stops being `RTSP` makes "the API defaults it to RTSP" wrong even
+        if the form never changes.
+
+        The backend half runs the shipped model rather than reading the line the guide cites,
+        so a default moved to a different line still passes and a default *changed* still
+        fails. Line numbers drift for reasons that are nobody's defect.
+        """
+        from app.schemas.api import CameraIn
+
+        assert CameraIn.model_fields["kind"].default == "RTSP", (
+            "CameraIn.kind no longer defaults to RTSP, so §3.1's 'the API defaults it to "
+            "RTSP' is wrong and the limitation it explains may no longer exist"
+        )
+        form = (FRONTEND / "pages" / "Cameras.tsx").read_text(encoding="utf-8")
+        assert "kind" not in form, (
+            "frontend/src/pages/Cameras.tsx now mentions `kind`. §3.1 says the Add a camera "
+            "form always creates an RTSP camera and that a phone cannot be added from the "
+            "dashboard. If the form can now send a kind, that limitation has been lifted and "
+            "§3.1 and §7's staleness table must both be rewritten in this commit."
+        )
+        assert "cannot be added from the dashboard" in guide_flat, (
+            "§3.1 no longer states the limitation this test exists to keep honest"
+        )
 
 
 class TestTheGuideIsGenericRatherThanThisSitesCopy:
@@ -1805,4 +2011,72 @@ class TestFourHealthyServicesProveNothing:
                 f"/api/health no longer carries `{field}`; §4.3 says it reports these as "
                 "fields rather than failing, and that is why it cannot be used as a "
                 "pass/fail check"
+            )
+
+
+class TestTheRevertAdviceInSection310IsSafeInTheDirectionItClaims:
+    """§3.10's caveat on deleting the two keys the running images do not know.
+
+    Both halves of that caveat are code facts with a number in them, and a caveat with a
+    wrong number in it is worse than none: it is the sentence an operator reads at the point
+    they are deciding whether to edit a production config. An earlier review of this document
+    had the direction backwards — it said removal would silently disable a bed-width
+    measurement and the exit-continuity check — so the direction is pinned here, both ways
+    round, rather than left to be reasoned about again.
+    """
+
+    def test_removal_is_behaviour_neutral_on_the_images_that_predate_the_keys(self) -> None:
+        """The shipped values ARE the old builds' defaults, so nothing is switched off.
+
+        This is the half that makes the advice usable at all. If a shipped value ever
+        diverges from the dataclass default beside it, deleting the key stops being
+        behaviour-neutral and §3.10 has to say so.
+        """
+        import yaml
+
+        from app.core.settings import DEFAULT_CONFIG_PATH
+        from app.vision.counting_fsm import FsmParams
+
+        config = yaml.safe_load(DEFAULT_CONFIG_PATH.read_text(encoding="utf-8"))
+        for section, key in (
+            ("pipeline", "max_sack_bed_width_frac"),
+            ("fsm", "exit_continuity_iou"),
+        ):
+            shipped = float(config[section][key])
+            default = FsmParams.__dataclass_fields__[key].default
+            assert shipped == default, (
+                f"config.yaml ships {section}.{key} = {shipped}, and the FsmParams default "
+                f"an image predating the key would use is {default}. §3.10 tells an operator "
+                "that deleting the key is behaviour-neutral on those images, and with these "
+                "two numbers apart that is now false."
+            )
+
+    def test_removal_stops_a_rebuilt_image_loudly(self) -> None:
+        """The other half: required fields, so the next deploy refuses to boot and says why.
+
+        Asserted by loading the shipped config with both keys removed, because "required" is
+        a property of the schema the process actually validates against — not of the comment
+        above the field.
+        """
+        import yaml
+
+        from app.core.settings import DEFAULT_CONFIG_PATH, SettingsError, load_settings
+
+        raw = yaml.safe_load(DEFAULT_CONFIG_PATH.read_text(encoding="utf-8"))
+        del raw["pipeline"]["max_sack_bed_width_frac"]
+        del raw["fsm"]["exit_continuity_iou"]
+        with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as handle:
+            yaml.safe_dump(raw, handle)
+            edited = handle.name
+        try:
+            with pytest.raises(SettingsError) as refusal:
+                load_settings(edited)
+        finally:
+            os.unlink(edited)
+        message = str(refusal.value)
+        for key in ("max_sack_bed_width_frac", "exit_continuity_iou"):
+            assert key in message, (
+                f"a config missing {key} was refused without naming it. §3.10 promises the "
+                "refusal names both keys, which is what makes it actionable after a deploy "
+                f"fails; the message was {message!r}"
             )
