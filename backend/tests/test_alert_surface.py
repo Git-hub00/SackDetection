@@ -1532,6 +1532,63 @@ class TestTheIdentityIsPerTruckAndNotPerSession:
             "the stored row is a different truck's sack — this count was dropped"
         )
 
+    def test_two_trucks_on_one_track_at_one_INSTANT_are_still_two_sacks(self, factory: Any) -> None:
+        """The truck half of the key, pinned on its own.
+
+        Written because a mutation deleting the ``vehicle_key`` comparison from
+        `_durable_row_is_this_sack` SURVIVED the rest of this file: every other test gives its
+        two trucks two different crossing instants, so the crossing comparison caught the
+        mutation and the truck comparison was never exercised. A guard nothing tests is a
+        guard that silently stops applying, which is the shape of defect this whole area
+        exists to close — so here the two drafts share an instant and differ ONLY in truck.
+
+        Reachable: `draft.ts` comes from ``frame.ts``, and two frames decoded inside one tick
+        of a coarse clock carry the same value. But the reason this test exists is not that
+        the collision is likely — it is that the identity must not depend on two fields where
+        only one of them is checked.
+        """
+        camera_id, session_id = _seed(factory, loaded=0)
+        committer = EventCommitter(factory, SpyPublisher())
+        truck_a = _draft(session_id, camera_id, track=4, vehicle_key="veh-A", at=TS)
+        truck_b = _draft(session_id, camera_id, track=4, vehicle_key="veh-B", at=TS)
+        assert truck_a.ts == truck_b.ts, "same instant, so only the truck can tell them apart"
+        assert truck_a.vehicle_label == truck_b.vehicle_label, "one label per session"
+
+        assert committer.commit(truck_a).status == "committed"
+        assert committer._durable_row_is_this_sack(truck_b) is False, (
+            "the stored row is a DIFFERENT truck's sack — this count was dropped"
+        )
+        assert committer.commit(truck_b).status == "duplicate"
+
+        with factory() as db:
+            rows = list(db.execute(select(Alert)).scalars())
+            said = count_integrity.sentence(rows)
+        assert said is not None, "two sacks decided, one stored, and nothing said so"
+        assert said.startswith("A sack counted on this load could not be saved"), said
+
+    def test_two_crossings_on_one_truck_at_one_instant_cannot_be_told_apart(
+        self, factory: Any
+    ) -> None:
+        """The honest limit of this identity, stated as a test rather than left implied.
+
+        Same truck, same track, same instant is the ONE case the key cannot separate — and it
+        is also the case that cannot be distinguished from a retry, because a retry is
+        literally the same draft re-committed. So it coalesces, and the load reports one sack.
+        That is a deliberate choice in favour of not multiplying a retry into a count; it is
+        recorded here so the next reader does not have to rediscover it from the key.
+        """
+        camera_id, session_id = _seed(factory, loaded=0)
+        committer = EventCommitter(factory, SpyPublisher())
+        one = _draft(session_id, camera_id, track=6, vehicle_key="veh-A", at=TS)
+        two = _draft(session_id, camera_id, track=6, vehicle_key="veh-A", at=TS)
+        _refuse_count_events(factory)
+        assert committer.commit(one).status == "failed"
+        assert committer.commit(two).status == "failed"
+        _allow_count_events(factory)
+        with factory() as db:
+            rows = list(db.execute(select(Alert)).scalars())
+        assert len(rows) == 1, "indistinguishable from a retry of one crossing, so one row"
+
 
 class TestTwoCrossingsSharingATrackAndATruckAreTwoSacks:
     """Round three's M-A: an identity of ``(camera, type, track, vehicle_key)`` still folds.
