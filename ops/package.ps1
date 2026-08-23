@@ -215,8 +215,14 @@ function Verify-Bundle($root) {
 }
 
 if ($Verify -ne "") {
-    Step "Verifying $Verify"
-    Verify-Bundle (Resolve-Path -LiteralPath $Verify).Path
+    # Resolved before it is printed, not after: `-Verify .` is how this is almost always
+    # run, and a banner reading "Verifying ." tells the person checking a transfer nothing
+    # about WHICH copy was checked. The absolute path is the only useful thing to paste
+    # into a handover note. ops/package.sh resolves in the same place.
+    $VerifyRoot = (Resolve-Path -LiteralPath $Verify -ErrorAction SilentlyContinue)
+    if (-not $VerifyRoot) { Die "$Verify is not a directory" }
+    Step "Verifying $($VerifyRoot.Path)"
+    Verify-Bundle $VerifyRoot.Path
     exit 0
 }
 

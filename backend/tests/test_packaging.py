@@ -587,8 +587,23 @@ class TestTheManifestIsRealAndReproducible:
                 "--no-archive", "--out", str(tiny_repo / "dist-nl"),
                 script=tiny_repo / "ops" / "package.sh",
             )
+            out = done.stdout + done.stderr
             assert done.returncode != 0, "a newline in a tracked path did not stop the build"
-            assert "newline" in (done.stdout + done.stderr)
+            # Not `"newline" in out`. A mutation run found that assertion passing with the
+            # guard REMOVED: downgrade the `die` to a warning and the script walks on, the
+            # path splits in two, `stat` fails on the fragment, and the byte total becomes
+            # `total + ` — a bash arithmetic syntax error. That exits non-zero and the
+            # warning still carries the word "newline", so "it failed and said newline"
+            # was true of a crash as well as of the refusal. What has to be asserted is
+            # that the script REFUSED — its own sentence — and that it did not blunder
+            # into a failure on the way.
+            assert "a tracked path contains a newline. Rename it" in out, (
+                f"the build stopped, but not with the refusal:\n{out}"
+            )
+            for crash in ("syntax error", "cannot statx", "No such file or directory"):
+                assert crash not in out, (
+                    f"the guard did not refuse cleanly; the run crashed with {crash!r}:\n{out}"
+                )
         finally:
             subprocess.run([*git, "rm", "-q", "--cached", "we\nird.txt"], cwd=tiny_repo, check=True)  # noqa: S603
             bad.unlink()

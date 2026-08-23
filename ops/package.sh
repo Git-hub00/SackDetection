@@ -231,8 +231,14 @@ verify_bundle() {
 }
 
 if [ -n "$VERIFY_DIR" ]; then
+    # Resolved before it is printed, not after: `--verify .` is how this is almost always
+    # run, and a banner reading "Verifying ." tells the person checking a transfer nothing
+    # about WHICH copy was checked. The absolute path is the only useful thing to paste
+    # into a handover note. ops/package.ps1 resolves in the same place.
+    VERIFY_DIR="$(cd "$VERIFY_DIR" 2>/dev/null && pwd)" \
+        || die "$VERIFY_DIR is not a directory"
     step "Verifying ${VERIFY_DIR}"
-    verify_bundle "$(cd "$VERIFY_DIR" && pwd)"
+    verify_bundle "$VERIFY_DIR"
     exit 0
 fi
 

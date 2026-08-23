@@ -29,12 +29,21 @@ dist/sackcount-<version>/          the bundle, as a directory
 dist/sackcount-<version>.tar.gz    the same thing, as one file to move
 ```
 
-### Measured, on this repository, at commit `38e8316`
+### Measured, on this repository, at commits `38e8316` and `5ee94ba`
+
+Re-measured at `5ee94ba` and unchanged, because the commits between the two edited existing
+files rather than adding any. `backend/tests/test_packaging.py` asserts the bundle row of
+this table against a really-built bundle, so it cannot drift quietly either way.
+
+The bundle row counts **everything in the bundle**, `MANIFEST.txt` included. The script's
+own run prints `189 files, 203.1 MB` a line earlier, which is the same bundle measured
+without the manifest — see §3.1 for why that file is always one short of the total. Neither
+number is wrong; they count different things, and both are printed rather than remembered.
 
 | | files | size |
 |---|---:|---:|
 | The git checkout | 9,122 | 551.7 MB |
-| **The bundle** | **190** | **203.1 MB** |
+| **The bundle** | **190** | **203.2 MB** |
 | — as `.tar.gz` | 1 | 169.1 MB |
 | Left out | 8,934 | 348.6 MB |
 | — of which `training/` | 8,818 | 346.4 MB |
@@ -351,6 +360,19 @@ archives and logs.
 
 Match the path to what `MEDIA_ROOT` in `.env` says. They have to agree.
 
+**On Linux the `chown` goes with the path, not with `/data`.** The rows above pair a path
+with a platform, which reads as though `./data` were a macOS and Windows idea — it is not.
+A Linux host with a second copy of this stack on it wants `MEDIA_ROOT=./data` (§4.5), and
+there it still needs the ownership, because only Docker Desktop remaps a bind mount's uid:
+
+```
+mkdir -p ./data && sudo chown 10001:10001 ./data
+```
+
+Whichever path you choose on Linux, it is `chown 10001:10001` on **that** path. Getting it
+wrong is quiet in the worst way: every service starts, the dashboard loads, `/api/health`
+is clean, and the first clip a camera tries to write fails.
+
 ### 4.5 If this host already runs something on port 80 — or another copy of this stack
 
 Skip this if it does not. `docker compose up` will otherwise stop with:
@@ -406,18 +428,64 @@ and those tags are global to the Docker daemon, not scoped to a Compose project 
 building here re-points the tag the other copy would use the next time it recreates a
 container:
 
+This is the **whole** override file, port and tags together — not a second file, and not a
+second `frontend:` block appended to the one above:
+
 ```yaml
-# local-override.yml — continued
+# local-override.yml
+services:
+  frontend:
+    ports: !override
+      - "8090:80"
+    image: sackcount-frontend:secondsite
   api:              { image: sackcount-api:secondsite }
   session-manager:  { image: sackcount-session-manager:secondsite }
   camera-workers:   { image: sackcount-camera-workers:secondsite }
   upload-worker:    { image: sackcount-upload-worker:secondsite }
-  frontend:         { image: sackcount-frontend:secondsite }
 ```
+
+**`frontend` gets one key with both settings under it, and that is not a style
+preference.** An earlier version of this section printed the ports block and the image
+block as two snippets to concatenate, which puts `frontend:` in the same mapping twice.
+Compose does not merge them and does not take the last one — it refuses to load the file
+at all:
+
+```
+$ docker compose -f docker-compose.yml -f local-override.yml config -q
+failed to parse /…/local-override.yml: yaml: construct errors:
+  line 2: line 10: mapping key "frontend" already defined at line 3
+```
+
+That was hit on this install, at exactly the point the section exists for. Check the file
+before you use it — the same command, and it prints nothing and exits 0 when the file is
+good:
+
+```
+docker compose -f docker-compose.yml -f local-override.yml config -q
+```
+
+Worth reading back rather than trusting, because a wrong override is silent in the
+direction that matters — it binds 80 anyway. `config` resolves the merge, so ask it what
+it decided:
+
+```
+$ docker compose -f docker-compose.yml -f local-override.yml config | grep -c 'published: "8090"'
+1
+```
+
+One line for 8090 and no line for 80 means `!override` replaced the list. Two lines means
+it appended, and you are about to try to bind a port somebody else holds.
 
 Volumes and networks need no such care: Compose namespaces those by project, and the
 project name comes from the directory, so two bundles in two directories keep two separate
 databases.
+
+**`MEDIA_ROOT` is the exception, and it is a bind mount rather than a volume.** Compose
+namespaces volumes; it cannot namespace a host path. Two copies of this stack with the same
+`MEDIA_ROOT` write their clips, archives and logs into one directory — the shipped default
+is `/data`, so two installs that both take the default share it. Give the second copy its
+own path (`MEDIA_ROOT=./data` inside its own bundle directory is the easy one) and create it
+per §4.4.
 
 ### 4.6 Bring it up
 
@@ -510,8 +578,10 @@ $ curl -s -o /dev/null -w '%{http_code} %{size_download}\n' http://127.0.0.1/
 ### 4.6a On a host with an NVIDIA GPU
 
 `docker-compose.gpu.yml` is an **overlay, not a compose file**. On its own it is invalid —
-`service "camera-workers" has neither an image nor a build context` — and that is correct:
-it carries nothing but the device reservation. It is always used with the base file, and
+`service "<one of them>" has neither an image nor a build context specified: invalid
+compose project` — and that is correct: it carries nothing but the device reservation.
+Which service gets named is whichever Compose validates first and is not worth matching on;
+on the version used here it was `upload-worker`. It is always used with the base file, and
 both `-f` flags go on **every** command, not just the first:
 
 ```
@@ -546,6 +616,58 @@ sudo ./ops/deploy.sh --no-git
 Without `--no-git` its preflight stops with `… is not a git checkout; use --no-git` —
 correctly, and before changing anything. On an air-gapped bundle add `--no-build`. It never
 runs `docker compose down -v`, never removes a volume and never downgrades the database.
+
+### 4.8 How many cameras this host can count — read this before adding the second one
+
+**Sizing this wrong is the one mistake that produces no error message.** Nothing refuses,
+nothing logs a fault, no service goes unhealthy: the extra cameras stream a healthy picture
+and count zero. So the number belongs here, next to the install, rather than being
+discovered a month later.
+
+`config/config.yaml` sets the counting floor:
+
+```yaml
+pipeline:
+  min_analysis_fps: 4.0
+```
+
+Below 4.0 analysed frames per second a camera is not counting reliably — a sack crosses the
+bed in a couple of frames and there is nothing to associate.
+
+**Measured on 4 vCPU with no GPU:**
+
+| Cameras | Analysed fps, each | Counting? |
+|---:|---|---|
+| 1 | **4.07 – 5.31** | yes — at or above the 4.0 floor |
+| 2 | ~0.6 | no |
+| 3 | as low as **0.09** | no — **zero sacks counted** |
+
+One camera, **sacks only, at native resolution**, is what 4 vCPU and no GPU supports. Not
+two.
+
+**Throughput is a fixed budget the cameras divide, not capacity that adds.** Every camera
+worker competes for the same CPU running the same ONNX detector, so a second camera does not
+come with a second budget — it halves the one that exists, and halving 4.5 fps puts *both*
+cameras under the floor. That is why the three-camera row counts nothing rather than
+counting a third as well as before: the whole stack drops below the threshold together.
+
+Three ways to buy capacity, in the order they are worth trying:
+
+1. **A GPU.** `docker-compose.gpu.yml` (§4.6a) is what this stack is designed for and the
+   only change that moves the number by an order of magnitude.
+2. **Untick categories.** *Sacks* alone is the cheap configuration. Adding animals, people
+   or vehicles brings in a second detector: on a 16-vCPU VM the sack model alone is
+   275 ms/frame and the two together 470 ms. Categories are per-camera tick-boxes beside
+   *Sacks* (§5), so this is a browser change, not a redeploy.
+3. **More vCPU** — and count on it scaling roughly with core count, not better.
+
+If you have more cameras than the host can count, run more hosts. Each bundle in its own
+directory is its own stack with its own database (§4.5, §6), which is a supported shape;
+overloading one host is not.
+
+**These numbers are for the CPU host they were measured on.** Re-measure on the machine you
+install on rather than assuming: add one camera, tick *Sacks*, and read the analysed fps the
+dashboard reports against the 4.0 floor before adding a second.
 
 ---
 
@@ -595,6 +717,10 @@ Animals, people and vehicles need no extra setup — `config/config.yaml` ships
 tick-boxes beside *Sacks*. They cost frame rate: measured on a 16-vCPU VM, the sack model
 alone is 275 ms/frame and the two together 470 ms. Untick categories to get the rate back;
 `config/config.yaml` has the measurements.
+
+**Before you add the second camera, read §4.8.** On 4 vCPU with no GPU this stack counts
+with *one* camera; a second puts both below the counting floor and a third counts nothing at
+all, with no error anywhere to say so.
 
 ---
 
@@ -663,6 +789,25 @@ directory outside the repository; `--verify` against that extraction; `docker co
 and `up -d` from the extracted bundle only; `alembic upgrade head`; the dashboard and
 `/api/health` answering through nginx. The transcript is in the pull request that added this
 document.
+
+**Re-run from scratch at commit `5ee94ba`, on a host that already had another copy of this
+stack on port 80** — which is what turned §4.5 from advice into a tested path. Every step of
+§4.1 → §4.6 was run from the extracted bundle only, nothing reaching back into the
+repository. What that run establishes:
+
+| Step | Result |
+|---|---|
+| §4.1 extract, §4.2 `--verify .` | `189 files verified against MANIFEST.txt, and the manifest against itself`, exit 0 |
+| §4.5 the override file **as it was previously written** | Compose refused it: `mapping key "frontend" already defined`. Fixed in §4.5, and the corrected file validates `config -q` exit 0 |
+| §4.6 steps 1–5 | all exit 0; eight services `Up`, `api` and `frontend` `healthy` |
+| Migration order | **`RestartCount=0` on all five backend services.** With §4.6 followed in order there is no crash-loop at all — the positive control for the split described in §4.6 |
+| `/api/health` | byte-for-byte the payload quoted in §4.6, `model_version_name` already resolved |
+| Dashboard | `200 902`, the figure quoted in §4.6 |
+
+**Not verified by running, and stated as such:** the fps table in §4.8 is quoted from a
+capacity measurement made elsewhere on 4 vCPU without a GPU, not re-measured during this
+install — no camera was connected on this run. Treat it as the sizing input it is and
+re-measure on your own host, which is what §4.8 tells you to do.
 
 **Not executed:** `ops/package.ps1`. No PowerShell exists on the machine this was written
 on. It is held to `ops/package.sh` by `backend/tests/test_packaging.py`, which extracts each
