@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -179,7 +180,14 @@ class TestNeitherScriptShipsSomebodyElsesCamera:
             # constant this code must contain. A default is something ASSIGNED; a
             # comparison against a well-known address is not. `=` immediately before the
             # literal is what separates them, and `-eq` / `==` / `in` are not that.
-            mac_body = r"[0-9a-fA-F]{1,2}(?:[:.-][0-9a-fA-F]{1,2}){5}|[0-9a-fA-F]{12}"
+            # THE SEPARATORS ARE THE ONES `NormMac` ACCEPTS, not a guessed subset. A
+            # reviewer got a default back past the previous version with
+            # `"d8 31 34 aa bb cc"` -- space-separated -- and `NormMac` accepts that,
+            # along with dots. A rule narrower than the code it guards is a rule with a
+            # hole the exact width of the difference. Verified against pwsh:
+            #   0a:1b:2c:3d:4e:5f  0a 1b 2c 3d 4e 5f  0a.1b.2c.3d.4e.5f  0a1b2c3d4e5f
+            # all normalise to 0a1b2c3d4e5f.
+            mac_body = r"[0-9a-fA-F]{1,2}(?:[\s.:-][0-9a-fA-F]{1,2}){5}|[0-9a-fA-F]{12}"
             for m in re.finditer(rf"""(?<![=!<>-])=\s*['"]({mac_body})['"]""", line):
                 offenders.append(f"{path.name}:{lineno}: {m.group(1)}")
         assert not offenders, (
@@ -1374,6 +1382,9 @@ class TestTheDefaultRulesCatchEverySpellingTheyClaimTo:
         "$Mac = '0a-1b-2c-3d-4e-5f'",
         '$Mac = "0a1b2c3d4e5f"',
         "$Mac = '0a1b2c3d4e5f'",
+        # The two spellings a reviewer used to defeat the previous rule.
+        '$Mac = "0a 1b 2c 3d 4e 5f"',
+        "$Mac = '0a.1b.2c.3d.4e.5f'",
         'MAC="0a1b2c3d4e5f"',
         "MAC='0a-1b-2c-3d-4e-5f'",
     ]
@@ -1411,3 +1422,338 @@ class TestTheDefaultRulesCatchEverySpellingTheyClaimTo:
     @pytest.mark.parametrize("line", NOT_DEFAULTS)
     def test_a_comparison_or_a_parameter_is_not_a_default(self, line: str) -> None:
         assert not self._rule_flags(line), f"the rule wrongly flags {line!r}"
+
+
+# ======================================================================================
+# 6. THE .ps1, EXECUTED
+#
+# Every claim about `ops/find-camera.ps1` above this line is an expression pin — a string
+# read out of the source — because no PowerShell was available. Three consecutive review
+# rounds found the same structural fault as a result: one twin executed, the other asserted,
+# and the pins protecting the un-run twin defeatable ten distinct ways. A fourth round of
+# pins would not have settled it.
+#
+# PowerShell 7.4.6 is installed at /opt/pwsh now, so the tests below RUN the .ps1 against
+# the same captured `arp -a` output the .sh gets. They skip rather than fail where pwsh is
+# absent, so the suite still passes on a host without it — but the skip is loud, because a
+# silently-skipped test is how the .ps1 went three rounds unexecuted.
+# ======================================================================================
+
+#: The escapes PowerShell resolves to a control character inside a double-quoted string.
+#: `\`n`, `\`r` and `\`t` are deliberate line breaks and are not in this set.
+PS1_CONTROL_ESCAPES = {"a": "BEL", "b": "backspace", "f": "form feed", "v": "vertical tab"}
+
+
+class TestNoOutputStringIsMangledByABacktick:
+    """PowerShell's escape character inside a double-quoted string is the backtick, so
+    `Say "`arp -a` does not ..."` prints a bell character and `rp -a`. That shipped: the test
+    beside it asserted a *different* string was present and passed while the sentence it sat
+    next to was unreadable.
+
+    Static, and over every `.ps1` in `ops/`, because the executed check can only reach the
+    lines a fixture happens to trigger — and most of these lines are advice printed on a
+    failure path no fixture reaches."""
+
+    PS1_SCRIPTS = [p for p in ALL_FOUR_SCRIPTS if p.suffix == ".ps1"]
+
+    @staticmethod
+    def _double_quoted_strings(text: str) -> list[tuple[int, str]]:
+        """Every double-quoted string on a non-comment line, with its line number."""
+        found: list[tuple[int, str]] = []
+        for lineno, line in enumerate(text.splitlines(), 1):
+            if line.lstrip().startswith("#"):
+                continue
+            for m in re.finditer(r'"((?:[^"`]|`.)*)"', line):
+                found.append((lineno, m.group(1)))
+        return found
+
+    def test_there_are_scripts_to_check(self) -> None:
+        """`PS1_SCRIPTS` is derived by suffix; if the derivation breaks, every test below
+        passes over an empty list."""
+        assert len(self.PS1_SCRIPTS) == 2, self.PS1_SCRIPTS
+        for script in self.PS1_SCRIPTS:
+            assert script.is_file(), script
+
+    @pytest.mark.parametrize("script", PS1_SCRIPTS, ids=lambda p: p.name)
+    def test_the_strings_were_actually_found(self, script: Path) -> None:
+        """A regex that matches nothing makes the check below vacuous."""
+        strings = self._double_quoted_strings(script.read_text())
+        assert len(strings) > 20, f"{script.name}: only {len(strings)} strings matched"
+
+    @pytest.mark.parametrize("script", PS1_SCRIPTS, ids=lambda p: p.name)
+    def test_no_string_resolves_to_a_control_character(self, script: Path) -> None:
+        offenders = []
+        for lineno, body in self._double_quoted_strings(script.read_text()):
+            for m in re.finditer(r"`(.)", body):
+                if m.group(1) in PS1_CONTROL_ESCAPES:
+                    offenders.append(
+                        f"{script.name}:{lineno}: `{m.group(1)} is "
+                        f"{PS1_CONTROL_ESCAPES[m.group(1)]}, not a literal backtick "
+                        f'— in "{body}"'
+                    )
+        assert not offenders, (
+            "a backtick in a double-quoted PowerShell string is an escape, so these lines "
+            "print a control character and lose the text after it:\n  " + "\n  ".join(offenders)
+        )
+
+    def test_the_rule_catches_the_line_that_shipped(self) -> None:
+        """The rule is only worth having if it fires on the real defect."""
+        shipped = 'Say "`arp -a` does not say which is current."'
+        offenders = [
+            m.group(1)
+            for _, body in self._double_quoted_strings(shipped)
+            for m in re.finditer(r"`(.)", body)
+            if m.group(1) in PS1_CONTROL_ESCAPES
+        ]
+        assert offenders == ["a"], offenders
+
+    def test_deliberate_line_breaks_are_not_flagged(self) -> None:
+        """`$table -split "`r?`n"` is how the ARP table is read. A rule that flagged that
+        could only be made to pass by breaking the parser, so the rule is run against that
+        exact line and must find nothing."""
+        real_line = '  $lines = $table -split "`r?`n"'
+        assert real_line.strip() in ps1_text(), (
+            "this fixture no longer matches the file it protects"
+        )
+        offenders = [
+            m.group(1)
+            for _, body in self._double_quoted_strings(real_line)
+            for m in re.finditer(r"`(.)", body)
+            if m.group(1) in PS1_CONTROL_ESCAPES
+        ]
+        assert not offenders, offenders
+
+
+PWSH = shutil.which("pwsh")
+
+#: Windows `arp -a`, with two addresses carrying one hardware address — a camera that moved.
+#: Windows has no freshness column (Type is `dynamic`/`static`, which says nothing about
+#: currency), so on this platform any duplicate is a genuine tie.
+WINDOWS_ARP_A_MOVED_CAMERA = """\
+Interface: 192.168.1.10 --- 0xf
+  Internet Address      Physical Address      Type
+  192.168.1.196         0a-1b-2c-3d-4e-5f     dynamic
+  192.168.1.50          0a-1b-2c-3d-4e-5f     dynamic"""
+
+
+def run_ps1(table: str, *args: str) -> subprocess.CompletedProcess[str]:
+    """Run the real ops/find-camera.ps1 under pwsh against a fixed ARP table."""
+    assert PWSH, "run_ps1 called without pwsh"
+    env = dict(os.environ, SACK_FAKE_ARP_TABLE=table)
+    return subprocess.run(
+        [PWSH, "-NoLogo", "-NonInteractive", "-File", str(PS1), *args],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=180,
+    )
+
+
+@pytest.mark.skipif(not PWSH, reason="pwsh not installed: the .ps1 cannot be executed here")
+class TestThePs1Executed:
+    """The same behaviours the .sh is tested for, run against the .ps1 itself."""
+
+    def test_it_parses(self) -> None:
+        """A syntax error in this file would otherwise reach a Windows operator unread —
+        there is no `bash -n` equivalent and three review rounds never ran it."""
+        r = subprocess.run(
+            [
+                PWSH,
+                "-NoLogo",
+                "-NonInteractive",
+                "-Command",
+                "$e = $null; "
+                f"[void][System.Management.Automation.Language.Parser]::ParseFile('{PS1}', "
+                "[ref]$null, [ref]$e); if ($e) { $e | ForEach-Object { $_.Message }; exit 1 }",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert r.returncode == 0, r.stdout + r.stderr
+
+    def test_list_mode_lists_only_the_swept_subnet(self) -> None:
+        r = run_ps1(WINDOWS_ARP_A, "-Subnet", "192.168.1")
+        assert r.returncode == 0, r.stdout + r.stderr
+        listed = re.findall(r"^  OK (\d{1,3}(?:\.\d{1,3}){3})\s", r.stdout, re.MULTILINE)
+        assert sorted(listed) == ["192.168.1.1", CAMERA_IP], r.stdout
+        assert "224.0.0.22" not in r.stdout and "192.168.1.255" not in r.stdout
+
+    def test_a_camera_that_moved_counts_once(self) -> None:
+        """G1's .ps1 half. Round three fixed this on the .sh only, and a reviewer
+        transliterated the .ps1 loop to show it still reported two devices for one camera."""
+        r = run_ps1(WINDOWS_ARP_A_MOVED_CAMERA, "-Subnet", "192.168.1")
+        assert r.returncode == 0, r.stdout + r.stderr
+        count = re.search(r"^  OK (\d+) device\(s\) answered", r.stdout, re.MULTILINE)
+        assert count and int(count.group(1)) == 1, r.stdout
+
+    def test_two_addresses_for_one_mac_are_admitted_as_a_guess(self) -> None:
+        """Windows `arp -a` never says which entry is current, so a duplicate is always a
+        tie here — and a tie printed as a single answer is a guess stated as a fact."""
+        r = run_ps1(WINDOWS_ARP_A_MOVED_CAMERA, "-Subnet", "192.168.1", "-Mac", CAMERA_MAC)
+        assert r.returncode == 0, r.stdout + r.stderr
+        out = r.stdout + r.stderr
+        assert "CAUTION: 2 addresses" in out, out
+        assert "192.168.1.196" in out and "192.168.1.50" in out
+        assert "arp -d" in out, "no way out is offered"
+
+    def test_the_caution_block_is_readable_and_not_mangled_by_an_escape(self) -> None:
+        """The line above this one asserted `"arp -d" in out` and passed while the sentence
+        beside it rendered as an invisible bell character followed by `rp -a` — PowerShell
+        treats a backtick inside a double-quoted string as an escape, and `` `a `` is BEL.
+
+        So this reads the block itself: every line of it, no control characters, and the
+        command names intact. Asserting that one nearby string is present is exactly how the
+        mangled line survived being written and reviewed."""
+        r = run_ps1(WINDOWS_ARP_A_MOVED_CAMERA, "-Subnet", "192.168.1", "-Mac", CAMERA_MAC)
+        assert r.returncode == 0, r.stdout + r.stderr
+        out = r.stdout + r.stderr
+        control = sorted({ch for ch in out if ord(ch) < 32 and ch not in "\n\r\t"})
+        assert not control, (
+            "the output carries control characters "
+            f"{[hex(ord(c)) for c in control]} — a backtick escape in a double-quoted "
+            "string, most likely `a (BEL). Rendered:\n" + repr(out)
+        )
+        start = out.find("CAUTION: 2 addresses")
+        assert start != -1, out
+        block = out[start:]
+        assert "arp -a does not say which is current" in block, (
+            "the sentence naming the command that cannot tell them apart is missing or "
+            "mangled:\n" + repr(block[:400])
+        )
+        assert "arp -d" in block, "no way out is offered"
+
+    def test_a_typo_in_a_mac_is_refused(self) -> None:
+        r = run_ps1(WINDOWS_ARP_A, "-Subnet", "192.168.1", "-Mac", "0a:1b:2c:3d:4e:5G")
+        assert r.returncode == 1, r.stdout + r.stderr
+        assert "is not a MAC address" in r.stdout + r.stderr
+        assert "Camera at" not in r.stdout
+
+    def test_an_empty_mac_is_refused_not_treated_as_list_mode(self) -> None:
+        r = run_ps1(WINDOWS_ARP_A, "-Subnet", "192.168.1", "-Mac", "")
+        assert r.returncode == 1, r.stdout + r.stderr
+        assert "empty value" in r.stdout + r.stderr
+        assert "device(s) answered" not in r.stdout
+
+    def test_failures_reach_stderr(self) -> None:
+        """`.\\ops\\find-camera.ps1 > cameras.txt` must not swallow the reason. Asserted by
+        reading the streams, not by grepping the source for `[Console]::Error`."""
+        r = run_ps1("Interface: 192.168.1.10 --- 0xf", "-Subnet", "192.168.1")
+        assert r.returncode == 1
+        assert r.stderr.strip(), "a failure wrote nothing to stderr"
+
+    def test_the_sweep_survives_a_failing_native_command(self) -> None:
+        """The claim three rounds could not test. `$ErrorActionPreference = "Stop"` is set at
+        the top of the file and the sweep pings 254 addresses most of which do not answer.
+
+        Measured on pwsh 7.4.6: `$PSNativeCommandUseErrorActionPreference` defaults to
+        **False**, so a failing native command does NOT terminate by default — the earlier
+        claim that this file was "dead on arrival on any modern PowerShell" was wrong, and is
+        corrected in the file's own comment. But the preference is settable, and a profile or
+        a CI runner may set it, in which case an unscoped sweep dies on the first unanswered
+        address. So the scoping is still right; it is a hardening, not a rescue."""
+        script = f'''
+$ErrorActionPreference = "Stop"
+$PSNativeCommandUseErrorActionPreference = $true
+$env:SACK_FAKE_ARP_TABLE = @"
+{WINDOWS_ARP_A}
+"@
+& "{PS1}" -Subnet 192.168.1
+if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}
+'''
+        r = subprocess.run(
+            [PWSH, "-NoLogo", "-NonInteractive", "-Command", script],
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+        assert r.returncode == 0, (
+            "the script died with the native-exit preference on:\n" + r.stdout + r.stderr
+        )
+        assert CAMERA_IP in r.stdout, r.stdout
+
+
+@pytest.mark.skipif(not PWSH, reason="pwsh not installed: NormMac cannot be executed here")
+class TestNormMacExecutedAgainstTheShellTwin:
+    """The transliteration above stands in for `NormMac`. Now the real one runs, against the
+    real `norm_mac`, on the same inputs — which is the only way to know the stand-in was
+    honest."""
+
+    SPELLINGS = [
+        "0a:1b:2c:3d:4e:5f",
+        "0A-1B-2C-3D-4E-5F",
+        "0a1b2c3d4e5f",
+        "0A1B2C3D4E5F",
+        "0:15:5d:1:2:3",
+        "1:0:5e:0:0:fb",
+        "ff:ff:ff:ff:ff:ff",
+        "3c:84:6a:11:22:33",
+        "0a:1b:2c:3d:4e:5f:",
+        ":0a:1b:2c:3d:4e:5f",
+        "0a::1b:2c:3d:4e:5f",
+        "not-a-mac",
+        "",
+        "aa:bb",
+        "0a:1b:2c",
+        "0a:1b:2c:3d:4e",
+        "0a:1b:2c:3d:4e:5f:6a",
+        "0aa:1b:2c:3d:4e:5f",
+        "0a:1b:2c:3d:4e:5G",
+        "zz:zz:zz:zz:zz:zz",
+    ]
+
+    @staticmethod
+    def _real_ps1_norm_mac(values: list[str]) -> dict[str, str]:
+        body = re.search(
+            r"^function NormMac\(\$value\) \{\n(.*?)^\}$", ps1_text(), re.DOTALL | re.MULTILINE
+        )
+        assert body, "ops/find-camera.ps1 has no NormMac function"
+        args = ",".join("'" + v.replace("'", "''") + "'" for v in values)
+        script = (
+            "function NormMac($value) {\n" + body.group(1) + "}\n"
+            f'foreach ($v in @({args})) {{ "$v`t$(NormMac $v)" }}'
+        )
+        r = subprocess.run(
+            [PWSH, "-NoLogo", "-NonInteractive", "-Command", script],
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+        assert r.returncode == 0, r.stdout + r.stderr
+        out: dict[str, str] = {}
+        for line in r.stdout.splitlines():
+            if "\t" in line:
+                k, _, v = line.partition("\t")
+                out[k] = v
+        return out
+
+    def test_the_real_normalisers_agree_on_every_spelling(self) -> None:
+        real = self._real_ps1_norm_mac(self.SPELLINGS)
+        mismatches = []
+        for spelling in self.SPELLINGS:
+            got_ps1 = real.get(spelling, "<missing>")
+            got_sh = sh_norm_mac(spelling)
+            if got_ps1 != got_sh:
+                mismatches.append(f"{spelling!r}: ps1={got_ps1!r} sh={got_sh!r}")
+        assert not mismatches, "the twins disagree:\n  " + "\n  ".join(mismatches)
+
+    def test_the_transliteration_matched_the_real_thing(self) -> None:
+        """If this fails, every earlier conclusion drawn from `ps1_norm_mac` is suspect."""
+        real = self._real_ps1_norm_mac(self.SPELLINGS)
+        mismatches = [
+            f"{s!r}: real={real.get(s)!r} transliteration={ps1_norm_mac(s)!r}"
+            for s in self.SPELLINGS
+            if real.get(s, "<missing>") != ps1_norm_mac(s)
+        ]
+        assert not mismatches, (
+            "the Python stand-in for NormMac does not match PowerShell:\n  "
+            + "\n  ".join(mismatches)
+        )
+
+    @pytest.mark.parametrize("spelling", ["0a 1b 2c 3d 4e 5f", "0a.1b.2c.3d.4e.5f"])
+    def test_the_spellings_that_defeated_the_rule_are_real(self, spelling: str) -> None:
+        """A reviewer defeated the default-MAC rule with a space-separated literal. This
+        confirms `NormMac` really does accept those forms, so the rule has to know them —
+        the rule was narrower than the code it guards."""
+        real = self._real_ps1_norm_mac([spelling])
+        assert real[spelling] == "0a1b2c3d4e5f", real

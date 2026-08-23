@@ -269,11 +269,32 @@ foreach ($line in $lines) {
     if (-not $otherSubnets.Contains($other)) { [void]$otherSubnets.Add($other) }
     continue
   }
-  # The first line of `arp -a` is `Interface: <this machine> --- 0xf` and carries no MAC,
-  # so it never reaches here. Duplicates across interfaces do, and are collapsed.
+  # DEDUPED ON THE PAIR, so a camera that has moved keeps BOTH of its rows here and the
+  # collapse below picks one per MAC. Deduping on the pair alone was the .ps1 half of the
+  # bug a reviewer found on the .sh: two addresses for one hardware address were reported
+  # as two devices, and select mode named whichever `arp` happened to list first.
   if (-not $seen.Add("$ip $nm")) { continue }
+  # NO FRESHNESS RANKING ON THIS PLATFORM, deliberately. Windows `arp -a` has no freshness
+  # column -- its Type is `dynamic` or `static`, and neither says whether the entry is
+  # current. The .sh twin gets a real signal from `ip neigh` (REACHABLE / STALE) and ranks
+  # on it; there is nothing equivalent to use here. Inventing a preference from the Type
+  # column would be a guess dressed as a fact, and a rank field that is always the same
+  # value would be a decision that cannot decide -- so every row ties, and the tie is
+  # admitted out loud in select mode rather than resolved silently.
   [void]$rows.Add([pscustomobject]@{ Ip = $ip; Mac = $nm })
 }
+
+# ONE ROW PER HARDWARE ADDRESS for the listing and the count. `$allRows` keeps every row so
+# select mode can say when a MAC carried two addresses; `$rows` is what gets listed. Two
+# tables, and the second is not redundant -- the .sh twin's first attempt at this warning
+# read it off the collapsed table, where the count is always one and the guard can never
+# fire. Sorted by MAC then address, so which row is chosen does not depend on the order
+# `arp` happened to print -- with no freshness signal to rank on, the choice is arbitrary
+# and a stable arbitrary choice is at least reproducible.
+$allRows = @($rows | Sort-Object Mac, Ip)
+$seenMac = New-Object System.Collections.Generic.HashSet[string]
+$rows = New-Object System.Collections.ArrayList
+foreach ($r in $allRows) { if ($seenMac.Add($r.Mac)) { [void]$rows.Add($r) } }
 
 function ReportOne($ip) {
   Say "Web page   http://$ip"
@@ -361,7 +382,8 @@ if (-not $Want) {
 }
 
 # ---------------------------------------------------------------- SELECT MODE
-$hit = $rows | Where-Object { $_.Mac -eq $Want } | Select-Object -First 1
+$matching = @($allRows | Where-Object { $_.Mac -eq $Want })
+$hit = $matching | Select-Object -First 1
 if (-not $hit) {
   Write-Host ""
   Bad "$Mac did not answer on $Subnet.1-254."
@@ -377,6 +399,20 @@ if (-not $hit) {
 
 Write-Host ""
 Good "Camera at $($hit.Ip)"
+# TWO ADDRESSES FOR ONE MAC is a guess, and on Windows it is always a guess: `arp -a` never
+# marks one entry current, so every row ties (see the parsing comment above) and any
+# duplicate at all is a tie. A guess printed as a fact is the failure this script keeps
+# producing, so it is said out loud instead.
+$tied = $matching
+if ($tied.Count -gt 1) {
+  Write-Host ""
+  Say "CAUTION: $($tied.Count) addresses in the ARP table carry this hardware address, and"
+  Say 'arp -a does not say which is current. The one above is a guess between:'
+  foreach ($r in $tied) { Say "  $($r.Ip)" }
+  Say "A camera that has just moved leaves its old address behind. Clear the stale entry"
+  Say "  arp -d *"
+  Say "then run this again. Or give the camera a static address and never do this twice."
+}
 Write-Host ""
 ReportOne $hit.Ip
 PathAdvice
