@@ -52,8 +52,10 @@ which asks for the pass to be *performed* and the record *corrected*, not for th
 quietly fixed.
 
 **Since written, SAC-86 has been acted on and this finding is no longer current on every
-branch.** The file now exists on `origin/sac86-verification`, added by `da5a0eb` and carried
-to that branch's head `ada2035`:
+branch.** The file now exists on `origin/sac86-verification`, added by commit `da5a0eb` — an
+ancestor of that branch's current tip, which is deliberately not named here: this line has
+twice quoted a tip SHA (`ada2035` most recently) that had already moved by the time it was
+read, and a branch head is not a property this audit can keep correct.
 
 ```
 $ git log --all --oneline -- '*SAC-13-verification*'
@@ -136,15 +138,20 @@ document pointing nowhere.
 | Alembic chain | **PASS** — 11 migrations, one root, exactly one head (`f1b3d76c8e59`), no forks, every `down_revision` naming a migration that exists |
 | Both detectors `config/config.yaml` names are committed | **PASS** — `models/coco-context-yolov8m.onnx`, `models/sack-detector-cuval-v1.onnx` |
 | No secret in the committed `config/config.yaml` | **PASS** — no secret-shaped key at all. MinIO credentials come only from `MINIO_ACCESS_KEY` / `MINIO_SECRET_KEY`; `backend/app/core/settings.py:333-334` reads them from the environment and `object_store.py:222` names both variables when they are absent |
-| Every third-party import **that `backend/` uses** is a declared dependency | **PASS** — 12 roots, all declared |
+| Every third-party import **that `backend/` uses** is a declared dependency | **PASS** — all declared (root *count* removed; see below) |
 | Every third-party import **in the whole tree** | **FAIL** — see below |
 
 ### The import row, corrected
 
-The row above originally read *"every third-party import is declared — 12 roots"*. An
-independent reviewer re-ran it across `backend/`, `tools/` and `training/` and got **13
-roots (14 counting `alembic`)**, of which **`torch` and `ultralytics` are declared in no
-manifest anywhere in the tree**. Confirmed:
+The row above originally attached a root *count* to its PASS (*"12 roots"*). **That count is
+removed, not corrected** — nothing in the tree enforces it and every re-count disagrees, because
+the number depends entirely on what you decide to count: **10** third-party roots under
+`backend/app/`, **11** under `backend/` once test-only `pytest` is included, **13** if the
+`training/` reach (`export`) and `backend/`'s own test package are swept in, **14** counting
+`alembic`. A figure that moves with its own definition and has no test behind it is exactly what
+this audit exists to warn about, so it is gone. What *is* reproducible, and is the actual finding,
+is that the same check run across `backend/`, `tools/` and `training/` shows **`torch` and
+`ultralytics` declared in no manifest anywhere in the tree**. Confirmed:
 
 ```
 $ grep -rniE '^\s*"?(torch|ultralytics)"?\s*[><=~]' backend/pyproject.toml backend/requirements.txt training/*.txt
@@ -190,34 +197,43 @@ a bundle wants to do — and that has to be stated wherever the bundle is docume
 left for somebody to trip over. The first version of this section said "cannot run the full
 suite", which understated it.
 
-**And it is not the only such reach — this document named one of five, and not the largest.**
-`backend/tests/test_palette_parity.py` reaches into `frontend/`: 18 tests with it, 18 failures
-without. A reviewer then parked each sibling directory in turn and counted the *additional*
-failures against a constant baseline:
+**And it is not the only such reach.** `backend/tests/test_export_parity.py` reaches into
+`training/` (above); `backend/tests/test_palette_parity.py` reaches into `frontend/`; and more
+sibling directories are load-bearing than the first version of this section named. The fact a
+bundle needs is qualitative and is pinned by the tests that do the reaching: **the backend suite
+imports from sibling directories, so a bundle that ships only `backend/` does not run a smaller
+suite — it fails.** `training/` aborts collection outright (exit code 2, shown above); the others
+turn into failures rather than an abort.
 
-| parked | extra failures | spread over |
-|---|---|---|
-| `ops/` | **+53** | `test_compose` 42, `test_deploy_preflight` 10, `test_camera_sources` 1 |
-| `frontend/` | **+27** | palette 18, camera_sources 4, upload_alerts 3, unexplained_zero 1, compose 1 |
-| `config/` | +3 | |
-| `.github/` | +2 | |
+The per-directory **failure counts** this section used to tabulate — `ops/ +53`, `frontend/ +27`,
+`config/ +3`, `.github/ +2`, and the summary "four directories" — are **removed, not corrected.**
+Every one of them was wrong, and nothing in this repository enforces any of them:
 
-So the sentence above understated its own finding twice: `frontend/` costs 27 failures across
-five files rather than 18 in one, and **`ops/` — the biggest by a factor of two — was not
-mentioned at all.** The reach is a property of the suite, not of one test file, and the honest
-statement is that four sibling directories are load-bearing for the backend tests.
+* `config/` does not cost 3 failures. With `SACKCOUNT_CONFIG` unset the suite raises
+  `SettingsError: config file not found` (`backend/app/core/settings.py:311-314`) across hundreds
+  of tests, so the "delta from parking `config/`" is not +3, it is undefined — a figure quoted
+  without the precondition that decides it is not a figure.
+* `ops/` costs far more than 53 (it misses whole files such as `test_ingest_paths` and
+  `test_push_camera_twins`), and the load-bearing set is **at least six** directories, not four:
+  `models/` and `training/` were absent from the table entirely.
+
+These numbers depend on preconditions and an environment the table never stated, and a
+measured-once count with no test behind it is precisely the shape this audit was written to
+distrust. The load-bearing *fact* survives because tests enforce it; the counts do not, and are
+gone rather than restated a fourth time.
 
 ## What this does not cover
 
-* **CI has never executed on this repository.** **233** workflow runs at the time of writing, every one dead in about four
-  seconds with `created_at == run_started_at` and logs returning 404 — on `main` as well. So
-  "the checks pass" is not available as evidence for anything here, and every PASS above is a
-  run on this host that can be quoted, not a green tick. Tracked as SAC-77; it needs one
-  billing action from a GitHub organisation owner and nothing else.
+* **CI has never executed on this repository.** Every workflow run dies in about four seconds
+  with `created_at == run_started_at` and logs returning 404 — on `main` as well. So "the checks
+  pass" is not available as evidence for anything here, and every PASS above is a run on this host
+  that can be quoted, not a green tick. Tracked as SAC-77; it needs one billing action from a
+  GitHub organisation owner and nothing else.
 
-  An earlier version of this line said 192. That was the count when it was written, and it has
-  risen by 41 while nothing about the code changed — which is the point rather than a
-  correction: 41 more runs, 41 more failures, no build involved.
+  Earlier versions of this line quoted a *number* of dead runs (192, then 233). The number is
+  **removed, not updated again**: it climbs on its own with every push, nothing in the repository
+  enforces it, and the count was never the point — that CI has never run is. It is a live figure
+  from `gh run list`, not a property of the tree, and does not belong in a committed audit.
 * **Actually starting the stack from a clone.** Method B validates the compose *definition*;
   it does not bring containers up. Doing that from a pristine extraction is the packaging
   work, and belongs with the bundle rather than here.

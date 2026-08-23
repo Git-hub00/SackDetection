@@ -176,14 +176,27 @@ _RAW_AT_IS_FINE = re.compile(
 )
 _OTHER_SCHEME = re.compile(r"(?i)rtsp|urllib")
 _DSN_MARKER = re.compile(r"(?i)DATABASE_URL|make_url|sqlalchemy")
+#: The start of a Markdown list item, so a site's block does not run into its sibling.
+_LIST_ITEM = re.compile(r"\s*(?:[-*+]\s|\d+\.\s)")
 
-#: Every operator-facing site that states the DSN rule. `ops/DEPLOY.md` holds two —
-#: the §2 warning and the §8 troubleshooting row — and one file check covers both.
+#: Every operator-facing *site* that states the DSN rule — five, across four files,
+#: because `ops/DEPLOY.md` states it twice: the §2 warning blockquote and the §8
+#: troubleshooting row. Round three pinned this per *file*, and a file passed as long
+#: as either copy was right — so one site could quietly lose the rule (the other
+#: covered for it) or state it wrongly under cover of the §2 RTSP sentence a couple of
+#: sentences off, and the pin stayed green. Each site is pinned on its own block below.
+#: The anchor is text that survives a revert of the rule itself, so the site can still
+#: be located to prove the rule is gone. Each entry is ``(site, path, anchor)``.
 DSN_SITES = [
-    "README.md",
-    "ops/DEPLOY.md",
-    "docs/LOCAL-SETUP.md",
-    "backend/alembic/env.py",
+    ("README", "README.md", "both carry the database password"),
+    ("DEPLOY §2 warning", "ops/DEPLOY.md", "The database password is written twice"),
+    ("DEPLOY §8 row", "ops/DEPLOY.md", "failed to resolve host '...@postgres'"),
+    ("LOCAL-SETUP", "docs/LOCAL-SETUP.md", "The database password is written twice, and not"),
+    (
+        "alembic env.py",
+        "backend/alembic/env.py",
+        "A password containing `@` MUST be percent-encoded",
+    ),
 ]
 
 
@@ -201,41 +214,123 @@ def _window(text: str, match: re.Match[str], radius: int = 300) -> str:
     return text[max(0, match.start() - radius) : match.end() + radius]
 
 
+def _block(text: str, match: re.Match[str]) -> str:
+    """The Markdown/source block `match` sits in — the one *site*.
+
+    A table row is one line, so it is one site. Anything else is its run of
+    non-blank lines, stopped before a sibling list item so two adjacent bullets do
+    not merge. This is structural, not a character radius: the ±300 window it
+    replaces is exactly what let a wrong claim borrow a neighbouring RTSP sentence
+    as cover. Two sites in one file (DEPLOY's §2 and §8, ~290 lines apart) never
+    share a block, so each is judged on its own text.
+    """
+    lines = text.splitlines(keepends=True)
+    running = 0
+    idx = len(lines) - 1
+    for i, line in enumerate(lines):
+        if running + len(line) > match.start():
+            idx = i
+            break
+        running += len(line)
+    if lines[idx].lstrip().startswith("|"):
+        return lines[idx]
+    start = idx
+    while start > 0 and lines[start - 1].strip() and not _LIST_ITEM.match(lines[start]):
+        start -= 1
+    end = idx
+    while end + 1 < len(lines) and lines[end + 1].strip() and not _LIST_ITEM.match(lines[end + 1]):
+        end += 1
+    return "".join(lines[start : end + 1])
+
+
+def _site_region(relative: str, anchor: str) -> str:
+    text = _read(relative)
+    found = re.search(re.escape(anchor), text)
+    assert found is not None, (
+        f"{relative}: the site anchored on {anchor!r} was not found — it was renamed "
+        "or removed, and the DSN rule can no longer be pinned at it"
+    )
+    return _block(text, found)
+
+
+def _nearest(region: str, pattern: re.Pattern[str], pos: int) -> int | None:
+    best: int | None = None
+    for m in pattern.finditer(region):
+        if m.start() <= pos <= m.end():
+            distance = 0
+        else:
+            distance = min(abs(m.start() - pos), abs(m.end() - pos))
+        if best is None or distance < best:
+            best = distance
+    return best
+
+
+def _binds_to_rtsp(region: str, match: re.Match[str]) -> bool:
+    """The nearest scheme marker to `match` is rtsp/urllib, not a DSN marker.
+
+    Nearest, not merely present: a DSN 'last @' claim with an RTSP sentence a
+    couple of sentences away is still a DSN claim. This is the check that tells a
+    correct RTSP aside apart from a laundered DSN error.
+    """
+    pos = (match.start() + match.end()) // 2
+    dsn = _nearest(region, _DSN_MARKER, pos)
+    rtsp = _nearest(region, _OTHER_SCHEME, pos)
+    return rtsp is not None and (dsn is None or rtsp <= dsn)
+
+
+def _binds_to_dsn(region: str, match: re.Match[str]) -> bool:
+    pos = (match.start() + match.end()) // 2
+    dsn = _nearest(region, _DSN_MARKER, pos)
+    rtsp = _nearest(region, _OTHER_SCHEME, pos)
+    return dsn is not None and (rtsp is None or dsn <= rtsp)
+
+
 class TestTheProseAgreesWithTheCode:
-    @pytest.mark.parametrize("relative", DSN_SITES)
-    def test_the_site_states_the_first_at_rule(self, relative: str) -> None:
-        """It is not enough to delete the wrong rule; the right one has to be there,
-        or the operator gets a symptom with no cause."""
-        text = _read(relative)
-        stated = [m for m in _FIRST_AT.finditer(text) if _DSN_MARKER.search(_window(text, m))]
-        assert stated, (
-            f"{relative} states no first-'@' rule near DATABASE_URL/make_url. "
-            "app/core/db.py refuses a host containing '@' precisely because "
-            "SQLAlchemy splits there; the prose has to say so"
+    """One check per *site*, not per file.
+
+    `ops/DEPLOY.md` states the DSN rule at two sites and the round-three check
+    passed the file if either was right — so deleting the rule from one, or
+    inverting it under cover of the §2 RTSP sentence, went undetected. Here each
+    site is read on its own block, and 'last @' / 'raw @ is fine' must bind to
+    rtsp/urllib as their *nearest* scheme marker, so a neighbouring RTSP sentence
+    is not cover for a wrong DSN claim.
+    """
+
+    @pytest.mark.parametrize("site", DSN_SITES, ids=lambda s: s[0])
+    def test_the_site_states_the_first_at_rule(self, site: tuple[str, str, str]) -> None:
+        """It is not enough to delete the wrong rule; the right one has to be at
+        this site, or the operator gets a symptom with no cause."""
+        name, relative, anchor = site
+        region = _site_region(relative, anchor)
+        assert any(_binds_to_dsn(region, m) for m in _FIRST_AT.finditer(region)), (
+            f"{relative} ({name}) states no first-'@' rule bound to DATABASE_URL/make_url "
+            "at this site. app/core/db.py refuses a host containing '@' precisely because "
+            "SQLAlchemy splits there; the prose has to say so, here"
         )
 
-    @pytest.mark.parametrize("relative", DSN_SITES)
-    def test_the_site_only_says_last_at_about_rtsp(self, relative: str) -> None:
-        text = _read(relative)
-        for match in _LAST_AT.finditer(text):
-            window = _window(text, match)
-            assert _OTHER_SCHEME.search(window), (
-                f"{relative} says the userinfo splits at the LAST '@' without naming "
-                f"rtsp/urllib:\n...{window}...\n"
-                "That is true of urllib and false of make_url; asserting it near a "
-                "DSN is the SAC-100 defect."
+    @pytest.mark.parametrize("site", DSN_SITES, ids=lambda s: s[0])
+    def test_the_site_only_says_last_at_about_rtsp(self, site: tuple[str, str, str]) -> None:
+        name, relative, anchor = site
+        region = _site_region(relative, anchor)
+        for match in _LAST_AT.finditer(region):
+            assert _binds_to_rtsp(region, match), (
+                f"{relative} ({name}) says the userinfo splits at the LAST '@' with a DSN "
+                f"marker nearer than any rtsp/urllib:\n...{_window(region, match, 80)}...\n"
+                "That is true of urllib and false of make_url; asserting it of a DSN is the "
+                "SAC-100 defect. A nearby RTSP sentence is not cover."
             )
 
-    @pytest.mark.parametrize("relative", DSN_SITES)
-    def test_the_site_never_says_a_raw_at_is_fine_in_a_dsn(self, relative: str) -> None:
-        text = _read(relative)
-        for match in _RAW_AT_IS_FINE.finditer(text):
-            window = _window(text, match)
-            assert _OTHER_SCHEME.search(window), (
-                f"{relative} says a raw '@' is fine without naming rtsp/urllib:\n"
-                f"...{window}...\n"
-                "make_url reads it as part of the host; test_the_mechanism above "
-                "measures it."
+    @pytest.mark.parametrize("site", DSN_SITES, ids=lambda s: s[0])
+    def test_the_site_never_says_a_raw_at_is_fine_in_a_dsn(
+        self, site: tuple[str, str, str]
+    ) -> None:
+        name, relative, anchor = site
+        region = _site_region(relative, anchor)
+        for match in _RAW_AT_IS_FINE.finditer(region):
+            assert _binds_to_rtsp(region, match), (
+                f"{relative} ({name}) says a raw '@' is fine with a DSN marker nearer than "
+                f"any rtsp/urllib:\n...{_window(region, match, 80)}...\n"
+                "make_url reads it as part of the host; TestTheMechanism measures it."
             )
 
     def test_the_release_note_keeps_the_two_schemes_apart(self) -> None:
