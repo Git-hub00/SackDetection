@@ -1497,6 +1497,30 @@ class TestTheScreenPromisesTheWaitTheProbeSpends:
     DIALOGS = (
         Path(__file__).resolve().parents[2] / "frontend" / "src" / "components" / "SetupDialogs.tsx"
     )
+    #: The candidate counts moved here when the dialog gained a kind selector: they are
+    #: per-kind now, and they sit beside that kind's own wording so one screen cannot use
+    #: one number and another screen the other.
+    YARD = Path(__file__).resolve().parents[2] / "frontend" / "src" / "yard.ts"
+
+    #: A sample address per kind, in the shape that kind accepts. `candidate_urls` builds a
+    #: phone's list by parsing host and port, so a bare `host:port` is what it needs there.
+    SAMPLE = {KIND_RTSP: "rtsp://cam/1", KIND_IPWEBCAM: "192.168.1.42:8080"}
+
+    def _candidates(self) -> dict[str, int]:
+        """`KIND_CANDIDATES` from `yard.ts`, as `{kind: count}`.
+
+        Same regex-not-parser trade as `_declared` below, and the same guard: the first
+        test fails loudly when the shape stops being recognisable, rather than letting the
+        parity assertions pass against an empty dict.
+        """
+        text = self.YARD.read_text(encoding="utf-8")
+        block = re.search(r"KIND_CANDIDATES: Record<CameraKind, number> = \{(.*?)\}", text, re.S)
+        if block is None:
+            return {}
+        return {
+            name: int(value)
+            for name, value in re.findall(r"([A-Z][A-Z0-9_]*):\s*(\d+)", block.group(1))
+        }
 
     def _declared(self) -> dict[str, float]:
         """Every `export const NAME_S = <number>` in the dialog file.
@@ -1512,9 +1536,14 @@ class TestTheScreenPromisesTheWaitTheProbeSpends:
 
     def test_the_constants_were_actually_found(self) -> None:
         declared = self._declared()
-        assert {"PROBE_CONNECT_TIMEOUT_S", "PROBE_DECODE_TIMEOUT_S", "RTSP_CANDIDATES"} <= set(
-            declared
-        ), f"nothing recognisable in {self.DIALOGS.name}: found {sorted(declared)}"
+        assert {"PROBE_CONNECT_TIMEOUT_S", "PROBE_DECODE_TIMEOUT_S"} <= set(declared), (
+            f"nothing recognisable in {self.DIALOGS.name}: found {sorted(declared)}"
+        )
+        candidates = self._candidates()
+        assert set(candidates) == {
+            KIND_RTSP,
+            KIND_IPWEBCAM,
+        }, f"nothing recognisable in {self.YARD.name}: found {sorted(candidates)}"
 
     def test_the_screen_and_the_probe_agree_about_both_timeouts(self) -> None:
         declared = self._declared()
@@ -1523,17 +1552,22 @@ class TestTheScreenPromisesTheWaitTheProbeSpends:
 
     def test_the_screen_and_the_probe_agree_about_the_number_of_addresses(self) -> None:
         """The bound is `len(candidates) × (connect + decode)`, so the count is half of it.
-        An `RTSP` camera has exactly one address and that is the kind this dialog creates —
-        it sends no `kind`, so the server takes its `RTSP` default."""
-        declared = self._declared()
-        assert declared["RTSP_CANDIDATES"] == len(candidate_urls(KIND_RTSP, "rtsp://cam/1"))
+
+        Asserted for BOTH kinds, because the dialog now SENDS the kind rather than letting
+        every camera take the server's `RTSP` default. A phone has three addresses and
+        waits three times as long, so a screen quoting the RTSP figure for one would
+        promise a third of the wait it really spends.
+        """
+        candidates = self._candidates()
+        for kind, sample in self.SAMPLE.items():
+            assert candidates[kind] == len(candidate_urls(kind, sample)), kind
 
     def test_the_bound_the_screen_states_is_the_one_the_probe_can_spend(self) -> None:
         declared = self._declared()
-        promised = declared["RTSP_CANDIDATES"] * (
-            declared["PROBE_DECODE_TIMEOUT_S"] + declared["PROBE_CONNECT_TIMEOUT_S"]
-        )
-        spendable = len(candidate_urls(KIND_RTSP, "rtsp://cam/1")) * (
-            DECODE_TIMEOUT_S + CONNECT_TIMEOUT_S
-        )
-        assert promised == spendable
+        candidates = self._candidates()
+        for kind, sample in self.SAMPLE.items():
+            promised = candidates[kind] * (
+                declared["PROBE_DECODE_TIMEOUT_S"] + declared["PROBE_CONNECT_TIMEOUT_S"]
+            )
+            spendable = len(candidate_urls(kind, sample)) * (DECODE_TIMEOUT_S + CONNECT_TIMEOUT_S)
+            assert promised == spendable, kind

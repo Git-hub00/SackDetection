@@ -224,6 +224,87 @@ describe('the cameras screen', () => {
     // accident of installation order, so this one goes in as a second view.
     await waitFor(() => expect(api.bodyOf('POST /api/cameras')).toMatchObject({ counts_sacks: false }))
   })
+
+  /**
+   * FS-101. The kind of camera is SENT, and the two kinds are not interchangeable.
+   *
+   * This screen used to send no kind at all, so the server applied its `RTSP` default to
+   * every camera — and a phone typed the way this screen's own help text asks for it was
+   * put through the single-fixed-URL probe and refused with "that address has no host in
+   * it to dial", because a bare `host:port` is not an RTSP URL. The backend had resolved
+   * phones by trying the IP Webcam app's endpoints in turn since SAC-68; the browser had
+   * no way to ask for it, so half the cameras this product supports could not be added
+   * from the only screen that adds cameras.
+   *
+   * Asserted as the request BODY rather than as a control being present, because a
+   * selector that renders and is then dropped on the way out is the exact failure this
+   * replaces.
+   */
+  const addAt = async (point: string) => {
+    api = fakeApi({
+      '/api/areas': [area(), area({ id: 2, name: 'Rear yard' })],
+      '/api/cameras': [camera()],
+      '/api/sessions': sessionsRoute([]),
+      'POST /api/cameras': (body) => camera({ ...(body as object), id: 12 }),
+    })
+    mount(<Cameras />)
+    await userEvent.click(await screen.findByRole('button', { name: '+ Add a camera' }))
+    await userEvent.selectOptions(screen.getByLabelText('Which loading point'), point)
+  }
+
+  it('sends RTSP for a CCTV camera, which is what the prefilled address is an example of', async () => {
+    await addAt('2')
+    expect(screen.getByLabelText('What kind of camera')).toHaveValue('RTSP')
+    expect(screen.getByLabelText('Camera address')).toHaveValue('rtsp://192.168.1.70/stream1')
+    await userEvent.click(screen.getByRole('button', { name: 'Add camera' }))
+    await waitFor(() =>
+      expect(api.bodyOf('POST /api/cameras')).toMatchObject({
+        kind: 'RTSP',
+        stream_url: 'rtsp://192.168.1.70/stream1',
+      }),
+    )
+  })
+
+  it('sends IPWEBCAM for a phone, and shows the address shape that kind accepts', async () => {
+    await addAt('2')
+    await userEvent.selectOptions(screen.getByLabelText('What kind of camera'), 'IPWEBCAM')
+    // The example follows the kind, so the operator is never shown the one shape the
+    // chosen kind refuses.
+    expect(screen.getByLabelText('Camera address')).toHaveValue('192.168.1.42:8080')
+    await userEvent.click(screen.getByRole('button', { name: 'Add camera' }))
+    await waitFor(() =>
+      expect(api.bodyOf('POST /api/cameras')).toMatchObject({
+        kind: 'IPWEBCAM',
+        stream_url: '192.168.1.42:8080',
+      }),
+    )
+  })
+
+  /** A phone's address typed under the wrong kind and then corrected must survive the
+   *  correction — that round trip is the whole reason the selector exists. */
+  it('keeps an address the operator typed when the kind is corrected afterwards', async () => {
+    api = fakeApi({
+      '/api/areas': [area(), area({ id: 2, name: 'Rear yard' })],
+      '/api/cameras': [camera()],
+      '/api/sessions': sessionsRoute([]),
+      'POST /api/cameras': (body) => camera({ ...(body as object), id: 12 }),
+    })
+    mount(<Cameras />)
+    await userEvent.click(await screen.findByRole('button', { name: '+ Add a camera' }))
+    await userEvent.selectOptions(screen.getByLabelText('Which loading point'), '2')
+    const field = screen.getByLabelText('Camera address')
+    await userEvent.clear(field)
+    await userEvent.type(field, '10.0.0.9:8080')
+    await userEvent.selectOptions(screen.getByLabelText('What kind of camera'), 'IPWEBCAM')
+    expect(screen.getByLabelText('Camera address')).toHaveValue('10.0.0.9:8080')
+    await userEvent.click(screen.getByRole('button', { name: 'Add camera' }))
+    await waitFor(() =>
+      expect(api.bodyOf('POST /api/cameras')).toMatchObject({
+        kind: 'IPWEBCAM',
+        stream_url: '10.0.0.9:8080',
+      }),
+    )
+  })
 })
 
 /**

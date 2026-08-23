@@ -40,12 +40,7 @@ import { useFetch } from '../hooks/useFetch'
 import { useNow } from '../hooks/useNow'
 import { useRunningLoads } from '../hooks/useLoads'
 import { useLive } from '../ws/LiveContext'
-import { countingCams, pointName, runningAt } from '../yard'
-
-const KIND_WORDS: Record<string, string> = {
-  RTSP: 'CCTV camera over RTSP',
-  IPWEBCAM: 'Phone running the IP Webcam app',
-}
+import { countingCams, KIND_WORDS, pointName, runningAt } from '../yard'
 
 export function CameraDetail() {
   const { id } = useParams()
