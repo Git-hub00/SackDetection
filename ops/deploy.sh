@@ -278,6 +278,13 @@ ok "compose files validate"
 # Same COMPOSE_PROFILES test as the placeholder scan above: the ingest services carry
 # `profiles: ["ingest"]`, so this run deploys them only if the profile selects them.
 # Substring, because the variable is comma-separated and may name several.
+# >>> preflight-ingest-gate
+# Markers, because backend/tests/test_deploy_preflight.py extracts what is between them
+# and RUNS THIS CODE against prepared trees. Naming the script in a comment is not the
+# same as invoking it — a mutation that replaced the call with `true ||` left every
+# text-matching assertion passing, which is the same "a check that reports success" shape
+# as the defect this block exists for. Keep the block self-contained: it may read
+# REPO_ROOT and COMPOSE_PROFILES and call die_preflight/ok/info, and nothing else.
 case ",${COMPOSE_PROFILES:-}," in
     *,ingest,*)
         "${REPO_ROOT}/ops/preflight-ingest.sh" || die_preflight "the ingest preflight refused this host (see above). Port 1935 is public and has no login in front of it, so it does not start without the rendered config"
@@ -285,6 +292,7 @@ case ",${COMPOSE_PROFILES:-}," in
         ;;
     *)  info "not deploying the ingest profile; ops/preflight-ingest.sh not run" ;;
 esac
+# <<< preflight-ingest-gate
 
 # The media root must exist and be writable by uid 10001 before the first `up`, or
 # Docker creates it root-owned and every backend service loses write access to the

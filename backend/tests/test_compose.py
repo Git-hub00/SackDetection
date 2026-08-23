@@ -830,21 +830,48 @@ class TestTheIngestConfigIsARealPrecondition:
         result = preflight(tmp_path, config_kind="absent", env=live_env())
         assert "make-ingest-config" in result.output, result.output
 
-    def test_deploy_runs_the_preflight_when_it_deploys_ingest(self) -> None:
+    def test_an_absent_config_is_diagnosed_as_absent(self, tmp_path: Path) -> None:
+        """Each state gets its own diagnosis, and this test exists because a mutation
+        proved it needed to.
+
+        Deleting the existence check alone still produced exit 3 — `[ ! -s ]` is true for
+        a file that is not there, so the empty-file branch caught it and said "is empty"
+        about a file that did not exist. Refusing for a reason that is not the reason is
+        the same class of fault as this whole ticket: the operator is told to re-render a
+        file they never had, and the one true statement (it is missing) is the one they
+        do not get. Exit code AND diagnosis, or the message drifts silently.
+        """
+        result = preflight(tmp_path, config_kind="absent", env=live_env())
+        assert result.refused, result.output
+        assert "does not exist" in result.output, (
+            f"an absent config is not reported as absent:\n{result.output}"
+        )
+        assert "is empty" not in result.output, (
+            f"an absent config is being reported as an empty one:\n{result.output}"
+        )
+
+    def test_deploy_keeps_the_markers_the_gate_is_tested_through(self) -> None:
         """The check has to be WIRED IN, not merely present — the whole defect was a
-        guard that existed and did nothing. Asserted against `ops/deploy.sh`'s text
-        because the alternative is running a nine-stage production deploy script.
+        guard that existed and did nothing.
+
+        Whether it RUNS is tested by executing the shipped block:
+        `tests/test_deploy_preflight.py::test_the_ingest_gate_refuses_a_deploy_with_no_rendered_config`.
+        That test extracts the code between these markers, so this one only guards the
+        markers. It is here rather than there because losing them would make that test
+        skip its subject rather than fail — and this file is where the SAC-93 story is
+        told.
+
+        The first version of this test asserted `"preflight-ingest.sh" in deploy.sh` and
+        nothing more. Replacing the call with `true ||` left it passing: the name was
+        still in the comment above the call. A test that cannot tell an invocation from
+        a mention has the same shape as the defect it is guarding.
         """
         deploy = (REPO_ROOT / "ops" / "deploy.sh").read_text(encoding="utf-8")
-        assert "preflight-ingest.sh" in deploy, (
-            "ops/deploy.sh does not run ops/preflight-ingest.sh. Before SAC-93 "
-            "`grep -n mediamtx.yml ops/deploy.sh` returned nothing at all, which is how "
-            "a deploy with a real password and no rendered config passed every check"
-        )
-        # Gated on the profile, or a default deploy would demand an ingest config it
-        # never starts — the exact over-reach that made an earlier preflight refuse the
-        # documented happy path (see tests/test_deploy_preflight.py).
-        assert "COMPOSE_PROFILES" in deploy
+        for marker in ("# >>> preflight-ingest-gate", "# <<< preflight-ingest-gate"):
+            assert marker in deploy, (
+                f"{marker} is gone from ops/deploy.sh, so the test that RUNS the ingest "
+                "gate has nothing to extract"
+            )
 
     def test_the_operator_starting_it_by_hand_is_told_to_run_it(self) -> None:
         """`ops/deploy.sh` is not the only way port 1935 opens.
