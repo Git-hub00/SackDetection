@@ -168,8 +168,8 @@ change's own worst error.** SQLAlchemy's `make_url` splits the userinfo at the *
 | `Admin:sack123`, `Admin/sack123`, `Admin?sack123`, `Admin#sack123` (raw) | `host='postgres'` in every case; the password comes back verbatim — they parse **fine** |
 | `Admin%40sack` intended literally | `password='Admin@sack'` — `make_url` percent-**decodes**, the reverse of `urllib`, so a literal `%` must be written `%25` |
 
-So the two schemes disagree on every character that matters, and a rule measured on one is
-not a rule about the other.
+So the two schemes disagree on `@`, on `/` `?` `#`, and on `%` — each of them inverted — and
+agree only on `:`, which parses in both. A rule measured on one is not a rule about the other.
 
 **What was actually wrong, and what the correction broke.** The claim *"corrected in all of
 them"* was a verification claim nobody performed — that part stands. But the list of six
@@ -396,17 +396,20 @@ one alert"* is not categorically true, and a derivation that rests on it proves 
 rows settles it:
 
 * All seven read *"Event write failed — count unchanged: session is not open"*. That string is
-  produced in exactly one place — `_raise_system_alert` at `events.py:406`, formatting
-  `f"Event write failed — count unchanged: {exc}"` — and the only caller that passes
+  produced in exactly one place — `_raise_system_alert` (`events.py:406`, the message built at
+  415) formatting `f"Event write failed — count unchanged: {exc}"`; the pipeline's own alert
+  uses a full stop there, not a colon — and the only caller that passes
   `RuntimeError("session is not open")` is the `refused` path at `events.py:245`, which
   returns `CommitResult(status="refused")` on the next line.
 * A draft can only enter `_retry_queue` through the append at `pipeline.py:977-978`, inside
   `_on_commit_failed`, whose only call site is `elif commit.status == "failed"` at
   `pipeline.py:829-830`.
-* **A `failed` commit always writes a differently worded alert.** Each of the three
-  `status="failed"` returns in `events.py` (193, 305, 318) is preceded by
-  `_raise_system_alert` carrying an `invalid event type` `ValueError`, an `IntegrityError`, or
-  the driver's own exception — never the string `session is not open`. `_on_commit_failed`
+* **Every `failed` commit in the tree writes a differently worded alert.** All three
+  `status="failed"` returns under `backend/app/` are in `events.py` (193, 305, 318) — the other
+  two `commit()` implementations, `ShadowSink` and the camera worker's, return no `failed` at
+  all — and each is preceded by `_raise_system_alert` carrying an `invalid event type`
+  `ValueError`, an `IntegrityError`, or the driver's own exception, never the string
+  `session is not open`. `_on_commit_failed`
   then writes a second alert of its own, *"Event write failed — count unchanged. commit failed
   for … queued for retry (N pending)"*, and `_drain_retry_queue` writes a third wording while
   the queue is non-empty, *"N count event(s) still unwritten — the displayed total is behind

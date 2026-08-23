@@ -370,6 +370,24 @@ class TestARefusalAndARetryAreDistinguishableByWording:
             "started returning 'failed' those rows would become retry-queue entries"
         )
 
+    def test_events_py_is_the_only_module_that_returns_failed(self) -> None:
+        """The scope the prose claims, asserted rather than assumed.
+
+        "Every `failed` commit writes a differently worded alert" is only true while
+        `events.py` is the one place that returns `failed`. A second sink that
+        returned it without raising an alert would let a draft reach the retry queue
+        silently, and the SAC-91 argument would stop holding.
+        """
+        offenders = sorted(
+            path.relative_to(APP).as_posix()
+            for path in APP.rglob("*.py")
+            if 'status="failed"' in path.read_text(encoding="utf-8")
+        )
+        assert offenders == ["services/events.py"], (
+            f"modules returning a failed CommitResult: {offenders}. The release note's "
+            "SAC-91 argument requires every one of them to raise an alert first"
+        )
+
     def test_no_failed_return_can_carry_the_refused_text(self) -> None:
         """Each `status="failed"` return is preceded by its own alert, and none of
         them names a closed session."""
