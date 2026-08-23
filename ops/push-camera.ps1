@@ -69,14 +69,18 @@
 
 .EXAMPLE
   .\push-camera.ps1
-  .\push-camera.ps1 -CameraIp 192.168.137.3 -VmHost 20.219.133.103
+  .\push-camera.ps1 -CameraIp 192.168.137.3 -VmHost 203.0.113.10
 #>
 
 param(
   # Leave empty to discover it. Set it to skip discovery.
   [string]$CameraIp = "",
-  # The counting stack's public address.
-  [string]$VmHost = "20.219.133.103",
+  # The counting stack's public address. NO DEFAULT, and the .sh twin has none either.
+  # It used to default to the address of the machine this script was written against, so
+  # anybody who ran it without -VmHost pushed their camera's video at somebody else's
+  # server -- and the run looked like it was working. An empty default costs one flag and
+  # refuses instead, in the section below.
+  [string]$VmHost = "",
   # The ingest path already configured on the stack.
   [string]$IngestPath = "phone/live",
   # Sub-stream. The main stream buys nothing: analysis is the bottleneck, not bandwidth.
@@ -238,6 +242,25 @@ function Mask($text) {
 # A function rather than one assignment, because the sweep in section 6 may settle on a
 # different stream path and the relay must then use THAT url, not the one first built.
 function RtspFor($path) { "rtsp://${CameraUser}:${camPassEnc}@${CameraIp}:554${path}" }
+
+Head "Where the video is going"
+if ($VmHost -eq "") {
+  Bad "No -VmHost given, so I do not know where to push the stream."
+  Say ""
+  Say "If the stack is running ON THIS MACHINE or anywhere on this LAN, you do not want"
+  Say "this script at all -- add the camera in the dashboard and paste the RTSP URL:"
+  Say ""
+  Say "    rtsp://${CameraUser}:<password>@<camera-ip>:554${StreamPath}"
+  Say ""
+  Say "That connects directly. See docs/LOCAL-SETUP.md, 'Cameras on a local stack'."
+  Say ""
+  Say "If the stack really is remote and unable to reach the camera, give it its address:"
+  Say ""
+  Say "    .\ops\push-camera.ps1 -VmHost <the stack's address>"
+  Say ""
+  exit 1
+}
+Say "target host : $VmHost (RTMP ingest, port 1935, path $IngestPath)"
 
 $rtsp = RtspFor $StreamPath
 $rtmp = "rtmp://${VmHost}:1935/${IngestPath}?user=${pubUserEnc}&pass=${pubPassEnc}"

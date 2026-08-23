@@ -21,7 +21,7 @@
   Full RTMP URL to publish to, credentials included. Taken from .env when omitted.
 
 .EXAMPLE
-  .\ops\usb-relay.ps1 -Target "rtmp://20.219.133.103:1935/phone/live?user=phone&pass=secret"
+  .\ops\usb-relay.ps1 -Target "rtmp://203.0.113.10:1935/phone/live?user=phone&pass=secret"
 #>
 [CmdletBinding()]
 param(
