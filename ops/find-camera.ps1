@@ -81,7 +81,19 @@ $ErrorActionPreference = "Stop"
 
 function Say($t)  { Write-Host "  $t" }
 function Good($t) { Write-Host "  OK $t" -ForegroundColor Green }
-function Bad($t)  { Write-Host "  X  $t" -ForegroundColor Red }
+
+# FAILURES GO TO STDERR. `Write-Host` writes to the information stream, which a redirect
+# captures along with everything else -- so `.\ops\find-camera.ps1 > cameras.txt` put the
+# reason for a failure into the file and left the terminal silent, which reads as a script
+# that hung. The .sh twin has always sent its failures to stderr and has a test pinning it;
+# this side had neither.
+#
+# [Console]::Error.WriteLine rather than Write-Error: Write-Error raises, and with
+# $ErrorActionPreference = "Stop" that would terminate before the Say lines that explain
+# what to do about it ever print.
+function Bad($t)  {
+  [Console]::Error.WriteLine("  X  $t")
+}
 
 # Twelve lowercase hex digits, or "" if it is not a MAC. Each octet is zero-padded before
 # the digits are joined, so 0:15:5d:1:2:3 and 00-15-5D-01-02-03 and 00155D010203 are one
@@ -91,19 +103,41 @@ function NormMac($value) {
   if (-not $value) { return "" }
   $lower = $value.ToLowerInvariant()
   if ($lower -match '[:-]') {
-    $parts = $lower -split '[:-]'
-    if ($parts.Count -ne 6) { return "" }
-    $out = ""
-    foreach ($p in $parts) {
+    # Empty fields are DROPPED, not rejected. A leading, trailing or doubled separator is
+    # a paste artefact: `0a:1b:2c:3d:4e:5f:` is the same address. The .sh twin used to
+    # swallow those and this side used to refuse them, so the same --mac found the camera
+    # on Linux and was told "not a MAC address" on Windows. Six kept octets or nothing.
+    $kept = @()
+    foreach ($p in ($lower -split '[:-]')) {
       $hex = ($p -replace '[^0-9a-f]', '')
-      if ($hex.Length -lt 1 -or $hex.Length -gt 2) { return "" }
-      $out += $hex.PadLeft(2, '0')
+      if ($hex.Length -eq 0) { continue }
+      if ($hex.Length -gt 2) { return "" }
+      $kept += $hex
     }
+    if ($kept.Count -ne 6) { return "" }
+    $out = ""
+    foreach ($h in $kept) { $out += $h.PadLeft(2, '0') }
     return $out
   }
   $flat = ($lower -replace '[^0-9a-f]', '')
   if ($flat.Length -ne 12) { return "" }
   return $flat
+}
+
+# THE SWEEP MUST BE ALLOWED TO FAIL. Most of 254 addresses do not answer, and `ping`
+# exits non-zero for each one. PowerShell 7.3 and later turns a native command's non-zero
+# exit into a TERMINATING error while $ErrorActionPreference is "Stop"
+# ($PSNativeCommandUseErrorActionPreference), so with "Stop" set at the top of this file
+# the FIRST unanswered address would kill the script before the ARP table is ever read --
+# and the first unanswered address is usually 192.168.x.1 or .2.
+#
+# Assigning the preference INSIDE this function scopes it to the function, so nothing else
+# in the script relaxes. ops/push-camera.ps1 already does exactly this around its ffprobe
+# call and documents why; this file was written without it, and a reviewer caught that the
+# new Windows path was dead on arrival on any modern PowerShell.
+function SweepArpCache($subnet) {
+  $ErrorActionPreference = "Continue"
+  1..254 | ForEach-Object { ping -n 1 -w 80 "$subnet.$_" 2>&1 | Out-Null }
 }
 
 function PrettyMac($norm) {
@@ -114,6 +148,15 @@ function PrettyMac($norm) {
 }
 
 # Validate what was typed before sweeping 254 addresses on the strength of it.
+# `-Mac ""` -- which is what `-Mac $env:CAMERA_MAC` looks like when that variable is not
+# set -- must not silently list everything and exit 0. Omitting the parameter is how you
+# list. PSBoundParameters distinguishes "not passed" from "passed as empty".
+if ($PSBoundParameters.ContainsKey('Mac') -and -not $Mac) {
+  Bad "-Mac was given an empty value."
+  Say "Omit -Mac entirely to list every device found."
+  exit 1
+}
+
 $Want = ""
 if ($Mac) {
   $Want = NormMac $Mac
@@ -149,12 +192,13 @@ Say "(a camera needs ~90s from power-on: it boots first, asks for an address sec
 # spend a minute pinging 254 addresses it is not going to look at.
 $table = $env:SACK_FAKE_ARP_TABLE
 if ($table) {
+  # To stderr as well as stdout: a redirect must not be able to hide the fact that the
+  # numbers below did not come from this machine.
   Say "*** SACK_FAKE_ARP_TABLE is set: the table below is not this machine's. Test mode. ***"
+  [Console]::Error.WriteLine("  *** SACK_FAKE_ARP_TABLE is set: test mode, no network swept. ***")
   $lines = $table -split "`r?`n"
 } else {
-  # Populate the ARP cache. Replies are discarded on purpose -- some camera firmware
-  # ignores ICMP entirely, and ARP is what actually proves something is on the wire.
-  1..254 | ForEach-Object { ping -n 1 -w 80 "$Subnet.$_" | Out-Null }
+  SweepArpCache $Subnet
   $lines = arp -a
 }
 
@@ -168,6 +212,7 @@ if (-not $lines) {
 # rows, so what -Mac selects from is exactly what no -Mac shows.
 $rows = New-Object System.Collections.ArrayList
 $seen = New-Object System.Collections.Generic.HashSet[string]
+$otherSubnets = New-Object System.Collections.Generic.HashSet[string]
 foreach ($line in $lines) {
   if (-not $line) { continue }
   $ipM  = [regex]::Match($line, '(\d{1,3}(?:\.\d{1,3}){3})')
@@ -186,6 +231,16 @@ foreach ($line in $lines) {
   # FILTERED BY MAC ONLY, NEVER BY ADDRESS. See the .sh twin: dropping every address ending
   # .255 hides a real host, because on a /23 or a /16 x.x.1.255 is an ordinary address.
   if ($nm -eq 'ffffffffffff' -or $nm.StartsWith('01005e') -or $nm.StartsWith('3333')) { continue }
+  # ONLY ROWS ON THE SWEPT SUBNET. `arp -a` is the whole machine's table -- a Docker
+  # bridge on 172.17.x, a Wi-Fi interface on another range, a VPN. Listing those under
+  # "N device(s) answered on $Subnet" is a wrong answer, and the .sh twin was measured
+  # doing exactly that. Counted separately, because if the camera is not in the list then
+  # knowing which other ranges have devices is the most useful next thing to know.
+  if (-not $ip.StartsWith("$Subnet.")) {
+    $other = $ip.Substring(0, $ip.LastIndexOf('.'))
+    if (-not $otherSubnets.Contains($other)) { [void]$otherSubnets.Add($other) }
+    continue
+  }
   # The first line of `arp -a` is `Interface: <this machine> --- 0xf` and carries no MAC,
   # so it never reaches here. Duplicates across interfaces do, and are collapsed.
   if (-not $seen.Add("$ip $nm")) { continue }
@@ -213,6 +268,16 @@ function PathAdvice {
   Say "page -- usually Setting > Network > Port, sometimes under RTSP or Streaming."
   Say "On the first camera this project met, twelve paths were guessed by hand while"
   Say "that page sat there stating the right one. ops/camera-brands.md lists more."
+}
+
+# Said in both modes: "the camera is not here" and "the camera is somewhere else" are the
+# same question from an operator's side. Mirrors other_subnet_hint() in the .sh twin.
+function OtherSubnetHint {
+  if ($otherSubnets.Count -eq 0) { return }
+  Write-Host ""
+  Say "The ARP table also holds devices on $($otherSubnets.Count) other range(s), which this sweep did"
+  Say "not touch. If the camera is not listed above, it may be on one of these:"
+  foreach ($s in ($otherSubnets | Sort-Object)) { Say "  .\ops\find-camera.ps1 -Subnet $s" }
 }
 
 function NotFoundAdvice {
@@ -258,6 +323,7 @@ if (-not $Want) {
     ReportOne $r.Ip
   }
   PathAdvice
+  OtherSubnetHint
   Write-Host ""
   Say "To follow one of these across reboots, pass its MAC:"
   Say "  .\ops\find-camera.ps1 -Mac <the MAC printed above>"
@@ -276,6 +342,7 @@ if (-not $hit) {
     Say "MAC is wrong, or the camera is on a different subnet. Drop -Mac to see them:"
     Say "  .\ops\find-camera.ps1 -Subnet $Subnet"
   }
+  OtherSubnetHint
   NotFoundAdvice
   exit 1
 }

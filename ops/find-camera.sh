@@ -86,7 +86,18 @@ usage() {
 
 while [ $# -gt 0 ]; do
     case "$1" in
-        --mac) MAC="$2"; shift 2 ;;
+        # An EMPTY --mac is a mistake, not a request to list. `--mac "$CAMERA_MAC"` with
+        # that variable unset is the shape this arrives in, and silently listing every
+        # device with exit 0 reads as success. Omitting --mac entirely is how you list.
+        #
+        # printf rather than bad()/say(): argument parsing runs BEFORE those are defined,
+        # and calling them here failed with "bad: command not found" -- a refusal that
+        # reads as a broken script rather than as a refusal.
+        --mac) [ -n "${2:-}" ] || {
+                 printf '  X  --mac was given an empty value.\n' >&2
+                 printf '  Omit --mac entirely to list every device found.\n' >&2
+                 exit 1; }
+               MAC="$2"; shift 2 ;;
         --subnet) SUBNET="$2"; shift 2 ;;
         --user) CAMERA_USER="$2"; shift 2 ;;
         --stream-path) STREAM_PATH="$2"; shift 2 ;;
@@ -151,27 +162,51 @@ have() { command -v "$1" >/dev/null 2>&1; }
 #
 # A run of hex with no separators is passed through unchanged: that is the form people
 # paste off a label, and there are no octet boundaries in it to pad.
+# Twelve lowercase hex digits, or NOTHING. Empty is the only rejection value, which is
+# what the .ps1 twin returns too -- an earlier version returned a short string here and ""
+# there, and the two disagreed on six spellings. They agreed on the *consequence* only
+# because both callers happen to test for length 12; that is a coincidence, not a contract.
+#
+# Two bugs are fixed in this version and both were found by a reviewer, not by a test:
+#
+#   * `for o in $octets` was UNQUOTED, so bash globbed each field against the working
+#     directory. A field that happened to match a filename expanded to that filename.
+#   * a leading, trailing or doubled separator was silently swallowed on this side and
+#     rejected on the other, so `--mac 0a:1b:2c:3d:4e:5f:` found the camera on Linux and
+#     was refused as "not a MAC address" on Windows. Both now treat it as the paste
+#     artefact it is: empty fields are dropped, and exactly six must remain.
 norm_mac() {
-    local raw="$1" lower octets padded=""
+    local raw="$1" lower out="" o
+    local -a parts=() kept=()
     lower="$(printf '%s' "$raw" | tr 'A-F' 'a-f')"
     case "$lower" in
-        *:*|*-*)
-            octets="$(printf '%s' "$lower" | tr ':-' '  ')"
-            for o in $octets; do
-                # Strip anything that is not hex, then pad. An empty or over-long octet
-                # falls through as-is so the length check downstream rejects the whole MAC
-                # rather than this quietly inventing a digit.
-                o="$(printf '%s' "$o" | tr -cd '0-9a-f')"
-                case "${#o}" in
-                    1) padded="${padded}0${o}" ;;
-                    2) padded="${padded}${o}" ;;
-                    *) padded="${padded}${o}" ;;
-                esac
-            done
-            printf '%s' "$padded"
-            ;;
-        *) printf '%s' "$lower" | tr -cd '0-9a-f' ;;
+        *:*|*-*) ;;
+        *)  # No separators: the run-together form printed on a label. Twelve or nothing.
+            out="$(printf '%s' "$lower" | tr -cd '0-9a-f')"
+            [ ${#out} -eq 12 ] && printf '%s' "$out"
+            return 0 ;;
     esac
+    # `read -ra` rather than a for-loop over an unquoted variable: no globbing. Non-space
+    # IFS characters do not collapse, so `0a::1b` yields an empty middle field, which the
+    # loop below drops.
+    IFS=':-' read -ra parts <<<"$lower"
+    for o in "${parts[@]}"; do
+        o="$(printf '%s' "$o" | tr -cd '0-9a-f')"
+        [ -n "$o" ] || continue
+        # EVERY EXIT FROM HERE IS `return 0`, printing nothing on rejection. A bare
+        # `return` returns the PREVIOUS command's status, so a rejection returned 1 -- and
+        # under `set -e` the caller's `WANT="$(norm_mac "$MAC")"` then killed the whole
+        # script silently, with no message at all. A typo in --mac produced an empty
+        # terminal and exit 1: a refusal indistinguishable from a crash.
+        [ ${#o} -le 2 ] || return 0   # three hex digits is not an octet
+        kept+=("$o")
+    done
+    [ ${#kept[@]} -eq 6 ] || return 0
+    for o in "${kept[@]}"; do
+        if [ ${#o} -eq 1 ]; then out="${out}0${o}"; else out="${out}${o}"; fi
+    done
+    printf '%s' "$out"
+    return 0
 }
 
 # Each octet checked against 255, because '^([0-9]{1,3}\.){3}[0-9]{1,3}$' happily accepts
@@ -191,8 +226,12 @@ WANT=""
 if [ -n "$MAC" ]; then
     WANT="$(norm_mac "$MAC")"
     if [ ${#WANT} -ne 12 ]; then
-        bad "'$MAC' is not a MAC address: it has ${#WANT} hex digits, not 12."
-        say "Expected something like 0a:1b:2c:3d:4e:5f (colons or dashes, either case)."
+        # Deliberately does NOT quote a digit count. norm_mac returns empty for anything
+        # that is not a MAC, so "it has 0 hex digits" would have been false for a value
+        # like 0a:1b:2c, which has six.
+        bad "'$MAC' is not a MAC address."
+        say "Expected six groups of one or two hex digits: 0a:1b:2c:3d:4e:5f -- colons or"
+        say "dashes, either case -- or the twelve run-together digits printed on a label."
         say "It is printed on the camera's own label, and on its web page under"
         say "Setting > Network > TCP/IP. Or drop --mac and this lists every device found."
         exit 1
@@ -210,7 +249,7 @@ fi
 # TEST HOOK. Set SACK_FAKE_ARP_TABLE to the text of an ARP table and this script parses
 # and reports on that instead of sweeping a real network. It exists because the parser and
 # the two output modes are the parts that can be wrong in a way nobody notices, and no CI
-# machine has a camera on its LAN -- backend/tests/test_find_camera_modes.py drives the
+# machine has a camera on its LAN -- backend/tests/test_find_camera_twins.py drives the
 # real script through it against captured real `ip neigh`, `arp -an` and `arp -a` output.
 #
 # It is loud on purpose, and a test asserts that with the variable unset the script still
@@ -218,7 +257,11 @@ fi
 # ---------------------------------------------------------------------------------
 FAKE_TABLE="${SACK_FAKE_ARP_TABLE:-}"
 if [ -n "$FAKE_TABLE" ]; then
+    # BOTH STREAMS. Failures here go to stderr, so a run redirected with `> cameras.txt`
+    # showed the failure in the terminal and hid the fact that the whole table was fake.
+    # Whichever stream somebody is reading, they must see that these are not real numbers.
     say "*** SACK_FAKE_ARP_TABLE is set: no network is being swept. Test mode. ***"
+    printf '  *** SACK_FAKE_ARP_TABLE is set: test mode, no network swept. ***\n' >&2
 fi
 
 if [ -z "$FAKE_TABLE" ] && ! have ping; then
@@ -276,10 +319,24 @@ else
     TABLE="$(arp -an 2>/dev/null || arp -a 2>/dev/null || true)"
 fi
 
+# An empty table is NOT proof the read failed. `ip neigh show` prints nothing at all on a
+# freshly-plugged interface where nothing has been resolved yet, which is exactly the state
+# somebody is in when they run this sixty seconds after connecting a camera. Saying "the
+# read itself failed" there sends them to debug their own tooling instead of waiting.
 if [ -z "$TABLE" ]; then
-    bad "The ARP table came back empty, which means the read itself failed."
-    say "Run it by hand and see what it says:"
-    if [ "$ARP_READER" = "ip" ]; then say "  ip neigh show"; else say "  arp -an"; fi
+    bad "The ARP table is empty: nothing on $SUBNET has been resolved yet."
+    say "That is the normal state on an interface that has only just come up. Either the"
+    say "sweep reached nothing, or the read itself failed, and these tell them apart:"
+    if [ "$ARP_READER" = "ip" ]; then
+        say "  ip neigh show          # empty here too means nothing has answered"
+        say "  ip -brief link         # is the interface actually UP?"
+    else
+        say "  arp -an                # empty here too means nothing has answered"
+        say "  ifconfig               # is the interface actually up, with an address?"
+    fi
+    printf '\n'
+    say "A camera needs about 90 seconds from power-on. If it has had that, widen the sweep:"
+    say "  ./ops/find-camera.sh --subnet 192.168.1"
     exit 1
 fi
 
@@ -335,6 +392,7 @@ not_found_advice() {
 # produced a plausible wrong answer instead of failing. A check that is confidently wrong
 # is worse than one that crashes.
 ROWS=""
+OTHER_SUBNETS=""
 while IFS= read -r line; do
     [ -n "$line" ] || continue
     # GREEDY, then counted. `([0-9a-fA-F]{1,2}[:-]){5}[0-9a-fA-F]{1,2}` matches the first
@@ -361,6 +419,25 @@ while IFS= read -r line; do
     # guard that cannot fail is a guard nobody can test, so it went.
     row_mac="$(norm_mac "$first_mac")"
     [ ${#row_mac} -eq 12 ] || continue
+    # ONLY ROWS ON THE SWEPT SUBNET. The ARP table is the whole machine's, not this
+    # sweep's: a Docker bridge on 172.17.x, a Wi-Fi interface on another range, and a VPN
+    # are all in it. Reporting those under the heading "N device(s) answered on $SUBNET"
+    # is a wrong answer, and it was one -- a reviewer ran this and got
+    #
+    #     OK 3 device(s) answered on 192.168.137
+    #     OK 10.0.0.5    OK 172.17.0.1    OK 192.168.1.108
+    #
+    # with exit 0, and with the not-found advice suppressed because the count was not zero.
+    # Every machine that runs this project has a Docker bridge, so it was not an edge case.
+    #
+    # They are counted separately rather than thrown away: if the camera is not in the list,
+    # knowing which OTHER ranges have devices on them is the most useful next thing to know.
+    case "$row_ip" in
+        "$SUBNET".*) ;;
+        *) OTHER_SUBNETS="${OTHER_SUBNETS}${row_ip%.*}
+"
+           continue ;;
+    esac
     # Broadcast and IPv4-multicast entries are not devices. Windows `arp -a` lists
     # ff-ff-ff-ff-ff-ff and 01-00-5e-.. on every run, and counting them as "devices that
     # answered" inflates the number an operator reads to work out which camera is missing.
@@ -384,6 +461,23 @@ ROWS="$(printf '%s' "$ROWS" | sed '/^$/d' | sort -u)"
 # on the first run of this. A count that is confidently one short is the defect class this
 # file's own notes are about, so it is counted by non-empty line instead of by newline.
 ROW_COUNT="$(printf '%s\n' "$ROWS" | grep -c . || true)"
+OTHER_SUBNETS="$(printf '%s' "$OTHER_SUBNETS" | sed '/^$/d' | sort -u)"
+OTHER_COUNT="$(printf '%s\n' "$OTHER_SUBNETS" | grep -c . || true)"
+
+# Said in both modes, because "the camera is not here" and "the camera is somewhere else"
+# are the same question from an operator's side.
+other_subnet_hint() {
+    [ "$OTHER_COUNT" -gt 0 ] || return 0
+    printf '\n'
+    say "The ARP table also holds devices on $OTHER_COUNT other range(s), which this sweep did"
+    say "not touch. If the camera is not listed above, it may be on one of these:"
+    while IFS= read -r s; do
+        [ -n "$s" ] || continue
+        say "  ./ops/find-camera.sh --subnet $s"
+    done <<EOF
+$OTHER_SUBNETS
+EOF
+}
 
 # ---------------------------------------------------------------------------------
 # Print the "Web page / RTSP / Relay it" block for one address. Used by both modes so
@@ -420,6 +514,9 @@ if [ -z "$WANT" ]; then
     if [ "$ROW_COUNT" -eq 0 ]; then
         printf '\n'
         bad "Nothing answered on $SUBNET.1-254."
+        # BEFORE the generic advice, because "there are devices, just not here" is a much
+        # better answer than "check your cabling" and this is the case the reviewer hit.
+        other_subnet_hint
         not_found_advice
         exit 1
     fi
@@ -441,6 +538,7 @@ if [ -z "$WANT" ]; then
 $ROWS
 EOF
     path_advice
+    other_subnet_hint
     printf '\n'
     say "To follow one of these across reboots, pass its MAC:"
     say "  ./ops/find-camera.sh --mac <the MAC printed above>"
@@ -468,6 +566,7 @@ if [ -z "$IP" ]; then
         say "MAC is wrong, or the camera is on a different subnet. Drop --mac to see them:"
         say "  ./ops/find-camera.sh --subnet $SUBNET"
     fi
+    other_subnet_hint
     not_found_advice
     exit 1
 fi

@@ -49,10 +49,14 @@
     * finds the USB-Ethernet adapter by its hardware description, so a different USB port
       (which renames it Ethernet 3, Ethernet 4 …) cannot silently point everything at the
       wrong interface;
-    * URL-ENCODES the passwords. A raw `/`, `?` or `#` in a camera password is a real
-      example — splits an RTSP URL at the wrong place, because `@` is the separator between
-      credentials and host. The stream then fails for a reason that looks like a wrong
-      password and is not. This is the single most common self-inflicted failure here;
+    * URL-ENCODES the passwords. The password sits inside a URL, so a character that ends
+      the authority ends the address with it. Measured against a URL parser: a raw `/`, `?`
+      or `#` breaks it outright — `rtsp://admin:Mill/North@10.0.0.5:554/live` does not
+      parse at all, because the authority stops at the first `/` and the port becomes the
+      text `Mill`. The stream then fails for a reason that looks exactly like a wrong
+      password and is not. A raw `@` is NOT one of these: userinfo splits at the LAST `@`,
+      so `Mill@North` survives unencoded — everything outside `A-Za-z0-9.~_-` is encoded
+      anyway, so there is one rule rather than a list of exceptions to it;
     * proves the camera with ffprobe BEFORE starting the relay, so a camera fault and a
       relay fault cannot be confused for each other;
     * finds the stream path rather than guessing it. A 404 means RTSP answered and the
@@ -76,7 +80,12 @@ param(
   # Leave empty to discover it. Set it to skip discovery.
   [string]$CameraIp = "",
   # The counting stack's public address.
-  [string]$VmHost = "20.219.133.103",
+  # NO DEFAULT, deliberately. This used to default to one installation's public address,
+  # so a Windows operator at any other site who omitted the flag relayed their camera's
+  # video to somebody else's server -- authenticating or failing depending on whether the
+  # ingest credentials happened to match, and both outcomes wrong. The .sh twin has always
+  # prompted. SAC-85.
+  [string]$VmHost = "",
   # The ingest path already configured on the stack.
   [string]$IngestPath = "phone/live",
   # Sub-stream. The main stream buys nothing: analysis is the bottleneck, not bandwidth.
@@ -198,6 +207,24 @@ if (-not $CameraIp) {
 }
 
 # ── 4. Credentials, typed rather than stored ─────────────────────────────────────
+Head "Where to send it"
+if (-not $VmHost) {
+  Say "The server running the SackDetection stack -- its address or hostname, no scheme"
+  Say "and no port. It is the host in the address you open the dashboard on."
+  $VmHost = (Read-Host "Ingest host").Trim()
+}
+if (-not $VmHost) {
+  Bad "No ingest host given, so there is nowhere to send the video."
+  Say "Pass it as -VmHost <address>, or answer the prompt. There is deliberately no"
+  Say "default: a default here would relay this camera to somebody else's server."
+  exit 1
+}
+if ($VmHost -match '^[a-zA-Z]+://' -or $VmHost -match ':\d') {
+  Bad "'$VmHost' looks like a URL or has a port on it."
+  Say "Give the host only -- 'mill-server' or '203.0.113.10'. The scheme and :1935 are added."
+  exit 1
+}
+
 Head "Credentials"
 Say "Nothing here is saved, echoed, or passed as a command-line argument."
 $camPassSecure = Read-Host "Camera password for '$CameraUser'" -AsSecureString
@@ -208,9 +235,12 @@ function Plain($secure) {
   [Runtime.InteropServices.Marshal]::PtrToStringAuto(
     [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure))
 }
-# THE important line. `@ : / ? #` are URL separators, and the password sits inside a URL.
-# An unencoded `@` in a password splits the URL at the wrong place and the stream fails in
-# a way that looks exactly like a wrong password.
+# THE important line. `/ ? #` end the authority of a URL and the password sits inside the
+# authority, so an unencoded one of those makes the address unparseable -- measured: the
+# port of rtsp://admin:Mill/North@10.0.0.5:554/live comes out as the text `Mill` -- and the
+# stream then fails in a way that looks exactly like a wrong password. `@` and `:` do parse
+# correctly (userinfo splits at the last `@`, user from password at the first `:`), and
+# EscapeDataString encodes them anyway so there is one rule here and not three.
 $camPassEnc = [System.Uri]::EscapeDataString((Plain $camPassSecure))
 $pubUserEnc = [System.Uri]::EscapeDataString($pubUser)
 $pubPassEnc = [System.Uri]::EscapeDataString((Plain $pubPassSecure))

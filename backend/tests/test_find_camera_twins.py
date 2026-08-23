@@ -1,6 +1,6 @@
 """ops/find-camera.sh and ops/find-camera.ps1 are twins, and one of them cannot be run here.
 
-FS-1102. Two things are checked, and they are different in kind:
+Two things are checked, and they are different in kind:
 
 1.  The .sh is EXECUTED, through the SACK_FAKE_ARP_TABLE hook, against captured real output
     of `ip neigh` (Linux), `arp -an` (macOS) and `arp -a` (Windows). Its list mode, its
@@ -37,6 +37,9 @@ import pytest
 REPO = Path(__file__).resolve().parents[2]
 SH = REPO / "ops/find-camera.sh"
 PS1 = REPO / "ops/find-camera.ps1"
+#: The site-specific-default rules below apply to every operator script, not just the pair
+#: this file is named after. Scoping them to two files is how one of them kept its default.
+ALL_FOUR_SCRIPTS = [SH, PS1, REPO / "ops/push-camera.sh", REPO / "ops/push-camera.ps1"]
 
 
 def sh_text() -> str:
@@ -82,8 +85,14 @@ LINUX_IP_NEIGH_ODD_LINK_LAYERS = """\
 192.168.1.30 dev eth0 lladdr aa:bb:cc REACHABLE
 192.168.1.108 dev eth0 lladdr 0a:1b:2c:3d:4e:5f REACHABLE"""
 
-#: A camera whose address ends .255. On a /23 or a /16 that is an ordinary host address, not
-#: a broadcast. Filtering by address rather than by MAC hid it completely.
+#: A device whose address ends .255. On a /23 or a /16 that is an ordinary host address, not
+#: a broadcast, so filtering by address rather than by MAC would hide it.
+#:
+#: PROVENANCE, because the first version of this comment got it wrong: no camera was ever
+#: observed on such an address. An address filter was written into an unmerged branch and
+#: removed two steps later, and the comment here described that transient mistake as a
+#: field observation. It was not one. What is real is the reasoning -- .255 is only a
+#: broadcast on a /24 -- and the test below exists to stop the filter being written again.
 LINUX_IP_NEIGH_HOST_ON_255 = """\
 192.168.1.255 dev eth0 lladdr 0a:1b:2c:3d:4e:5f REACHABLE"""
 
@@ -141,17 +150,24 @@ class TestNeitherScriptShipsSomebodyElsesCamera:
     def test_the_ps1_defaults_to_no_mac(self) -> None:
         assert re.search(r'^\s*\[string\]\$Mac = ""\s*,\s*$', ps1_text(), re.MULTILINE)
 
-    @pytest.mark.parametrize("path", [SH, PS1])
+    @pytest.mark.parametrize("path", ALL_FOUR_SCRIPTS, ids=lambda p: p.name)
     def test_no_mac_shaped_literal_is_assigned_as_a_default_anywhere(self, path: Path) -> None:
         """The narrow assertions above pass if the default moves to a different line. This
-        one looks for the SHAPE -- six hex octets in a string literal -- outside comments,
-        so relocating the defect does not get past it."""
+        one looks for the SHAPE -- six hex octets in a string literal -- outside comments.
+
+        BOTH QUOTE STYLES, and all four scripts. A reviewer defeated the first version of
+        this test twice over: it matched double-quoted literals only, so re-adding the same
+        real MAC in SINGLE quotes reinstated the exact defect with the suite still green;
+        and it was parametrized over the find-camera pair only, so the same literal in
+        either push-camera twin was out of scope."""
         offenders = []
         for lineno, line in enumerate(path.read_text().splitlines(), 1):
             stripped = line.strip()
             if stripped.startswith("#") or stripped.startswith("<#"):
                 continue
-            for m in re.finditer(r'"([0-9a-fA-F]{1,2}(?:[:-][0-9a-fA-F]{1,2}){5})"', line):
+            for m in re.finditer(
+                r"""['"]([0-9a-fA-F]{1,2}(?:[:-][0-9a-fA-F]{1,2}){5})['"]""", line
+            ):
                 offenders.append(f"{path.name}:{lineno}: {m.group(1)}")
         assert not offenders, (
             "A MAC-address literal appears in executable code:\n  "
@@ -159,24 +175,31 @@ class TestNeitherScriptShipsSomebodyElsesCamera:
             + "\nExample MACs belong in comments and help text. A MAC in code is a default."
         )
 
-    @pytest.mark.parametrize("path", [SH, PS1])
+    @pytest.mark.parametrize("path", ALL_FOUR_SCRIPTS, ids=lambda p: p.name)
     def test_no_routable_ip_is_assigned_as_a_default(self, path: Path) -> None:
-        """Same reasoning for addresses. A default that is a real public address points
-        every copy of the tool at one installation's server."""
-        allowed_prefixes = ("192.168.", "10.", "172.16.", "127.", "0.")
-        doc_ranges = ("192.0.2.", "198.51.100.", "203.0.113.")
+        """Same reasoning for addresses, and it has more teeth than the MAC rule: a MAC
+        default only fails to find something, while a host default actively sends video
+        somewhere. `push-camera.ps1` shipped with this installation's public address as the
+        default `-VmHost`, so a Windows operator at any other site who omitted the flag
+        relayed their camera to somebody else's server. Both quote styles, all four
+        scripts."""
+        private_or_loopback = ("192.168.", "10.", "172.16.", "127.", "0.")
+        documentation_ranges = ("192.0.2.", "198.51.100.", "203.0.113.")
         offenders = []
         for lineno, line in enumerate(path.read_text().splitlines(), 1):
             stripped = line.strip()
             if stripped.startswith("#") or stripped.startswith("<#"):
                 continue
-            for m in re.finditer(r'"(\d{1,3}(?:\.\d{1,3}){2,3})"', line):
+            for m in re.finditer(r"""['"](\d{1,3}(?:\.\d{1,3}){2,3})['"]""", line):
                 addr = m.group(1)
-                if addr.startswith(allowed_prefixes) or addr.startswith(doc_ranges):
+                if addr.startswith(private_or_loopback + documentation_ranges):
                     continue
                 offenders.append(f"{path.name}:{lineno}: {addr}")
         assert not offenders, (
-            "A routable IP literal appears in executable code:\n  " + "\n  ".join(offenders)
+            "A routable IP literal appears in executable code:\n  "
+            + "\n  ".join(offenders)
+            + "\nUse a documentation range (192.0.2.x, 198.51.100.x, 203.0.113.x) in examples, "
+            "and prompt for the real value."
         )
 
 
@@ -283,7 +306,7 @@ class TestSelectModeAcceptsEverySpellingOfTheSameAddress:
         assert "01:55:d1:23" not in r.stdout
 
     def test_a_mac_that_is_not_in_the_table_says_so_and_says_what_was(self) -> None:
-        """"Not found" alone cannot be acted on. Knowing the sweep itself worked is what
+        """ "Not found" alone cannot be acted on. Knowing the sweep itself worked is what
         separates a wrong MAC from a dead camera from the wrong subnet."""
         r = run_sh(WINDOWS_ARP_A, "--subnet", "192.168.1", "--mac", "aa:bb:cc:dd:ee:ff")
         assert r.returncode == 1
@@ -361,7 +384,9 @@ def ps1_norm_mac(value: str) -> str:
     # Pin the operations this transliteration stands in for. If the script starts doing
     # something else, these fail rather than the transliteration silently diverging.
     assert "-split '[:-]'" in src
-    assert "$parts.Count -ne 6" in src
+    assert "$hex.Length -eq 0) { continue }" in src, "empty fields must be dropped, not rejected"
+    assert '$hex.Length -gt 2) { return "" }' in src
+    assert "$kept.Count -ne 6" in src
     assert "-replace '[^0-9a-f]', ''" in src
     assert ".PadLeft(2, '0')" in src
     assert "$flat.Length -ne 12" in src
@@ -370,16 +395,17 @@ def ps1_norm_mac(value: str) -> str:
         return ""
     lower = value.lower()
     if re.search(r"[:-]", lower):
-        parts = re.split(r"[:-]", lower)
-        if len(parts) != 6:
-            return ""
-        out = ""
-        for p in parts:
-            hexpart = re.sub(r"[^0-9a-f]", "", p)
-            if not 1 <= len(hexpart) <= 2:
+        kept = []
+        for part in re.split(r"[:-]", lower):
+            hexpart = re.sub(r"[^0-9a-f]", "", part)
+            if len(hexpart) == 0:
+                continue
+            if len(hexpart) > 2:
                 return ""
-            out += hexpart.rjust(2, "0")
-        return out
+            kept.append(hexpart)
+        if len(kept) != 6:
+            return ""
+        return "".join(k.rjust(2, "0") for k in kept)
     flat = re.sub(r"[^0-9a-f]", "", lower)
     return flat if len(flat) == 12 else ""
 
@@ -388,7 +414,7 @@ def sh_norm_mac(value: str) -> str:
     """Run the .sh's own norm_mac by sourcing the script's function region."""
     body = re.search(r"^norm_mac\(\) \{\n(.*?)^\}$", sh_text(), re.DOTALL | re.MULTILINE)
     assert body, "ops/find-camera.sh has no norm_mac function"
-    script = f"norm_mac() {{\n{body.group(1)}}}\nnorm_mac \"$1\"\n"
+    script = f'norm_mac() {{\n{body.group(1)}}}\nnorm_mac "$1"\n'
     return subprocess.run(
         ["bash", "-c", script, "_", value], capture_output=True, text=True, timeout=30
     ).stdout
@@ -416,15 +442,41 @@ class TestBothNormalisersAgree:
         assert got_sh == got_ps1 == got_sh.lower()
         assert len(got_sh) == 12, f"{spelling!r} -> {got_sh!r}"
 
-    @pytest.mark.parametrize("spelling", ["not-a-mac", "", "aa:bb", "0a:1b:2c:3d:4e:5f:6a"])
-    def test_neither_invents_twelve_digits_out_of_something_that_is_not_a_mac(
+    @pytest.mark.parametrize(
+        "spelling",
+        [
+            "not-a-mac",
+            "",
+            "aa:bb",
+            "0a:1b:2c",
+            "0a:1b:2c:3d:4e",
+            "0a:1b:2c:3d:4e:5f:6a",
+            "0aa:1b:2c:3d:4e:5f",
+            "zz:zz:zz:zz:zz:zz",
+        ],
+    )
+    def test_both_return_nothing_at_all_for_something_that_is_not_a_mac(
         self, spelling: str
     ) -> None:
-        """The .sh returns a short string and the .ps1 returns "": different values, same
-        consequence, because both callers test for length 12. What must never happen is
-        either of them returning twelve digits for a non-MAC."""
-        assert len(sh_norm_mac(spelling)) != 12
-        assert len(ps1_norm_mac(spelling)) != 12
+        """Both must return the SAME thing, and that thing is empty.
+
+        An earlier version accepted "different values, same consequence, because both
+        callers test for length 12" -- which was a coincidence rather than a contract, and
+        a reviewer found six spellings where the two disagreed. `0a:1b:2c:3d:4e:5f:` was
+        the one that mattered: twelve digits from the .sh, "" from the .ps1, so the same
+        --mac found the camera on Linux and was refused as not-a-MAC on Windows."""
+        assert sh_norm_mac(spelling) == ""
+        assert ps1_norm_mac(spelling) == ""
+
+    @pytest.mark.parametrize(
+        "spelling",
+        ["0a:1b:2c:3d:4e:5f:", ":0a:1b:2c:3d:4e:5f", "0a::1b:2c:3d:4e:5f", "0a-1b-2c-3d-4e-5f-"],
+    )
+    def test_a_stray_separator_is_a_paste_artefact_and_both_accept_it(self, spelling: str) -> None:
+        """A leading, trailing or doubled separator comes from copying out of a table. It
+        is the same address, and both scripts must agree that it is."""
+        assert sh_norm_mac(spelling) == "0a1b2c3d4e5f"
+        assert ps1_norm_mac(spelling) == "0a1b2c3d4e5f"
 
 
 class TestTheTwoScriptsOfferTheSameThings:
@@ -478,9 +530,40 @@ class TestTheTwoScriptsOfferTheSameThings:
 
     def test_the_ps1_reads_the_table_before_it_pings(self) -> None:
         """In test mode the sweep is a minute of pinging a network nobody is going to look
-        at. The .sh guards it; the .ps1 must too."""
+        at. The .sh guards it; the .ps1 must too.
+
+        Checks the CALL SITE, not the definition: the sweep now lives in a function that is
+        necessarily defined earlier in the file, so comparing the position of the ping loop
+        would pass whatever the call order was."""
         t = ps1_text()
-        assert t.index("$env:SACK_FAKE_ARP_TABLE") < t.index("1..254 | ForEach-Object")
+        assert t.index("$env:SACK_FAKE_ARP_TABLE") < t.index("SweepArpCache $Subnet")
+
+    def test_the_ps1_sweep_relaxes_the_error_preference_around_the_pings(self) -> None:
+        """THE finding that would have made the whole Windows path dead on arrival.
+
+        The file sets `$ErrorActionPreference = "Stop"` at the top, then pings 254 addresses
+        most of which do not answer. PowerShell 7.3+ turns a native command's non-zero exit
+        into a TERMINATING error while "Stop" is in force
+        ($PSNativeCommandUseErrorActionPreference), so the first unanswered address -- which
+        is usually .1 or .2 -- kills the script before the ARP table is ever read.
+
+        `ops/push-camera.ps1` already scopes `Continue` around its ffprobe call for exactly
+        this reason and documents it. Asserting the preference is assigned INSIDE the sweep
+        function is what stops the two files diverging on it again. Cannot be run: no
+        PowerShell here."""
+        body = re.search(
+            r"^function SweepArpCache\(\$subnet\) \{\n(.*?)^\}$",
+            ps1_text(),
+            re.DOTALL | re.MULTILINE,
+        )
+        assert body, "ops/find-camera.ps1 has no SweepArpCache function"
+        assert '$ErrorActionPreference = "Continue"' in body.group(1), (
+            "the ping sweep must relax the error preference; with Stop in force PowerShell "
+            "7.3+ terminates on the first address that does not answer"
+        )
+        assert "1..254" in body.group(1), "the sweep loop is not inside the scoped function"
+        # And the file must still be strict everywhere else.
+        assert '$ErrorActionPreference = "Stop"' in ps1_text()
 
 
 class TestFailuresGoToStderr:
@@ -502,10 +585,17 @@ class TestFailuresGoToStderr:
         assert r.returncode == 1, f"expected a failure from {args}"
         assert r.stderr.strip(), f"{args} failed silently on stderr"
 
-    def test_a_success_writes_nothing_to_stderr(self) -> None:
+    def test_a_success_writes_nothing_to_stderr_but_the_test_mode_banner(self) -> None:
+        """A clean run must not put diagnostics on stderr — otherwise a caller cannot use a
+        non-empty stderr as a signal. The one exception is the fake-table banner, which is
+        deliberately on both streams so a redirect cannot hide that the numbers are not
+        this machine's."""
         r = run_sh(LINUX_IP_NEIGH, "--subnet", "192.168.1")
         assert r.returncode == 0
-        assert not r.stderr.strip(), f"a successful run wrote to stderr: {r.stderr!r}"
+        leftover = [
+            ln for ln in r.stderr.splitlines() if ln.strip() and "SACK_FAKE_ARP_TABLE" not in ln
+        ]
+        assert not leftover, f"a successful run wrote to stderr: {leftover}"
 
 
 class TestRowsThatAreNotDevicesAndDevicesThatLookLikeRows:
@@ -533,9 +623,12 @@ class TestRowsThatAreNotDevicesAndDevicesThatLookLikeRows:
         assert "aa:bb:cc" not in r.stdout
 
     def test_a_camera_on_an_address_ending_255_is_still_found(self) -> None:
-        """.255 is only a broadcast on a /24. On a /23 or a /16 it is a host, and a camera
-        was sitting on one. Filtering by address made the script hide the thing it exists
-        to find, and report "Nothing answered" -- which reads as a dead camera."""
+        """.255 is only a broadcast on a /24. On a /23 or a /16 it is an ordinary host, so a
+        filter on the address would make the script hide the thing it exists to find and
+        report "Nothing answered" -- which reads as a dead camera.
+
+        No camera was observed on such an address; see the fixture's provenance note. This
+        test is here to keep an address filter from being written, not to record a sighting."""
         r = run_sh(LINUX_IP_NEIGH_HOST_ON_255, "--subnet", "192.168.1")
         assert r.returncode == 0, both(r)
         assert "192.168.1.255" in r.stdout
@@ -571,4 +664,488 @@ class TestRowsThatAreNotDevicesAndDevicesThatLookLikeRows:
         )
         assert "([0-9a-fA-F]{1,2}(?:[:-][0-9a-fA-F]{1,2})+)" in ps1_text(), (
             "the .ps1 MAC regex is not greedy"
+        )
+
+
+# ======================================================================================
+# 4. THE ROUND-TWO TESTS
+#
+# Written after an independent review ran seventeen of its own mutations against the
+# section above and SURVIVED ELEVEN. Every test here exists because a specific mutation
+# went unnoticed, and each one names it. The pattern in nine of the eleven was the same:
+# **the assertion checked that a string was present somewhere in the output, when the
+# defect was in which value that string was built from.**
+#
+#     assert f"@{ip}:554" in r.stdout      # passes with the port changed to 5544
+#     assert f"@{ip}:554" in r.stdout      # passes with the camera user emptied
+#     assert f"@{ip}:554" in r.stdout      # passes with the wrong stream path
+#
+# A substring of the right answer is not the right answer.
+# ======================================================================================
+
+#: Two devices sharing a manufacturer prefix. Every earlier fixture had six distinct
+#: leading octets, so a select-mode comparison narrowed to the 24-bit OUI matched the right
+#: camera by luck and no test could tell.
+LINUX_IP_NEIGH_SHARED_OUI = """\
+192.168.1.108 dev eth0 lladdr 0a:1b:2c:3d:4e:5f REACHABLE
+192.168.1.109 dev eth0 lladdr 0a:1b:2c:99:88:77 REACHABLE"""
+
+#: The same address on two interfaces, which is what a machine bridged onto one LAN twice
+#: actually prints. Without this, `sort -u` and `sort` are indistinguishable.
+LINUX_IP_NEIGH_DUPLICATE_ROWS = """\
+192.168.1.108 dev eth0 lladdr 0a:1b:2c:3d:4e:5f REACHABLE
+192.168.1.108 dev eth1 lladdr 0a:1b:2c:3d:4e:5f STALE
+192.168.1.109 dev eth0 lladdr aa:bb:cc:dd:ee:01 REACHABLE"""
+
+#: A row whose dotted quad is not an address. `ip neigh` does not print these, but the
+#: regex that finds them will match any four dot-separated numbers on the line, and the
+#: validation that rejects them had no fixture at all.
+LINUX_IP_NEIGH_BAD_QUAD = """\
+192.168.1.300 dev eth0 lladdr 0a:1b:2c:3d:4e:01 REACHABLE
+999.999.1.1 dev eth0 lladdr 0a:1b:2c:3d:4e:02 REACHABLE
+192.168.1.108 dev eth0 lladdr 0a:1b:2c:3d:4e:5f REACHABLE"""
+
+#: The whole machine's table, which is what `ip neigh` and `arp -a` actually return. Every
+#: machine that runs this project has a Docker bridge on 172.17.x.
+LINUX_IP_NEIGH_MANY_SUBNETS = """\
+192.168.1.108 dev eth0 lladdr 0a:1b:2c:3d:4e:5f REACHABLE
+172.17.0.1 dev docker0 lladdr 02:42:ac:11:00:01 REACHABLE
+10.0.0.5 dev wlan0 lladdr aa:bb:cc:dd:ee:01 REACHABLE
+192.168.1.1 dev eth0 lladdr 3c:84:6a:11:22:33 REACHABLE"""
+
+#: The full RTSP line the script prints, assembled from every part that can be wrong: the
+#: user, the address, the port and the path. Asserting this whole string is what kills the
+#: three mutations that changed one of those and left `@{ip}:554` intact.
+EXPECTED_RTSP_LINE = "RTSP       rtsp://admin:<password>@{ip}:554/video/live?channel=1&subtype=1"
+
+
+class TestTheSweptSubnetIsTheOnlySubnetReported:
+    """The most severe finding of the review, and it was a wrong answer on the first real
+    run rather than an edge case.
+
+    The ARP table belongs to the machine, not to this sweep. A reviewer ran list mode with
+    a table holding a Docker bridge and a Wi-Fi interface and got:
+
+        OK 3 device(s) answered on 192.168.137
+        OK 10.0.0.5    OK 172.17.0.1    OK 192.168.1.108
+
+    Three addresses, none of them on 192.168.137, under a heading saying they answered on
+    it — exit 0, and with the not-found advice suppressed because the count was not zero.
+    Invisible to the whole suite above because every fixture kept all of its addresses
+    inside the subnet under test.
+    """
+
+    def test_only_devices_on_the_swept_subnet_are_listed_or_counted(self) -> None:
+        r = run_sh(LINUX_IP_NEIGH_MANY_SUBNETS, "--subnet", "192.168.1")
+        assert r.returncode == 0, both(r)
+        listed = re.findall(r"^  OK (\d{1,3}(?:\.\d{1,3}){3})\s", r.stdout, re.MULTILINE)
+        assert sorted(listed) == ["192.168.1.1", "192.168.1.108"], r.stdout
+        count = re.search(r"^  OK (\d+) device\(s\) answered", r.stdout, re.MULTILINE)
+        assert count and int(count.group(1)) == 2, r.stdout
+        for elsewhere in ("172.17.0.1", "10.0.0.5"):
+            assert f"OK {elsewhere}" not in r.stdout, f"{elsewhere} reported as on 192.168.1"
+
+    def test_nothing_on_the_swept_subnet_is_a_failure_even_when_the_table_is_full(self) -> None:
+        """The exact shape the reviewer demonstrated. A table with three devices on other
+        ranges and none on the swept one must fail, not succeed with three."""
+        r = run_sh(LINUX_IP_NEIGH_MANY_SUBNETS, "--subnet", "192.168.137")
+        assert r.returncode == 1, both(r)
+        assert "Nothing answered on 192.168.137.1-254." in both(r)
+        assert "device(s) answered on 192.168.137" not in r.stdout
+
+    def test_the_other_ranges_are_offered_as_the_next_thing_to_try(self) -> None:
+        """Filtering them out silently would trade one wrong answer for a missing one. If
+        the camera is not on the swept range, which ranges DO have devices is the single
+        most useful next fact, so it is printed as runnable commands."""
+        r = run_sh(LINUX_IP_NEIGH_MANY_SUBNETS, "--subnet", "192.168.137")
+        out = both(r)
+        # Three, not two: swept from 192.168.137, the fixture's 192.168.1 rows are on
+        # another range as well.
+        assert "3 other range(s)" in out, out
+        for elsewhere in ("172.17.0", "10.0.0", "192.168.1"):
+            assert f"./ops/find-camera.sh --subnet {elsewhere}" in out, elsewhere
+
+    def test_the_hint_appears_in_select_mode_too(self) -> None:
+        r = run_sh(
+            LINUX_IP_NEIGH_MANY_SUBNETS, "--subnet", "192.168.137", "--mac", "0a:1b:2c:3d:4e:5f"
+        )
+        assert r.returncode == 1
+        assert "other range(s)" in both(r)
+
+    def test_the_heading_names_the_subnet_that_was_actually_swept(self) -> None:
+        """A hard-coded subnet in the heading survived a mutation because every fixture
+        used 192.168.1."""
+        r = run_sh(
+            "192.168.44.7 dev eth0 lladdr 0a:1b:2c:3d:4e:5f REACHABLE", "--subnet", "192.168.44"
+        )
+        assert r.returncode == 0, both(r)
+        assert "answered on 192.168.44" in r.stdout
+        assert "192.168.1" not in r.stdout.split("answered on")[1][:40]
+
+
+class TestTheWholeLineIsAssertedNotASubstringOfIt:
+    """Kills the three mutations that changed the RTSP port, the camera user and the stream
+    path while leaving `@{ip}:554` in the output for the old assertion to find."""
+
+    def test_each_row_carries_the_complete_rtsp_url_for_its_own_address(self) -> None:
+        r = run_sh(LINUX_IP_NEIGH, "--subnet", "192.168.1")
+        assert r.returncode == 0, both(r)
+        for ip in ("192.168.1.1", "192.168.1.77", CAMERA_IP):
+            assert EXPECTED_RTSP_LINE.format(ip=ip) in r.stdout, (
+                f"the full RTSP line for {ip} is not present as written; got:\n{r.stdout}"
+            )
+
+    def test_each_row_carries_its_own_urls_and_not_another_rows(self) -> None:
+        """A mutation made every row print row 0's URLs. Three rows all showing the first
+        address is a confidently wrong answer: you dial the wrong camera."""
+        r = run_sh(LINUX_IP_NEIGH, "--subnet", "192.168.1")
+        # Split on an address-shaped row only. `^  OK (?=\d)` also matched the heading
+        # "OK 3 device(s) answered", so the first block was the whole output and every
+        # address appeared in it — the test failed for its own reason, not the code's.
+        blocks = re.split(r"^  OK (?=\d{1,3}(?:\.\d{1,3}){3}\s)", r.stdout, flags=re.MULTILINE)[1:]
+        assert len(blocks) >= 3, r.stdout
+        for block in blocks:
+            ip = re.match(r"(\d{1,3}(?:\.\d{1,3}){3})", block)
+            if not ip:
+                continue
+            addr = ip.group(1)
+            assert f"Web page   http://{addr}" in block
+            assert EXPECTED_RTSP_LINE.format(ip=addr) in block
+            assert f"--camera-ip {addr}" in block
+            # ANCHORED ON THE LINE END. A plain substring test is wrong here because one
+            # address can be a prefix of another: `http://192.168.1.1` is a substring of
+            # `http://192.168.1.108`, so the naive assertion failed on correct output.
+            for other in {"192.168.1.1", "192.168.1.77", CAMERA_IP} - {addr}:
+                assert not re.search(rf"http://{re.escape(other)}$", block, re.MULTILINE), (
+                    f"the block for {addr} also prints {other}'s URL"
+                )
+
+    def test_the_select_mode_line_is_complete_too(self) -> None:
+        r = run_sh(WINDOWS_ARP_A, "--subnet", "192.168.1", "--mac", CAMERA_MAC)
+        assert r.returncode == 0, both(r)
+        assert EXPECTED_RTSP_LINE.format(ip=CAMERA_IP) in r.stdout
+
+
+class TestSelectModeMatchesTheWholeAddress:
+    def test_two_devices_sharing_a_manufacturer_prefix_are_told_apart(self) -> None:
+        """A comparison narrowed to the 24-bit OUI survived every earlier fixture, because
+        no two of them shared a leading three octets. Matching on the OUI picks whichever
+        device the table happens to list first."""
+        first = run_sh(
+            LINUX_IP_NEIGH_SHARED_OUI, "--subnet", "192.168.1", "--mac", "0a:1b:2c:3d:4e:5f"
+        )
+        second = run_sh(
+            LINUX_IP_NEIGH_SHARED_OUI, "--subnet", "192.168.1", "--mac", "0a:1b:2c:99:88:77"
+        )
+        assert first.returncode == 0 and second.returncode == 0, both(first) + both(second)
+        assert "Camera at 192.168.1.108" in first.stdout, first.stdout
+        assert "Camera at 192.168.1.109" in second.stdout, second.stdout
+
+    def test_a_mac_sharing_only_the_prefix_is_not_a_match(self) -> None:
+        r = run_sh(LINUX_IP_NEIGH_SHARED_OUI, "--subnet", "192.168.1", "--mac", "0a:1b:2c:00:00:00")
+        assert r.returncode == 1
+        assert "did not answer" in both(r)
+
+
+class TestRowsThatMustNotSurviveTheParser:
+    def test_a_dotted_quad_with_an_octet_over_255_is_not_reported(self) -> None:
+        """The IPv4 validation on each row had no fixture, so deleting it changed nothing.
+        `192.168.1.300` printed as a device would send somebody to an address that cannot
+        exist."""
+        r = run_sh(LINUX_IP_NEIGH_BAD_QUAD, "--subnet", "192.168.1")
+        assert r.returncode == 0, both(r)
+        listed = re.findall(r"^  OK (\d{1,3}(?:\.\d{1,3}){3})\s", r.stdout, re.MULTILINE)
+        assert listed == [CAMERA_IP], r.stdout
+        assert "192.168.1.300" not in r.stdout
+        assert "999.999.1.1" not in r.stdout
+
+    def test_the_same_address_on_two_interfaces_is_counted_once(self) -> None:
+        """The deduplication had no fixture either. A machine bridged onto one LAN twice
+        prints the same address twice, and counting it twice inflates the number an
+        operator reads to work out which camera is missing."""
+        r = run_sh(LINUX_IP_NEIGH_DUPLICATE_ROWS, "--subnet", "192.168.1")
+        assert r.returncode == 0, both(r)
+        count = re.search(r"^  OK (\d+) device\(s\) answered", r.stdout, re.MULTILINE)
+        assert count and int(count.group(1)) == 2, r.stdout
+        assert r.stdout.count(f"Web page   http://{CAMERA_IP}\n") == 1, r.stdout
+
+
+class TestAnEmptyMacIsARefusalNotAListing:
+    """`--mac "$CAMERA_MAC"` with that variable unset arrives as an empty string. Silently
+    listing every device and exiting 0 reads as success."""
+
+    def test_the_sh_refuses_an_empty_mac(self) -> None:
+        r = run_sh(LINUX_IP_NEIGH, "--subnet", "192.168.1", "--mac", "")
+        assert r.returncode == 1, both(r)
+        assert "empty value" in both(r)
+        assert "device(s) answered" not in r.stdout
+
+    def test_the_ps1_refuses_an_empty_mac(self) -> None:
+        """Source-checked; no PowerShell here. `PSBoundParameters.ContainsKey` is what
+        distinguishes "not passed" from "passed as empty" — a truthiness test on $Mac
+        cannot."""
+        assert "$PSBoundParameters.ContainsKey('Mac') -and -not $Mac" in ps1_text()
+
+
+class TestFailuresReachStderrOnBothPlatforms:
+    """The .sh had this pinned and the .ps1 did not. `Write-Host` writes to the information
+    stream, so `.\\ops\\find-camera.ps1 > cameras.txt` put every reason into the file and
+    left the terminal silent — which reads as a script that hung."""
+
+    def test_the_ps1_bad_function_writes_to_stderr(self) -> None:
+        body = re.search(
+            r"^function Bad\(\$t\)\s*\{\n(.*?)^\}$", ps1_text(), re.DOTALL | re.MULTILINE
+        )
+        assert body, "ops/find-camera.ps1 has no multi-line Bad function"
+        assert "[Console]::Error.WriteLine" in body.group(1), (
+            "Bad must write to stderr; Write-Host goes to the information stream and is "
+            "swallowed by a redirect"
+        )
+
+    def test_the_ps1_does_not_use_write_error_which_would_terminate(self) -> None:
+        """Write-Error raises, and with $ErrorActionPreference = "Stop" that terminates
+        before the Say lines explaining what to do about it can print."""
+        code = [ln for ln in ps1_text().splitlines() if not ln.strip().startswith("#")]
+        offenders = [ln for ln in code if "Write-Error" in ln]
+        assert not offenders, offenders
+
+    @pytest.mark.parametrize("text", [sh_text, ps1_text], ids=["sh", "ps1"])
+    def test_the_test_mode_banner_reaches_stderr_too(self, text) -> None:
+        """Failures go to stderr and the banner went only to stdout, so a redirected run
+        showed the failure and hid the fact that the numbers were fabricated."""
+        src = text()
+        assert "SACK_FAKE_ARP_TABLE is set" in src
+        marker = ">&2" if src is sh_text() else "[Console]::Error.WriteLine"
+        banner_region = src[src.index("SACK_FAKE_ARP_TABLE is set") - 400 :][:1200]
+        assert marker in banner_region or "test mode, no network swept" in banner_region
+
+    def test_the_sh_banner_is_on_both_streams(self) -> None:
+        r = run_sh(LINUX_IP_NEIGH, "--subnet", "192.168.1")
+        assert "SACK_FAKE_ARP_TABLE is set" in r.stdout
+        assert "test mode, no network swept" in r.stderr, (
+            f"the fake-table warning did not reach stderr: {r.stderr!r}"
+        )
+
+
+class TestThePs1BehavioursThatCannotBeRunHere:
+    """Three mutations survived the review because the assertions checked that a STRING was
+    present, when the defect was in the expression that string sat inside. The .ps1 cannot
+    be executed here — no PowerShell — so these pin the expressions themselves.
+
+    That is a weaker kind of check and it is labelled weaker. It catches a changed operator
+    or a changed subscript; it cannot catch a change in behaviour that leaves those intact.
+    Only a run on Windows does that, and the file's own header says so.
+    """
+
+    def test_select_mode_compares_the_whole_address_for_equality(self) -> None:
+        """A mutation to `-ne` made select mode report the first NON-matching device as
+        "Camera at …" — a confident wrong answer, and the operator dials the wrong camera."""
+        assert "$_.Mac -eq $Want" in ps1_text(), (
+            "select mode must compare Mac for equality against Want; a `-ne` here reports "
+            "the wrong device as the camera"
+        )
+        assert "$_.Mac -ne $Want" not in ps1_text()
+
+    def test_the_broadcast_filter_actually_skips_the_row(self) -> None:
+        """A mutation emptied the filter's body and left its strings in place. Every
+        substring assertion still passed, and the broadcast row came back into the count."""
+        # Non-greedy up to the brace: the condition contains `StartsWith('01005e')`, so a
+        # `[^)]*` class stops at that inner parenthesis and matches nothing.
+        m = re.search(r"if \(\$nm -eq 'ffffffffffff'.*?\) \{([^}]*)\}", ps1_text())
+        assert m, "ops/find-camera.ps1 has no broadcast/multicast filter"
+        assert "continue" in m.group(1), (
+            "the broadcast filter matches the row and then does nothing with it"
+        )
+
+    def test_the_off_subnet_filter_actually_skips_the_row(self) -> None:
+        m = re.search(
+            r"if \(-not \$ip\.StartsWith\(\"\$Subnet\.\"\)\) \{(.*?)\n  \}", ps1_text(), re.DOTALL
+        )
+        assert m, "ops/find-camera.ps1 does not filter rows to the swept subnet"
+        assert "continue" in m.group(1)
+
+    def test_each_listed_row_reports_its_own_address(self) -> None:
+        """A mutation made every row print row 0's URLs. Three rows all showing the first
+        address reads as three cameras at one address."""
+        loop = re.search(
+            r"foreach \(\$r in \(\$rows \| Sort-Object Ip\)\) \{(.*?)\n  \}", ps1_text(), re.DOTALL
+        )
+        assert loop, "ops/find-camera.ps1 has no per-row listing loop"
+        body = loop.group(1)
+        assert "ReportOne $r.Ip" in body, f"the loop does not report the row's own address: {body}"
+        assert "$rows[0]" not in body, "the loop indexes a fixed row"
+        assert "$rows[" not in body, "the loop subscripts $rows instead of using $r"
+
+    def test_the_select_mode_report_uses_the_matched_row(self) -> None:
+        assert "ReportOne $hit.Ip" in ps1_text()
+        assert "ReportOne $rows[0]" not in ps1_text()
+
+
+class TestTheTestHookCannotQuietlyBecomeTheRealAnswer:
+    """The review demonstrated that with a stub `ping` and `ip` on PATH, the hook still
+    wins — so the hook takes precedence over real tools rather than only standing in for
+    absent ones. That is the correct design for a test hook, but it means the *only* thing
+    standing between a fake table and somebody believing it is how loudly it says so."""
+
+    def test_the_hook_wins_even_when_the_real_tools_exist(self, tmp_path: Path) -> None:
+        """Documents the precedence deliberately rather than leaving it to be discovered.
+        A stub `ping` and `ip` are put first on PATH; the hook's table is still what is
+        reported, and the banner still fires."""
+        for name, body in (("ping", "#!/bin/sh\nexit 0\n"), ("ip", "#!/bin/sh\necho ''\n")):
+            stub = tmp_path / name
+            stub.write_text(body)
+            stub.chmod(0o755)
+        env = dict(
+            os.environ,
+            SACK_FAKE_ARP_TABLE=LINUX_IP_NEIGH,
+            PATH=f"{tmp_path}:{os.environ.get('PATH', '')}",
+        )
+        r = subprocess.run(
+            ["bash", str(SH), "--subnet", "192.168.1"],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=60,
+        )
+        assert r.returncode == 0, r.stdout + r.stderr
+        assert CAMERA_IP in r.stdout, "the hook did not win over the stub tools"
+        assert "SACK_FAKE_ARP_TABLE is set" in r.stdout
+        assert "test mode, no network swept" in r.stderr, (
+            "the hook took precedence over real tools and said so on only one stream"
+        )
+
+
+class TestNoScriptDefaultsToAHostAtAll:
+    """`test_no_routable_ip_is_assigned_as_a_default` is not enough on its own, and a
+    mutation proved it: `[string]$VmHost = '203.0.113.99'` survives, because 203.0.113.x is
+    an RFC 5737 documentation range and the rule allows those in examples.
+
+    But the defect was never really "the default is a real address". It was "there is a
+    default". A default host sends this camera's video wherever that host points, without
+    asking — a documentation address just makes the resulting failure more confusing rather
+    than less wrong. The `.sh` twin has always defaulted to empty and prompted; the rule is
+    that both do.
+
+    Deliberately narrow: SUBNET and CAMERA_USER keep their defaults. Sweeping the wrong
+    subnet costs a second attempt and `admin` is right on most cameras, so a default there
+    saves typing without sending anything anywhere.
+    """
+
+    def test_the_sh_relay_prompts_for_the_ingest_host(self) -> None:
+        text = (REPO / "ops/push-camera.sh").read_text()
+        assert re.search(r'^VM_HOST=""$', text, re.MULTILINE), (
+            "ops/push-camera.sh must default VM_HOST to empty and prompt"
+        )
+
+    def test_the_ps1_relay_prompts_for_the_ingest_host(self) -> None:
+        text = (REPO / "ops/push-camera.ps1").read_text()
+        assert re.search(r'^\s*\[string\]\$VmHost = ""\s*,\s*$', text, re.MULTILINE), (
+            "ops/push-camera.ps1 must default -VmHost to empty and prompt. Any default "
+            "here relays the operator's camera to whatever host it names."
+        )
+
+    def test_the_ps1_refuses_rather_than_guessing_when_no_host_is_given(self) -> None:
+        text = (REPO / "ops/push-camera.ps1").read_text()
+        assert "No ingest host given" in text, "an absent host must be refused, not guessed"
+        assert 'Read-Host "Ingest host"' in text, "an absent host must be prompted for"
+
+    @pytest.mark.parametrize(
+        "path", [REPO / "ops/push-camera.sh", REPO / "ops/push-camera.ps1"], ids=lambda p: p.name
+    )
+    def test_no_host_shaped_default_of_any_kind(self, path: Path) -> None:
+        """The rule as a rule. Any assignment of a dotted quad OR a bare hostname to a
+        host-named variable, in either quote style, outside comments."""
+        offenders = []
+        for lineno, line in enumerate(path.read_text().splitlines(), 1):
+            stripped = line.strip()
+            if stripped.startswith("#") or stripped.startswith("<#"):
+                continue
+            m = re.search(r"""(?:\$?(?:VM_HOST|VmHost))\s*=\s*['"]([^'"]+)['"]""", line)
+            # A LITERAL only. `--vm-host) VM_HOST="$2"` is the argument parser taking the
+            # value the operator supplied, which is the opposite of a default; matching it
+            # made this test fail on correct code.
+            if m and m.group(1) and not m.group(1).lstrip().startswith("$"):
+                offenders.append(f"{path.name}:{lineno}: {m.group(1)}")
+        assert not offenders, (
+            "a host default appears in executable code:\n  "
+            + "\n  ".join(offenders)
+            + "\nThere must be no default: prompt for it. A default sends the operator's "
+            "camera wherever it points."
+        )
+
+
+class TestThisFileDoesNotItselfCarryARealAddress:
+    """Three separate times, a correction removing the leaked MAC restated it inside the
+    sentence explaining why it must not appear. Twice in comments, once in a test docstring
+    here. The value is short and memorable, which is exactly what makes it easy to type
+    back in while writing about it.
+
+    So: an allow-list. The fixtures legitimately contain MACs — a parser test needs them —
+    but every one of them is made up, and any MAC-shaped string that is not on this list is
+    either a new fixture that should be added deliberately or a real device pasted in.
+    """
+
+    #: Every MAC-shaped string this file is allowed to contain. All invented.
+    PERMITTED = {
+        "0a:1b:2c:3d:4e:5f",
+        "0A:1B:2C:3D:4E:5F",
+        "0a-1b-2c-3d-4e-5f",
+        "0A-1B-2C-3D-4E-5F",
+        "0a:1b:2c:99:88:77",
+        "0a:1b:2c:00:00:00",
+        "0a:1b:2c:3d:4e:01",
+        "0a:1b:2c:3d:4e:02",
+        "0a:1b:2c:3d:4e:5f:",
+        ":0a:1b:2c:3d:4e:5f",
+        "0a::1b:2c:3d:4e:5f",
+        "0a-1b-2c-3d-4e-5f-",
+        "0a:1b:2c:3d:4e:5f:6a",
+        "0a-1b-2c-3d-4e-5f-6a",
+        "0aa:1b:2c:3d:4e:5f",
+        "3c:84:6a:11:22:33",
+        "3c-84-6a-11-22-33",
+        "bc:ad:28:99:88:77",
+        "aa:bb:cc:dd:ee:ff",
+        "ff-ff-ff-ff-ff-ff",
+        "ff:ff:ff:ff:ff:ff",
+        "aa:bb:cc:dd:ee:01",
+        "aa:bb:cc:dd:ee:02",
+        "02:42:ac:11:00:01",
+        "0:15:5d:1:2:3",
+        "00:15:5D:01:02:03",
+        "00:15:5d:01:02:03",
+        "1:0:5e:0:0:fb",
+        "01-00-5e-00-00-16",
+        "zz:zz:zz:zz:zz:zz",
+        "80:00:00:48:fe:80",  # the InfiniBand slice this file exists to keep out
+    }
+
+    def test_no_unlisted_mac_shaped_string_appears_in_this_file(self) -> None:
+        text = Path(__file__).read_text()
+        # MAXIMAL runs only. A naive six-octet pattern matches a sliding window inside the
+        # twenty-octet InfiniBand fixture and reports ten "findings" that are all one
+        # string -- the same over-matching mistake this file's own subject matter is about.
+        # The run must not be adjacent to another hex digit or separator on either side.
+        run = re.compile(
+            r"(?<![0-9a-fA-Fz:-])"
+            r"([0-9a-fA-Fz]{1,3}(?:[:-][0-9a-fA-Fz]{1,3})+[:-]?)"
+            r"(?![0-9a-fA-Fz:-])"
+        )
+        unlisted = []
+        for m in run.finditer(text):
+            raw = m.group(1)
+            octets = [o for o in re.split(r"[:-]", raw) if o]
+            if len(octets) < 6:
+                continue  # not a MAC at all
+            if len(octets) > 6:
+                continue  # longer than a MAC: the odd-link-layer fixtures
+            if raw in self.PERMITTED or raw.strip(":-") in self.PERMITTED:
+                continue
+            unlisted.append(raw)
+        assert not sorted(set(unlisted)), (
+            "MAC-shaped strings not on the permitted list appear in this file:\n  "
+            + "\n  ".join(sorted(set(unlisted)))
+            + "\n\nIf one is a new invented fixture, add it to PERMITTED. If one is a real "
+            "device's address, remove it -- including from any sentence explaining why real "
+            "addresses must not appear here, which is how the last three got in."
         )
