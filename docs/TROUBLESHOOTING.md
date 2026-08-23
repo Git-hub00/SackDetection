@@ -200,6 +200,7 @@ Nothing about several cameras or several makes changes the above. What it adds:
 | A picture, and the count stays at zero | [§3.3](#33-the-camera-shows-a-picture-but-the-count-stays-at-zero) |
 | The count moves but the numbers look wrong | [§3.4](#34-the-count-is-going-up-but-the-numbers-look-wrong) |
 | `Camera Offline`, and the camera is plainly on | [§3.5](#35-the-dashboard-says-camera-offline-and-the-camera-is-plainly-on) |
+| A load is running and its count has never left `0 sacks so far` | [§3.5(b)](#35-the-dashboard-says-camera-offline-and-the-camera-is-plainly-on) |
 | A picture, and a sentence under it | [§3.6](#36-there-is-a-picture-and-a-sentence-under-it) |
 | `Start a load` is greyed out | [§3.7](#37-start-a-load-is-greyed-out) |
 | Several cameras, only some work | [§3.8](#38-i-have-several-cameras-and-only-some-of-them-work) |
@@ -607,16 +608,78 @@ exactly this symptom and is worth checking early
 2. **Redis is unreachable from the API.** Worker liveness is read from Redis, and
    `_worker_liveness` reports *unknown as down*
    (`backend/app/api/routers/system.py:1072-1077`). So a Redis outage makes **every camera**
-   read Offline with this sentence **while the workers are in fact running and counting**.
-   The counts are still going to the database.
+   read Offline with this sentence **while the workers are in fact running**. Whether they
+   are also still *counting* is a different question, and the answer is not the same for
+   every truck. Read the box below before telling anyone their counts are safe.
 
 **How to tell them apart.** **All cameras at once, or one?** All of them → suspect Redis.
 One → suspect that camera's worker. Then the status and log commands in §4.3: a
 crash-looping `camera-workers` container names its own reason, and a `redis` container that
 is not healthy is unmistakable.
 
-**The fix.** Start or fix whatever is down. **Nothing needs doing to the camera.** If it was
-Redis, the counts taken during the outage are not lost.
+**The fix.** Start or fix whatever is down. **Nothing needs doing to the camera.**
+
+---
+
+##### What a Redis outage does to the counts: it depends on when the truck arrived
+
+This is the one place in this document where *your counts are safe* is true of one truck and
+false of the next, so it gets the space. **A load that was already open keeps counting. A
+truck that arrives while Redis is down is not counted at all, and no screen says so.**
+
+The reason is one sentence. A camera worker learns *which load to count into* from a Redis
+channel, `session:assign` (`backend/app/services/session_manager.py:48`), and that channel
+has **no replay** — a message published while Redis is down is gone, not queued. A worker
+that never hears about a load holds `NO_SESSION` and every count for that load is thrown
+away, which the code calls a `shadow` commit
+(`backend/app/vision/camera_worker.py:294-304`).
+
+Measured on this host, with a real Redis stopped and restarted under the real
+`SessionGatedSink`, `AssignmentListener` and `EventCommitter`, against a real database. The
+second row is the one exception and is marked: it was traced through the session-manager loop
+rather than run (§7).
+
+| What was happening when Redis went down | What the counts do | What you see |
+|---|---|---|
+| **a load already open** | **counted, and durable.** The worker read this load's id from the *database* when it started (`AssignmentListener.current`, `camera_worker.py:554-584`) and still holds it. Counts go straight to Postgres and do not pass through Redis | the load's figure keeps climbing when you reload the page. Every camera tile says Offline anyway — that part is the liveness read, not the counting |
+| **a truck arrives, and the load starts automatically** (traced, not run) | **not counted.** The session manager decides a load has started from camera observations, and those travel over Redis too — so no load is opened at all | no new row appears under **Loading points right now**; the point still says `waiting for a truck` while a truck is being loaded in front of you |
+| **a truck arrives and somebody presses `Start a load`** | **not counted.** The load row is written to the database and reads ACTIVE, but the message telling the workers about it is lost. Every sack is computed and discarded | the load appears and **stays at `0 sacks so far`**. This is the dangerous one: the screen shows a running load and a plausible-looking zero |
+| **a load ends during the outage** | **nothing wrong is recorded.** The worker keeps the closed load's id, and the commit choke point refuses a finalised session (`refused`, `backend/app/services/events.py:210-246`). The counts are lost, not misfiled — and each one raises an alert row | the finished load keeps the figure it had. The alert rows are internal only (§5) |
+| **a load that started before and ends after** | **counted throughout** | nothing unusual once Redis is back |
+
+**How to tell, on screen, that this is happening to you.** Two tells, and they are the only
+two:
+
+- **a load open with `0 sacks so far` while sacks are visibly going on the truck.** Reload
+  the page — if the figure is still zero, nothing is landing. A load that is counting
+  normally moves its figure on reload even while the live feed is down (§3.12);
+- **the pill beside the count reads `No count yet`** rather than a beating `Counting`
+  (`frontend/src/components/CountingPill.tsx:56`, `:64`).
+
+**There is no message for this.** The on-video "count not durable" warning is deliberately
+suppressed while a worker holds no load — `_count_contradicts_states` returns false whenever
+the sink is not committing (`backend/app/vision/overlay.py:452`) — and a `shadow` commit
+raises no alert, because that status also means *a second camera declining by design*, which
+is normal. This gap is filed as **[SAC-92](https://sharpmindlabs.atlassian.net/browse/SAC-92)**;
+until it is closed, the two tells above are the whole of what the product will tell you.
+
+**What to do once Redis is back.** In this order:
+
+1. **Look at any load that was open during the outage.** If its figure is zero or plainly
+   short, it did not count and the number is not recoverable — record the truck by hand.
+2. **Restart the camera workers:** `docker compose restart camera-workers` (§4.3). This is
+   the only thing that makes a worker pick up a load it never heard about, because a worker
+   reads the open load out of the database *at start-up* and never again
+   (`camera_worker.py:1238`). Ending the load and starting a new one works too, and splits
+   one truck across two records.
+3. **Then check the load's page.** If the load re-opened around a truck that was already
+   half loaded, it will carry `This truck already had sacks on it when the load started, so
+   they are not in this count.` (`frontend/src/components/Caveats.tsx:27-28`) — which is the
+   product telling you the figure is *sacks loaded from now on*, not sacks on the truck.
+
+**This is the one case where restarting is the right move**, and it is the exception to
+§3.9(b) and §3.12, which both tell you not to. Those are about a screen that has gone quiet
+over a count that is landing. This is a count that is not landing at all.
 
 ---
 
@@ -818,6 +881,11 @@ counting is probably still running.** The cameras write straight to the database
 pass through this screen. A blank dashboard during a load does **not** mean the count has
 been lost — and restarting things is the way to actually lose it.
 
+**That holds for the API being down, which is what this section is about.** It does not hold
+for the message bus being down, because that is what tells a worker which load to count into:
+see §3.5(b). If you cannot reach any screen you cannot tell the two apart — `docker compose
+ps` (§4.3) can, and the `redis` container is the one to look at first.
+
 #### (c) `That screen does not exist.`
 
 (`frontend/src/App.tsx:110`.) A bad URL. The product has five screens: `/`, `/cameras`,
@@ -921,24 +989,30 @@ about it*. The product tells you which, deliberately.
 |---|---|
 | `Counting`, with a beating dot | the live feed is connected. The count on screen is current, and nothing is being loaded right now |
 | `Last count 4m ago` | **the live feed is not delivering.** The number on screen is the last one that really happened, and it is four minutes old |
-| `No count yet` | connected, and nothing has been counted on this load yet |
+| `No count yet` | **not connected either**, and nothing has been counted on this load yet. It is the same branch as the row above — `CountingPill.tsx:56` returns the beating pill while the feed is open, so this text can only appear when it is not. On a load that has been running for a while, this is §3.5(b) |
 
 Lines: `CountingPill.tsx:56` and `:64`.
 
 **`Last count N ago` is the honest state, not a fault in itself.** The count is not being
 contradicted; it has stopped being *current*. What it can be:
 
-1. the live message bus is down. **Counting itself continues and is durable** — it goes
-   straight to the database, not through this screen. Reload the page and the figure will be
-   right;
+1. the live message bus is down. **For a load that was already open, counting continues and
+   is durable** — it goes straight to the database, not through this screen. Reload the page
+   and the figure will be right. **For a load that started after the bus went down, it does
+   not**, and this pill is one of only two places that shows it: §3.5(b);
 2. the API is unreachable — §3.9;
 3. genuinely nothing has been counted for four minutes, and the feed is fine.
 
 **How to tell (1)/(2) from (3):** reload the page. If the figure jumps, the feed was stale.
-If it does not, nothing has been counted.
+If it does not, either nothing *has been* counted or nothing *is being* counted, and those are
+different: a load whose figure has been stuck at zero since it opened is §3.5(b), not this
+section.
 
-**Do not restart anything to fix a stale feed.** The one thing that is definitely working is
-the counting.
+**Do not restart anything to fix a stale feed** — over a load whose figure moves on reload,
+the counting is the part that is working. **The exception is a load whose figure has never
+moved at all**, which is the one case where restarting the camera workers is the fix rather
+than the risk (§3.5(b), and
+[SAC-92](https://sharpmindlabs.atlassian.net/browse/SAC-92)).
 
 ---
 
@@ -1099,6 +1173,14 @@ Honesty about the gaps, so that a number which is quietly wrong is not a mystery
 real, and there is mostly nothing to do about them except know they exist. Each is recorded
 in [`docs/failure-messages.md`](failure-messages.md).
 
+- **An entire load counted into nowhere** while the message bus is down, because the worker
+  never heard which load to count into. `shadow` commits raise no alert and the on-video
+  "count not durable" warning is suppressed for exactly this case, so the only tell is the
+  load's own figure never leaving zero. §3.5(b) has the detail, the two tells and the
+  recovery; the defect is
+  [SAC-92](https://sharpmindlabs.atlassian.net/browse/SAC-92). This is the most serious
+  entry on this list: every other one is a number wrong by one, and this one is a whole
+  truck.
 - **A count that failed to be written** raises an internal alert row and **no screen reads
   it**. `NOT VERIFIED: nothing in frontend/src/ reads GET /api/alerts or
   SessionDetail.alerts` — confirmed by grep. The sack was counted, the write failed, the
@@ -1163,6 +1245,30 @@ is worth less than one that says which parts are which.
 the component that renders it**, and the renderer's file and line is given inline. The
 sentences in §3.1, §3.3, §3.4 and §3.6 were produced by **running the real functions that
 build them**, so the wording is the code's and not a paraphrase.
+
+**Four of the five outage rows in §3.5(b) were measured, not reasoned about.** A private
+Redis was stopped and restarted under the shipped `SessionGatedSink`, `AssignmentListener`,
+`EventCommitter` and `SessionManager`, against a real migrated Postgres, once per row. The
+verdicts in that table are the real `CommitResult.status` values and the real session
+counters: `committed` for a load already open and for one spanning the outage, `shadow` for
+one started by hand during it, `refused` for one ended during it. Recovery was measured too —
+`AssignmentListener.current` reading the open load back out of Postgres is what makes the
+worker restart the remedy. `backend/tests/test_troubleshooting_guide.py` holds those rows as
+assertions, so a change to the counting path that makes one of them untrue fails a test
+rather than misinforming somebody during an incident.
+
+**`NOT VERIFIED: the automatic-start row of that table.`** That a truck arriving during the
+outage opens no load at all is read from the session-manager loop, not run: the loop takes
+its observations from Redis and ticks the lifecycle *after* that read
+(`backend/app/services/session_manager_main.py:78-99`), so a failing read skips the tick in
+the same iteration and no coordinator ever sees the truck. The reasoning is short and the
+code is short, and it is still reasoning. The consequence for the operator — an unassigned
+worker shadowing every count — is the row that *was* measured.
+
+**`NOT VERIFIED: the screen readings in that table.`** `0 sacks so far`, the `No count yet`
+pill and the absent `waiting for a truck` row are read from the render path and from the
+frontend tests, under the same no-browser limitation as everything else here. What was
+measured is what the *counts* do; what an operator sees was traced, not observed.
 
 **BLOCKED CAPABILITY: no browser.** No screen in this product was loaded and looked at while
 writing this. The rendering claims rest on reading the render path plus the existing tests in
