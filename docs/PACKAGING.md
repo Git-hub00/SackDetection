@@ -29,11 +29,18 @@ dist/sackcount-<version>/          the bundle, as a directory
 dist/sackcount-<version>.tar.gz    the same thing, as one file to move
 ```
 
-### Measured, on this repository, at commits `38e8316` and `5ee94ba`
+### Measured, on this repository, at commit `9307504`
 
-Re-measured at `5ee94ba` and unchanged, because the commits between the two edited existing
-files rather than adding any. `backend/tests/test_packaging.py` asserts the bundle row of
-this table against a really-built bundle, so it cannot drift quietly either way.
+Re-measured every round, and the checkout row does move: it was 9,122 files at `778e37e`
+and is 9,123 here, because this round added `programs/sack-detection/solution-notes/SAC-99.md`.
+That row describes the tree the script is packaging, which is the branch — a re-derivation
+against `origin/main` gives 9,118 / 551.58 MiB, and 9,118 + 5 added files = 9,123. Both
+numbers are right about different trees, so this one names its commit.
+
+`backend/tests/test_packaging.py` asserts the **bundle** row of this table against a
+really-built bundle, so that row cannot drift quietly. The others are measured here and
+dated; figures are to a tenth of a MiB, which is the precision that survives an edit to
+this document.
 
 The bundle row counts **everything in the bundle**, `MANIFEST.txt` included. The script's
 own run prints `189 files, 203.2 MB` a line earlier, which is the same bundle measured
@@ -47,10 +54,10 @@ print `203.2`. A reader who saw `203.2` twice was being told to expect something
 
 | | files | size |
 |---|---:|---:|
-| The git checkout | 9,122 | 551.7 MB |
+| The git checkout | 9,123 | 551.8 MB |
 | **The bundle** | **190** | **203.2 MB** |
-| — as `.tar.gz` | 1 | 169.1 MB |
-| Left out | 8,934 | 348.6 MB |
+| — as `.tar.gz` | 1 | 169.2 MB |
+| Left out | 8,935 | 348.6 MB |
 | — of which `training/` | 8,818 | 346.4 MB |
 
 `training/` is 63% of the bytes and 97% of the files, and a deployment never touches it.
