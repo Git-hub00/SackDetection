@@ -54,6 +54,24 @@ MediaMTX with no config runs on its built-in defaults, and those defaults are
 one port this stack publishes to the internet, in front of a system with no login of its
 own (BRD C6, R-06).
 
+**What that directory then did depended on the Docker version, and this note used to
+state the worse outcome unconditionally.** Corrected, with what was actually measured:
+
+| Docker / runc | `docker run` with a directory over the image's `/mediamtx.yml` | Outcome |
+|---|---|---|
+| **29.3.1** (measured here) | **exit 125**, `runc create failed: ... not a directory: Are you trying to mount a directory onto a file` | container never starts — fail-closed, crash-loop |
+| runtimes that permit a directory over a file | container starts, MediaMTX finds no usable config | **anonymous publishing** — the breach |
+
+The directory fabrication is version-independent; its *consequence* is not. On Docker
+29.3.1 the directory route is not exploitable, so an operator on a current Docker was
+never reachable **by that path**. Two things are still true and are why this shipped:
+the pilot VM's Docker version at the time was not 29.3.1 and was not recorded, and the
+route that does **not** depend on any Docker version is the one below — a config file
+that exists and carries no credentials. `ops/phone-over-internet.md` and the
+`docker-compose.yml` comment already said "depending on the Docker version"; this page
+did not, and a release note that overstates a breach is as unusable as one that
+understates it.
+
 Two documented paths reached it, both measured on a clean archive of `2d96fc7`:
 
 | | Placeholder path | Real-password path |
@@ -101,6 +119,56 @@ The precondition is the file, because the file is what matters:
 Measured after the change: the real-password path is exit **3** where it was exit 0, and
 `docker compose --profile ingest up mediamtx` with the file absent leaves the container
 exiting 1 in a restart loop with nothing ever listening on 1935.
+
+### And then the same defect again, one level in
+
+Review of the change above found that **"the file exists" was still the wrong
+precondition**, and that the fix had taken the shape of the thing it was fixing.
+
+A config that declares `phone/live` and carries **no `authInternalUsers` block at all**
+passed every check and printed *"Port 1935 will start with the credentials in
+ops/mediamtx.yml."* There were no credentials in it. Measured against
+`bluenviron/mediamtx:1.9.3`: with that key absent MediaMTX does **not** fail closed — it
+falls back to a built-in `user: any` + `publish` default, and an `ffmpeg` publish carrying
+no credentials is accepted (`is publishing to path 'phone/live'`). A hand-edit, a restored
+backup, or a copy of a pre-1.x template all land there, and unlike the directory route
+this one **does not depend on the Docker version**.
+
+The message was the worse half. A gate that stays quiet leaves you where you were; a gate
+that states a protection you do not have spends the trust you would have used to look.
+
+**What the check is now.** Not "does the file exist", and not "does the file contain the
+string `authInternalUsers`" — that would have been the next false guard, because **every
+correct config contains `user: any`**: the camera worker reads the stream back over the
+unpublished port 8554 and is anonymous on purpose. The question is scoped to the action.
+For every path the config declares, is there a `publish` grant, and does it require a
+credential?
+
+| config shape | anonymous publish (measured) | preflight |
+|---|---|---|
+| full render | refused | **exit 0** |
+| no `authInternalUsers` key | **accepted** | exit 3 |
+| `authInternalUsers:` present but empty | refused (deny-all) | exit 3 |
+| `--open` render (`user: any` + publish) | accepted, by design | exit 3, or **0** with `INGEST_ALLOW_ANONYMOUS=1` |
+| empty file | refused (`path ... is not configured`) | exit 3 |
+| unparseable YAML | — | exit 3 |
+
+`--open` is a supported mode whose control is the firewall rather than the config, and
+**nothing in the file distinguishes a deliberate `--open` render from a config that lost
+its credentials** — so the script refuses both and only the operator can say which it is,
+with `INGEST_ALLOW_ANONYMOUS=1`. Turning a silent state into a stated one is the point.
+
+**What it still cannot tell you, now said out loud in the passing message.** MediaMTX also
+takes configuration from its environment, and the environment wins: measured, adding
+`MTX_AUTHINTERNALUSERS_0_USER=any` to a container running the fully authenticated config
+makes an anonymous publish succeed. The preflight reads a **file**. A new test asserts that
+the `mediamtx` service passes no `MTX_AUTH*` variable, which covers the half the preflight
+cannot see; nothing covers a change made between that exit and the container start.
+
+The check parses the config with a real YAML parser and **refuses anything it cannot read
+as authenticated** — including a host with no PyYAML, where the answer is unknown rather
+than fine. It does not enumerate bad configs, it requires a good one, which is what stops
+the next unanticipated shape becoming the third round of this.
 
 ### If your tree already has the directory
 

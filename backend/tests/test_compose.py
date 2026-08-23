@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import re
+import shutil
+import subprocess
 from pathlib import Path
 
 import yaml
@@ -13,6 +16,7 @@ from tests.ingestutil import (
     live_env,
     preflight,
     render,
+    render_ok,
     template_text,
 )
 
@@ -32,6 +36,110 @@ BACKEND_SERVICES = {
 
 def _compose() -> dict:
     return yaml.safe_load((REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8"))
+
+
+def is_gitignored(relative: str) -> bool:
+    """Does git ignore this path? Asked of GIT, not of `.gitignore`'s text.
+
+    `(REPO_ROOT / ".gitignore").read_text().split()` was the old way and it is wrong in
+    both directions. `.gitignore` here carries long prose comments explaining each rule,
+    and `.split()` returns every WORD of them — the sentence "models/ carries the shipped
+    detectors" contributes the token `models/`, so the mounted-and-committed `models`
+    directory read as ignored the moment the comparison stopped being exact-match. It
+    also misses every real pattern that is not a bare literal: `/data/`, `*.onnx`,
+    negations like `!models/*.onnx`, and directory-only semantics.
+
+    `git check-ignore` applies the actual rules, negations included. Exit 0 = ignored,
+    1 = not ignored.
+
+    BOTH the bare name and the trailing-slash form are asked, because a directory-only
+    pattern is only recognised as one when git can tell the path is a directory. The
+    media root is the case that matters: `.gitignore:83` is `/data/`, the directory does
+    not exist on a fresh checkout, and `git check-ignore data` therefore says NOT ignored
+    while `git check-ignore data/` says ignored. For this rule the honest reading is "git
+    would ignore this under either interpretation" — a source that is ignored as a
+    directory is exactly the case Docker fabricates.
+    """
+    for candidate in (relative, relative.rstrip("/") + "/"):
+        done = subprocess.run(  # noqa: S603
+            ["git", "check-ignore", "-q", "--", candidate],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            check=False,
+        )
+        assert done.returncode in (0, 1), (
+            f"git check-ignore failed for {candidate!r}: rc={done.returncode} "
+            f"{done.stderr.decode(errors='replace')}"
+        )
+        if done.returncode == 0:
+            return True
+    return False
+
+
+#: `${NAME}`, `${NAME:-default}` or `${NAME:?message}` occupying a whole string.
+_INTERPOLATION = re.compile(r"^\$\{([A-Za-z_][A-Za-z0-9_]*)(?:(:-|:\?)(.*))?\}$", re.DOTALL)
+
+
+def mount_host_source(entry: object) -> str | None:
+    """The HOST side of one compose `volumes:` entry, as a FRESH CHECKOUT would see it.
+
+    Split out as a named function with its own tests because two separate defects lived
+    in the three lines this replaces, and neither was reachable by any test of
+    `docker-compose.yml` as it happens to be written today:
+
+      * the long (mapping) form was handled by an `isinstance(mount, dict)` branch that
+        no mount in the file uses, so the branch was DEAD — a mutation that broke it
+        could not fail anything. It is supported here on purpose, because compose accepts
+        it and the next person to add a mount may well use it, and it is covered by
+        `TestMountHostSource` rather than by hoping the file changes shape.
+      * `str(...).split(":")[0]` cut `${MEDIA_ROOT:-./data}` at the colon INSIDE the
+        interpolation and produced `${MEDIA_ROOT`, which then matched nothing and was
+        dropped.
+
+    Returns None for a named volume (`pgdata:/var/lib/...`) and for a source this cannot
+    resolve, so a caller sweeping for host paths does not treat either as one. A
+    `${VAR:?...}` source is unresolvable by construction: a fresh checkout has no value
+    for it, which is the whole point of `:?`.
+    """
+    if isinstance(entry, dict):
+        if str(entry.get("type", "bind")) != "bind":
+            return None
+        raw = str(entry.get("source", ""))
+    else:
+        text = str(entry)
+        # The first `:` that is NOT inside a `${...}` interpolation ends the host part.
+        depth = 0
+        cut = len(text)
+        index = 0
+        while index < len(text):
+            if text.startswith("${", index):
+                depth += 1
+                index += 2
+                continue
+            char = text[index]
+            if char == "}" and depth:
+                depth -= 1
+            elif char == ":" and not depth:
+                cut = index
+                break
+            index += 1
+        raw = text[:cut]
+
+    if not raw:
+        return None
+    matched = _INTERPOLATION.match(raw)
+    if matched is not None:
+        # `${VAR:-default}` -> the default, which is what a host with no .env gets.
+        if matched.group(2) == ":-":
+            raw = matched.group(3)
+        else:
+            return None
+    if not raw:
+        return None
+    # A named volume has no path separator and no leading dot; `./x`, `/x`, `../x` do.
+    if not raw.startswith((".", "/")):
+        return None
+    return raw
 
 
 def test_all_tdd_services_present() -> None:
@@ -929,6 +1037,37 @@ class TestTheIngestConfigIsARealPrecondition:
             f"the config argument {named} is not under any mount: {targets}"
         )
 
+    def test_mediamtx_is_passed_no_auth_setting_in_its_environment(self) -> None:
+        """The other door into the same room, and the limit on what the preflight can
+        promise.
+
+        MEASURED: a container running the fully authenticated `ops/mediamtx.yml`, started
+        with `MTX_AUTHINTERNALUSERS_0_USER=any` and
+        `MTX_AUTHINTERNALUSERS_0_PERMISSIONS_0_ACTION=publish` in its environment, accepts
+        an ANONYMOUS publish — `is publishing to path 'phone/live'`. MediaMTX takes
+        configuration from the environment as well as the file, and the environment wins.
+
+        So `ops/preflight-ingest.sh` reading the config file can never certify the running
+        server; it says so in its own pass message. This test covers the half the preflight
+        cannot: compose must not hand MediaMTX an auth setting that silently overrides the
+        file the preflight just checked.
+
+        `MTX_PUBLISH_USER` / `MTX_PUBLISH_PASS` are present and are NOT such settings —
+        no `publishUser`/`publishPass` parameter exists in MediaMTX 1.x, which is the
+        whole reason the password is substituted into the YAML. Measured: MediaMTX 1.9.3
+        starts normally with both set and ignores them. They are here as a compose-level
+        `:?` precondition on `.env`, nothing more.
+        """
+        env = self._mediamtx().get("environment", {}) or {}
+        keys = list(env) if isinstance(env, dict) else [str(e).split("=")[0] for e in env]
+        for key in keys:
+            assert not key.upper().startswith("MTX_AUTH"), (
+                f"mediamtx is passed {key} in its environment. MediaMTX reads "
+                "configuration from the environment and the environment OVERRIDES the "
+                "config file, so this silently replaces the publish authentication that "
+                "ops/preflight-ingest.sh just verified in ops/mediamtx.yml"
+            )
+
     def test_the_generator_still_writes_the_file_compose_reads(self, tmp_path: Path) -> None:
         """The two halves have to agree. A fix that moved the mount without moving the
         generator's output — or the reverse — reads as correct in either file alone and
@@ -981,12 +1120,86 @@ class TestTheIngestConfigIsARealPrecondition:
     # ── The other shapes of "the file is there and still wrong" ─────────────────────
 
     def test_an_empty_config_is_refused(self, tmp_path: Path) -> None:
-        """Measured against a real container: MediaMTX accepts an empty YAML, logs
-        `configuration loaded`, and runs on every built-in default it has. So an
-        interrupted render is not nearly-right, it is the whole control missing while
-        the log reads as success."""
+        """Still refused — but NOT for the reason this test and two shipped messages used
+        to give.
+
+        The claim was that MediaMTX runs an empty config on built-in defaults "which allow
+        anonymous publishing". MEASURED against bluenviron/mediamtx:1.9.3, publishing to
+        `phone/live` with and without credentials, using the server log as the oracle:
+        BOTH are refused, with `closed: path 'phone/live' is not configured` (ffmpeg exits
+        187). An empty config declares no paths, and MediaMTX will not accept a stream on
+        a path nobody configured. Empty is FAIL-CLOSED.
+
+        It is still a refusal because no video can ever arrive, which is its own silent
+        wrong answer: the port listens, the log says `configuration loaded`, and the count
+        is simply absent. But the reason had to be corrected — an alarming wrong reason is
+        still a wrong reason, and it is the one an operator triages from.
+        """
         result = preflight(tmp_path, config_kind="empty", env=live_env())
         assert result.refused, result.output
+        lowered = result.output.lower()
+        assert "not configured" in lowered or "declares no paths" in lowered, (
+            "the empty-config refusal does not say what actually happens (every publish "
+            f"refused as an unconfigured path):\n{result.output}"
+        )
+        assert "anonymous" not in lowered, (
+            "the empty-config refusal claims anonymous publishing again. Measured: every "
+            f"publish to an empty config is refused, not accepted:\n{result.output}"
+        )
+
+    def test_neither_shipped_script_says_an_empty_config_allows_anonymous_publishing(
+        self,
+    ) -> None:
+        """The two messages F3 named, pinned in both scripts.
+
+        `ops/preflight-ingest.sh` and `ops/check-ingest.ps1` each told the operator that an
+        empty `ops/mediamtx.yml` would leave MediaMTX "running on defaults which allow
+        anonymous publishing". Measured across five config shapes: an empty config refuses
+        every publish. These wrong in the frightening direction rather than the
+        comfortable one, which is why they survived review — but a security tool whose
+        stated cause is wrong cannot be calibrated against, and the next person to read it
+        goes hunting for a breach that is not there.
+
+        The shell script's half is covered behaviourally by
+        `test_an_empty_config_is_refused`, which RUNS it and reads the message it prints.
+        This covers `ops/check-ingest.ps1`, which cannot be run here, by extracting the
+        one branch in question rather than scanning the whole file — the file legitimately
+        discusses anonymous publishing elsewhere, and the header legitimately says
+        `empty IP list` about MediaMTX's defaults, so a whole-file keyword scan reports
+        both as violations.
+        """
+        script = (REPO_ROOT / "ops" / "check-ingest.ps1").read_text(encoding="utf-8")
+        marker = ".Length -eq 0"
+        start = script.find(marker)
+        assert start != -1, (
+            "ops/check-ingest.ps1 no longer has a zero-length branch for "
+            "ops\\mediamtx.yml; if that check was removed on purpose this test needs "
+            "rewriting, and if it was removed by accident the empty case is now silent"
+        )
+        # The branch runs to the next `} else`/`} elseif` at the same level.
+        rest = script[start:]
+        end = len(rest)
+        for terminator in ("\n} else", "\n} elseif"):
+            found = rest.find(terminator)
+            if found != -1:
+                end = min(end, found)
+        # Comments excluded, for the same reason as in the shell script: the corrected
+        # comment quotes the sentence it replaced, and recording "this used to claim X,
+        # and X is false" is the most useful thing it can say. What must not come back is
+        # the message the OPERATOR is shown.
+        branch = "\n".join(
+            line for line in rest[:end].splitlines() if not line.strip().startswith("#")
+        )
+        assert "anonymous" not in branch.lower(), (
+            "the EMPTY-config branch of ops/check-ingest.ps1 still tells the operator "
+            "anonymous publishing. Measured against mediamtx:1.9.3: an empty config "
+            "declares no paths and every publish is refused with 'path ... is not "
+            f"configured'.\n{branch}"
+        )
+        assert "not configured" in branch.lower(), (
+            "the EMPTY-config branch does not tell the operator what actually happens "
+            f"(every publish refused as an unconfigured path):\n{branch}"
+        )
 
     def test_an_unrendered_template_is_refused(self, tmp_path: Path) -> None:
         """A file copied from the template rather than rendered from it makes the
@@ -994,6 +1207,343 @@ class TestTheIngestConfigIsARealPrecondition:
         result = preflight(tmp_path, config=template_text(), env=live_env())
         assert result.refused, result.output
         assert "__PUBLISH_" in result.output, result.output
+
+    # ── The config exists, is well-formed, and STILL SETS NO PASSWORD ───────────────
+    #
+    # The second round of SAC-93. "The file exists" was the first fix and it let through
+    # the case below with exit 0 and the words "Port 1935 will start with the credentials
+    # in ops/mediamtx.yml" — a config with no credentials in it at all.
+    #
+    # Every expectation in this section was MEASURED against bluenviron/mediamtx:1.9.3
+    # before it was asserted, by starting the server on a loopback port with that exact
+    # config and publishing to it with ffmpeg. The oracle is the SERVER LOG line
+    # `is publishing to path`, and not ffmpeg's exit code: ffmpeg exits 0 on a publish the
+    # server refused at the auth layer, so an ffmpeg-only test of this would have
+    # concluded that authentication does not work at all.
+    #
+    #   config shape                     anonymous publish   credentialled publish
+    #   ------------------------------   -----------------   ---------------------
+    #   full render (authenticated)      REFUSED             accepted
+    #   no authInternalUsers key         ACCEPTED  <- gap    accepted
+    #   authInternalUsers: (empty)       refused             refused
+    #   --open render (user: any)        accepted            accepted
+    #   empty file                       refused             refused
+
+    #: A config that declares a path and carries no auth block whatsoever. Well-formed
+    #: YAML, plausible, and MediaMTX serves it with `user: any` + publish.
+    NO_AUTH_CONFIG = (
+        "logLevel: info\nrtmp: yes\nrtmpAddress: :1935\n"
+        "pathDefaults:\n  source: publisher\npaths:\n  phone/live:\n"
+    )
+
+    def test_a_config_that_sets_no_publish_password_is_refused(self, tmp_path: Path) -> None:
+        """THE F1 CASE, and the reason this section exists.
+
+        Measured: mediamtx:1.9.3 given this config logs `is publishing to path
+        'phone/live'` for an ffmpeg publish carrying NO credentials. With the
+        `authInternalUsers` key absent MediaMTX does not fail closed — it falls back to a
+        built-in default of `user: any` with a `publish` permission and an empty IP list.
+
+        Before this check the preflight exited 0 here and printed "Port 1935 will start
+        with the credentials in ops/mediamtx.yml", which is the defect this whole ticket
+        is about wearing the fix's clothes: a stated protection that is not there.
+        """
+        result = preflight(tmp_path, config=self.NO_AUTH_CONFIG, env=live_env())
+        assert result.refused, (
+            "a config that sets no publish password at all was accepted, and the port "
+            f"would have started on MediaMTX's anonymous defaults:\n{result.output}"
+        )
+        # The MESSAGE is asserted, not only the exit code, and that is deliberate.
+        # Removing this branch is an EQUIVALENT MUTANT on exit code alone: the
+        # "no authenticated publisher for a declared path" check downstream also refuses
+        # this config, so the gate stays shut either way. What changes is what the
+        # operator is told — "no authInternalUsers block" points at the missing block,
+        # while "no authenticated publisher" reads like a permissions typo. This ticket is
+        # about a message that misdirected, so the messages are part of the contract.
+        assert "authInternalUsers" in result.output, (
+            "the refusal does not name the missing authInternalUsers block, so it "
+            "describes a symptom rather than the cause the operator has to fix:\n"
+            f"{result.output}"
+        )
+
+    def test_stripping_the_auth_block_out_of_a_real_render_is_refused(self, tmp_path: Path) -> None:
+        """The same gap by the route an operator actually travels.
+
+        Not a hand-built fixture: take the file the generator produces and delete the
+        block a hand-edit, a partial backup restore, or a copy of a pre-1.x template
+        would have lost. Everything else about the file stays exactly right, which is
+        what makes it dangerous — it reads as complete.
+        """
+        good = default_render(tmp_path / "render")
+        lines = good.text.splitlines(keepends=True)
+        kept, dropping = [], False
+        for line in lines:
+            if line.startswith("authInternalUsers:"):
+                dropping = True
+                continue
+            if dropping and (line.startswith((" ", "\t", "#")) or not line.strip()):
+                continue
+            dropping = False
+            kept.append(line)
+        stripped = "".join(kept)
+        # Asserted against the PARSED document, not the text: the file's own header
+        # comment discusses `authInternalUsers`, so a substring test would fail on prose
+        # while the key was genuinely gone — and would pass if the key survived inside a
+        # differently-worded comment. The parse is the thing MediaMTX and the preflight
+        # both act on.
+        parsed = yaml.safe_load(stripped)
+        assert "authInternalUsers" not in parsed, sorted(parsed)
+        assert "phone/live" in parsed["paths"], (
+            "the surgery removed the declared path too, so this is the empty-config case "
+            "and not the case this test claims to cover"
+        )
+
+        result = preflight(tmp_path / "check", config=stripped, env=live_env())
+        assert result.refused, (
+            f"a real render with its auth block deleted was accepted:\n{result.output}"
+        )
+
+    def test_the_camera_workers_anonymous_read_entry_is_not_read_as_anonymous_publish(
+        self, tmp_path: Path
+    ) -> None:
+        """Why "does the file contain `user: any`?" is the WRONG check, and would have
+        been a second false guard rather than a fix.
+
+        EVERY correct render contains `user: any` — the camera worker, which reads the
+        stream back over port 8554 and is anonymous on purpose because the alternative is
+        a second password inside a stream URL that the dashboard displays. A string test
+        for `user: any` would refuse every correct config; a string test for
+        `authInternalUsers` would accept the `--open` one. The question is scoped to the
+        ACTION, so the correct render has to pass with that entry present.
+        """
+        good = default_render(tmp_path / "render")
+        assert "user: any" in good.text, (
+            "the render no longer has the anonymous reader this test is about; if that "
+            "changed on purpose, this test needs rewriting rather than deleting"
+        )
+        result = preflight(tmp_path / "check", config=good.text, env=live_env())
+        assert result.returncode == 0, (
+            "the anonymous READ entry was read as an anonymous publish grant, so a "
+            f"correct config is refused:\n{result.output}"
+        )
+
+    def test_an_open_render_is_refused_until_it_is_acknowledged(self, tmp_path: Path) -> None:
+        """`--open` is a supported mode and also indistinguishable, in the file, from a
+        config that lost its credentials. So the file cannot decide it and the operator
+        has to: refused by default, accepted with INGEST_ALLOW_ANONYMOUS=1.
+
+        Measured: the `--open` render accepts an anonymous ffmpeg publish. That is the
+        documented intent — its control is the firewall — but nothing in the config says
+        whether that was chosen or lost, and silently passing it is what the last version
+        of this script did for every credential-less config.
+        """
+        opened = render_ok(tmp_path / "render", live_env(), "--open")
+        assert "user: any" in opened.text
+
+        refused = preflight(tmp_path / "refuse", config=opened.text, env=live_env())
+        assert refused.refused, (
+            f"anonymous publishing was accepted with no acknowledgement:\n{refused.output}"
+        )
+        # As above: dropping this branch leaves the gate shut via the declared-path check,
+        # so only the message distinguishes them — and "anonymous publishing is enabled"
+        # is the sentence that tells the operator whether to fix the config or the
+        # firewall.
+        assert "ANONYMOUS" in refused.output, (
+            "the refusal does not say that the config allows anonymous publishing, which "
+            "is the one fact that decides what the operator does next:\n"
+            f"{refused.output}"
+        )
+
+        allowed = preflight(
+            tmp_path / "allow",
+            config=opened.text,
+            env=live_env(),
+            extra_env={"INGEST_ALLOW_ANONYMOUS": "1"},
+        )
+        assert allowed.returncode == 0, (
+            "a deliberate --open render cannot be deployed even when acknowledged, which "
+            f"makes the gate one an operator has to route around:\n{allowed.output}"
+        )
+        assert "ANONYMOUS" in allowed.output, (
+            "the acknowledged run does not say that anonymous publishing is on. An "
+            "acknowledged risk that prints like a clean pass is not acknowledged:\n"
+            f"{allowed.output}"
+        )
+
+    def test_the_acknowledgement_does_not_excuse_a_missing_config(self, tmp_path: Path) -> None:
+        """The acknowledgement is scoped to "anonymous is deliberate" and must not become
+        a blanket --force. A missing config is still a missing config."""
+        result = preflight(
+            tmp_path,
+            config_kind="absent",
+            env=live_env(),
+            extra_env={"INGEST_ALLOW_ANONYMOUS": "1"},
+        )
+        assert result.refused, result.output
+        assert "does not exist" in result.output, (
+            "an absent config acknowledged as anonymous is refused, but for the wrong "
+            "stated reason — the message has to say the file is missing, not that it is "
+            f"empty:\n{result.output}"
+        )
+
+    def test_a_publish_grant_with_an_empty_password_is_refused(self, tmp_path: Path) -> None:
+        """A named user with no password. The user name is rendered into this file and
+        printed by ops/check-ingest.ps1, so it is not a secret."""
+        config = (
+            "authMethod: internal\n"
+            "authInternalUsers:\n"
+            "  - user: phone\n"
+            "    pass:\n"
+            "    permissions:\n"
+            "      - action: publish\n"
+            "        path: phone/live\n"
+            "paths:\n  phone/live:\n"
+        )
+        result = preflight(tmp_path, config=config, env=live_env())
+        assert result.refused, result.output
+        assert "EMPTY" in result.output, (
+            "the refusal does not say the password is empty. Without this the branch is "
+            "an equivalent mutant of the declared-path check and the operator is sent "
+            f"looking for a missing permission instead of a missing password:\n{result.output}"
+        )
+
+    def test_a_declared_path_nobody_may_publish_to_is_refused(self, tmp_path: Path) -> None:
+        """Not a security hole — MediaMTX refuses the publish — but a config that cannot
+        work, and the failure it produces is the silent kind: the publisher is refused,
+        the camera row goes offline, and the count is simply absent."""
+        config = (
+            "authMethod: internal\n"
+            "authInternalUsers:\n"
+            "  - user: phone\n"
+            "    pass: aVeryLongRandomPass\n"
+            "    permissions:\n"
+            "      - action: publish\n"
+            "        path: phone/live\n"
+            "paths:\n  phone/live:\n  cam2/live:\n"
+        )
+        result = preflight(tmp_path, config=config, env=live_env())
+        assert result.refused, (
+            f"cam2/live has no publisher and the config was accepted:\n{result.output}"
+        )
+        assert "cam2/live" in result.output, (
+            f"the refusal does not name the path that has no publisher:\n{result.output}"
+        )
+
+    def test_a_wildcard_publish_grant_covers_the_declared_paths(self, tmp_path: Path) -> None:
+        """A permission with no `path` means all paths in MediaMTX. The check must credit
+        that rather than demanding a literal per-path entry, or it refuses a config that
+        is genuinely authenticated — and a gate that refuses correct input gets removed.
+        """
+        config = (
+            "authMethod: internal\n"
+            "authInternalUsers:\n"
+            "  - user: phone\n"
+            "    pass: aVeryLongRandomPass\n"
+            "    permissions:\n"
+            "      - action: publish\n"
+            "paths:\n  phone/live:\n  cam2/live:\n"
+        )
+        result = preflight(tmp_path, config=config, env=live_env())
+        assert result.returncode == 0, result.output
+
+    def test_a_config_that_cannot_be_parsed_is_refused_not_assumed_safe(
+        self, tmp_path: Path
+    ) -> None:
+        """Fail closed. This is the property that stops the check being defeated by the
+        next config shape nobody thought of: it does not enumerate bad configs, it
+        requires a good one, so anything unreadable is a refusal."""
+        result = preflight(tmp_path, config="authInternalUsers: [oh: no: yes\n", env=live_env())
+        assert result.refused, (
+            f"unparseable YAML was treated as an authenticated config:\n{result.output}"
+        )
+
+    def test_a_host_that_cannot_parse_the_config_is_refused_not_waved_through(
+        self, tmp_path: Path
+    ) -> None:
+        """The fail-open case, and the one that needed a built PATH to reach at all.
+
+        The auth check needs python3 with PyYAML. On a host that has neither, the answer to
+        "does this config require a password" is UNKNOWN — and the entire lesson of this
+        ticket is that unknown must not print as fine. So it refuses, and names the
+        install.
+
+        `python3` is present at both `/usr/bin` and `/usr/local/bin` here, so the branch is
+        unreachable under the normal test PATH: a mutation that turned this refusal into a
+        pass survived the suite because nothing could execute it. The PATH below carries
+        the utilities the script needs and no `python3`, which is what a minimal deploy
+        host looks like.
+        """
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir(parents=True)
+        # `bash` included because the helper invokes the script as `bash <path>` and that
+        # is resolved through this PATH too.
+        for tool in ("bash", "grep", "sed", "awk", "stat", "tr", "cat", "rm", "env", "dirname"):
+            found = shutil.which(tool)
+            if found:
+                (bin_dir / tool).symlink_to(found)
+        assert shutil.which("python3", path=str(bin_dir)) is None, (
+            "the constructed PATH still has a python3 on it, so this test cannot reach "
+            "the branch it is about"
+        )
+
+        good = default_render(tmp_path / "render")
+        result = preflight(
+            tmp_path / "check",
+            config=good.text,
+            env=live_env(),
+            extra_env={"PATH": str(bin_dir)},
+        )
+        assert result.refused, (
+            "with no YAML parser available the preflight reported success. It cannot know "
+            "whether the config requires a publish password, and 'unverified' printing as "
+            f"'safe' is the defect this whole ticket is about:\n{result.output}"
+        )
+        assert "PyYAML" in result.output, (
+            f"the refusal does not name what to install to fix it:\n{result.output}"
+        )
+
+    def test_an_external_auth_method_is_not_certified_by_this_script(self, tmp_path: Path) -> None:
+        """`authMethod: http` moves the decision to a service this script cannot see. The
+        honest answer is "I cannot tell you", and the honest exit code for a gate that
+        cannot tell you is a refusal — with the acknowledgement available for the operator
+        who has checked the authoriser themselves."""
+        config = (
+            "authMethod: http\nauthHTTPAddress: http://authserver/auth\npaths:\n  phone/live:\n"
+        )
+        result = preflight(tmp_path, config=config, env=live_env())
+        assert result.refused, result.output
+        assert "authMethod" in result.output, result.output
+
+    def test_the_pass_message_does_not_claim_credentials_it_did_not_check(self) -> None:
+        """The exact sentence that shipped over the gap, pinned as text because the defect
+        WAS the text. It said "Port 1935 will start with the credentials in
+        ops/mediamtx.yml" while the config it had just approved contained none."""
+        script = (REPO_ROOT / "ops" / "preflight-ingest.sh").read_text(encoding="utf-8")
+        # COMMENTS ARE EXCLUDED ON PURPOSE. The header quotes the sentence it removed,
+        # because "this used to claim X and X was false" is the most useful thing that
+        # file can tell the next reader. What must not come back is the script PRINTING
+        # it, so only executable lines are searched.
+        code = "\n".join(line for line in script.splitlines() if not line.lstrip().startswith("#"))
+        assert "will start with the credentials in" not in code, (
+            "the preflight again asserts that the port starts with credentials. It reads "
+            "the config file; it cannot see the container's environment, and the "
+            "environment overrides the file"
+        )
+
+    def test_the_pass_message_states_what_it_did_not_verify(self, tmp_path: Path) -> None:
+        """MEASURED: adding MTX_AUTHINTERNALUSERS_0_USER=any to a container running the
+        fully authenticated config makes an anonymous publish succeed. So a clean pass here
+        is a statement about a FILE, and it has to say so — an operator who reads it as a
+        statement about the running server has been misled by a security gate.
+        """
+        good = default_render(tmp_path / "render")
+        result = preflight(tmp_path / "check", config=good.text, env=live_env())
+        assert result.returncode == 0, result.output
+        lowered = result.output.lower()
+        assert "environment" in lowered, (
+            "the pass message does not mention that MediaMTX also takes configuration "
+            f"from its environment, and that the environment wins:\n{result.output}"
+        )
 
     # ── Placeholder refusal, independent of the file ────────────────────────────────
 
@@ -1015,12 +1565,45 @@ class TestTheIngestConfigIsARealPrecondition:
     def test_the_refusal_never_prints_the_credential(self, tmp_path: Path) -> None:
         """The message says which LINE and which KEY, never the value. A preflight that
         echoed the offending line would print a half-edited credential into a terminal,
-        a CI log, and whatever scrollback gets pasted into a ticket."""
-        secret = "NotAPlaceholderButStillSecret"
+        a CI log, and whatever scrollback gets pasted into a ticket.
+
+        THIS TEST WAS VACUOUS AND IS THE REASON THE PATTERN BELOW IS SPELLED OUT.
+
+        It used to pass `config_kind="absent"` with a non-placeholder password. Both
+        halves defeated it. The absent config short-circuits at check 1, so the `.env`
+        scan this test is about never ran; and the password contained no placeholder
+        token, so even had the scan run it would not have matched. `assert secret not in
+        output` was therefore true for two independent reasons that have nothing to do
+        with redaction — a mutation that made the scan echo the whole offending line
+        survived the entire suite.
+
+        Three assertions, copied from
+        `test_deploy_preflight.py::test_the_refusal_never_prints_the_value_it_is_complaining_about`,
+        because no two of them are sufficient:
+
+          1. the run REFUSED               — the scan reached a verdict
+          2. the KEY is named              — the scan RAN and matched this line
+          3. the VALUE is absent           — what the test is actually about
+
+        Assertion 2 is the one that makes 3 mean anything: without it, "the secret is not
+        in the output" is also what you get from output that was never produced.
+        """
+        # Contains a placeholder token, so the scan matches it, AND is recognisable in
+        # output — the same construction the deploy preflight's twin uses.
+        secret = "REPLACE_ME_BUT_ALSO_A_RECOGNISABLE_STRING"
+        good = default_render(tmp_path / "render")
         result = preflight(
-            tmp_path,
-            config_kind="absent",
+            tmp_path / "check",
+            config=good.text,
             env=f"MTX_PUBLISH_USER=phone\nMTX_PUBLISH_PASS={secret}\n",
+        )
+        assert result.refused, (
+            "a placeholder publish password was not refused, so this test is not "
+            f"exercising the .env scan at all:\n{result.output}"
+        )
+        assert "MTX_PUBLISH_PASS" in result.output, (
+            "the refusal does not name the offending key, so the .env scan did not run "
+            f"and the redaction assertion below proves nothing:\n{result.output}"
         )
         assert secret not in result.output, result.output
 
@@ -1041,7 +1624,20 @@ class TestTheIngestConfigIsARealPrecondition:
         mount happens, so it also prevents Docker silently creating a DIRECTORY named
         mediamtx.yml when the generator has not been run." That sentence is why nobody
         looked: it described a protection that did not exist, next to code that looked
-        like it."""
+        like it.
+
+        THE LITERAL-STRING VERSION OF THIS TEST WAS NOT ENOUGH, and the way it failed is
+        worth keeping in view because it is this ticket's own shape a third time. It
+        pinned two exact phrases, so it caught a verbatim revert and nothing else: any
+        REWORDING of the same false claim — the mutation that demonstrated it changed
+        "prevents Docker silently creating a DIRECTORY" to "stops Docker fabricating a
+        folder" — sailed through a green suite. A guard against one spelling of a
+        sentence is not a guard against the belief the sentence encodes.
+
+        So both halves are checked: the known phrasings stay refused, AND no comment
+        anywhere near the `:?` guards may attribute file-or-directory protection to them,
+        whatever words it uses.
+        """
         compose = (REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
         for claim in (
             "prevents Docker silently creating a DIRECTORY",
@@ -1051,6 +1647,60 @@ class TestTheIngestConfigIsARealPrecondition:
                 f"docker-compose.yml claims {claim!r} again. `:?` fires only on unset or "
                 "empty and cannot test for a file"
             )
+
+        # The property, not the wording. Any comment line that talks about the variable
+        # guards AND about the config file's existence in the same breath is making the
+        # claim that caused this ticket, however it is phrased.
+        guard_words = ("${var:?", ":?", "guard", "interpolat")
+        protect_words = ("prevent", "stop", "protect", "ensure", "guarantee", "cover")
+        object_words = ("directory", "folder", "file exist", "mediamtx.yml", "fabricat")
+        offenders = []
+        for number, line in enumerate(compose.splitlines(), start=1):
+            stripped = line.strip()
+            if not stripped.startswith("#"):
+                continue
+            lowered = stripped.lower()
+            if (
+                any(word in lowered for word in guard_words)
+                and any(word in lowered for word in protect_words)
+                and any(word in lowered for word in object_words)
+            ):
+                offenders.append(f"  {number}: {stripped}")
+        assert not offenders, (
+            "a comment in docker-compose.yml credits the `:?` variable guards with "
+            "protecting the config FILE. They fire on unset or empty and cannot test for "
+            "a file at all — that is the belief this ticket exists to remove:\n"
+            + "\n".join(offenders)
+        )
+
+    def test_the_release_note_does_not_state_the_breach_unconditionally(self) -> None:
+        """F5. `docs/release-notes.md` asserted the directory -> anonymous-publish outcome
+        with no qualifier, while `docker-compose.yml` and `ops/phone-over-internet.md` both
+        correctly called it version-dependent.
+
+        MEASURED on Docker 29.3.1: mounting a directory over the image's `/mediamtx.yml`
+        makes `docker run` exit **125** — `runc create failed: ... not a directory: Are you
+        trying to mount a directory onto a file` — and the container never starts. So on a
+        current Docker that route is fail-closed and the unconditional phrasing was
+        unsupported.
+
+        Overstating a breach is not the safe direction to be wrong in. It is how a document
+        stops being usable as evidence, and this project has already paid once for a
+        security claim nobody could reproduce.
+        """
+        notes = (REPO_ROOT / "docs" / "release-notes.md").read_text(encoding="utf-8")
+        assert "depended on the Docker version" in notes or "version-dependent" in notes, (
+            "release-notes.md does not qualify the directory-over-file outcome by Docker "
+            "version. On 29.3.1 runc refuses the mount with exit 125 and nothing starts"
+        )
+        assert "29.3.1" in notes, (
+            "release-notes.md does not say which Docker version the claim was tested on. "
+            "A version-dependent outcome with no version named is not reproducible"
+        )
+        assert "125" in notes, (
+            "release-notes.md does not record the exit code measured for the refused "
+            "directory mount"
+        )
 
     def test_local_setup_does_not_present_compose_validation_as_readiness(self) -> None:
         """`docs/LOCAL-SETUP.md` listed `docker compose --profile ingest config --quiet
@@ -1077,14 +1727,43 @@ class TestOtherSingleFileBindMounts:
 
     @staticmethod
     def _bind_mounts() -> list[tuple[str, str]]:
-        """`(service, source)` for every relative-path bind mount in the file."""
+        """`(service, source)` for every HOST-PATH bind mount in the file.
+
+        Uses `mount_host_source` so the sweep sees `${MEDIA_ROOT:-./data}` too. The
+        version of this helper that shipped in the first round of SAC-93 kept only
+        sources starting with `./`, and `${MEDIA_ROOT:-./data}` does not — so the mount
+        that four backend services share was silently absent from a sweep whose docstring
+        said "applied to all of them". A coverage gap in a security sweep reads exactly
+        like coverage.
+        """
         found = []
         for name, service in _compose()["services"].items():
             for mount in service.get("volumes", []) or []:
-                source = str(mount["source"] if isinstance(mount, dict) else mount).split(":")[0]
-                if source.startswith("./"):
+                source = mount_host_source(mount)
+                if source is not None and source.startswith("./"):
                     found.append((name, source.removeprefix("./")))
         return found
+
+    #: Bind-mount sources that are allowed to be absent on a fresh checkout, each with
+    #: the reason a fabricated empty DIRECTORY at that path is harmless. This is the
+    #: refinement the first version of the rule needed. "Is the source committed?" is not
+    #: actually the property that decides whether the SAC-93 shape bites: Docker always
+    #: fabricates a missing source as a directory, and that is only a defect when the
+    #: container expected a FILE. A media root is a directory either way, so an empty one
+    #: is exactly right — it is where clips get written, and `ops/deploy.sh` creates it
+    #: with the right owner before the first `up`.
+    #:
+    #: An entry here is a claim that has to be argued, which is the point: the next
+    #: gitignored source someone mounts has to either ship or be justified in this dict,
+    #: and a gitignored FILE mount cannot be justified at all.
+    MAY_BE_FABRICATED = {
+        "data": (
+            "the MEDIA_ROOT default. The container target /data is a DIRECTORY, so a "
+            "fabricated empty directory is the correct shape and not a wrong one; "
+            "ops/deploy.sh creates it owned by uid 10001 before the first up, because "
+            "root-owned is the failure that actually happens here."
+        ),
+    }
 
     def test_every_bind_mount_source_is_in_the_repository(self) -> None:
         """The rule, stated once and applied to all of them.
@@ -1095,6 +1774,7 @@ class TestOtherSingleFileBindMounts:
           models        (api and workers, directory)  committed — the shipped .onnx files
           ops           (mediamtx, directory)         committed
           ops/nginx.conf (frontend, SINGLE FILE)      committed, so it cannot be missing
+          data          (api and workers, directory)  gitignored, EXEMPT — see below
           ops/mediamtx.yml (mediamtx, SINGLE FILE)    WAS gitignored — the SAC-93 defect
 
         `ops/nginx.conf` is the one to watch. It has the identical shape to the defect
@@ -1104,23 +1784,144 @@ class TestOtherSingleFileBindMounts:
         API — the dashboard 404ing under a stack that reports itself healthy. That is the
         same failure as this ticket with a different blast radius, so it is covered by
         the same rule rather than left as a comment.
+
+        `data` reaches this sweep only since the `${MEDIA_ROOT:-./data}` fix; it is
+        gitignored and it is fine, for the reason recorded in `MAY_BE_FABRICATED`.
         """
-        ignored = (REPO_ROOT / ".gitignore").read_text(encoding="utf-8").split()
-        for service, source in self._bind_mounts():
-            assert source not in ignored, (
+        swept = self._bind_mounts()
+        assert swept, "the sweep found no bind mounts at all, so it is asserting nothing"
+        for service, source in swept:
+            if source in self.MAY_BE_FABRICATED:
+                continue
+            assert not is_gitignored(source), (
                 f"{service} bind-mounts {source}, which .gitignore names. It will not "
                 "exist on a fresh checkout, and Docker creates a DIRECTORY for a missing "
                 "bind-mount source — so the container gets a directory where it expected "
-                "its file (SAC-93)"
+                f"its file (SAC-93). If an empty directory is genuinely harmless at that "
+                f"path, say why in {type(self).__name__}.MAY_BE_FABRICATED"
             )
             assert (REPO_ROOT / source).exists(), (
                 f"{service} bind-mounts {source}, which is not in the repository"
+            )
+
+    def test_the_media_root_mount_is_swept_and_not_skipped(self) -> None:
+        """The regression guard for the gap itself.
+
+        `${MEDIA_ROOT:-./data}` was dropped by the old sweep, so this asserts the sweep
+        SEES it — on every service that mounts it. A sweep that silently covers less than
+        its docstring claims is the same defect as the one this ticket is about, one level
+        up: a check believed to protect something that it did not look at.
+        """
+        swept = self._bind_mounts()
+        for service in BACKEND_SERVICES:
+            assert (service, "data") in swept, (
+                f"the bind-mount sweep does not see {service}'s ${{MEDIA_ROOT:-./data}} "
+                f"mount. Swept: {sorted(swept)}"
+            )
+
+    def test_every_exemption_is_still_used(self) -> None:
+        """An exemption for a mount that no longer exists is a licence nobody revoked."""
+        sources = {source for _, source in self._bind_mounts()}
+        for exempt in self.MAY_BE_FABRICATED:
+            assert exempt in sources, (
+                f"{exempt!r} is exempted from the bind-mount rule but nothing mounts it "
+                "any more; delete the exemption"
             )
 
     def test_the_frontend_config_is_a_committed_file(self) -> None:
         """Named separately from the sweep because it is the one remaining single-file
         mount, and "it happens to be committed" is the entire reason it is safe."""
         assert (REPO_ROOT / "ops" / "nginx.conf").is_file()
+
+
+class TestIsGitignored:
+    """`is_gitignored` — because the sweep's verdict is only as good as this answer.
+
+    The specific trap: `.gitignore` in this repository is heavily commented, and reading
+    it as whitespace-separated tokens turns comment PROSE into patterns. These cases are
+    the ones that were wrong.
+    """
+
+    def test_a_committed_and_mounted_directory_is_not_ignored(self) -> None:
+        """`models/` appears inside a `.gitignore` COMMENT ("models/ carries the shipped
+        detectors so a fresh clone RUNS"). Reading the file as tokens made the mounted,
+        committed `models` directory look gitignored."""
+        assert not is_gitignored("models")
+        assert not is_gitignored("config")
+        assert not is_gitignored("ops")
+        assert not is_gitignored("ops/nginx.conf")
+
+    def test_the_negation_is_honoured(self) -> None:
+        """`*.onnx` is ignored but `!models/*.onnx` un-ignores the shipped detectors. A
+        text scan cannot represent that; git can."""
+        assert is_gitignored("some/stray.onnx")
+        assert not is_gitignored("models/coco-context-yolov8n.onnx")
+
+    def test_the_paths_this_ticket_is_about(self) -> None:
+        assert is_gitignored("ops/mediamtx.yml"), (
+            "ops/mediamtx.yml must stay gitignored — it holds the publish password"
+        )
+        assert is_gitignored("data"), "the /data/ rule should cover the media root"
+        assert is_gitignored(".env")
+
+
+class TestMountHostSource:
+    """`mount_host_source` — the parser the bind-mount sweep depends on.
+
+    Tested directly, and not only through `docker-compose.yml`, because the sweep can
+    only ever exercise the forms that file happens to use today. Both of the parser's
+    defects were invisible for exactly that reason: the mapping-form branch was dead, and
+    the interpolated source was dropped in silence. A sweep is worth no more than its
+    parser, so the parser gets its own tests and its own mutation surface.
+    """
+
+    def test_short_form_relative_path(self) -> None:
+        assert mount_host_source("./config:/srv/config:ro") == "./config"
+
+    def test_short_form_read_write(self) -> None:
+        assert mount_host_source("./models:/srv/models") == "./models"
+
+    def test_a_named_volume_is_not_a_host_path(self) -> None:
+        """`pgdata:/var/lib/postgresql/data` is a volume. Docker does not fabricate a
+        host directory for it and the SAC-93 rule does not apply."""
+        assert mount_host_source("pgdata:/var/lib/postgresql/data") is None
+        assert mount_host_source("miniodata:/data") is None
+
+    def test_interpolation_with_a_default_resolves_to_the_default(self) -> None:
+        """THE F7 CASE. A fresh checkout has no .env, so the default is what Docker uses
+        — and the colon inside `${...}` must not be read as the host/container
+        separator. `str(entry).split(':')[0]` returned `${MEDIA_ROOT` here."""
+        assert mount_host_source("${MEDIA_ROOT:-./data}:/data") == "./data"
+
+    def test_interpolation_without_a_default_is_unresolvable(self) -> None:
+        """`${VAR:?...}` has no value on a fresh checkout by design, so the sweep cannot
+        say where it points and must not guess."""
+        assert mount_host_source("${SOME_ROOT:?set it}:/data") is None
+        assert mount_host_source("${SOME_ROOT}:/data") is None
+
+    def test_long_form_mapping(self) -> None:
+        """THE M11 CASE — the branch that no mount in the file reaches. Supported, so
+        covered here rather than left as unreachable code."""
+        assert mount_host_source({"type": "bind", "source": "./ops", "target": "/ops"}) == "./ops"
+
+    def test_long_form_without_an_explicit_type_is_still_a_bind(self) -> None:
+        assert mount_host_source({"source": "./config", "target": "/srv/config"}) == "./config"
+
+    def test_long_form_volume_is_not_a_host_path(self) -> None:
+        assert (
+            mount_host_source(
+                {"type": "volume", "source": "pgdata", "target": "/var/lib/postgresql/data"}
+            )
+            is None
+        )
+
+    def test_long_form_resolves_an_interpolated_source(self) -> None:
+        assert mount_host_source({"source": "${MEDIA_ROOT:-./data}", "target": "/data"}) == "./data"
+
+    def test_an_absolute_host_path_is_a_host_path(self) -> None:
+        assert mount_host_source("/var/run/docker.sock:/var/run/docker.sock:ro") == (
+            "/var/run/docker.sock"
+        )
 
 
 class TestTheIngestSelfCheck:

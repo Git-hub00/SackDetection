@@ -196,11 +196,40 @@ Two things about this are load-bearing, and neither is enforced for you.
 
 `ops/deploy.sh` runs it for you whenever a deploy includes the ingest profile. Run it by
 hand when you are starting `mediamtx` yourself, which is what the rest of this section
-does. It checks the two things nothing else can: that `ops/mediamtx.yml` **exists and is
-a regular, non-empty file**, and that the ingest credentials in `.env` are not still
-`.env.example` placeholders. Those are independent failures — either one alone loses the
-port — and neither is visible to `docker compose config`, which reads the file and never
-looks at the host.
+does. It checks the three things nothing else can:
+
+1. `ops/mediamtx.yml` **exists and is a regular, non-empty file**.
+2. **Publishing to every path it declares requires a password.** Not "the file mentions
+   authentication" — for each declared path it looks for a `publish` grant and checks that
+   the grant needs a credential. A config that declares `phone/live` and carries no
+   `authInternalUsers` block reads as complete and, measured against mediamtx 1.9.3,
+   accepts video from anyone: with that key absent MediaMTX uses a built-in `user: any`
+   default rather than failing closed.
+3. The ingest credentials in `.env` are not still `.env.example` placeholders.
+
+Those are independent failures — any one alone loses the port — and none is visible to
+`docker compose config`, which reads the file and never looks at the host.
+
+**If you deliberately rendered an open config** with `./ops/make-ingest-config.sh --open`,
+the preflight refuses it, because nothing in the file distinguishes an `--open` render from
+a config that has lost its credentials. Say which it is:
+
+```bash
+INGEST_ALLOW_ANONYMOUS=1 ./ops/preflight-ingest.sh    # or: --allow-anonymous
+```
+
+That variable also reaches the check through `ops/deploy.sh`. It acknowledges anonymous
+publishing only — it is not a `--force`, and a missing or unreadable config is still
+refused with it set. With anonymous publishing on, **the firewall is the only control on
+port 1935**: restrict the ingest rule to the publisher's address, and re-check it whenever
+that address changes (§1).
+
+> **What the preflight does not tell you.** It reads the config **file**. MediaMTX also
+> takes configuration from its environment and the environment wins — measured, an
+> `MTX_AUTHINTERNALUSERS_0_USER=any` variable makes an anonymous publish succeed against
+> an otherwise fully authenticated config. `docker-compose.yml` passes no such variable
+> and a test asserts it stays that way, but a clean preflight is a statement about the
+> file on disk at that moment, not a certificate for the running server.
 
 **Windows:** there is no PowerShell twin of that script. Use `.\ops\check-ingest.ps1`
 (§6), which reports the same three states of `ops\mediamtx.yml` — missing, a directory,

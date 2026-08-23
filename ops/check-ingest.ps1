@@ -69,11 +69,14 @@ if (Test-Path $config -PathType Container) {
     Bad "ops\mediamtx.yml does not exist" ".\ops\make-ingest-config.ps1 -Open"
     $declared = $null
 } elseif ((Get-Item $config).Length -eq 0) {
-    # MediaMTX accepts an empty YAML, logs `configuration loaded`, and then runs on
-    # every built-in default it has — which allow ANONYMOUS publishing. So an empty
-    # file is not "nearly right", it is the whole control missing while step 4 below
-    # reports success.
-    Bad "ops\mediamtx.yml is EMPTY — MediaMTX would run on its defaults, which allow anonymous publishing" `
+    # This said "MediaMTX would run on its defaults, which allow anonymous publishing".
+    # MEASURED against bluenviron/mediamtx:1.9.3 it does not: an empty config declares no
+    # `paths`, MediaMTX logs `configuration loaded`, and then refuses EVERY publish —
+    # anonymous and credentialled alike — with `closed: path 'phone/live' is not
+    # configured`. Empty is fail-closed. It is still a stop, because no video can ever
+    # arrive, but the reason is the opposite of the one this used to give and an operator
+    # who cannot trust the reason cannot triage from it.
+    Bad "ops\mediamtx.yml is EMPTY — it declares no paths, so MediaMTX refuses every publish with 'path ... is not configured'" `
         ".\ops\make-ingest-config.ps1"
     $declared = $null
 } else {

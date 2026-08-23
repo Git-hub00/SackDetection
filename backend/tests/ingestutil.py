@@ -169,6 +169,7 @@ def preflight(
     config: str | None = None,
     config_kind: str = "file",
     env: str | None = None,
+    extra_env: dict[str, str] | None = None,
 ) -> Preflight:
     """Run the SHIPPED preflight against a tree assembled to be in one exact state.
 
@@ -185,6 +186,11 @@ def preflight(
       file       a regular file holding `config`
       directory  what Docker leaves behind when it fabricates a missing bind mount
       empty      a zero-byte file, i.e. an interrupted render
+
+    `extra_env` adds variables to the otherwise minimal environment. The script reads
+    INGEST_ALLOW_ANONYMOUS, which is the operator's acknowledgement that a
+    `make-ingest-config --open` render is deliberate; `ops/deploy.sh` runs the preflight
+    with no arguments, so an environment variable is the only channel that reaches it.
     """
     root = tmp_path / "tree"
     ops = root / "ops"
@@ -206,12 +212,14 @@ def preflight(
     if env is not None:
         (root / ".env").write_text(env, encoding="utf-8")
 
+    run_env = {"PATH": "/usr/bin:/bin:/usr/local/bin", "NO_COLOR": "1"}
+    run_env.update(extra_env or {})
     done = subprocess.run(  # noqa: S603
         ["bash", str(ops / "preflight-ingest.sh"), *args],
         capture_output=True,
         text=True,
         timeout=60,
         check=False,
-        env={"PATH": "/usr/bin:/bin:/usr/local/bin", "NO_COLOR": "1"},
+        env=run_env,
     )
     return Preflight(done.returncode, done.stdout + done.stderr, root)
