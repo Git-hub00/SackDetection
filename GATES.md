@@ -861,6 +861,80 @@ docstring counts as a code hit, so a fall from 15 to 4 is a documentation event.
 figures above were taken on `scrub-committed-credentials`, which differs from `main` only in
 `docs/` and `ops/`, so they describe `main`'s code.
 
+### Addendum, 14:20 UTC — three more findings, and a process failure worth recording
+
+Written after the entry above, because everything in it came out of a **second** pass over the
+same round rather than from the work the round set out to do. That is the pattern: each thing
+here was found by running something that was not the thing under test.
+
+**SAC-93 — the ingest server could start with no publish password.** Found by the PR #27
+review, reproduced independently on a clean `git archive` of `main`. `${VAR:?}` fires only on
+unset-or-empty, and `.env.example` ships non-empty *placeholders*, so the guard is inert on the
+documented path: Docker creates a **directory** where `ops/mediamtx.yml` should be, mediamtx
+mounts it, finds no config, and boots on built-in defaults. `ops/deploy.sh` did not close it
+either — nothing checked the file existed. R-06 means that password is the entire control on
+port 1935, which this release records as internet-facing and probed by five hosts in 24 hours.
+Fixed on `sac93-ingest-guard` (PR #29): the file's **existence** is the precondition now.
+**The audit document had filed this as a PASS**, reasoned from the presence of the `:?` syntax
+— the check-a-description-of-the-thing shape, committed inside the document written to find it.
+
+**SAC-96 — every camera's password is on screen.** The camera page renders the stored
+`stream_url` verbatim and `GET /api/cameras` returns it, so a CCTV URL's inline credentials are
+visible to anyone who reaches the dashboard. **On `main`, not introduced by any branch.** On a
+stack with no authentication of its own, that is the whole exposure.
+
+**SAC-97 — a stale image reports itself as "config invalid".** The running stack's `api` and
+`session-manager` crash-loop while `frontend`, `postgres`, `redis` and `minio` all report
+**healthy**, so the product looks alive and answers nothing. The error names
+`/srv/config/config.yaml` and two keys as `extra_forbidden`. **That file is correct** — it
+loads cleanly through the repository's own loader, and both keys are present in
+`config/config.yaml` and in `settings.py` on the current tree. The image was built 19 August
+and its settings model predates them. **Old code rejecting a correct file, and blaming the
+file.** An operator following the only diagnostic the product gives them would delete those
+keys and break the tree.
+
+Taken together with R-24, that is **four** defects in one round where a thing believed to be
+protected, or believed to be reported, was neither.
+
+### The process failure: seven agents, six killed, and what that cost
+
+Seven concurrent agents hit a session limit and six were terminated mid-run. Every piece of
+their work was recovered, and the recovery is the part worth writing down:
+
+| | state when killed | what was done |
+|---|---|---|
+| SAC-93 fix | complete, 14/14 mutations, **not pushed** | pushed intact; PR #29 opened |
+| PR #26 packaging fix | complete, mutation-verified, **not committed** | committed as `778e37e`, with the commit stating plainly that **its final whole-suite gate was never taken** |
+| PR #24 fix | **incomplete, mid-edit** | quarantined on `sac89-wip-salvage` rather than pushed onto the PR branch, because an incomplete state on a PR branch puts a broken tree in front of the next reviewer |
+| PR #22 review | had **left a mutation applied** in its worktree (`well_formed` → `accepts`) | discarded; `origin` was never affected |
+| PR #21, #28 reviews | early | nothing to save |
+
+**Three lessons, and the third is the one that generalises.** Seven was too many and four is the
+working cap. A killed agent's worktree must be triaged before it is reclaimed, not after —
+complete work pushed, incomplete work quarantined, **and mutations hunted for**, because a
+mutation left applied in a worktree is a defect waiting to be committed by whoever tidies up.
+And a salvaged commit must say what was *not* measured; the packaging commit does.
+
+**Also recorded: disk reached 3.2 GB of 252 GB free (92% used) with four agents running**, and
+was recovered by deleting a dead agent's 1.4 GB scratch directory and ten orphaned containers.
+Writable space here is a per-session allowance, so `df` reads as a nearly-empty disk that
+cannot be written to.
+
+### A diagnosis that took three attempts, two of them mine
+
+An earlier episode of *"663 errors, identically in the baseline and in the mutant"* was blamed
+first on the `-p no:randomly` flag, then — by me, while correcting that — on a tmp-directory
+race between concurrent pytest runs. **Both were wrong.** Reproduced deliberately: **663 is the
+number of tests in this suite that need a database, and 663 errors means the database is gone.**
+The signature is `psycopg.OperationalError: Connection refused`, and the cause on the settling
+run was that **the Docker daemon on the host had died** mid-run.
+
+The tmp-directory race is real and separate — it produces ~401 errors reading
+`FileNotFoundError: .../pytest-of-root/pytest-N`, and `--basetemp` fixes it. Two different
+failures, both environmental, both non-zero exit, and **either one manufactures a false
+mutation kill.** `docs/LOCAL-SETUP.md` now carries both signatures side by side and the
+instruction that matters: read the error text, never the count.
+
 ### Gate impact
 
 **G4 cannot be recorded** — see the note above; that is the round's blocking item and only
