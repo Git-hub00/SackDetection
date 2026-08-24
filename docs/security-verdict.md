@@ -108,6 +108,35 @@ position: **a decision to expire them is a data change, not a code change** — 
 retention engine already honours whatever `retention_until` those rows carry, so
 setting a policy is a configuration exercise once the legal answer exists.
 
+### R-24 — a camera password was committed to this repository · **rotate it; only the owner can**
+
+**Added 23 Aug, and it invalidates a claim made lower down in this same document.** §4
+below said *"No credentials in the repository."* That was false. SAC-84 found one site's
+camera password and one camera's hardware address hard-coded as the defaults in the
+operator scripts, so every copy of this tool carried them.
+
+The working tree is scrubbed and both defaults are now empty, with tests that fail if any
+default of that shape returns. **That does not undo the exposure.** The password is in the
+git history of this repository, and anybody who has ever cloned it, forked it, or read a
+diff of it has the password. Rewriting history would not help either: the clones are
+already out.
+
+**The only fix is to change the password on the camera.** Nothing in this repository can do
+that — it needs somebody with the camera's web page open:
+
+1. Open the camera's web page and change the password. Setting > System > Account on the
+   CP Plus / Dahua-family firmware this project met; the path differs by make.
+2. Change it in whatever the counting stack uses to reach that camera — the camera's
+   stored URL in the dashboard, and any `.env` holding it. Nothing else in the tree needs
+   editing, because nothing else holds it any more.
+3. If the camera is reachable from anywhere but the mill's own network, do this before
+   anything else. The stack has no authentication of its own (R-06), so the camera's
+   password is the only thing standing in front of its video.
+
+Until that is done this risk is **open**, regardless of what the repository looks like.
+Scrubbing the tree closed the *recurrence*, not the *exposure*, and reporting the scrub as
+the fix would be the more dangerous half of this finding.
+
 ### ffmpeg CVE exposure · **accepted with a maintenance obligation**
 
 Video decoding of operator-supplied files reaches ffmpeg's demuxers (via OpenCV).
@@ -126,7 +155,7 @@ handover rather than being closable here.
 | `ruff check` | Clean. |
 | `mypy` | Clean over 46 modules. |
 | `tsc --noEmit` | Clean. |
-| Secrets | No credentials in the repository. `.env` is gitignored with `.env.example` committed; the database URL and Redis URL come from the environment and are deliberately excluded from the settings model so they cannot be logged with it. |
+| Secrets | **This row said "No credentials in the repository" and was wrong.** SAC-84 found a camera password and a camera's hardware address committed as defaults in `ops/find-camera.*` and `ops/push-camera.*` — see R-24 above, which is open until the password is rotated on the camera. What remains true: `.env` is gitignored with `.env.example` committed; the database URL and Redis URL come from the environment and are deliberately excluded from the settings model so they cannot be logged with it; and no credential is in the tree *now*. The lesson is about the check rather than the finding — a claim of "no credentials" was made by reading the settings model, and the credential was in a shell script nobody thought to grep. |
 
 ---
 
@@ -134,11 +163,19 @@ handover rather than being closable here.
 
 **Conditional pass.**
 
-Nothing in this package blocks a pilot installation on an isolated network. Two
-items need a named human decision (R-06 accepted; NFR-601 legally reviewed), and one
-needs a physical check at the site (the port scan). None of the three can honestly be
-signed off by the agent that wrote the code, which is why this document ends here
-rather than with an approval.
+Nothing in this package blocks a pilot installation on an isolated network. **Four
+items now need a person, not three** (this paragraph said three until 23 Aug):
+
+| | needs | who |
+|---|---|---|
+| R-06 | no authentication — accepted in writing | the owner |
+| R-09 / NFR-601 | legal review of indefinite image retention | a lawyer |
+| the port scan | a physical check from outside the operator subnet | somebody at the site |
+| **R-24** | **rotate the camera password that was committed** | **the owner, at the camera** |
+
+None of the four can honestly be signed off by the agent that wrote the code, which is why
+this document ends here rather than with an approval. R-24 is the one that is not a
+decision but an action, and it stays open until it is done.
 
 Three controls the threat model claimed were missing; two are now built and tested,
 one is recorded as a documented deviation. That the discrepancy existed at all is the
