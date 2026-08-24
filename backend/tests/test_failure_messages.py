@@ -345,11 +345,18 @@ import sys
 import app.vision.camera_worker as worker
 
 
+class StubDetector:
+    # SAC-103: run() publishes pipeline.detector's model name; a faithful stub carries one.
+    model_version_name = "scripted-test-detector"
+    fallback_active = False
+
+
 class StubPipeline:
     def __init__(self):
         self.sink = None
         self.health = None
         self.source = object()
+        self.detector = StubDetector()
         self.session_id = worker.NO_SESSION
         self.opening_counters = (0, 0)
         self.retain = 512

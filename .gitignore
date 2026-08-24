@@ -120,3 +120,19 @@ ops/bin/
 # Deliberately NOT `.claude/` — `.claude/skills/roles/` holds the agent role definitions
 # and those are source, tracked on purpose. Ignoring the parent would silently drop them.
 .claude/worktrees/
+
+# ── YOLOE V2 weights and its text encoder (SAC V2) ──────────────────────────────
+# Both exceed GitHub's 100 MB per-file limit, so unlike the .onnx detectors above
+# they are NOT committed. They are fetched at image-build / setup time by
+# ops/get-yoloe.sh from the official Ultralytics release assets. A fresh clone has
+# neither file; `docker compose build` (or ops/get-yoloe.sh) puts them in models/.
+models/yoloe-26x-seg.pt
+models/mobileclip2_b.ts
+
+# Ultralytics per-process scratch: the V2 detector (ensure_text_encoder_local) symlinks the
+# MobileCLIP encoder into the run dir / weights_dir so set_classes never hits the network.
+# The canonical copy is models/mobileclip2_b.ts (above); these are recreated at runtime.
+/mobileclip2_b.ts
+/backend/mobileclip2_b.ts
+/weights/
+/backend/weights/

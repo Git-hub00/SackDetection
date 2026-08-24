@@ -39,6 +39,12 @@ dependencies = [
 # ONNX Runtime is the deployment inference path (TDD §2); kept optional so the
 # counting path stays provable without any inference runtime installed.
 onnx = ["onnxruntime>=1.18"]
+# Ultralytics YOLOE is the V2 primary detector (SAC-101). Optional and lazy-imported
+# for the same reason onnxruntime is: the counting logic and its tests stay provable with
+# no inference runtime installed, and a worker with ultralytics missing (or a V2 load
+# failure) automatically falls back to the V1 ONNX detector. It pulls a CPU torch, which
+# is large — the deployment image installs `.[onnx,v2]`; CI installs neither.
+v2 = ["ultralytics>=8.4.0"]
 dev = [
     "pytest>=8",
     "pytest-cov>=5",

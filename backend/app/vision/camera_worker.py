@@ -39,7 +39,7 @@ from typing import Any
 import structlog
 
 from app.core.db import make_engine, make_session_factory
-from app.core.heartbeat import BEAT_INTERVAL_S, beat
+from app.core.heartbeat import BEAT_INTERVAL_S, beat, publish_loaded_model
 from app.core.logging import configure_logging
 from app.core.redisbus import frames_key, live_lag_key, make_redis, observations_channel
 from app.core.settings import Settings, load_settings
@@ -673,6 +673,18 @@ class LiveReporter:
         passing it in.
         """
         self._health = health
+
+    def report_loaded_model(self, detector) -> None:  # noqa: ANN001
+        """Publish the counting model this worker ACTUALLY loaded (SAC-103).
+
+        Written once at startup, right after the detector is built, to the same Redis
+        the heartbeat uses — so `/api/health` can tell "V2 running" from "V2 failed, V1
+        fallback active", which the DB's configured model cannot. `publish_loaded_model`
+        swallows its own failures, so a Redis hiccup here never stops the count.
+        """
+        publish_loaded_model(
+            self._redis, detector.model_version_name, detector.fallback_active
+        )
 
     def on_frame(self, observation, frame_image) -> None:  # noqa: ANN001
         """Publish the annotated frame, the observation, and the heartbeat.
@@ -1715,6 +1727,20 @@ def run(camera_id: int) -> None:  # pragma: no cover - the loop is a process ent
         # The low-rate warning has to reach the burned-in overlay, not only the camera
         # card, and the health it is written to belongs to the pipeline.
         reporter.watch(pipeline.health)
+        # SAC-103: report which counting model actually loaded in THIS process, so the
+        # operator can tell V2 running from V2-failed-V1-fallback on /api/health. Right
+        # after the detector is built (inside build_pipeline) and guarded — never blocks
+        # the count.
+        #
+        # A camera running a per-camera SAC-61 override is deliberately NOT the deployment
+        # default (the general model stays the default so a camera-tuned model runs only
+        # where it was tuned), so it must not overwrite the single global model:loaded key
+        # that /api/health reads as "the loaded counting model" — otherwise one overridden
+        # camera would make health report V1 while every default camera runs V2. The
+        # default workers publish it; an override worker stays silent and leaves the key to
+        # them (health falls back to the configured name if only overrides exist).
+        if not (camera.detect_model or "").strip():
+            reporter.report_loaded_model(pipeline.detector)
         gate = pipeline.sink if isinstance(pipeline.sink, SessionGatedSink) else None
         assignments = AssignmentListener(make_redis(settings.redis_url), camera.area_id)
         # FS-901 stills are taken by the PRIMARY only. A secondary would write a second

@@ -1325,10 +1325,70 @@ class TestUploads:
 class TestSystem:
     def test_health_reports_the_model_validation_state(self, client: Any) -> None:
         """The dashboard's bring-up banner is driven by exactly this field."""
+        self._clear_loaded_model()
         body = client.get("/api/health").json()
         assert body["db"] is True
         assert body["bring_up_model"] is True
         assert body["model_version_name"] is None
+
+    # ── SAC-103: the model /api/health reports is the one the WORKER loaded ──────────
+    #
+    # These exercise the real worker→API channel end to end: the worker helper writes the
+    # loaded-model key into the same Redis it beats on, and the health endpoint reads it.
+    # The key is global and persistent, so each case clears it first and the class cleans
+    # up after — otherwise a leftover key would make the validation-state test above lie.
+
+    @staticmethod
+    def _redis() -> Any:
+        from app.core.redisbus import make_redis
+
+        return make_redis(os.environ["REDIS_URL"])
+
+    def _clear_loaded_model(self) -> None:
+        from app.core.heartbeat import LOADED_MODEL_KEY
+
+        self._redis().delete(LOADED_MODEL_KEY)
+
+    def test_health_reports_v2_when_the_worker_loaded_v2(self, client: Any) -> None:
+        """The normal case: V2 built successfully, so health names it, fallback False."""
+        from app.core.heartbeat import publish_loaded_model
+
+        self._clear_loaded_model()
+        try:
+            publish_loaded_model(self._redis(), "yoloe-26x-seg-v2", False)
+            body = client.get("/api/health").json()
+            assert body["model_version_name"] == "yoloe-26x-seg-v2"
+            assert body["model_fallback_active"] is False
+        finally:
+            self._clear_loaded_model()
+
+    def test_health_reports_the_v1_fallback_when_the_worker_fell_back(
+        self, client: Any
+    ) -> None:
+        """V2 failed to build, the worker is running V1 — the one case the flag exists for."""
+        from app.core.heartbeat import publish_loaded_model
+
+        self._clear_loaded_model()
+        try:
+            publish_loaded_model(self._redis(), "sack-detector-cuval-v1", True)
+            body = client.get("/api/health").json()
+            assert body["model_version_name"] == "sack-detector-cuval-v1"
+            assert body["model_fallback_active"] is True
+        finally:
+            self._clear_loaded_model()
+
+    def test_health_answers_cleanly_when_no_worker_has_reported(self, client: Any) -> None:
+        """A fresh stack with no worker running must still return, not crash.
+
+        Nothing published, no active model configured (the fixture clears the registry):
+        health falls back to the configured name (None here) and reports fallback False.
+        """
+        self._clear_loaded_model()
+        response = client.get("/api/health")
+        assert response.status_code == 200
+        body = response.json()
+        assert body["model_version_name"] is None
+        assert body["model_fallback_active"] is False
 
     def test_a_camera_with_no_worker_is_reported_offline_not_ok(self, client: Any) -> None:
         """The archetype this field exists for: green dots while nothing is counting.

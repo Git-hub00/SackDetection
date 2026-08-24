@@ -643,9 +643,16 @@ class HealthOut(Model):
     #: green for a system that is not counting.
     workers: dict[str, bool] = Field(default_factory=dict)
     gpu: dict | None = None
-    #: The active model and whether it has been validated. A dashboard that shows a
-    #: count without this cannot honestly render the bring-up banner.
+    #: The model that ACTUALLY loaded in the workers, not the one configured in the
+    #: registry (SAC-103). Normally "yoloe-26x-seg-v2"; the V1 name when V2 failed to
+    #: build and the workers fell back. Falls back to the configured name only when no
+    #: worker has reported yet — a fresh stack still answers rather than crashing.
     model_version_name: str | None = None
+    #: True when V2 was configured, attempted, and failed, so the workers are running the
+    #: V1 fallback (SAC-103). The one bit that lets an operator tell "V2 running" from
+    #: "V2 failed, V1 fallback active" — there is no model-selection control anywhere else
+    #: to reveal it. False on a normal V2 run and while no worker has reported.
+    model_fallback_active: bool = False
     bring_up_model: bool = True
 
 

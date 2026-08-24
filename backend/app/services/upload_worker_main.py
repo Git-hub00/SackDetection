@@ -211,7 +211,29 @@ def build_pipeline_factory(settings: Settings, factory):  # noqa: ANN201
         # Same resolution the camera workers do, so FS-804's "same model version"
         # is a fact rather than two code paths reading the same config string — including
         # the named camera's own model (SAC-61).
-        detector = _detector(settings, factory, model=_upload_model(factory, camera_id))
+        upload_override = _upload_model(factory, camera_id)
+        detector = _detector(settings, factory, model=upload_override)
+        # SAC-103: report the counting model this worker ACTUALLY loaded to the same
+        # Redis the workers publish liveness on, so /api/health can tell "V2 running"
+        # from "V2 failed, V1 fallback active". Guarded end-to-end — reporting the model
+        # must never fail an upload (make_redis can raise; publish_loaded_model cannot).
+        #
+        # Only the DEFAULT detector writes the single global model:loaded key: an upload
+        # analysed with a named camera's per-camera SAC-61 override is not the deployment
+        # default and must not make /api/health report that override as "the loaded model"
+        # (same rule as the live worker). An override upload still analyses with the right
+        # detector — it just doesn't clobber the health key.
+        if not (upload_override or "").strip():
+            try:
+                from app.core.heartbeat import publish_loaded_model
+
+                publish_loaded_model(
+                    make_redis(settings.redis_url),
+                    detector.model_version_name,
+                    detector.fallback_active,
+                )
+            except Exception:  # noqa: BLE001 - see above
+                pass
         return CameraPipeline(
             # NO_CAMERA even when the upload names one. `camera_id` here is stamped
             # on every committed EVENT, and an upload event carrying a live camera's

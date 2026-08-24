@@ -1123,14 +1123,40 @@ def health(db: Session = DbSession, settings: Settings = AppSettings) -> HealthO
     except Exception:  # noqa: BLE001 - health must report, not raise
         db_ok = False
     model = active_model(db)
+    # SAC-103. The model the WORKER actually loaded, which is the honest answer to "what
+    # is counting" — the registry records what was configured, but V2's fallback to V1 is
+    # decided inside the worker process and never written back. When no worker has reported
+    # (a fresh stack, or Redis down) fall back to the configured name so this still answers.
+    loaded = _loaded_model(settings)
+    if loaded is not None:
+        loaded_name, fallback_active = loaded
+    else:
+        loaded_name, fallback_active = (model.name if model else None), False
     return HealthOut(
         cameras=cameras,
         db=db_ok,
         redis=_redis_ok(settings),
         workers=workers,
-        model_version_name=model.name if model else None,
+        model_version_name=loaded_name,
+        model_fallback_active=fallback_active,
         bring_up_model=show_bring_up_banner(model, settings),
     )
+
+
+def _loaded_model(settings: Settings) -> tuple[str, bool] | None:
+    """The counting model a worker reported loading (SAC-103), or None if none has.
+
+    Guarded like `_worker_liveness`: an unreachable Redis is "no report", never a crash,
+    so `/api/health` degrades to the configured name instead of failing the whole probe.
+    """
+    from app.core.heartbeat import loaded_model
+    from app.core.redisbus import make_redis
+
+    try:
+        client = make_redis(settings.redis_url)
+    except Exception:  # noqa: BLE001 - no Redis means no worker report
+        return None
+    return loaded_model(client)
 
 
 #: Shown when no process is decoding a camera. Distinct from CAMERA_OFFLINE (the

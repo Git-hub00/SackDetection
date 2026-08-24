@@ -21,6 +21,17 @@ COPY app ./app
 # command rather than as a missing file in the image.
 COPY alembic.ini ./
 COPY alembic ./alembic
-RUN pip install --no-cache-dir ".[onnx]"
+# `[v2]` pulls Ultralytics + a CPU torch for the YOLOE V2 detector (SAC-101); `[onnx]`
+# keeps onnxruntime for the V1 fallback. The V2 weights themselves are NOT baked in — they
+# are bind-mounted from the host's ./models (see docker-compose), populated by
+# ops/get-yoloe.sh, exactly as the .onnx detectors are.
+RUN pip install --no-cache-dir ".[onnx,v2]"
+
+# A writable spot for Ultralytics' runtime scratch (its config + the MobileCLIP text encoder
+# symlink the V2 detector places so set_classes never reaches the network). The models bind
+# mount is read-only, and $HOME/.config/Ultralytics must be writable by the service user.
+ENV YOLO_CONFIG_DIR=/tmp/ultralytics
+RUN mkdir -p /srv/backend/weights /tmp/ultralytics \
+    && chown -R 10001:10001 /srv/backend/weights /tmp/ultralytics
 
 USER sackcount

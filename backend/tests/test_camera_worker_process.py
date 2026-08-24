@@ -89,6 +89,14 @@ def park(phase):
         time.sleep(0.05)
 
 
+class StubDetector:
+    # SAC-103: run() now publishes the loaded model's name off pipeline.detector. The real
+    # CameraPipeline always carries a detector; a faithful stub has to too, or run() raises
+    # AttributeError before it reaches the frame loop this test is actually about.
+    model_version_name = "scripted-test-detector"
+    fallback_active = False
+
+
 class StubPipeline:
     """Only the surface `run()` touches."""
 
@@ -96,6 +104,7 @@ class StubPipeline:
         self.sink = None
         self.health = None
         self.source = object()  # no `on_waiting`, so run() leaves it alone
+        self.detector = StubDetector()
         self.session_id = worker.NO_SESSION
         self.opening_counters = (0, 0)
         # SAC-75: `run()` builds its own `PipelineResult` bounded by `retain`, and asks the

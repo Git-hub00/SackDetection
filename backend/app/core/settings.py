@@ -103,6 +103,9 @@ class TrackerCfg(_Section):
 
 class SessionsCfg(_Section):
     t_vehicle_absent_s: float = Field(gt=0)
+    # SAC-104: seconds of continuous vehicle presence required before an auto
+    # session opens (BR-11 relaxed). Time-based so it is robust to variable FPS.
+    t_vehicle_confirm_s: float = Field(gt=0)
     t_finalize_s: float
     t_reassociate_min: float = Field(gt=0)
     t_primary_unhealthy_s: float = Field(gt=0)
@@ -176,6 +179,40 @@ class StreamOutCfg(_Section):
     jpeg_quality: int = Field(ge=1, le=100)
 
 
+class ModelV2Cfg(_Section):
+    """The V2 primary detector — Ultralytics YOLOE open-vocabulary seg (FS-201).
+
+    V2 is simply the primary; there is deliberately NO operator-facing "run V1 or V2"
+    switch. `model.active` above stays the V1 ONNX and is used only as the automatic
+    startup fallback when this detector cannot be built (`build_counting_detector`). So
+    these keys tune the primary, they do not select it.
+    """
+
+    #: The YOLOE segmentation weights. Relative paths resolve from the repo root.
+    weights: str = "models/yoloe-26x-seg.pt"
+    #: MobileCLIP text encoder for the open-vocabulary prompts. It is linked into the
+    #: ultralytics lookup path at build time so `set_classes` never reaches the network.
+    text_encoder: str = "models/mobileclip2_b.ts"
+    #: Natural-language prompts, several aliases per physical object. Each must normalize
+    #: to `sack` or `vehicle` (PROMPT_TO_CLASS in detect.py) or the build fails loudly.
+    prompts: list[str] = Field(
+        default_factory=lambda: [
+            "sack",
+            "grain sack",
+            "rice sack",
+            "truck",
+            "lorry",
+            "car",
+            "vehicle",
+        ]
+    )
+    #: The single number that separates "one object reported under several aliases"
+    #: (collapsed to one) from "two objects touching" (kept as two). See
+    #: `dedup_same_object`.
+    dedup_iou: float = Field(default=0.6, ge=0.0, le=1.0)
+    imgsz: int = Field(default=640, gt=0)
+
+
 class ModelCfg(_Section):
     active: str
     #: Show the "counts not production-valid" banner while no model has cleared
@@ -203,6 +240,10 @@ class ModelCfg(_Section):
     #: affect the count — the trackers consume only `sack` and `vehicle`.
     context: str = ""
     context_confidence: float = Field(default=0.45, ge=0.0, le=1.0)
+    #: FS-201. The V2 primary detector (YOLOE). Present with defaults even when the config
+    #: file omits the section, so an existing deployment picks up V2 without a config edit;
+    #: V1 (`active`) remains the automatic fallback. NOT a model selector.
+    v2: ModelV2Cfg = Field(default_factory=ModelV2Cfg)
 
 
 class ObjectStoreCfg(_Section):

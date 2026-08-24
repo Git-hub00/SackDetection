@@ -83,6 +83,11 @@ class StubPipeline:
         self.sink = worker.SessionGatedSink(EventCommitter(factory, Silent()))
         self.health = None
         self.source = object()          # no `on_waiting`, so run() leaves it alone
+        # SAC-103: run() publishes pipeline.detector's model name at start-up; a faithful
+        # stand-in for CameraPipeline carries a detector or run() dies before adopting a load.
+        self.detector = type(
+            "StubDetector", (), {"model_version_name": "scripted-test-detector", "fallback_active": False}
+        )()
         self.session_id = worker.NO_SESSION
         self.opening_counters = (0, 0)
         self.retain = 512

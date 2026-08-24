@@ -253,6 +253,7 @@ class _SessionsCfgLike(Protocol):
     statically instead of at runtime."""
 
     t_vehicle_absent_s: float
+    t_vehicle_confirm_s: float
     t_finalize_s: float
     t_reassociate_min: float
     t_primary_unhealthy_s: float
@@ -267,6 +268,10 @@ class SessionParams:
     """FSD §13 ``sessions`` keys. ``from_config`` is the production constructor."""
 
     t_vehicle_absent_s: float = 5.0
+    #: SAC-104 — seconds of continuous vehicle presence before an auto session
+    #: opens (BR-11 relaxed). Time-based so it survives the adaptive sampling
+    #: that varies FPS; a flicker resets it (see ``_step_monitoring``).
+    t_vehicle_confirm_s: float = 3.0
     t_finalize_s: float = 15.0
     t_reassociate_s: float = 1800.0
     t_primary_unhealthy_s: float = 10.0
@@ -279,6 +284,7 @@ class SessionParams:
     def from_config(cls, sessions: _SessionsCfgLike) -> SessionParams:
         return cls(
             t_vehicle_absent_s=sessions.t_vehicle_absent_s,
+            t_vehicle_confirm_s=sessions.t_vehicle_confirm_s,
             t_finalize_s=sessions.t_finalize_s,
             # The only unit conversion in this file; config states minutes.
             t_reassociate_s=sessions.t_reassociate_min * 60.0,
@@ -383,6 +389,13 @@ class SessionCoordinator:
         self._reports: dict[int, CameraReport] = {}
         self._signature: VehicleSignature | None = None
         self._vehicle_last_seen: float | None = None
+        # SAC-104 — onset of the current *continuous* vehicle presence while
+        # MONITORING. Distinct from ``_vehicle_last_seen`` (which is the most
+        # recent sighting): this is dated once, when presence begins, and is
+        # cleared the moment a tick sees no vehicle, so a flicker never
+        # accumulates toward the confirmation threshold. Only meaningful in
+        # MONITORING; a session's own timers take over once it is ACTIVE.
+        self._vehicle_present_since: float | None = None
         self._departing_since: float | None = None
         self._recent: list[_Completed] = []
         self._blind_since: float | None = None
@@ -492,25 +505,65 @@ class SessionCoordinator:
         result: TickResult,
     ) -> None:
         if not vehicles:
+            # Presence is broken this tick, so the confirmation debounce restarts
+            # from scratch: a one-frame/flicker detection must never accumulate
+            # toward the confirm threshold (SAC-104 rule 18).
+            self._vehicle_present_since = None
             return
         candidate = self._best_signature(vehicles)
         target, ambiguous = self._reopen_target(candidate)
         # FS-403 reopens on the vehicle's RETURN, not on its next load: the
         # alternative splits one truck's load across two records, which BR-14
-        # exists to prevent.
+        # exists to prevent. Reopen is unchanged and needs no confirmation — the
+        # vehicle was already established as this session's when it first opened.
         if target is not None:
+            self._vehicle_present_since = None
             self._do_reopen(ts, target, candidate, result)
             return
-        if not any(r.load_activity for r in fresh):
-            # BR-11: a parked vehicle alone never starts a session. Note that no
-            # ambiguity alert is raised here — nothing has been decided yet, and
-            # alerting per tick while a truck idles in view would bury the queue.
-            return
+        # Date the start of continuous presence from the sighting itself (mirrors
+        # `_vehicle_last_seen`), fixed once until presence breaks. Time-based, so
+        # the confirmation window is measured in real seconds regardless of how
+        # many frames the adaptive sampler delivered inside it.
+        if self._vehicle_present_since is None:
+            self._vehicle_present_since = min(r.ts for r in fresh if r.vehicles)
         if self.mode == MANUAL:
             return  # FS-405: auto-start disabled; manual_start still works.
+        # SAC-104 — BR-11 CHANGED, by explicit owner request, from "a parked
+        # vehicle alone never starts a session" to "a CONFIRMED vehicle presence
+        # starts a session". A session now opens on EITHER trigger:
+        #   * confirmed presence — the vehicle has been continuously present for
+        #     t_vehicle_confirm_s (the debounce that keeps a flicker from opening
+        #     a session, rule 18); or
+        #   * load activity — a sack already reached INSIDE_PENDING for a present
+        #     vehicle, which is definitive evidence of loading and confirms at
+        #     once. This is the pre-SAC-104 auto-start trigger, kept intact.
+        # The load-activity SIGNAL is untouched everywhere else; only this START
+        # gate is relaxed. No ambiguity alert is raised before a session opens —
+        # nothing has been decided yet, and alerting per idle tick buries the queue.
+        # Measure the presence from the vehicle's OWN sightings — newest sighting minus
+        # first — NOT from wall-clock-since-first. A single detection keeps its stored
+        # report "fresh" for report_stale_s (= t_vehicle_absent_s, 5 s) which is LONGER
+        # than the 3 s confirm window, so `ts - _vehicle_present_since` would confirm a
+        # ONE-FRAME vehicle the moment 3 s of clock passed — even if it was never seen
+        # again — whenever a tick (a quiet camera, an adaptive-sampling gap, another
+        # camera's report) advanced the clock while that lone report was still fresh.
+        # `_vehicle_last_seen` is max(r.ts for r in fresh if r.vehicles), refreshed this
+        # tick above, so a lone/stuck frame has last_seen == present_since (span 0, never
+        # confirms) while a genuinely continuous presence advances last_seen and confirms
+        # after t_vehicle_confirm_s of REAL sightings — robust to adaptive sampling, and
+        # tied to the same "latest sighting" quantity BR-15 uses for departure.
+        confirmed = (
+            self._vehicle_last_seen - self._vehicle_present_since
+            >= self.params.t_vehicle_confirm_s
+        )
+        if not confirmed and not any(r.load_activity for r in fresh):
+            return
         # Deliberately not gated on `blind`: a POOR_VIEW camera that still sees
         # loading gets a session (flagged as unverified at finalize) rather than
-        # counts with nowhere to go.
+        # counts with nowhere to go. Once this opens, status becomes ACTIVE and
+        # `_step_monitoring` no longer runs for this vehicle, so a single presence
+        # yields exactly one session (rule 19); a second is impossible while ACTIVE
+        # (rule 20, dispatched by status in `_evaluate`).
         self._open(ts, fresh, candidate, result, trigger="auto")
         if ambiguous:
             self._alert_ambiguous_reassociation(result, ts)
@@ -686,6 +739,9 @@ class SessionCoordinator:
         self.preexisting_sacks = preexisting
         self._signature = candidate
         self._departing_since = None
+        # Presence has been consumed into a session; the confirm debounce is only
+        # meaningful in MONITORING, and starts clean when the area returns there.
+        self._vehicle_present_since = None
         # A session that opens while the area is already unwatched is unverified
         # from its first frame, not only from the next blind tick.
         self._session_had_blind_window = self._blind_since is not None
@@ -755,6 +811,9 @@ class SessionCoordinator:
         self.preexisting_sacks = False
         self._departing_since = None
         self._vehicle_last_seen = None
+        # Fresh MONITORING cycle: any lingering confirm debounce must not carry
+        # a pre-finalize timestamp into the next vehicle's confirmation.
+        self._vehicle_present_since = None
         self._signature = None
         self._ghosts_done = False
         self._session_had_blind_window = False

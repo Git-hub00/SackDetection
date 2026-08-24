@@ -117,6 +117,7 @@ BIG_RED = sig({0: 1.0}, area=30_000.0)
 def params(**overrides: float) -> SessionParams:
     base = SessionParams(
         t_vehicle_absent_s=5.0,
+        t_vehicle_confirm_s=3.0,
         t_finalize_s=15.0,
         t_reassociate_s=1800.0,
         t_primary_unhealthy_s=10.0,
@@ -241,15 +242,142 @@ def test_session_keeps_its_label_across_reopen() -> None:
 
 
 # ------------------------------------------------- BR-11/BR-12 · what starts
+#
+# SAC-104 CHANGED BR-11, by explicit owner request, from "a parked vehicle alone
+# never starts a session" to "a CONFIRMED vehicle presence starts a session". The
+# tests below pin the NEW behaviour: a confirmed presence auto-starts (no load
+# activity required), while a flicker / one-frame detection still does not — the
+# confirmation debounce (`t_vehicle_confirm_s`) is TIME-based, so it is robust to
+# the adaptive sampling that varies FPS.
 
 
-def test_parked_vehicle_alone_never_starts_a_session() -> None:
-    """BR-11 — presence is not activity."""
+def test_no_vehicle_ever_means_no_session() -> None:
+    """SAC-104 — a session still needs a vehicle; empty ticks open nothing."""
     coord, store = coordinator()
     for step in range(40):
-        coord.observe(report(100.0 + step, vehicle=RED))
+        coord.observe(report(100.0 + step))  # healthy camera, nothing in view
     assert coord.status == MONITORING
     assert store.opened == []
+
+
+def test_a_one_frame_vehicle_does_not_start_a_session() -> None:
+    """SAC-104 rule 18 — a single, immediately-contradicted detection is noise.
+
+    Because the debounce is TIME-based, one sighting followed by frames that show
+    no vehicle resets the presence clock: nothing confirms and nothing opens.
+    """
+    coord, store = coordinator(t_vehicle_confirm_s=3.0)
+    coord.observe(report(100.0, vehicle=RED))  # one frame sees a vehicle
+    for step in range(1, 20):  # the same camera then reports it gone
+        coord.observe(report(100.0 + step * 0.2, vehicle=None))
+    assert coord.status == MONITORING
+    assert store.opened == []
+
+
+def test_a_flicker_never_accumulates_toward_confirmation() -> None:
+    """SAC-104 rule 18 — presence must be CONTINUOUS; any gap restarts the clock.
+
+    Elapsed wall-clock time spans far past the confirm window, but presence keeps
+    breaking every second, so the timer never reaches the threshold.
+    """
+    coord, store = coordinator(t_vehicle_confirm_s=3.0)
+    for step in range(10):
+        base = 100.0 + step * 4.0
+        coord.observe(report(base, vehicle=RED))  # seen
+        coord.observe(report(base + 1.0, vehicle=None))  # gone < 3 s later
+    assert coord.status == MONITORING
+    assert store.opened == []
+
+
+def test_a_single_stale_frame_plus_a_tick_does_not_confirm() -> None:
+    """SAC-104 rule 18 — the debounce measures CONTINUED detection, not wall-clock.
+
+    One vehicle frame, then the camera goes quiet and only `tick()` advances time
+    (`tick` is a real input: "a camera going quiet is an input"). The single report
+    stays *fresh* for t_vehicle_absent_s = 5 s, which is LONGER than the 3 s confirm
+    window — so a clock-based debounce would confirm a one-frame vehicle the instant
+    3 s passed. It must not: the vehicle was seen exactly once.
+    """
+    coord, store = coordinator(t_vehicle_confirm_s=3.0)  # t_vehicle_absent_s defaults to 5
+    coord.observe(report(100.0, vehicle=RED))  # seen once
+    coord.tick(103.0)  # 3 s of clock, but the report is unchanged and still fresh
+    coord.tick(104.9)  # still < 5 s, still the same lone sighting
+    assert coord.status == MONITORING
+    assert store.opened == []
+
+
+def test_a_lone_frame_on_one_camera_does_not_confirm_while_another_ticks() -> None:
+    """SAC-104 rule 18 — a spurious detection on one camera must not be confirmed by
+    time carried by a DIFFERENT camera's routine vehicle-free reports.
+
+    Camera 1 sees a vehicle once and never again; camera 2 keeps the evaluation loop
+    turning with empty views. Camera 1's lone report stays fresh (< 5 s) the whole
+    time, so a clock-based debounce would open a session off a single frame. It must
+    not — the vehicle's own latest sighting never advances past its first.
+    """
+    coord, store = coordinator(t_vehicle_confirm_s=3.0)
+    coord.observe(report(100.0, camera_id=1, vehicle=RED))  # one spurious frame
+    for step in range(1, 6):  # camera 2 reports nothing, at 101..105
+        coord.observe(report(100.0 + step, camera_id=2, vehicle=None))
+    assert coord.status == MONITORING
+    assert store.opened == []
+
+
+def test_a_vehicle_seen_repeatedly_across_the_window_still_confirms() -> None:
+    """SAC-104 — the fix must not over-block: a vehicle that keeps being DETECTED
+    across the confirm window opens exactly one session, because its latest sighting
+    advances past its first by t_vehicle_confirm_s of real sightings."""
+    coord, store = coordinator(t_vehicle_confirm_s=3.0)
+    coord.observe(report(100.0, vehicle=RED))
+    coord.observe(report(101.5, vehicle=RED))  # still being seen
+    result = coord.observe(report(103.0, vehicle=RED))  # 3.0 s of sightings → confirmed
+    assert result.opened and not result.reopened
+    assert coord.status == ACTIVE
+    assert store.opened[0].mode == AUTO
+    assert len(store.opened) == 1
+
+
+def test_a_confirmed_vehicle_presence_auto_starts_one_session() -> None:
+    """SAC-104 — BR-11 relaxed: a vehicle continuously present for
+    t_vehicle_confirm_s opens a session with NO load activity. The debounce is
+    proven by advancing time across the threshold."""
+    coord, store = coordinator(t_vehicle_confirm_s=3.0)
+    coord.observe(report(100.0, vehicle=RED))  # presence dated from here
+    before = coord.observe(report(102.9, vehicle=RED))  # 2.9 s < 3 s
+    assert not before.opened and coord.status == MONITORING, "not confirmed yet"
+    assert store.opened == []
+    after = coord.observe(report(103.0, vehicle=RED))  # 3.0 s ≥ 3 s → confirmed
+    assert after.opened and not after.reopened
+    assert coord.status == ACTIVE
+    assert store.opened[0].mode == AUTO  # the auto-start path, not manual/event
+    assert store.opened[0].vehicle_label == "Vehicle 1"
+    assert store.labels == ["Vehicle 1"]
+
+
+def test_the_same_confirmed_vehicle_opens_exactly_one_session() -> None:
+    """SAC-104 rule 19/20 — one presence = one session. A vehicle that lingers in
+    view for many ticks never opens a second, and the already-ACTIVE session is
+    respected (dispatch is by status, so `_step_monitoring` no longer runs)."""
+    coord, store = coordinator(t_vehicle_confirm_s=3.0)
+    for step in range(200):  # ~40 s of continuous presence, no load activity
+        coord.observe(report(100.0 + step * 0.2, vehicle=RED))
+    assert coord.status == ACTIVE
+    assert len(store.opened) == 1, "a lingering vehicle must not re-open sessions"
+    assert store.labels == ["Vehicle 1"]
+    first_id = coord.session_id
+    coord.observe(report(500.0, vehicle=RED))  # still the same truck, later
+    assert coord.session_id == first_id and coord.status == ACTIVE
+    assert len(store.opened) == 1
+
+
+def test_manual_mode_never_auto_starts_on_confirmed_presence() -> None:
+    """FS-405 — auto-start stays disabled in MANUAL even once presence confirms."""
+    coord, store = coordinator(mode=MANUAL, t_vehicle_confirm_s=3.0)
+    for step in range(200):
+        coord.observe(report(100.0 + step * 0.2, vehicle=RED))
+    assert coord.status == MONITORING and store.opened == []
+    coord.manual_start(300.0)  # the operator can still start it by hand
+    assert coord.status == ACTIVE
 
 
 def test_sack_movement_without_a_vehicle_starts_nothing_and_counts_nothing() -> None:
@@ -450,15 +578,19 @@ def test_ambiguous_match_opens_a_new_session_and_raises_one_alert() -> None:
     assert store.alert_codes().count("UNCERTAIN_ASSIGNMENT") == 1
 
 
-def test_ambiguous_vehicle_idling_in_view_does_not_flood_the_review_queue() -> None:
-    """A per-tick alert would put hundreds of copies of one doubt in FS-604."""
+def test_ambiguous_vehicle_idling_in_view_confirms_once_without_flooding() -> None:
+    """SAC-104 + FS-604 — under the relaxed BR-11 a confirmed presence that is
+    ambiguously similar to a completed session opens ONE new session (it is not
+    merged) and raises the ambiguity alert ONCE. A per-tick alert would put
+    hundreds of copies of one doubt in the review queue; confirmation is a single
+    decision, so exactly one alert is raised no matter how long the truck idles."""
     coord, store, _ = start_session()
     coord.manual_end(200.0)
     for step in range(300):
         coord.observe(report(300.0 + step * 0.1, vehicle=RED_HALF))
-    assert store.alert_codes().count("UNCERTAIN_ASSIGNMENT") == 0, (
-        "no decision was made, so there is nothing to warn about yet"
-    )
+    assert coord.status == ACTIVE, "confirmed presence opens a new session (BR-11 relaxed)"
+    assert len(store.opened) == 2, "the completed session plus one new one — not one per tick"
+    assert store.alert_codes().count("UNCERTAIN_ASSIGNMENT") == 1
 
 
 def test_ambiguous_return_during_departing_alerts_once_per_episode() -> None:
@@ -1015,6 +1147,7 @@ def test_setting_the_primary_clears_a_running_unhealth_timer() -> None:
 def test_params_from_config_maps_every_key_and_converts_minutes() -> None:
     class Cfg:
         t_vehicle_absent_s = 4.0
+        t_vehicle_confirm_s = 2.0
         t_finalize_s = 12.0
         t_reassociate_min = 45.0
         t_primary_unhealthy_s = 8.0
@@ -1025,6 +1158,7 @@ def test_params_from_config_maps_every_key_and_converts_minutes() -> None:
 
     built = SessionParams.from_config(Cfg())
     assert built.t_vehicle_absent_s == 4.0
+    assert built.t_vehicle_confirm_s == 2.0
     assert built.t_finalize_s == 12.0
     assert built.t_reassociate_s == 2700.0
     assert built.t_primary_unhealthy_s == 8.0

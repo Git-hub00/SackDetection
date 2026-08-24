@@ -129,6 +129,12 @@ tracker:
 
 sessions:
   t_vehicle_absent_s: 5
+  # SAC-104: a CONFIRMED vehicle presence auto-starts a session even with no load
+  # activity yet (BR-11 relaxed from "a parked vehicle alone never starts a
+  # session"). Confirmation is the seconds of continuous presence required before
+  # opening — TIME-based, not frame-count based, so a flicker/one-frame detection
+  # does not open a session and the debounce is unaffected by adaptive sampling.
+  t_vehicle_confirm_s: 3
   t_finalize_s: 15          # BR-15 bounds 10–20 s, enforced by the loader
   t_reassociate_min: 30
   t_primary_unhealthy_s: 10     # FS-502 promotion threshold
@@ -257,6 +263,28 @@ model:
   # cargo or a person in dark clothing. Keep this equal to the LOWEST per-class floor there
   # (currently 0.40); raise it and you silently raise the floor for people too.
   context_confidence: 0.40
+  # FS-201. The V2 PRIMARY detector: Ultralytics YOLOE open-vocabulary segmentation, one
+  # model for both sack and vehicle. It replaces the trained-ONNX + COCO-context pair on
+  # the default path; `active` above is now ONLY the automatic startup fallback, used when
+  # this detector cannot be built. There is deliberately no operator switch between the two.
+  #
+  # `weights` is queried with `prompts` — several natural-language aliases per physical
+  # object, because open-vocabulary recall is uneven and "grain sack" fires where "sack"
+  # alone misses. Every alias is normalized to `sack`/`vehicle` in code and the app never
+  # sees the raw prompt. `text_encoder` (MobileCLIP) is linked into the ultralytics lookup
+  # path at startup so the prompt encoding never touches the network.
+  #
+  # `dedup_iou` is the one number that separates one physical object reported under several
+  # aliases (collapsed to a single detection, highest confidence kept) from two objects
+  # genuinely touching (kept as two). Measured on this site's footage the aliases on one
+  # sack overlap almost completely while neighbouring sacks overlap little, so 0.6 sits
+  # between them.
+  v2:
+    weights: models/yoloe-26x-seg.pt
+    text_encoder: models/mobileclip2_b.ts
+    prompts: [sack, grain sack, rice sack, truck, lorry, car, vehicle]
+    dedup_iou: 0.6
+    imgsz: 640
 
 # SAC-59. Session archives in MinIO. Credentials come from the environment
 # (MINIO_ACCESS_KEY / MINIO_SECRET_KEY) and never from this file, which is committed

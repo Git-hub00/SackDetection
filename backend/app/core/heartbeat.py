@@ -17,6 +17,7 @@ same reason.
 
 from __future__ import annotations
 
+import json
 import time
 from dataclasses import dataclass
 
@@ -72,3 +73,57 @@ def check(client, service: str, instance: str | int | None = None) -> Liveness:
     except (TypeError, ValueError):
         return Liveness(service, name, alive=False, age_s=None)
     return Liveness(service, name, alive=age <= BEAT_TTL_S, age_s=age)
+
+
+#: Where a worker records the counting model it ACTUALLY loaded (SAC-103), so
+#: `/api/health` can tell "V2 running" from "V2 failed, V1 fallback active" — a distinction
+#: the DB's *configured* model cannot make, because the fallback is decided inside the
+#: worker process at load time and never written back to the registry. Written by every
+#: worker that builds a detector (camera + upload), read by the health endpoint. A single
+#: global key rather than a per-worker one: the answer is a fact about this deployment's
+#: default counting model, and the `workers` map already reports which processes are alive.
+#: Deliberately no TTL — "the model that loaded" stays the useful answer even after a worker
+#: exits, and liveness is reported separately; a fresh stack that has never run a worker
+#: leaves this absent, which the reader turns into "fall back to the configured name".
+LOADED_MODEL_KEY = "model:loaded"
+
+
+def publish_loaded_model(client, model_version_name: str, fallback_active: bool) -> None:
+    """Record which counting model this worker loaded. Never raises.
+
+    Guarded exactly like `beat`: a failed status write must never stop the counting it
+    reports on, so any Redis error is logged and swallowed.
+    """
+    try:
+        client.set(
+            LOADED_MODEL_KEY,
+            json.dumps(
+                {
+                    "model_version_name": model_version_name,
+                    "fallback_active": bool(fallback_active),
+                }
+            ),
+        )
+    except Exception as exc:  # noqa: BLE001 - see the docstring
+        log.warning("loaded_model_publish_failed", model=model_version_name, error=str(exc))
+
+
+def loaded_model(client) -> tuple[str, bool] | None:
+    """The counting model a worker last reported loading, or None if none ever has.
+
+    None is the fresh-stack answer — no worker has published yet — and is deliberately
+    distinct from a reported name: the caller falls back to the configured model for None,
+    not to a fabricated default. Never raises; an unreachable or malformed value reads as
+    None (unknown), never as a healthy V2.
+    """
+    try:
+        raw = client.get(LOADED_MODEL_KEY)
+    except Exception:  # noqa: BLE001 - unreachable Redis means unknown, not a loaded model
+        return None
+    if raw is None:
+        return None
+    try:
+        data = json.loads(raw)
+        return str(data["model_version_name"]), bool(data["fallback_active"])
+    except (TypeError, ValueError, KeyError):
+        return None
