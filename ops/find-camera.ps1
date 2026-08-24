@@ -239,6 +239,19 @@ function SweepableAddress($ip) {
   return $true
 }
 
+# Each octet checked against 255, not just the dotted-quad SHAPE. `^\d{1,3}(\.\d{1,3}){3}$`
+# accepts 192.168.1.999, and the .sh twin's `valid_ipv4` rejects it -- so a fake host
+# address of 192.168.1.999 derived a range here (swept 192.168.1) while the .sh refused it,
+# the two twins disagreeing about the same invalid input under a suite that was green. Same
+# octet-range semantics as `valid_ipv4`, so the pair agrees.
+function ValidIPv4($ip) {
+  if ($ip -notmatch '^\d{1,3}(\.\d{1,3}){3}$') { return $false }
+  foreach ($o in ($ip -split '\.')) {
+    if ([int]$o -gt 255) { return $false }
+  }
+  return $true
+}
+
 function HostAddresses {
   $fake = $env:SACK_FAKE_HOST_IP
   if ($fake) { return @($fake -split '[,\s]+' | Where-Object { $_ }) }
@@ -266,7 +279,7 @@ function HostAddresses {
 function HostSubnets {
   $seen = New-Object System.Collections.Generic.HashSet[string]
   foreach ($a in @(HostAddresses)) {
-    if ($a -notmatch '^\d{1,3}(\.\d{1,3}){3}$') { continue }
+    if (-not (ValidIPv4 $a)) { continue }
     if (-not (SweepableAddress $a)) { continue }
     [void]$seen.Add(($a -replace '\.\d+$', ''))
   }

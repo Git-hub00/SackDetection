@@ -323,6 +323,12 @@ host_addresses() {
         # has no newline. With one address in the variable that meant zero candidates and
         # the script refused with "this machine has no ordinary IPv4 address"; with two it
         # silently used the first and never noticed the second. Found by running it.
+        # Both ',' and ' ' are translated to newline: tr's per-character semantics are
+        # exactly what is wanted, so `192.168.1.42,10.20.30.9` splits into two addresses.
+        # SC2020 flags the doubled '\n' as a possible word-for-string replacement, which it
+        # is not -- the target set simply repeats. It is info-level, so `--severity=warning`
+        # (what CI runs) never saw it; the bare invocation did, and it is a false positive.
+        # shellcheck disable=SC2020
         printf '%s\n' "$FAKE_HOST_IP" | tr ', ' '\n\n'
         return 0
     fi
@@ -375,8 +381,16 @@ host_subnets() {
     # own `printf '%s\n'`), so the second guard could not be reached even deliberately.
     # Two mechanisms where one suffices, and one of them untestable: the untestable one is
     # gone, and removing the newline is now a mutation the suite kills.
+    #
+    # A THIRD guard, `[ -n "$a" ] || continue`, lived here as well and had the SAME property:
+    # `valid_ipv4 ""` already returns false (the empty string matches no dotted quad), so an
+    # empty line is dropped by `valid_ipv4` whether or not the emptiness check runs. Deleting
+    # the emptiness check alone changed no output and survived the suite -- an equivalent
+    # mutant, the same shape the pair above was removed for. It is gone too. The two guards
+    # that remain each carry weight a test can see: `valid_ipv4` drops an out-of-range octet
+    # (192.168.1.999), `sweepable_address` drops loopback/link-local/multicast, and both are
+    # pinned individually and together in TestHostSubnetsFiltersEachKindOfAddress.
     host_addresses | while IFS= read -r a; do
-        [ -n "$a" ] || continue
         valid_ipv4 "$a" || continue
         sweepable_address "$a" || continue
         printf '%s\n' "${a%.*}"
@@ -423,8 +437,13 @@ if [ -z "$SUBNET" ]; then
         if have ip; then
             say "  ip -4 addr show      # is there an inet line that is not 127.0.0.1?"
             say "  ip -brief link       # is the interface UP?"
-        else
+        elif have ifconfig; then
             say "  ifconfig             # is there an inet line that is not 127.0.0.1?"
+        else
+            # No `ip` and no `ifconfig`, so the reader that got this far was `hostname -I`
+            # (this host is the proof: it has neither). Naming `ifconfig` here sent the
+            # operator to a command that is not installed; name the reader that actually is.
+            say "  hostname -I          # any address that is not 127.0.0.1 or 169.254.x?"
         fi
         printf '\n'
         say "Or name the range yourself, if you know it:"

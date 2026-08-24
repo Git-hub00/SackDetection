@@ -1831,32 +1831,57 @@ class TestTheSetupDocDoesNotDriftFromTheSuite:
     #: Words that mark a passage as retracting the claim rather than making it.
     RETRACTION = ("was false", "were false", "claimed", "no longer", "survived", "not true")
 
-    #: The banned shape. Case-insensitive, and the verb list is wide on purpose.
-    EVERY_MUTATION = re.compile(
-        r"every mutation[^.|]{0,120}?(is|are|was|were|had been|have been)\s+killed",
+    #: The banned CLAIM, not one wording of it. The first version matched only the literal
+    #: "every mutation ... killed", so the identical claim reworded -- "All mutations aimed
+    #: at it were killed", "all twelve were killed" -- walked straight past it (round five,
+    #: B3b). A passage makes the claim when it holds the word "mutation(s)", a universal
+    #: quantifier (every / all / each / both), and "killed" -- in either order, because the
+    #: quantifier may sit beside "mutation" ("every mutation ... killed") or beside "killed"
+    #: ("mutations ... all twelve were killed").
+    MENTIONS_MUTATION = re.compile(r"\bmutations?\b", re.IGNORECASE)
+    SAYS_KILLED = re.compile(r"\bkilled\b", re.IGNORECASE)
+    UNIVERSAL = re.compile(r"\b(?:every|all|each|both)\b", re.IGNORECASE)
+
+    #: What lifts the ban besides a retraction: a mutation result is only worth quoting
+    #: pinned to WHEN it was measured. A passage that names both its round and a head (a
+    #: commit-ish hex token) is a pinned record, not a standing claim -- exactly the rule
+    #: the same table cell already states in prose.
+    NAMES_ROUND = re.compile(
+        r"\bround\s+(?:one|two|three|four|five|six|seven|eight|nine|ten|\d+)\b",
         re.IGNORECASE,
     )
+    NAMES_HEAD = re.compile(r"\b[0-9a-f]{7,40}\b", re.IGNORECASE)
 
     @classmethod
     def _unretracted_claims(cls, text: str) -> list[str]:
-        """PASSAGES, NOT LINES, and that is the whole fix.
+        """PASSAGES, NOT LINES was half the fix (round four); matching the CLAIM and not one
+        wording is the other half (round five).
 
-        This guard's first version scanned lines and exempted any line containing "was
-        false". `docs/LOCAL-SETUP.md` is a Markdown table, so the whole row -- 2,366
-        characters, the claim and an unrelated retraction together -- is ONE line. The
-        exemption therefore swallowed the very claim it was written to catch, and re-adding
-        the banned sentence survived the mutation. It was case-sensitive too.
+        The line-scanning first version exempted any line containing "was false".
+        `docs/LOCAL-SETUP.md` is a Markdown table, so the whole row -- the claim and an
+        unrelated retraction together -- is ONE line, and the exemption swallowed the very
+        claim it guarded. Splitting into passages fixed that. But the matcher still keyed on
+        the one spelling "every mutation ... killed", so the same claim reworded survived
+        (B3b). It now fires on the claim however it is spelled, and is lifted only by a
+        retraction or by a round-and-head pin.
 
-        A guard that cannot fire on the line it guards is the shape this repository has now
-        removed four times, and this one was added in the same commit that removed the third.
+        A guard that cannot fire on the claim it guards is the shape this repository keeps
+        removing; pinning the property rather than a wording is what stops the next paraphrase.
         """
         # A passage ends at `. `, a newline, or a table cell boundary `|`. Splitting on all
-        # three means a retraction in a NEIGHBOURING cell no longer excuses a claim here.
+        # three means a retraction -- or a pin -- in a NEIGHBOURING cell no longer excuses a
+        # claim here: the round and the head must sit in the same passage as the claim.
         out = []
         for part in re.split(r"(?<=\.)\s|\n|\|", text):
-            if not cls.EVERY_MUTATION.search(part):
+            if not (
+                cls.MENTIONS_MUTATION.search(part)
+                and cls.SAYS_KILLED.search(part)
+                and cls.UNIVERSAL.search(part)
+            ):
                 continue
             if any(w in part.lower() for w in cls.RETRACTION):
+                continue
+            if cls.NAMES_ROUND.search(part) and cls.NAMES_HEAD.search(part):
                 continue
             out.append(part.strip()[:200])
         return out
@@ -1877,12 +1902,32 @@ class TestTheSetupDocDoesNotDriftFromTheSuite:
             "Every mutation aimed at it was killed.",
             "EVERY MUTATION the reviewer wrote had been killed",
             "every mutation are killed",
+            # B3b (round five): the same claim reworded off "every mutation", which the
+            # spelling-matcher let through and which is why the rule now matches meaning.
+            "All mutations aimed at it were killed.",
+            "Twelve behavioural mutations were run and all twelve were killed by exit code.",
+            "each mutation the reviewer aimed at it was killed",
         ],
     )
     def test_the_rule_fires_on_the_claim_however_it_is_spelled(self, claim: str) -> None:
-        """Case, verb and tense all varied, because the first version was case-sensitive and
-        a capitalised sentence walked straight past it."""
+        """Case, verb, tense AND quantifier all varied, because the first version was
+        case-sensitive and keyed on the literal word "every", so a capitalised sentence and
+        then a reworded one each walked straight past it."""
         assert self._unretracted_claims(claim), claim
+
+    @pytest.mark.parametrize(
+        "claim",
+        [
+            "At `677e767`, in round four, all twelve mutations were killed by exit code.",
+            "Round six at head cb81ef8: every mutation aimed at it was killed.",
+        ],
+    )
+    def test_the_rule_does_not_fire_on_a_claim_pinned_to_a_round_and_head(self, claim: str) -> None:
+        """A mutation result IS worth quoting when it names when it was measured. A passage
+        that carries both its round and a head is a pinned record, not a standing claim --
+        the rule the same table cell states in prose -- and this is what lets the fixed
+        `docs/LOCAL-SETUP.md` sentence stand while an unpinned paraphrase does not."""
+        assert self._unretracted_claims(claim) == [], claim
 
     def test_the_rule_fires_when_a_row_holds_the_claim_and_an_unrelated_retraction(
         self,
@@ -2287,12 +2332,32 @@ class TestTheRangeToSweepIsDerivedNotGuessed:
         assert r.returncode == 1, both(r)
         assert "no ordinary IPv4 address" in both(r), both(r)
 
-    def test_sh_a_public_address_near_the_multicast_boundary_is_allowed(self) -> None:
-        """24.x is real and routable, and `2[2-5][0-9]` in the octet test is one careless
-        edit away from rejecting it."""
-        r = run_sh("24.5.6.9 dev eth0 lladdr 0a:1b:2c:3d:4e:5f REACHABLE", host_ip="24.5.6.7")
+    @pytest.mark.parametrize("subnet", ["220.5.5", "223.5.5"])
+    def test_sh_a_public_address_near_the_multicast_boundary_is_allowed(self, subnet: str) -> None:
+        """A routable, allocated address whose first octet is 220-223 sits INSIDE the
+        `2[2-5][0-9]` pattern, so only the inner `-lt 224` guard in sweepable_address lets it
+        through. `24.x` -- the value this test carried before -- never matches that pattern,
+        so it was allowed with the guard and without it: right answer and wrong answer the
+        same value, and the GD1 mutant passed. Replacing the clause with a bare `return 1`
+        (GD1) refuses a healthy server on 223.5.5.5 with 'no ordinary IPv4 address', exit 1,
+        on a healthy network -- the confident-wrong-answer shape 1561c18 exists to remove."""
+        r = run_sh(f"{subnet}.9 dev eth0 lladdr 0a:1b:2c:3d:4e:5f REACHABLE", host_ip=f"{subnet}.5")
         assert r.returncode == 0, both(r)
-        assert "1 device(s) answered on 24.5.6" in both(r), both(r)
+        assert f"1 device(s) answered on {subnet}" in both(r), both(r)
+
+    def test_sh_no_address_advice_names_a_reader_that_is_installed(self) -> None:
+        """F7. The no-address refusal chose its follow-up advice with `if have ip ... else
+        ifconfig`, so on a host with neither `ip` nor `ifconfig` -- where `hostname -I` was
+        the reader that got this far -- it told the operator to run `ifconfig`, which is not
+        installed. On such a host the advice must name the reader that exists, not one that
+        does not."""
+        if shutil.which("ip") or shutil.which("ifconfig"):
+            pytest.skip("host has ip or ifconfig; the hostname-only advice path is not reached")
+        r = run_sh(ONE_DEVICE_ON_192_168_1, host_ip="127.0.0.1")
+        out = both(r)
+        assert "no ordinary IPv4 address" in out, out
+        assert "ifconfig" not in out, "advice named ifconfig, which is not installed here:\n" + out
+        assert "hostname -I" in out, out
 
     def test_sh_loopback_beside_a_real_address_does_not_become_a_question(self) -> None:
         r = run_sh(ONE_DEVICE_ON_192_168_1, host_ip="127.0.0.1 192.168.1.42")
@@ -2490,6 +2555,23 @@ class TestTheRangeToSweepIsDerivedNotGuessed:
         r = run_ps1(ONE_DEVICE_ON_192_168_1_WINDOWS, host_ip=address)
         assert r.returncode == 1, r.stdout + r.stderr
         assert "No ordinary IPv4 address" in r.stdout + r.stderr, r.stdout + r.stderr
+
+    @pytest.mark.skipif(not PWSH, reason="pwsh not installed")
+    @pytest.mark.parametrize("subnet", ["220.5.5", "223.5.5"])
+    def test_ps1_a_public_address_near_the_multicast_boundary_is_allowed(self, subnet: str) -> None:
+        """The .ps1 twin of F2. SweepableAddress refuses `$first -ge 224`; widening it to
+        `-ge 220` (GD7) refuses the routable 220-223 space, and no fixture caught it -- the
+        rejecting direction (224.x, above) was tested and the accepting direction was not.
+        This exercises the accepting direction and kills GD7."""
+        table = (
+            f"Interface: {subnet}.10 --- 0xf\n"
+            "  Internet Address      Physical Address      Type\n"
+            f"  {subnet}.9         0a-1b-2c-3d-4e-5f     dynamic"
+        )
+        r = run_ps1(table, host_ip=f"{subnet}.5")
+        out = r.stdout + r.stderr
+        assert r.returncode == 0, out
+        assert f"1 device(s) answered on {subnet}" in out, out
 
     @pytest.mark.skipif(not PWSH, reason="pwsh not installed")
     def test_ps1_an_explicit_subnet_beats_the_derivation(self) -> None:
@@ -2771,11 +2853,76 @@ class TestTheAmbiguityCountIsCountedNotAsserted:
         assert LINUX_IP_NEIGH_MOVED_TWICE.count("0a:1b:2c:3d:4e:5f") == 3
 
 
-class TestEachAddressReaderIsReallyUsed:
+class TestHostSubnetsFiltersEachKindOfAddress:
+    """F1 and F4. `host_subnets` (`.sh`) and `HostSubnets` (`.ps1`) derive the range to sweep
+    from this machine's own addresses, dropping the ones a camera cannot be on. Two filters
+    do the work -- an octet-range check and a sweepability check -- and before this round the
+    octet check was pinned on neither twin:
+
+      * `.sh`  `valid_ipv4 "$a"`  -- removing it (GD3) swept a bogus range and survived.
+      * `.ps1` shape-only regex   -- it accepted 192.168.1.999 where the .sh refused it
+                                     (GD6), so the twins disagreed under a green suite.
+
+    The `.ps1` now range-checks octets like the `.sh`, and both filters are pinned here,
+    individually and together. The emptiness guard the `.sh` also carried was an equivalent
+    mutant -- `valid_ipv4 ""` already refuses the empty string -- and is gone rather than
+    given a test that could not fail."""
+
+    def test_sh_an_out_of_range_octet_host_address_is_refused(self) -> None:
+        """GD3 / F1 (.sh). 192.168.1.999 is not an address; deriving 192.168.1 from it and
+        sweeping is a confident wrong answer. `valid_ipv4` refuses it -- delete that guard
+        and the script sweeps 192.168.1 and reports a device that was never there."""
+        r = run_sh(ONE_DEVICE_ON_192_168_1, host_ip="192.168.1.999")
+        assert r.returncode == 1, both(r)
+        assert "no ordinary IPv4 address" in both(r), both(r)
+        assert "device(s) answered" not in both(r), both(r)
+
+    @pytest.mark.skipif(not PWSH, reason="pwsh not installed")
+    def test_ps1_an_out_of_range_octet_host_address_is_refused(self) -> None:
+        """GD6 / F1 (.ps1). Before ValidIPv4 the .ps1 accepted 192.168.1.999, derived
+        192.168.1 and reported `1 device(s) answered on 192.168.1`, exit 0 -- while the .sh
+        refused the same input. It now refuses it too, so the twins agree."""
+        r = run_ps1(ONE_DEVICE_ON_192_168_1_WINDOWS, host_ip="192.168.1.999")
+        out = r.stdout + r.stderr
+        assert r.returncode == 1, out
+        assert "No ordinary IPv4 address" in out, out
+        assert "device(s) answered" not in out, out
+
+    @pytest.mark.skipif(not PWSH, reason="pwsh not installed")
+    def test_the_twins_agree_that_an_out_of_range_octet_is_no_range(self) -> None:
+        """F1's thesis made executable: the pair must agree on the same invalid input. Both
+        refuse 192.168.1.999; neither derives a range from it."""
+        sh = run_sh(ONE_DEVICE_ON_192_168_1, host_ip="192.168.1.999")
+        ps = run_ps1(ONE_DEVICE_ON_192_168_1_WINDOWS, host_ip="192.168.1.999")
+        assert sh.returncode == 1, both(sh)
+        assert ps.returncode == 1, ps.stdout + ps.stderr
+
+    def test_sh_out_of_range_and_unsweepable_addresses_are_dropped_together(self) -> None:
+        """F4, jointly. One valid address, one out-of-range octet on a DIFFERENT prefix, and
+        one multicast address, fed at once. Only the valid one names a range: the script
+        derives exactly 192.168.1 and sweeps it. Dropping `valid_ipv4` would admit 10.0.0.999
+        as a second range; dropping `sweepable_address` would admit 224.0.0.5 as a second
+        range -- either turns the single derivation into a two-range refusal, so this one
+        fixture kills both guard removals at once."""
+        r = run_sh(ONE_DEVICE_ON_192_168_1, host_ip="192.168.1.42, 10.0.0.999, 224.0.0.5")
+        assert r.returncode == 0, both(r)
+        out = both(r)
+        assert "1 device(s) answered on 192.168.1" in out, out
+        assert "This machine is on" not in out, out
+
+
+class TestTheAvailableAddressReaderIsReallyUsed:
     """`have hostname` is the reader that works on this host -- there is no `ip` and no
     `ifconfig` here -- and removing it from the .sh survived every test, because every
     derivation test goes through the SACK_FAKE_HOST_IP hook instead. A reader nothing
-    exercises is a reader that can be deleted by accident."""
+    exercises is a reader that can be deleted by accident.
+
+    The name says AVAILABLE, not EACH, on purpose: only `hostname` can be exercised here,
+    so this class covers `hostname` and the no-reader control, and nothing else. The `ip`
+    and `ifconfig` readers cannot be exercised on this host because neither binary is
+    installed (`_run_with_only(("ip",))` would find nothing to symlink) -- their deletion
+    is an uncovered mutation, disclosed here and in the round-five review as R3 and R4
+    rather than pretended-covered by a name that overclaims."""
 
     #: Everything the script needs that is not an address reader.
     SUPPORT = (
