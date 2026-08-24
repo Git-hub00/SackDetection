@@ -26,11 +26,23 @@ def database_url() -> str:
         ValueError: invalid interpolation syntax in
         'postgresql+psycopg://user:Admin%40sack123@postgres:5432/db' at position 36
 
-    That is not an edge case. A password containing `@`, `:` or `/` MUST be
-    percent-encoded, because those characters are URL delimiters — so every
-    operator whose password has one hits it, having been told by the previous
-    error to add the escape that causes this one. The message names a position in
-    a string they never typed, and it prints their password to the console.
+    That is not an edge case. A password containing `@` MUST be percent-encoded
+    in a DATABASE_URL, because SQLAlchemy splits the credentials off at the FIRST
+    `@`, so everything after it is read as the host: `make_url` on the URL above
+    with a raw `@` instead of `%40` returns `host='sack123@postgres'`. `%` must be
+    encoded as `%25` for the mirror-image reason -- `make_url` percent-DECODES
+    what it returns, so a `%` followed by two hex digits arrives as a different
+    character. `:`, `/`, `?` and `#` do parse correctly inside a DATABASE_URL
+    password; encode them anyway, because one rule beats a rule with exceptions.
+    (A camera RTSP URL is the opposite case, not this one: `urllib` splits at the
+    LAST `@`, so a raw `@` parses correctly there while `/`, `?` and `#` end the
+    authority. An earlier correction carried that RTSP measurement across to DSNs
+    and was wrong; `check_database_url` below and
+    `backend/tests/test_documented_claims.py` now pin the DSN rule so the two
+    cannot drift apart again.) So every operator whose password has an `@` hits
+    this, having been told by the previous error to add the escape that causes this
+    one. The message names a position in a string they never typed, and it prints
+    their password to the console.
 
     Escaping `%` to `%%` on the way in would also work, but then anything that
     reads the ini section directly gets a value that is wrong. Keeping the URL

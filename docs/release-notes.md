@@ -92,6 +92,369 @@ the two have to be tied together or the check expires silently.**
 
 ---
 
+## v2.0-pilot — packaging for sites that are not this one (SAC-84 … SAC-90)
+
+> **NOT RELEASED. Nothing in this section is merged.** The work is on four branches under
+> independent review (#21, #22, #23, #24) plus two more not yet raised. Two of the four reviews
+> have come back **do not merge**, and were right. This section is written now because the
+> findings are worth recording whether or not the fixes land tonight, and because the version
+> table at the top of this document still reads `1.9-pilot` — it gets bumped when the merges
+> happen, not when the work is done.
+
+Written because the product is being packaged for sites that are not this one, with cameras of
+makes this project has never seen. Every entry below is the same question asked somewhere
+different: **if somebody who has never seen this repository takes it to their own machine and
+their own cameras, what breaks?**
+
+### Two things that were true of every copy of this software
+
+**One site's camera password was committed** in three files, in both its raw and its
+URL-encoded form. It is still in git history — removing it from HEAD does not un-leak it, and
+the camera's password needs changing.
+
+**One site's camera MAC was the DEFAULT** of `--mac` in both `find-camera` twins, which is
+worse than the leak: anybody at any other site who ran the script with no arguments was told
+their camera was not on the network when it was.
+
+`find-camera` now **lists every device that answered** when given no MAC, each with its
+hardware address and its three URLs, and says out loud that not everything listed is a camera.
+That is the first thing somebody with four cameras on a wall and no labels read off actually
+needs; narrowing by MAC is the second step. Every spelling of a MAC is accepted, including
+macOS's abbreviated `0:15:5d:1:2:3` form and a stray leading, trailing or doubled separator.
+
+`push-camera.ps1` no longer defaults its ingest host to one installation's public address. It
+prompts. A default there did not merely fail to find something — it sent the operator's camera
+video to somebody else's server.
+
+### Three wrong answers, each found by running the code rather than reading it
+
+| What it printed | Why |
+|---|---|
+| `OK 192.168.1.20   (80:00:00:48:fe:80)` | A fixed six-octet pattern sliced the first six off a twenty-octet InfiniBand link address and printed the slice beside a real IP — selectable by it, and writable onto a label. A hardware address that does not exist, stated as fact. |
+| `OK 3 device(s) answered on 192.168.137` above three addresses on other subnets | The ARP table belongs to the machine, not to the sweep. Every machine that runs this project has a Docker bridge on 172.17.x, so this was not an edge case. Exit 0, with the not-found advice suppressed because the count was not zero. |
+| `Nothing answered on 192.168.1.1-254.` with the camera right there | A filter dropped every address ending `.255`. On a /23 or a /16 that is an ordinary host — the tool hiding the thing it exists to find, and reading as a dead camera. |
+
+The PowerShell twin was **dead on arrival on any modern Windows**: it set
+`$ErrorActionPreference = "Stop"` and then pinged 254 addresses that are *designed* to fail.
+PowerShell 7.3+ turns a native non-zero exit into a terminating error while "Stop" is in force,
+so the first unanswered address killed the script before the ARP table was ever read. Its own
+sibling script already documents this trap and scopes `Continue` around it.
+
+### A claim that had been repeated for days, and is false — for RTSP, and only for RTSP
+
+An unencoded `@` in a **camera** password does **not** break an **RTSP** URL. Measured with
+`urllib.parse.urlsplit`:
+
+| password in `rtsp://user:PASSWORD@10.0.0.5:554/s1` | result |
+|---|---|
+| `Pass@12345` | parses correctly — `urllib` splits the userinfo at the **last** `@`; `hostname='10.0.0.5'` |
+| `Mill/North` | authority ends at the `/`: `hostname='user'`, password `None` |
+| `Mill?North` | same |
+| `Mill#North` | same |
+
+In an RTSP URL, then: `/`, `?` and `#` end the authority; `@` and `:` do not. Encoding is
+still right, for a different reason. Separately verified: `urllib` does **not**
+percent-decode the password it returns (`Pass%4012345` comes back verbatim) — ffmpeg does
+the decoding, and a Digest `response=` is MD5 over the decoded value.
+
+**A `DATABASE_URL` is the opposite case, and generalising the table above to it was this
+change's own worst error.** SQLAlchemy's `make_url` splits the userinfo at the **first**
+`@`, not the last. Measured on the same tree, SQLAlchemy 2.0.52:
+
+| `DATABASE_URL` password | `make_url(...)` result |
+|---|---|
+| `Admin@sack123` (raw) | `host='sack123@postgres'`, `password='Admin'` — **broken**, and this is the `failed to resolve host '…@postgres'` seen on the pilot VM |
+| `Admin%40sack123` | `host='postgres'`, `password='Admin@sack123'` — correct |
+| `Admin:sack123`, `Admin/sack123`, `Admin?sack123`, `Admin#sack123` (raw) | `host='postgres'` in every case; the password comes back verbatim — they parse **fine** |
+| `Admin%40sack` intended literally | `password='Admin@sack'` — `make_url` percent-**decodes**, the reverse of `urllib`, so a literal `%` must be written `%25` |
+
+So the two schemes disagree on `@`, on `/` `?` `#`, and on `%` — each of them inverted — and
+agree only on `:`, which parses in both. A rule measured on one is not a rule about the other.
+
+**What was actually wrong, and what the correction broke.** The claim *"corrected in all of
+them"* was a verification claim nobody performed — that part stands. But the list of six
+sites conflated the two schemes: five of the six were `DATABASE_URL` prose, where the
+first-`@` rule makes them **right**, and only the sixth (an earlier section of this file,
+about camera passwords) was a genuine instance. The commit that "corrected" all six turned
+five correct statements into wrong ones — including `ops/DEPLOY.md`'s troubleshooting table,
+where a symptom that only a raw `@` produces was given a cause that explicitly ruled a raw
+`@` out, sending an operator away from the actual fix.
+
+| site | what it says now |
+|---|---|
+| `README.md`, the `.env` bullet | the DSN rule: raw `@` breaks it, first-`@` split, `%` → `%25`, `:` `/` `?` `#` parse but encode anyway |
+| `ops/DEPLOY.md` §2 | the same, with the `make_url` result quoted |
+| `ops/DEPLOY.md` §8 troubleshooting row | symptom `failed to resolve host '…@postgres'` → cause **raw `@`** → fix `%40` |
+| `docs/LOCAL-SETUP.md`, the `.env` warning | the same, and names `app/core/db.py` as the guard |
+| `backend/alembic/env.py`, `database_url()` docstring | the same, plus why the `%` escape then trips ConfigParser |
+| this file, the RTSP section above | scoped to RTSP and `urllib`, with the DSN contrast stated |
+
+All five DSN sites now agree with `backend/app/core/db.py`, whose `_UNESCAPED_CREDENTIAL`
+message has said *"everything after the FIRST one is read as the host"* since `44b58d4`
+introduced the `check_database_url` guard, and with `backend/tests/test_database_url.py`, whose 12 tests were
+written from the live incident. `backend/tests/test_documented_claims.py` is added in this
+change to pin it: it re-derives the split rule from `make_url` itself and fails if any of
+those five sites, or the guard, ever states the other scheme's rule again. A comment saying
+"do not do this again" is what was there before, and it did not hold.
+
+### The gate ledger cited a verification document that was never written
+
+`GATES.md` and the SAC-13 decision memo both linked to
+`programs/sack-detection/reviews/SAC-13-verification.md` and described it as a targeted
+verification pass "including mutation testing where a claim could be proven false".
+`git log --all -- '*SAC-13-verification*'` returned nothing when this was written: the file had
+never existed in any branch. **That has since changed and the past tense is deliberate** — the
+pass has been performed, and the file now exists on `origin/sac86-verification` (added by
+`da5a0eb`, head `ada2035`). It is not on `origin/main`, so `GATES.md`'s link is still dangling
+there and the finding closes when that branch merges, not now.
+
+This is the most serious class of defect in this project's own terms, in the artefact that
+exists to prevent it. SAC-13 hit the three-round review cap, and the memo asks a human to
+approve **on the stated basis that the post-round-3 fixes never received an adversarial review
+round** — offering the verification pass as one of the two things done instead. One of those
+two things was never done. Tracked as SAC-86, which asks for the pass to be *performed* and the
+record *corrected*, not for the link to be quietly fixed.
+
+### Analysis throughput is a fixed budget cameras divide
+
+Measured on 4 vCPU with no GPU, three real sources added through the dashboard by clicking.
+The reliable-counting floor is **4.0 fps**.
+
+| Cameras | Categories | per-camera fps | aggregate |
+|---|---|---|---|
+| 1 | all four (the dialog's default) | 1.4 – 1.7 | ~1.6 |
+| 2 | all four | 0.55 / 0.60 | ~1.15 |
+| 3 | all four | 0.55 / **0.09** / 0.50 | ~1.14 |
+| 3 | sacks only | 0.93 / 1.00 / 0.93 | **~2.86** |
+| 1 | sacks only, native 352×288 | 4.07 – 5.31 | ~4.7 |
+
+Going from one camera to three did not raise the total at all. **Three loads ran about forty
+minutes and each counted 0 sacks**, with `session_camera_counts` holding zero rows — not even
+cross-check figures to compare. The detector was demonstrably drawing boxes on sacks; the state
+machine never got two consecutive looks to confirm on.
+
+Two levers, both measured: the dialog ticks all four categories by default, loading a 99 MB
+second model — **+319 ms per frame**, and unticking gave **2.5×**. And native resolution beat
+720p, 4.7 against 3.1.
+
+**On four cores the working configuration is one camera, sacks only, at native resolution.**
+Sizing belongs before installation, not after a shift of zeros.
+
+To the system's credit it never lied about any of it — per-camera banners, `SYSTEM` backlog
+alerts and "nothing is being counted" all fired correctly. One wording gap: *"counts may be
+low"* understates *counted 0 of roughly 40*.
+
+### Half the supported camera kinds could not be added from the only screen that adds cameras
+
+`AddCameraDialog` sent no `kind`, so the API's `RTSP` default applied to everything. Typing a
+phone's address exactly as the dialog's own help text instructs produced:
+
+```
+127.0.0.1:8081 could not be opened: that address has no host in it to dial …
+Check the address as typed
+```
+
+The address is valid. It is valid for `IPWEBCAM`. **The refusal blamed the operator for the one
+thing they got right**, and that — rather than the missing field — was the substance of the
+defect. Reproduced on the deployed system, not only on a branch.
+
+### What is verified, and by what
+
+Every claim above was produced by running something whose output can be quoted. Nothing here
+rests on CI, because **CI has never executed on this repository** — **233** workflow runs at the time of writing, every one
+dead in about four seconds with `created_at == run_started_at` and logs returning 404, on `main`
+as well. Every job reports `failure` with zero steps executed. That is SAC-77 and it needs one
+billing action from a GitHub organisation owner.
+
+Is everything a fresh clone needs actually committed? Checked twice, by two methods sharing no
+code, against a `git archive` extraction of `origin/main` rather than the working tree — the
+working tree carries untracked build output that would make an absent file look present.
+
+**Method A**, every path the tree references: 258 references considered — markdown links,
+compose bind mounts, sourced files, script arguments. **That 258 is not re-derivable**: it counts
+references the sweep marked as it went, and two independent re-runs disagree with it and with
+each other — 133 / 1,634 and 134 / 1,558 for the three stated categories and a broader match
+respectively. "A broader match" was never defined, so three sweeps give three answers.
+**No reference count here is authoritative**; the authoritative measurement is the findings, on
+the `git archive` extraction of `origin/main` at `2d96fc7`, and it agrees with
+`docs/github-completeness.md`, which carries the same statement. **Two** real findings: SAC-86
+above, and **SAC-93 — see the correction
+below.** Three others examined and recorded as *not* defects so nobody re-investigates them:
+`ops/env.example` is a CI assertion that the file does *not* exist; `ops/make-ingest-config` is a
+comment naming a script pair without an extension; `ops/bin` is documented as untracked by the
+script that creates it.
+
+**Method B**, the tree exercised: every committed `.py` compiles; `docker compose config -q`
+validates for the base profile, the `ingest` profile and the GPU file used as an overlay, from
+`.env.example` alone; `frontend/package-lock.json` is present at lockfileVersion 3 with **239**
+packages; the Alembic chain is a single linear 11-step chain with exactly one head; both
+detectors `config/config.yaml` names are committed; that file carries no secret, and MinIO
+credentials come only from the environment; **inside `backend/`, all 12 third-party import roots
+are declared.**
+
+Four figures in the paragraph above were wrong in an earlier draft of this section and are
+corrected here rather than quietly:
+
+* **239 packages, not 240.** The lockfile has 240 objects and one of them is the root package.
+* **"all 12 third-party import roots are declared" is true of `backend/` only.** Tree-wide there
+  are 14 roots, and `torch` and `ultralytics` are declared **nowhere** — not in any
+  `requirements*.txt`, not in `pyproject.toml`, not in a Dockerfile. The unscoped sentence was
+  the exact claim the companion audit retracted, reprinted here as though it had not been.
+* **"so `npm ci` works"** was not run when it was written — the lockfile's presence and version
+  were checked and the claim was removed rather than softened, because "works" is a claim about
+  an execution that did not happen. It has since been run, so it is back with its measurement
+  attached and its scope stated: `npm ci --dry-run --no-audit --no-fund` in `frontend/` exits
+  **0** and prints `added 239 packages`, with 239 `add` lines, writing no `node_modules`. That
+  resolves the whole lockfile against the registry; it does not prove the install itself, which
+  is still not claimed.
+* **The `${MTX_PUBLISH_USER:?}` guard does not do what this section said it does.** See below.
+
+### SAC-93 — the ingest server can start with no publish password
+
+The row above claimed `ops/mediamtx.yml` was safe because compose guards it with
+`${MTX_PUBLISH_USER:?}` / `${MTX_PUBLISH_PASS:?}`. Measured on a clean `git archive` of `main`:
+
+```
+$ cp .env.example .env                    # the documented first step
+$ docker compose -f docker-compose.yml --profile ingest config -q ; echo $?
+0                                          # the guard did NOT fire
+$ docker run --rm -v "$PWD/ops/mediamtx.yml:/mediamtx.yml:ro" alpine:3 /bin/true
+$ stat -c '%F' ops/mediamtx.yml
+directory
+```
+
+`${VAR:?}` fires only on **unset or empty**, and `.env.example` ships non-empty *placeholders*.
+Docker then creates a directory where the config should be, mediamtx mounts it, finds no config,
+and boots on built-in defaults — **no publish authentication on port 1935.** `ops/deploy.sh`
+catches the placeholder case but nothing checks that `ops/mediamtx.yml` exists, so setting a
+real password and forgetting the generator produces the same hole with every check passing.
+
+This release records port 1935 as internet-facing and probed by five hosts in 24 hours, with the
+publish password named as the only thing stopping them. **Whether the pilot is in this state has
+not been established** — reading the deployed filesystem is outside what these sessions can do.
+Two commands settle it: `stat -c '%F' /opt/sackcount/ops/mediamtx.yml` and
+`docker inspect sackdetection-mediamtx-1 --format '{{.State.Status}}'`.
+
+One trap Method B surfaced: `backend/tests/test_export_parity.py` puts `training/` on
+`sys.path`, so **a deployment bundle that excludes `training/` gets no backend test suite at
+all** — pytest treats the failed import as a collection error, interrupts the run and exits 2,
+so the consequence is not a smaller suite but zero tests. And `training/` is 346 MiB of the
+552 MiB tracked, so excluding it is exactly what a bundle wants to do. `test_palette_parity.py`
+reaches outside the same way, for `frontend/`.
+
+### Repository size, since it decides what packaging can do
+
+Every row is one tree — `origin/main` at `2d96fc7` — so the columns sum. **The unit is MiB**,
+2²⁰ bytes: these are `git ls-tree -r -l` blob-byte totals divided by 1048576, and an earlier
+version of this table labelled them MB. The total in decimal MB is **578.4**.
+
+| | Size (MiB) | Files |
+|---|---|---|
+| `training/` | 346.37 | 8,818 |
+| `models/` | 200.89 | 12 |
+| `backend/` | 2.44 | 153 |
+| everything else | 1.88 | 135 |
+| **tracked total** | **551.58** | **9,118** |
+
+The branch carrying this release note adds two files — `docs/github-completeness.md` and
+`backend/tests/test_documented_claims.py` — making `backend/` **154** and everything else
+**136**, for **9,120 files / 551.64 MiB**. `docs/github-completeness.md` carries the same table
+and the same pair of numbers, deliberately: an earlier version of this PR had the two documents
+disagreeing by one file and a total row that did not add up.
+
+`models/` is committed on purpose and `models/README.md` records why per file: without the
+weights a fresh clone starts a stack whose detector has nothing to load, and "counts nothing"
+becomes indistinguishable from "not set up yet".
+
+### The pilot deployment
+
+Healthy, and fourteen commits behind. Running `aeefb5d`; frontend image built 21 August. Four
+of the missing commits change what the operator sees or whether counting works at all —
+including the one that makes a traced truck bed take effect without restarting the worker.
+Tracked as SAC-90; a redeploy restarts the stack and drops the live publish, so the owner picks
+the moment.
+
+Counting itself works there. Load 23 counted 10 sacks over 135 seconds with a per-camera figure
+and one crossing declined at confidence 0.52 rather than guessed. But the alert table holds
+**7 red `SYSTEM` alerts** — *"Event write failed — count unchanged: session is not open"* — with
+nothing in the dashboard saying so.
+
+**It is seven. This line said seven, was changed to "between 2 and 7", and the change was
+wrong** — the second version was the flattering one, and it survived because nobody checked the
+mechanism it invoked.
+
+The retry-queue argument does not apply to these rows, and their own message says so. The
+argument this line used to give for that was **false and is replaced**: it claimed
+`_on_commit_failed` is the only writer to `_retry_queue`. It is not. `_drain_retry_queue`
+writes it too, at `backend/app/vision/pipeline.py:1021`, and its catch-all `else` at
+1019–1020 keeps any draft whose retry comes back anything other than `committed` or
+`duplicate` — **including `refused`**. Such a draft is re-committed on every frame, and each
+re-commit reaches `events.py:245` and writes another row with the same text. So *"one refusal,
+one alert"* is not categorically true, and a derivation that rests on it proves nothing.
+
+**Seven survives on different evidence, which this document already had.** The wording of the
+rows settles it:
+
+* All seven read *"Event write failed — count unchanged: session is not open"*. That string is
+  produced in exactly one place — `_raise_system_alert` (`events.py:406`, the message built at
+  415) formatting `f"Event write failed — count unchanged: {exc}"`; the pipeline's own alert
+  uses a full stop there, not a colon — and the only caller that passes
+  `RuntimeError("session is not open")` is the `refused` path at `events.py:245`, which
+  returns `CommitResult(status="refused")` on the next line.
+* A draft can only enter `_retry_queue` through the append at `pipeline.py:977-978`, inside
+  `_on_commit_failed`, whose only call site is `elif commit.status == "failed"` at
+  `pipeline.py:829-830`.
+* **Every `failed` commit in the tree writes a differently worded alert.** All three
+  `status="failed"` returns under `backend/app/` are in `events.py` (193, 305, 318) — the other
+  two `commit()` implementations, `ShadowSink` and the camera worker's, return no `failed` at
+  all — and each is preceded by `_raise_system_alert` carrying an `invalid event type`
+  `ValueError`, an `IntegrityError`, or the driver's own exception, never the string
+  `session is not open`. `_on_commit_failed`
+  then writes a second alert of its own, *"Event write failed — count unchanged. commit failed
+  for … queued for retry (N pending)"*, and `_drain_retry_queue` writes a third wording while
+  the queue is non-empty, *"N count event(s) still unwritten — the displayed total is behind
+  the counted total"* (`pipeline.py:1022-1030`).
+
+None of those wordings appears in the table. So no draft was ever in the retry queue during
+this window, the per-frame re-commit loop never started, and the seven rows are seven
+independent refusals — the six inside 69 seconds included. The *intent* is that `refused` is
+never retried: the status docstring at `events.py:81-83` says *"Distinct from `failed` because
+failed events are retried, and a finalised session never reopens — retrying would grow the
+queue with events that can never land"*. The `else` at 1019–1020 is where the code does not
+honour that. It is worth a ticket of its own; it is not what these seven rows are.
+
+**Reading the pilot's alert table is outside what these sessions can do**, so the count of
+seven is quoted from the operator-visible dashboard as originally recorded, not re-queried
+here. What is re-derived above is the *mechanism* that makes seven rows mean seven refusals.
+`SELECT message, started_at FROM alerts WHERE code='SYSTEM' ORDER BY started_at` settles the
+wording claim on the VM in one command.
+
+`extra` **is** `null` on every row, and that remains a real defect — SYSTEM alerts do not record
+which of the ten-odd conditions raised them, and `_raise_system_alert` writes no `extra` at all.
+It just was not the thing standing between us and this answer: the message text already carried
+it. Tracked as SAC-91, and the figure there is **7**.
+
+Port 1935 is internet-facing and being scanned: five distinct hosts in 24 hours, one probing six
+times in 47 seconds with malformed handshakes. All failed; the publish password is the only
+thing stopping them. Risk R-06 is no longer theoretical.
+
+### On method
+
+Four PRs went out for independent review in parallel. Between them the reviewers ran 33
+mutations of their own choosing against code that already had a green suite, and **15 survived**
+— fifteen ways to break the product that the tests could not detect. Nine shared one shape:
+
+> the assertion checked that a string was **present**, when the defect was in the value that
+> string was built from. `assert f"@{ip}:554" in output` passes with the port changed to 5544,
+> with the camera user emptied, and with the wrong stream path.
+
+Both "rule not instance" tests were defeated mechanically — one matched double-quoted literals
+only, so re-adding the same value in single quotes reinstated the defect with the suite green;
+the other was parametrized over two of the four scripts, which is how one of them kept its
+default. And a rule that forbade *routable* host defaults still allowed a documentation address,
+which exposed the rule as the wrong rule: the defect was never "the default is a real address",
+it was "there is a default".
+
 ## v1.9-pilot — the zero stops blaming a truck it threw away itself (SAC-78)
 
 One change, and it is a correction to something the system was *saying* rather than to
