@@ -415,15 +415,19 @@ this. Open `/loads/<id>` for the load that counted zero and read the sentence di
 under the figure (`frontend/src/pages/LoadDetail.tsx:329`, rendered by
 `frontend/src/components/Caveats.tsx:142`).
 
-There are **five** states and the sentence names which one it is. Quoted as
+There are **six** states and the sentence names which one it is. Quoted as
 `backend/app/services/counting_region.py` produces them:
 
 ---
 
-#### (a) No truck bed has been marked out
+#### (a) No truck bed has been marked out, and no truck was ever in shot
 
-The overwhelmingly common one, and the reason almost every first camera at a mill counts
-zero.
+**Only on a camera whose model can recognise a truck** —
+`models/sack-detector-north-out-v1`, which has a `vehicle` class. The model that ships as
+the default (`models/sack-detector-cuval-v1`) has only `sack`, so it can never produce a
+truck to work the bed out from, and a camera running it lands in **(f)** below instead: it
+counts, against a guessed strip. This state is a camera that *could* have seen a truck and
+did not.
 
 > `No sacks were counted on this load: the truck bed has not been marked out for this
 > camera, and no whole truck was ever in shot for the system to work it out on its own, so
@@ -494,6 +498,27 @@ move the camera.
 A region existed throughout, and nothing crossed it. **This is a real zero and a real
 answer** — a truck that was loaded with nothing. The system deliberately says nothing here,
 because a warning on every zero is worth the same as no warning at all.
+
+---
+
+#### (f) The count was taken against a guessed strip of the picture
+
+**The one to expect on a first camera at a mill**, because the shipped model has no
+`vehicle` class: with no truck bed marked out and no truck it can recognise, the system
+counts against the whole picture narrowed to a wide horizontal strip rather than counting
+nothing.
+
+> `The sacks on this load were counted against a wide strip of the picture and not against
+> the truck bed: no truck bed has been marked out for this camera, and the system cannot
+> recognise the truck itself to work out where the bed is. A sack that never went onto the
+> truck can fall inside that strip and be counted. Mark out the truck bed on this camera's
+> picture so the next load is counted against the bed itself.`
+
+**Not a zero.** This is the only one of the six that sits under a figure that counted, and
+what it says is where the figure came from: a sack resting on the ground inside that strip
+counts the same as one on the bed. **The fix is (a)'s fix** — trace the truck bed
+([`ops/first-camera.md`](../ops/first-camera.md) §5) — and until it is done the number is
+usable rather than trustworthy.
 
 ---
 

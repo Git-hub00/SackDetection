@@ -21,16 +21,34 @@ nothing, which reads as a confident zero". With the bed traced once, the same cl
 So the mechanism was understood and the *silence* was the defect. This module is the
 system saying it.
 
+**That structural zero has since been fixed rather than only explained**, and this module
+had to change with it. `CameraPipeline._derive_zones` now has a third mode: with no bed
+traced and a detector that can never emit `vehicle`, the counting region is the whole frame
+narrowed to the bed band, so such a camera counts. It is a **guess** — most of the picture,
+against a band nobody measured — and a guessed count presented as a measured one is this
+module's own failure wearing the opposite sign. Hence state 6.
+
 ## The ruling
 
 **A count of zero must never be indistinguishable from a count that could not be
-attempted.** When an analysis finishes there are exactly five states, and it must say
-which:
+attempted, and a count taken against a guessed region must never be indistinguishable
+from one taken against a measured bed.** When an analysis finishes there are exactly six
+states, and it must say which:
 
 1. **No counting region could exist.** Nothing was ever there for a sack to be inside of.
    Say so, and name the fix — the bed has to be traced for this camera. Necessarily a zero:
    `counting_fsm._step_track` only begins an entry when a sack is inside a non-degenerate
    zone, so a run with no region cannot commit a LOAD however many sacks it saw.
+
+   Its precondition narrowed when the third mode arrived and it is still reachable, by
+   three routes that are worth naming because "which runs does state 1 still hold?" is now
+   a real question rather than "all of them": a camera whose detector CAN emit `vehicle`
+   (`models/sack-detector-north-out-v1`, `{"0": "sack", "1": "vehicle"}`) on footage where
+   no truck was ever tracked; a traced bed whose shape covers no area at this video's frame
+   size (`_cause`'s third branch); and the same vehicle-capable camera with the truck thrown
+   away by the watched part, which is state 5. What it no longer holds is the run this
+   module was written about — the shipped sack-only detector with no traced bed — because
+   that run now has a region and a count instead of a sentence about why it had neither.
 2. **A region existed throughout and nothing crossed it.** A genuine zero, which is a real
    answer to a real question. Nothing is added — a warning on every zero is worth exactly
    as much as no warning at all.
@@ -81,16 +99,49 @@ which:
    convention that a state added later cannot quietly take a load from one added earlier,
    and moving it to the front changes no answer.
 
+6. **A region existed throughout, and it was a guess.** No bed was traced and the detector
+   cannot ever emit the vehicle a region would be derived from, so
+   `CameraPipeline._derive_zones` used the whole frame narrowed to the bed band and
+   counting happened against that. The only state here that is **not about a zero**: it is
+   reported whatever the count is, because what it says is not "this could not be counted"
+   but "this number was taken against a strip of the picture nobody measured".
+
+   It is the state the fix to the structural zero created. Before it, a camera with no
+   traced bed and a sack-only detector produced no region and got case 1's sentence, which
+   was true. Now it produces a region and a count — and with no sixth state the same camera
+   produces *silence*, which reads as case 2: a region that was there throughout and a
+   count of whatever crossed it. That is the module's own founding failure with the sign
+   reversed, a guess presented in the same words as a measurement.
+
+   Its predicate is disjoint from all five above it rather than ordered against them:
+   `region_provisional and not bed_traced and region_existed_throughout` excludes cases 1
+   and 5 (both need `region_never_existed`), case 3 (which needs a region on some frames
+   and not others) and case 4 (which needs `bed_traced`). So it is tested last by the same
+   convention cases 4 and 5 follow, and its position changes no answer — that is a property
+   of the predicate here, not of the chain.
+
+   One sub-state is deliberately left with case 3's sentence rather than guarded against:
+   a **provisional** region present on only part of a run would be reported as "the truck
+   was only in shot for part of this video", which names a truck the provisional mode never
+   involves. It needs the region to be non-degenerate on some frames and degenerate on
+   others, and the provisional region is a function of the frame's size and a frozen
+   calibration alone — so it takes a source that changes resolution mid-run against a
+   pixel calibration scaled to the first size, which no source in this build does. Stated
+   rather than guarded, because a guard for it would be unreachable and this repo treats an
+   unreachable guard as a defect.
+
 The state that matters most is **1 with sacks detected**: sacks in the picture on almost
 every frame beside a region on none is a contradiction the system can see in its own
 numbers. It is reported whatever the count is — a load that counted 2 of 9 because the
 truck was only in shot at the end is the same fault, quieter, and that is case 3.
 
-Case 1 keeps that wording wherever it is **true**, which is the case measured on the
-owner's own mill footage: the shipped detector has no `vehicle` class at all, so nothing
-was discarded and nothing could have been. Case 5 takes only the runs where the discard
-count says otherwise, and the two fixtures for them differ in that count and not in a
-question asked.
+Case 1 keeps that wording wherever it is **true**. That used to include the case measured
+on the owner's own mill footage — the shipped detector has no `vehicle` class at all, so
+nothing was discarded and nothing could have been — and that run is now case 6 instead,
+because it has a region and a count. What case 1 keeps is the vehicle-capable camera on
+which no truck was tracked, and case 5 takes only the runs where the discard count says the
+watched part is why; the two fixtures for them differ in that count and not in a question
+asked.
 
 ## Wording
 
@@ -115,8 +166,16 @@ watches**. Where case 1 tells the operator no truck was there, this one tells th
 — which is the only difference between the two sentences that matters, and the reason the
 state exists.
 
+Case 6 has the opposite problem from case 4: the thing it is about has no operator name
+because it is not a shape anybody drew. It calls the region **a wide strip of the picture**
+and says what that costs in the only terms a mill can act on — sacks that never went onto
+the truck can fall inside it — then names the same fix cases 1 and 3 name. What it must not
+do is apologise in the abstract: "less accurate" on its own is a judgement about how good
+the counting is, which is the thing this product refuses to print beside a number
+(`Caveats.tsx`). What it prints is what the strip IS and what marking out the bed changes.
+
 That "true in its own state" rule is also why there are two report classes and not one. The
-same five states arise on an **uploaded file** and on a **live load** (SAC-75), decided
+same six states arise on an **uploaded file** and on a **live load** (SAC-75), decided
 from the same counters by the same code — but a file can be put through again and a truck
 that has already been driven away cannot, and "this video" is not what an operator calls
 the load that was at the bay ten minutes ago. So the *judgement* is inherited whole and the
@@ -129,12 +188,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
-#: The note kinds written to `sessions.notes`. FOUR, not one, because they are different
+#: The note kinds written to `sessions.notes`. FIVE, not one, because they are different
 #: facts about a load: the first is a fault to go and fix, the second is the scope of a
 #: count that did happen, the third is two drawings that do not meet, the fourth is one
-#: drawing that shut the truck out. A single kind covering them would have to be named for
-#: one, and `NO_TRUCK_BED` on a load whose message says the truck WAS in shot for half the
-#: video is the sort of nearly-true label this whole change exists to stop shipping.
+#: drawing that shut the truck out, the fifth is a count taken against a guess. A single
+#: kind covering them would have to be named for one, and `NO_TRUCK_BED` on a load whose
+#: message says the truck WAS in shot for half the video is the sort of nearly-true label
+#: this whole change exists to stop shipping.
 NOTE_NO_TRUCK_BED = "NO_TRUCK_BED"
 NOTE_PART_OF_THE_VIDEO = "TRUCK_SEEN_PART_OF_THE_TIME"
 #: SAC-76. The bed was marked out, and every sack was outside the part of the picture the
@@ -150,11 +210,23 @@ NOTE_BED_NOT_WATCHED = "TRUCK_BED_NOT_WATCHED"
 #: states sharing a kind would put the load page's rendering of one over the facts of the
 #: other, which is the nearly-true label in its purest form.
 NOTE_TRUCK_NOT_WATCHED = "TRUCK_OUTSIDE_WATCHED_PART"
+#: No bed was marked out and the detector on this camera has no `vehicle` class, so the
+#: count was taken against the whole picture narrowed to the bed band — a guess, and it
+#: counts. The only kind here that sits under a count that HAPPENED rather than one that
+#: could not, which is exactly why it may not borrow `NO_TRUCK_BED`: that kind's sentence
+#: says no sacks were counted, and this one is written over loads where they were.
+NOTE_BED_GUESSED = "TRUCK_BED_GUESSED"
 #: All of them together, for anything that wants every note bearing on whether the count
-#: could be taken — the load page's filter and the tests. A fifth kind added below
+#: could be taken — the load page's filter and the tests. A sixth kind added below
 #: belongs here too, or it will be written to the record and rendered by nothing.
 COUNT_COVERAGE_KINDS = frozenset(
-    {NOTE_NO_TRUCK_BED, NOTE_PART_OF_THE_VIDEO, NOTE_BED_NOT_WATCHED, NOTE_TRUCK_NOT_WATCHED}
+    {
+        NOTE_NO_TRUCK_BED,
+        NOTE_PART_OF_THE_VIDEO,
+        NOTE_BED_NOT_WATCHED,
+        NOTE_TRUCK_NOT_WATCHED,
+        NOTE_BED_GUESSED,
+    }
 )
 
 #: SAC-76. How much of a run the loading zone has to throw away before the two drawn
@@ -252,6 +324,26 @@ class RegionReport:
     #: Whether the upload named a camera at all. False changes the fix, not the fault:
     #: with no camera named there is no stored bed to use and none to draw on either.
     camera_named: bool
+    #: Whether whatever region existed was the PROVISIONAL one — the whole frame narrowed
+    #: to the bed band, used when no bed was traced and the detector cannot ever emit the
+    #: `vehicle` FS-306 would derive a region from (`CameraPipeline.uses_provisional_region`).
+    #:
+    #: A capability of the run and not a per-frame count, which is why it is a bool where
+    #: its five neighbours are integers: the mode is chosen from a frozen calibration and a
+    #: loaded model's class map, so it cannot change between two frames of one run. That is
+    #: itself deliberate — see `CameraPipeline._detector_can_emit_vehicle` for why a
+    #: per-frame choice would double-count.
+    #:
+    #: Required, and with the same reasoning as `frames_with_truck_thrown_away`: False is
+    #: the value that reads as "nothing to report", so a caller that forgot it would have
+    #: every guessed count reported as a measured one — case 6 collapsing into case 2's
+    #: silence, which is the founding failure of this module with its sign reversed.
+    #:
+    #: It is NOT the same question as `not bed_traced`. A camera with a vehicle-capable
+    #: detector and no traced bed counts against a region derived from a truck the model
+    #: actually found; that is FS-306 working as specified and it gets no note. This says
+    #: the region came from nothing anybody or anything measured.
+    region_provisional: bool
 
     # ── The words that are not the same for a live load ────────────────────────
     #
@@ -259,7 +351,7 @@ class RegionReport:
     # of words in every caller's argument list, where the two that matter (`uploads.py`
     # and the live worker) would each be free to pick either — and a live load told to
     # "put the file through again" names a screen that holds no such file. As attributes,
-    # the choice is the class, `LiveLoadReport` overrides exactly these six, and the case
+    # the choice is the class, `LiveLoadReport` overrides exactly these seven, and the case
     # analysis below is inherited whole so the two cannot come to different verdicts.
     #
     # Unannotated on purpose: an annotation would make each of them a dataclass field.
@@ -276,6 +368,11 @@ class RegionReport:
     AFTER_MARKING = "and put the file through again."
     #: What to do once a bed that covers nothing has been looked at.
     AFTER_CHECKING = "and put the file through again."
+    #: Case 6's fix, which is the only one whose reward is a BETTER count rather than a
+    #: count at all — the guessed strip already produced one. Its own attribute and not
+    #: `AFTER_MARKING` because that sentence answers a different question on the live path
+    #: ("so the next load can be counted") and this load was counted.
+    FOR_ACCURACY = "and put the file through again for a count taken against the bed itself."
 
     @property
     def region_never_existed(self) -> bool:
@@ -371,6 +468,38 @@ class RegionReport:
             and self.frames_with_truck_thrown_away
             >= self.frames_analysed * VEHICLE_SHARE_THAT_MEANS_THE_TRUCK_WAS_SHUT_OUT
         )
+
+    @property
+    def the_bed_was_guessed(self) -> bool:
+        """Case 6. Counting happened, against the whole picture narrowed to the bed band.
+
+        Three conditions, and each one is load-bearing:
+
+        * `region_provisional` — the run's own statement that this is the mode it used. It
+          is the only clause that distinguishes this from FS-306 working as designed: a
+          camera with a vehicle-capable detector and no traced bed also has
+          `not bed_traced` and a region throughout, and its region came from a truck the
+          model found. Telling that operator their count was a guess would be false.
+        * `not bed_traced` — a run cannot be provisional AND have a traced bed; the
+          pipeline tests the traced bed first and returns it. Asserted anyway rather than
+          left implied, because this class is a plain dataclass that any caller can fill
+          in, and the sentence under this state opens by saying no bed has been marked out.
+          A note saying that on a camera whose bed IS marked out sends its operator to draw
+          a shape they have already drawn — case 1's `_cause` exists for exactly that
+          hazard.
+        * `region_existed_throughout` — the sentence says sacks *were counted against* the
+          strip, so there has to have been a strip on the frames. A provisional run with no
+          usable region at all (a stored band lying entirely off the picture) is case 1,
+          whose sentence — no bed marked out, nothing for a sack to be counted onto — is
+          true of it.
+
+        Disjoint from every state above it rather than ordered after them: cases 1 and 5
+        need `region_never_existed`, case 3 needs a region on some frames and not others,
+        and case 4 needs `bed_traced`. So the position of this state in `_verdict` changes
+        no answer, and that is a property of these three clauses — remove the third and it
+        starts taking case 1's and case 5's runs.
+        """
+        return self.region_provisional and not self.bed_traced and self.region_existed_throughout
 
     def _verdict(self) -> tuple[str, str] | None:
         """(kind, sentence), or None when the count needs no explaining.
@@ -469,6 +598,30 @@ class RegionReport:
                 f"about {self.NOT_ABOUT}. Check that the part of the picture being watched "
                 f"takes in the whole truck, {self.AFTER_CHECKING}",
             )
+        if self.the_bed_was_guessed:
+            # The three parts of case 1 in the same order — what happened, what it costs,
+            # what to do — over a count that HAPPENED. That is the difference this sentence
+            # has to carry and the reason it cannot borrow any of the four above: all of
+            # them open "No sacks were counted", and this one is written over loads whose
+            # total is not nought.
+            #
+            # The middle part is a MECHANISM and not a verdict on the number, which is the
+            # register `Caveats.tsx` requires of everything printed beside a total: "less
+            # accurate" is a judgement about how good the counting is, while "a sack that
+            # never went onto the truck can fall inside that strip" is a fact about what
+            # was watched, and the second is the one a mill can act on.
+            #
+            # Tested last by the convention cases 4 and 5 set, and — unlike case 5 — it
+            # takes no run from any state above it: `the_bed_was_guessed` is disjoint from
+            # all five, so moving it to the front changes no answer.
+            parts = [
+                f"The sacks on this {self.SUBJECT} were counted against a wide strip of the "
+                f"picture and not against the truck bed: {self._guessed_cause()}.",
+                "A sack that never went onto the truck can fall inside that strip and be "
+                "counted.",
+                self._guessed_fix(),
+            ]
+            return (NOTE_BED_GUESSED, " ".join(parts))
         return None
 
     def message(self) -> str | None:
@@ -541,10 +694,54 @@ class RegionReport:
             return f"Mark out the truck bed on this camera's picture {self.AFTER_MARKING}"
         return f"Check the marked-out bed on this camera {self.AFTER_CHECKING}"
 
+    # ── The two parts of the case-6 sentence that vary ─────────────────────────
+
+    def _guessed_cause(self) -> str:
+        """Why the strip was used. Two states, and case 1's pair minus the third.
+
+        The same fork as `_cause`, one branch shorter: a bed that IS marked out cannot
+        reach case 6 at all — `the_bed_was_guessed` requires `not bed_traced` — so there is
+        no third branch to write and none is left as a dead one.
+
+        Both branches say the system could not work the bed out on its own, and that claim
+        is about the CAMERA rather than about this footage: case 6 is only reached when the
+        detector running here has no `vehicle` class, so no video from this camera would
+        have produced a truck to derive a bed from. Case 1's "no whole truck was ever in
+        shot" is the same shape of sentence about one run, and saying it here would invite
+        the operator to try a clip with a truck in it, which would change nothing.
+        """
+        # Shared by both branches and deliberately without "on this camera": the second
+        # branch is the one where no camera was named, and "on this camera" there names a
+        # camera the sentence has just said nothing identified.
+        cannot_work_it_out = (
+            "and the system cannot recognise the truck itself to work out where the bed is"
+        )
+        if not self.camera_named:
+            return (
+                f"this {self.WHOLE} was not attributed to a camera, so nothing said which "
+                f"part of the picture is the truck bed, {cannot_work_it_out}"
+            )
+        return f"no truck bed has been marked out for this camera, {cannot_work_it_out}"
+
+    def _guessed_fix(self) -> str:
+        """What to do. The same two branches as `_fix`, ending in `FOR_ACCURACY`.
+
+        Not `_fix` itself: its `not bed_traced` branch ends in `AFTER_MARKING`, whose live
+        wording is "so the next load can be counted" — and this load WAS counted. The
+        difference between "so it can be counted" and "so it is counted against the bed"
+        is the whole of what case 6 says, so the two fixes cannot share a tail.
+        """
+        if not self.camera_named:
+            return (
+                "Say which camera this footage came from, mark out the truck bed on that "
+                f"camera's picture, {self.FOR_ACCURACY}"
+            )
+        return f"Mark out the truck bed on this camera's picture {self.FOR_ACCURACY}"
+
 
 @dataclass(frozen=True)
 class LiveLoadReport(RegionReport):
-    """The same five states, said about a **live load** instead of an uploaded file.
+    """The same six states, said about a **live load** instead of an uploaded file.
 
     SAC-75. `80d68cd` gave an uploaded video a sentence explaining its zero and left the
     live path silent, and the live path is the one a mill meets first: somebody connects a
@@ -552,8 +749,9 @@ class LiveLoadReport(RegionReport):
     real truck of the day closes at 0 with a green dot and nothing said.
 
     **It overrides words, never judgement.** Every property and method that decides
-    anything — `region_never_existed`, `region_was_partial`, `_verdict` and the three parts
-    of case 1's sentence — is inherited unchanged, so a state that speaks on an upload
+    anything — `region_never_existed`, `region_was_partial`, `the_bed_was_guessed`,
+    `_verdict`, the three parts of case 1's sentence and the two of case 6's — is
+    inherited unchanged, so a state that speaks on an upload
     speaks here and a genuine zero stays silent on both. A subclass that overrode
     `_verdict` would be the second copy of the decision this module exists to prevent, and
     a note kind is *not* overridden either: the load page matches on the same literals
@@ -580,3 +778,8 @@ class LiveLoadReport(RegionReport):
     #: upload of a live truck.
     AFTER_MARKING = "so the next load can be counted."
     AFTER_CHECKING = "before the next load."
+    #: Case 6's reward, said about the next load rather than about this one. "can be
+    #: counted" would be false here in a way that matters: this load WAS counted, against
+    #: the strip, and an operator told the count needs the bed marked out before it can
+    #: happen at all would go looking for a total that is already on their screen.
+    FOR_ACCURACY = "so the next load is counted against the bed itself."

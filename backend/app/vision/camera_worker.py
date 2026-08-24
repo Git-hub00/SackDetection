@@ -433,7 +433,9 @@ class LoadCoverage:
     #: the first and disagreeing with it about the same truck.
     RECENT_LOADS = 64
 
-    def __init__(self, factory, *, camera_id: int, calibration) -> None:  # noqa: ANN001
+    def __init__(  # noqa: ANN001
+        self, factory, *, camera_id: int, calibration, provisional_region: bool = False
+    ) -> None:
         self._factory = factory
         self._camera_id = camera_id
         #: Read ONCE, from the calibration this pipeline is actually counting with, rather
@@ -442,6 +444,18 @@ class LoadCoverage:
         #: named the fix from a bed traced after the load began would describe a different
         #: load. Same rule, and the same reason, as `uploads._region_note`.
         self._bed_traced = bool(getattr(calibration, "uses_fixed_bed", False))
+        #: Whether this worker counts against the provisional strip — the frame narrowed to
+        #: the bed band — because no bed is traced and its detector has no `vehicle` class
+        #: (`CameraPipeline.uses_provisional_region`). Read once for the same reason as the
+        #: line above, and passed in rather than derived here because it needs the detector
+        #: as well as the calibration, and this class is given facts rather than objects.
+        #:
+        #: Defaulted to False, unlike the counters, and the difference is which way the
+        #: default fails: a caller that omits it gets a load reported the way every load on
+        #: this path was reported before the provisional mode existed, and the one caller
+        #: there is passes it. A required argument here would be a `TypeError` in a live
+        #: worker's constructor — the note is the thing that may fail, never the counting.
+        self._provisional_region = bool(provisional_region)
         self._session_id = NO_SESSION
         self._opened_at = RegionCounters()
         self._reported: deque[int] = deque(maxlen=self.RECENT_LOADS)
@@ -492,6 +506,7 @@ class LoadCoverage:
             # A live load is always attributable to the camera that counted it, which is
             # this one. The "no camera was named" state belongs to uploads alone.
             camera_named=True,
+            region_provisional=self._provisional_region,
         ).note()
         if note is None:
             # Case 2: a region that was there throughout, nothing crossed it, and nothing
@@ -1036,7 +1051,16 @@ class FrameHandler:
         #: as an argument is a `LoadCoverage` that a later edit can stop passing, and this
         #: project has already shipped a fix that could be disconnected from `run()` with
         #: the whole suite still green.
-        self.coverage = LoadCoverage(factory, camera_id=camera_id, calibration=pipeline.calibration)
+        self.coverage = LoadCoverage(
+            factory,
+            camera_id=camera_id,
+            calibration=pipeline.calibration,
+            # The pipeline and not the calibration, because "is this region a guess" needs
+            # the detector's class map as well as the drawn shapes, and the pipeline is the
+            # one object holding both. Read once here for the same reason `bed_traced` is:
+            # neither input can change while the worker runs.
+            provisional_region=bool(getattr(pipeline, "uses_provisional_region", False)),
+        )
         #: The session already open for this area when the worker started, if any. Its
         #: baseline has to be taken before the first frame: `run()` adopts it directly
         #: rather than through an assignment, so the transition below never happens for it.

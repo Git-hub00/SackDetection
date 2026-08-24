@@ -652,13 +652,21 @@ class TestTheDeliberateSilenceOverAGenuineZeroIsUntouched:
                 "`counting_region.py`'s deliberate silence lives on that channel"
             )
 
-    def test_the_coverage_note_kinds_are_unchanged(self) -> None:
+    def test_the_coverage_note_kinds_are_the_five_that_are_meant_to_be_there(self) -> None:
         """The parity test's own set, restated as a guard on this change.
 
         `Caveats.tsx` holds `COUNT_NOTE_KINDS` and `FLAGGED_EVENT_NOTE_KINDS` and
         `test_unexplained_zero.py` / `test_upload_alerts.py` read them out of that file to
         prove the page renders every kind the server writes. Widening either list is how a
-        new channel makes the old silence noisy, so this asserts neither grew.
+        new channel makes the old silence noisy, so this pins both exactly.
+
+        `TRUCK_BED_GUESSED` is the fifth, and it is a *deliberate* widening rather than a
+        drifted one: with no bed marked out and a detector that has no `vehicle` class the
+        server now counts against a guessed strip instead of counting nothing, and a guessed
+        count rendered in the same silence as a measured one is the failure the four beside
+        it exist to end. It is listed here as a literal for the same reason the other four
+        are — the set is the contract, and a kind arriving without this line being edited is
+        the drift this test is for.
         """
         source = (
             Path(__file__).resolve().parents[2] / "frontend" / "src" / "components" / "Caveats.tsx"
@@ -667,6 +675,7 @@ class TestTheDeliberateSilenceOverAGenuineZeroIsUntouched:
         coverage = coverage[: coverage.index("]")]
         assert sorted(re.findall(r"'([A-Z_]+)'", coverage)) == [
             "NO_TRUCK_BED",
+            "TRUCK_BED_GUESSED",
             "TRUCK_BED_NOT_WATCHED",
             "TRUCK_OUTSIDE_WATCHED_PART",
             "TRUCK_SEEN_PART_OF_THE_TIME",

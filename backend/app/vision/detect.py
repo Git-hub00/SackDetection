@@ -540,6 +540,18 @@ class CompositeDetector(Detector):
             frozenset(ALL_CATEGORIES) if categories is None else frozenset(categories)
         )
 
+    @property
+    def primary(self) -> Detector:
+        """The mill detector — the only one of the two that can reach a count.
+
+        Exposed because `counting_classes_of` has to ask it what it can emit, and asking
+        the composite would answer for the pair. The context model cannot widen the
+        counting vocabulary (`_admits` keeps only `CONTEXT_CLASSES`), so the pair's
+        counting vocabulary IS this one's, and reading `_primary` from outside would make
+        that argument depend on a private name.
+        """
+        return self._primary
+
     def set_categories(self, categories: frozenset[str]) -> None:
         """Follow the operator's checkboxes (SAC-41, FS-1202).
 
@@ -626,6 +638,40 @@ class CompositeDetector(Detector):
                 log.warning("context_class_has_no_confidence_floor", cls=detection.class_name)
             return False
         return detection.confidence >= floor
+
+
+def counting_classes_of(detector: object) -> frozenset[str] | None:
+    """Which of `COUNTING_CLASSES` this detector can EVER emit — or None when unknowable.
+
+    A capability, read off the weights' own class map, and not a count of what any one
+    frame contained. `pipeline._derive_zones` needs it because the counting region it can
+    build depends on it: FS-306 derives the region from a detected `vehicle`, and
+    `models/sack-detector-cuval-v1` — the model a fresh install runs — declares
+    `{"0": "sack"}`, so no frame of any video will ever hand it one.
+    `sack-detector-north-out-v1` declares `{"0": "sack", "1": "vehicle"}` and will.
+
+    Three answers, and the third one is load-bearing rather than a formality:
+
+    * a detector carrying a `class_map` is answered from it, narrowed to
+      `COUNTING_CLASSES` because a context class can never reach a tracker anyway;
+    * a `CompositeDetector` is answered for its **primary alone**. The context model run
+      beside it is filtered to `CONTEXT_CLASSES` by `CompositeDetector._admits`, so it
+      cannot widen the counting vocabulary — and its trucks are `road_vehicle`, which is
+      deliberately not `vehicle` (see `ClassName`). Asking the composite for a
+      `class_map` it does not have would answer "unknown" for **every shipped install**,
+      which is the whole population the question is being asked about;
+    * anything else answers None, meaning *unknown*, and a caller must read that as
+      "assume it can emit anything" rather than "it can emit nothing". `ScriptedDetector`
+      and every other test double is in that class, and choosing a counting mode for them
+      on the strength of an attribute they never had would decide the behaviour of
+      production code from the absence of a field.
+    """
+    if isinstance(detector, CompositeDetector):
+        return counting_classes_of(detector.primary)
+    class_map = getattr(detector, "class_map", None)
+    if class_map is None:
+        return None
+    return frozenset(str(name) for name in class_map.values()) & COUNTING_CLASSES
 
 
 def build_context_detector(

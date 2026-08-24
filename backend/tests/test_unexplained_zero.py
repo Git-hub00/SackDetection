@@ -111,6 +111,7 @@ from app.models import Camera, LoadingArea, MediaAsset, SessionRow, Upload
 from app.services.counting_region import (
     COUNT_COVERAGE_KINDS,
     DISCARDED_SHARE_THAT_MEANS_DISAGREEMENT,
+    NOTE_BED_GUESSED,
     NOTE_BED_NOT_WATCHED,
     NOTE_NO_TRUCK_BED,
     NOTE_PART_OF_THE_VIDEO,
@@ -168,6 +169,11 @@ def _report(**overrides: Any) -> RegionReport:
             "frames_with_truck_thrown_away": 0,
             "bed_traced": True,
             "camera_named": True,
+            # The region came from a bed somebody drew, so it is not the guessed strip
+            # case 6 is about. Part of "a run that COULD count" for the same reason
+            # `bed_traced` is: a helper whose default already fired would let a mutation
+            # that fires on everything pass every test in this class.
+            "region_provisional": False,
             **overrides,
         }
     )
@@ -219,14 +225,38 @@ def _truck_shut_out(**overrides: Any) -> RegionReport:
 
 
 def _no_truck_at_all(**overrides: Any) -> RegionReport:
-    """Case 1, as measured on the product owner's own mill footage.
+    """Case 1: no bed traced, and no truck was ever tracked to derive one from.
 
-    The shipped detector has no `vehicle` class at all — a class histogram over 11 frames of
-    that clip: `sack` 31, `human` 4, `road_vehicle` 1, `vehicle` **0** — so nothing was ever
-    discarded by the watched part and nothing could have been. This is the run whose wording
-    SAC-78 must not touch.
+    A **vehicle-capable** camera — `models/sack-detector-north-out-v1`, classes
+    `{"0": "sack", "1": "vehicle"}` — on footage where the model found no truck. Nothing was
+    discarded by the watched part and nothing could have been, which is the one field
+    separating this from `_truck_shut_out` above, and this is the run whose wording SAC-78
+    must not touch.
+
+    It used to be described as the product owner's own mill footage, and it is no longer
+    that run. That clip's detector has no `vehicle` class at all — a class histogram over 11
+    frames of it: `sack` 31, `human` 4, `road_vehicle` 1, `vehicle` **0** — so
+    `_derive_zones` now gives it the provisional strip and a count, and its report is
+    `_guessed_bed()` below. What is left in case 1 is a camera that COULD have seen a truck
+    and did not.
     """
     return _truck_shut_out(**{"frames_with_truck_thrown_away": 0, **overrides})
+
+
+def _guessed_bed(**overrides: Any) -> RegionReport:
+    """Case 6: no bed traced, a detector with no `vehicle` class, so a guessed strip.
+
+    The product owner's own mill footage, as it is now analysed. Every field except the last
+    is what `_report` calls "a run that could count" — a region on all 1,775 frames and
+    sacks tracked on 1,770 of them — because that is exactly what the provisional strip
+    produces: it depends on no detection, so it is there on every frame, and sacks reach it.
+
+    It differs from `_report()` in TWO fields, `bed_traced` and `region_provisional`, and
+    both are needed: drop the first and the run claims a bed was drawn AND guessed, drop the
+    second and it is an ordinary FS-306 camera whose truck was in shot throughout, which is
+    silent and correctly so.
+    """
+    return _report(**{"bed_traced": False, "region_provisional": True, **overrides})
 
 
 class TestWhichKindOfZeroThisIs:
@@ -321,7 +351,7 @@ class TestWhichKindOfZeroThisIs:
         # Parses as a timestamp — the load page and the archive both read this field.
         datetime.fromisoformat(note["at"])
 
-    def test_the_four_kinds_are_distinct_and_pinned_as_stored(self) -> None:
+    def test_the_five_kinds_are_distinct_and_pinned_as_stored(self) -> None:
         """The kinds are wire values, so they are asserted as LITERALS.
 
         Every other assertion here compares a note's kind against the constant that
@@ -329,29 +359,33 @@ class TestWhichKindOfZeroThisIs:
         testing collapsed both kinds to one string and all 24 tests passed. A kind is
         written into `sessions.notes`, comes back out of `GET /api/sessions/{id}`, and is
         matched by name in `frontend/src/components/Caveats.tsx` — the literals are the
-        contract, and the four being DISTINCT is the point of there being four.
+        contract, and the five being DISTINCT is the point of there being five.
         """
         assert NOTE_NO_TRUCK_BED == "NO_TRUCK_BED"
         assert NOTE_PART_OF_THE_VIDEO == "TRUCK_SEEN_PART_OF_THE_TIME"
         assert NOTE_BED_NOT_WATCHED == "TRUCK_BED_NOT_WATCHED"
         assert NOTE_TRUCK_NOT_WATCHED == "TRUCK_OUTSIDE_WATCHED_PART"
+        assert NOTE_BED_GUESSED == "TRUCK_BED_GUESSED"
         assert COUNT_COVERAGE_KINDS == {
             "NO_TRUCK_BED",
             "TRUCK_SEEN_PART_OF_THE_TIME",
             "TRUCK_BED_NOT_WATCHED",
             "TRUCK_OUTSIDE_WATCHED_PART",
+            "TRUCK_BED_GUESSED",
         }
 
         nowhere = _report(frames_with_region=0, bed_traced=False).note()
         partial = _report(frames_with_region=412).note()
         unwatched = _unwatched_bed().note()
         shut_out = _truck_shut_out().note()
+        guessed = _guessed_bed().note()
         assert nowhere is not None and partial is not None
-        assert unwatched is not None and shut_out is not None
+        assert unwatched is not None and shut_out is not None and guessed is not None
         assert nowhere["kind"] == "NO_TRUCK_BED"
         assert partial["kind"] == "TRUCK_SEEN_PART_OF_THE_TIME"
         assert unwatched["kind"] == "TRUCK_BED_NOT_WATCHED"
         assert shut_out["kind"] == "TRUCK_OUTSIDE_WATCHED_PART"
+        assert guessed["kind"] == "TRUCK_BED_GUESSED"
 
     def test_the_load_page_renders_every_kind_this_module_writes(self) -> None:
         """A note kind nothing on screen matches is a note nobody sees.
@@ -387,6 +421,12 @@ class TestWhichKindOfZeroThisIs:
             _unwatched_bed(),
             # The fifth, which names the same nameless shape and the truck it shut out.
             _truck_shut_out(),
+            # Case 6, whose subject has no operator name either — it is not a shape anybody
+            # drew — so "a wide strip of the picture" is doing the same job as case 4's
+            # "the part of the picture this camera watches", and reaching for "band" or
+            # "the counting region" is the same failure.
+            _guessed_bed(),
+            _guessed_bed(camera_named=False),
         ):
             message = report.message() or ""
             assert message
@@ -1028,6 +1068,11 @@ class TestThePipelineMeasuresWhetherItCouldCountAtAll:
                 frames_with_truck_thrown_away=result.frames_with_vehicle_outside_zone,
                 bed_traced=True,
                 camera_named=True,
+                # The bed was traced, so this run cannot be the provisional one — read off
+                # the pipeline that produced the numbers rather than asserted, so a
+                # pipeline that somehow chose the guessed strip over a drawn bed fails
+                # here instead of being described as a drawn bed.
+                region_provisional=pipeline.uses_provisional_region,
             ).note()
             is None
         )

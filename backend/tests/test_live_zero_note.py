@@ -1073,6 +1073,7 @@ class TestTheLiveWordingIsTrueOfALiveLoad:
                     "frames_with_truck_thrown_away": 0,
                     "bed_traced": True,
                     "camera_named": True,
+                    "region_provisional": False,
                     **overrides,
                 }
             )
@@ -1091,6 +1092,11 @@ class TestTheLiveWordingIsTrueOfALiveLoad:
             report(frames_with_sacks=0, frames_with_sacks_thrown_away=40),
             # 5 (SAC-78): no bed, and the watched part drawn where the truck is not
             report(frames_with_region=0, bed_traced=False, frames_with_truck_thrown_away=40),
+            # 6: no bed, a detector that cannot see a truck, so the load was counted
+            # against a guessed strip. The only one of the six that is not about a zero,
+            # which is why its live wording is the hardest of the six to get right: the
+            # load WAS counted, so "so the next load can be counted" would be false here.
+            report(bed_traced=False, region_provisional=True),
         ]
         messages = [report_.message() or "" for report_ in reports]
         assert all(messages), "every state above must produce a sentence"
@@ -1129,18 +1135,21 @@ class TestOnlyOnePlaceDecides:
     """
 
     @pytest.mark.parametrize(
-        ("region", "sacks", "thrown_away", "trucks_thrown_away", "bed_traced"),
+        ("region", "sacks", "thrown_away", "trucks_thrown_away", "bed_traced", "provisional"),
         [
-            (0, 48, 0, 0, False),
-            (0, 0, 0, 0, False),
-            (0, 48, 0, 0, True),
-            (20, 48, 0, 0, False),
-            (48, 48, 0, 0, True),
-            (48, 0, 0, 0, True),
-            (48, 0, 40, 0, True),
-            (48, 0, 2, 0, True),
-            (0, 48, 0, 40, False),
-            (0, 48, 0, 2, False),
+            (0, 48, 0, 0, False, False),
+            (0, 0, 0, 0, False, False),
+            (0, 48, 0, 0, True, False),
+            (20, 48, 0, 0, False, False),
+            (48, 48, 0, 0, True, False),
+            (48, 0, 0, 0, True, False),
+            (48, 0, 40, 0, True, False),
+            (48, 0, 2, 0, True, False),
+            (0, 48, 0, 40, False, False),
+            (0, 48, 0, 2, False, False),
+            (48, 48, 0, 0, False, True),
+            (48, 0, 0, 0, False, True),
+            (0, 48, 0, 0, False, True),
         ],
         ids=[
             "nowhere to count, sacks seen",
@@ -1153,6 +1162,9 @@ class TestOnlyOnePlaceDecides:
             "a few sacks carried past the edge",
             "the truck shut out of the watched part",
             "a truck driving past the edge",
+            "a guessed strip that counted",
+            "a guessed strip that counted nothing",
+            "a guessed strip that never resolved",
         ],
     )
     def test_the_live_report_reaches_the_upload_paths_verdict(
@@ -1162,6 +1174,7 @@ class TestOnlyOnePlaceDecides:
         thrown_away: int,
         trucks_thrown_away: int,
         bed_traced: bool,
+        provisional: bool,
     ) -> None:
         from app.services.counting_region import LiveLoadReport, RegionReport
 
@@ -1173,6 +1186,7 @@ class TestOnlyOnePlaceDecides:
             "frames_with_truck_thrown_away": trucks_thrown_away,
             "bed_traced": bed_traced,
             "camera_named": True,
+            "region_provisional": provisional,
         }
         upload, live = RegionReport(**shape).note(), LiveLoadReport(**shape).note()
 

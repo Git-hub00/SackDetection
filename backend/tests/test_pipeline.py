@@ -23,7 +23,13 @@ from app.models import Camera, CountEvent, LoadingArea, SessionRow
 from app.services.events import EventCommitter
 from app.vision.counting_fsm import CountingFsm, FsmParams
 from app.vision.health import CameraHealth, HealthPeriod
-from app.vision.pipeline import Calibration, CameraPipeline, PipelineResult, ShadowSink
+from app.vision.pipeline import (
+    PROVISIONAL_BED_KEY,
+    Calibration,
+    CameraPipeline,
+    PipelineResult,
+    ShadowSink,
+)
 from app.vision.stream import FileSource, Sampler
 from app.vision.tracker import TrackerBundle
 from tests.dbutil import fresh_migrated_engine
@@ -1541,3 +1547,208 @@ class TestFixedBedZone:
         assert _durable_counts(factory, derived_session) == (1, 0), (
             "the rule must not reach the vehicle-derived zone"
         )
+
+
+def _committed_vehicle_keys(factory: Any, session_id: int) -> set[str | None]:
+    """The `vehicle_key` on every LOAD row of this session — read from `extra`.
+
+    Not a column: `CameraPipeline._draft` writes it into `count_events.extra` under
+    `count_integrity.VEHICLE_KEY`, which is the identity the FS-304 dedup and the
+    count-write alert path key on. Asserting it is how a test tells WHICH counting mode
+    produced a durable count apart from merely that one exists — a count keyed `frame-band`
+    came from the provisional region and from nothing else.
+    """
+    with factory() as db:
+        rows = db.execute(
+            select(CountEvent.type, CountEvent.extra).where(CountEvent.session_id == session_id)
+        ).all()
+    return {(row.extra or {}).get("vehicle_key") for row in rows if row.type == "LOAD"}
+
+
+class TestProvisionalFrameBandCounts:
+    """FS-306's third mode — the fix for the structural zero on a fresh install.
+
+    ## The defect this proves fixed
+
+    A camera detects sacks and counts 0 forever. With no hand-traced bed the counting
+    region is derived from a detected `vehicle` (FS-306) — and the model a fresh install
+    runs, `models/sack-detector-cuval-v1`, has the class map `{0: "sack"}` and emits no
+    `vehicle` on any frame of any video. So `_derive_zones` returned `{}` on every frame,
+    `counting_fsm._step_track` never found a sack inside anything, and the count was a
+    structural zero from a detector that was seeing every sack.
+
+    `calibration_store.DEFAULT_BED_BAND` has promised the opposite since it was written —
+    "monitor the whole frame … **and it still counts**, which is the right trade … whereas
+    a narrow guessed band would report a confident zero" — and the code did not keep that
+    promise. The third mode does: with no traced bed and a detector that cannot emit
+    `vehicle`, the region is the whole frame narrowed to the bed band.
+
+    ## Why this test is behavioural and not a wording check
+
+    `test_unexplained_zero.py` and `test_live_zero_note.py` prove the SENTENCE state 6
+    writes. Neither proves the count, and the count is the fix. This drives a real MP4
+    through the real FSM with a sack-only detector and asserts a durable LOAD row — the
+    thing that was 0 on the shipped code — keyed to the provisional region so the count is
+    shown to have come from that mode and not from some other region that happened to exist.
+    """
+
+    @staticmethod
+    def _sack_only(pipeline: CameraPipeline) -> None:
+        """Give the pipeline's detector the shipped mill model's class map: sack only.
+
+        The scenario's `ScriptedDetector` carries no `class_map`, which
+        `detect.counting_classes_of` reads as "unknown" and so keeps the FS-306 default
+        (`_detector_can_emit_vehicle` returns True on unknown, by design). Stamping
+        `{0: "sack"}` on it makes it the detector a fresh install actually runs — one that
+        can never emit `vehicle` — which is the whole precondition of the provisional mode.
+        """
+        pipeline.detector.class_map = {0: "sack"}
+
+    def test_a_sack_only_camera_with_no_traced_bed_now_counts(
+        self, tmp_path: Path, factory: Any
+    ) -> None:
+        """The user-facing fix, end to end: detects sacks, and no longer counts 0.
+
+        `CALIBRATION` is band-only — a `loading_zone` and a `bed_band`, no `fixed_bed_zone`
+        — so this is the `DEFAULT_BED_BAND` path and NOT the fixed-bed mode. The scenario is
+        `CLEAN_LOAD`'s geometry and timing with the vehicle removed, which is exactly the
+        sack-only camera: one sack crosses into the band and dwells past `t_confirm_in_s`,
+        and there is no vehicle track because a sack-only detector emits none.
+        """
+        no_vehicle = Scenario(
+            name="sack_only_provisional_counts",
+            frames=scenarios.CLEAN_LOAD.frames,
+            tracks=scenarios.CLEAN_LOAD.tracks,
+            vehicle=False,
+            expected_loads=1,
+        )
+        pipeline, session_id, _ = _build(no_vehicle, tmp_path, factory)
+        self._sack_only(pipeline)
+
+        # The mode is chosen from the detector's class map, not from this frame's content,
+        # so it is fixed for the whole run before a single frame is read.
+        assert pipeline.uses_provisional_region is True
+
+        result = pipeline.run()
+
+        loads, removes = _durable_counts(factory, session_id)
+        assert loads >= 1, (
+            "a sack-only detector with no traced bed still counts 0 — the structural zero "
+            "this mode exists to fix is back"
+        )
+        assert removes == 0
+        # The durable count came from the provisional region and from nothing else: its
+        # `vehicle_key` is the one stable key that mode uses.
+        assert _committed_vehicle_keys(factory, session_id) == {PROVISIONAL_BED_KEY}
+        # A region existed on the frames it counted over — the provisional strip is there
+        # whatever the detector saw, exactly like a traced bed.
+        assert result.frames_with_region == result.frames_processed
+
+    def test_the_count_is_labelled_a_guess_not_a_measurement(
+        self, tmp_path: Path, factory: Any
+    ) -> None:
+        """The honesty half: the same run reports state 6, so the count is not passed off
+        as one taken against a measured bed.
+
+        Built through the identical `RegionReport` call `uploads._region_note` makes, so
+        this is the sentence an operator actually gets under the figure and not a
+        re-derivation of it.
+        """
+        from app.services.counting_region import NOTE_BED_GUESSED, RegionReport
+
+        no_vehicle = Scenario(
+            name="sack_only_provisional_labelled",
+            frames=scenarios.CLEAN_LOAD.frames,
+            tracks=scenarios.CLEAN_LOAD.tracks,
+            vehicle=False,
+            expected_loads=1,
+        )
+        pipeline, session_id, _ = _build(no_vehicle, tmp_path, factory)
+        self._sack_only(pipeline)
+        result = pipeline.run()
+
+        assert _durable_counts(factory, session_id)[0] >= 1, "precondition: it counted"
+        note = RegionReport(
+            frames_analysed=result.frames_processed,
+            frames_with_region=result.frames_with_region,
+            frames_with_sacks=result.frames_with_sacks,
+            frames_with_sacks_thrown_away=result.frames_with_sacks_outside_zone,
+            frames_with_truck_thrown_away=result.frames_with_vehicle_outside_zone,
+            bed_traced=pipeline.calibration.uses_fixed_bed,
+            camera_named=True,
+            region_provisional=pipeline.uses_provisional_region,
+        ).note()
+        assert note is not None, "a guessed count must not be reported in silence"
+        assert note["kind"] == NOTE_BED_GUESSED
+
+
+class TestTheProvisionalGateDoesNotOverfire:
+    """The mode is gated on the detector's capability, and only there.
+
+    The gate has to be exactly "no traced bed AND the detector can never emit a vehicle".
+    Widen it to "no vehicle THIS frame" and a camera that sees a truck intermittently
+    alternates between `vehicle-<id>` and the provisional key, double-counting one sack;
+    narrow it and the shipped install it exists for stays at zero. These pin both edges.
+    """
+
+    def _pipeline_with(self, detector: Any, calibration: Calibration) -> CameraPipeline:
+        pipeline = CameraPipeline.__new__(CameraPipeline)
+        pipeline.calibration = calibration
+        pipeline.detector = detector
+        return pipeline
+
+    def test_a_vehicle_capable_detector_with_no_bed_stays_on_fs306(self) -> None:
+        """A camera that CAN see whole trucks keeps the vehicle-derived zone (FS-306).
+
+        `sack-detector-north-out-v1` ships with `{0: "sack", 1: "vehicle"}`; a camera
+        running it and no traced bed must derive its region from the truck it finds, not
+        fall into the provisional strip — otherwise the mode shadows the behaviour it was
+        added beside.
+        """
+        pipeline = self._pipeline_with(
+            SimpleNamespace(class_map={0: "sack", 1: "vehicle"}), CALIBRATION
+        )
+        assert pipeline.uses_provisional_region is False
+
+        vehicle = SimpleNamespace(track_id=1, bbox=scenarios.VEHICLE_BBOX)
+        zones = pipeline._derive_zones([vehicle], frame_size=(320, 240))  # noqa: SLF001
+        assert list(zones) == ["vehicle-1"]
+        assert PROVISIONAL_BED_KEY not in zones
+
+    def test_a_sack_only_detector_with_no_bed_enters_provisional(self) -> None:
+        """The other edge: sack-only class map, no bed, so the frame-band region — with a
+        single stable key and `bed_traced` False so the width rule cannot fire on it."""
+        pipeline = self._pipeline_with(SimpleNamespace(class_map={0: "sack"}), CALIBRATION)
+        assert pipeline.uses_provisional_region is True
+
+        first = pipeline._derive_zones([], frame_size=(320, 240))  # noqa: SLF001
+        second = pipeline._derive_zones([], frame_size=(320, 240))  # noqa: SLF001
+        assert list(first) == list(second) == [PROVISIONAL_BED_KEY]
+        assert not first[PROVISIONAL_BED_KEY].zone.is_degenerate()
+        assert first[PROVISIONAL_BED_KEY].bed_traced is False, (
+            "the frame band is not a measurement of a bed, so the width rule must stay off it"
+        )
+
+    def test_a_detector_of_unknown_capability_keeps_todays_behaviour(self) -> None:
+        """A detector with no `class_map` reads as unknown, which must mean 'assume it can
+        emit anything' and change nothing — the ScriptedDetector and every test double is
+        in this class, and choosing a mode from an absent attribute would decide production
+        behaviour from a field that was never there."""
+        pipeline = self._pipeline_with(SimpleNamespace(), CALIBRATION)
+        assert pipeline.uses_provisional_region is False
+
+    def test_a_traced_bed_wins_over_the_provisional_mode(self) -> None:
+        """A sack-only detector on a camera WITH a traced bed still uses the fixed bed —
+        the provisional mode is only for when there is no measured bed to prefer."""
+        from app.vision.pipeline import FIXED_BED_KEY
+
+        traced = Calibration(
+            loading_zone=LOADING_ZONE,
+            bed_band=BED_BAND,
+            fixed_bed_zone=[(155.0, 95.0), (295.0, 95.0), (295.0, 195.0), (155.0, 195.0)],
+        )
+        pipeline = self._pipeline_with(SimpleNamespace(class_map={0: "sack"}), traced)
+        assert pipeline.uses_provisional_region is False
+        zones = pipeline._derive_zones([], frame_size=(320, 240))  # noqa: SLF001
+        assert list(zones) == [FIXED_BED_KEY]
+        assert zones[FIXED_BED_KEY].bed_traced is True

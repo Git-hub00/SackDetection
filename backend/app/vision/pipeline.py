@@ -61,7 +61,7 @@ from app.vision.counting_fsm import (
     SackObservation,
     VehicleZone,
 )
-from app.vision.detect import Detection, Detector
+from app.vision.detect import Detection, Detector, counting_classes_of
 from app.vision.geometry import (
     Box,
     bottom_center,
@@ -92,6 +92,22 @@ log = structlog.get_logger("pipeline")
 #: counted repeatedly. It is deliberately not "vehicle-<n>" so a reader of the event
 #: log can tell which mode produced a count.
 FIXED_BED_KEY = "bed"
+
+#: The `vehicle_key` for the PROVISIONAL region — the whole frame narrowed to the bed
+#: band, used when nobody traced a bed and the detector running cannot ever produce the
+#: `vehicle` a bed would otherwise be derived from.
+#:
+#: One key for the camera, stable for the life of the run, for exactly the reason
+#: `FIXED_BED_KEY` is: FS-304 dedups on (track, vehicle_key, kind), so a key that moved
+#: would let one sack be counted twice. That is also why the mode it belongs to is chosen
+#: from the DETECTOR's class map and not from "did this frame contain a vehicle" — see
+#: `CameraPipeline.uses_provisional_region`.
+#:
+#: Its own value and not `FIXED_BED_KEY`, because the two are not the same claim: one
+#: region is a bed somebody measured and this one is a guess covering most of the picture.
+#: A reader of `count_events.vehicle_key` can tell which of the three modes produced a
+#: count, which is the only record of that fact the event rows carry.
+PROVISIONAL_BED_KEY = "frame-band"
 
 
 @dataclass(frozen=True)
@@ -769,7 +785,14 @@ class CameraPipeline:
         # tracker must see the same intervals the FSM does.
         sacks, vehicles = self.tracker.update(in_zone, ts=frame.video_ts)
 
-        zones = self._derive_zones(vehicles)
+        # The frame's own size, because the provisional mode's region IS the frame
+        # narrowed to the bed band and `Calibration` carries no size to build it from.
+        # Read off the decoded image rather than the source's advertised resolution: a
+        # region is only ever tested against boxes in this image's pixels, and the two
+        # disagree on a stream that re-negotiates.
+        zones = self._derive_zones(
+            vehicles, frame_size=(frame.image.shape[1], frame.image.shape[0])
+        )
         # FS-203 zone-membership flags: the tracker cannot fill these (it has no
         # calibration), so this stage — which owns it — does.
         observation = FrameObservation(
@@ -1246,10 +1269,55 @@ class CameraPipeline:
             and detection.confidence >= vehicles.params.activation_confidence
         )
 
-    def _derive_zones(self, vehicles: list[TrackedObject]) -> dict[str, VehicleZone]:
+    def _detector_can_emit_vehicle(self) -> bool:
+        """Whether the detector running here could EVER hand `_derive_zones` a vehicle.
+
+        A property of the weights, asked once per frame of the detector's own class map
+        (`detect.counting_classes_of`) and never of what this frame contained. That
+        distinction is the correctness of the provisional mode below and not a detail:
+        gate it on "no vehicle was tracked this frame" instead and a camera that sees a
+        truck intermittently would alternate between `vehicle-<id>` and
+        `PROVISIONAL_BED_KEY`, so one physical sack crossing one bed could be counted
+        once under each — FS-304 dedups per (track, vehicle_key, kind) and would see two
+        different vehicles. Read from the class map, the mode is fixed for the whole run
+        and the keys cannot mix.
+
+        **Unknown answers True**, which keeps every detector this cannot introspect on
+        the FS-306 behaviour it has always had — including `CameraPipeline.__new__` test
+        doubles that carry no detector at all, hence `getattr` for the attribute as well.
+        """
+        classes = counting_classes_of(getattr(self, "detector", None))
+        if classes is None:
+            return True
+        return "vehicle" in classes
+
+    @property
+    def uses_provisional_region(self) -> bool:
+        """Whether this run counts against a GUESSED region rather than a measured one.
+
+        True when nobody traced a bed for this camera and the detector cannot ever emit
+        the `vehicle` a region would otherwise be derived from. Public because the count
+        it produces has to be reported as provisional wherever it is shown: `uploads` and
+        `camera_worker` read it into `counting_region.RegionReport`, which is the only
+        thing standing between a guessed count and a screen presenting it as a measured
+        one.
+
+        Fixed for the life of the run, because both of its inputs are: a `Calibration` is
+        frozen and a class map belongs to a loaded file. So a caller may read it once, and
+        both of them do.
+        """
+        return not self.calibration.uses_fixed_bed and not self._detector_can_emit_vehicle()
+
+    def _derive_zones(
+        self,
+        vehicles: list[TrackedObject],
+        *,
+        frame_size: tuple[int, int] | None = None,
+    ) -> dict[str, VehicleZone]:
         """The regions a sack must cross into to be counted (FS-306).
 
-        Two modes, and which one applies is a property of how the camera is mounted:
+        Three modes, and which one applies is a property of how the camera is mounted and
+        of what the detector running on it can see:
 
         * **Vehicle-derived** (default, FS-306): the zone is each detected truck's
           bbox intersected with the bed band, so it follows a truck that parks a
@@ -1260,6 +1328,28 @@ class CameraPipeline:
           the derived zone would be degenerate on every frame. That produces a count
           of zero from a perfect detector, so without this mode such a camera cannot
           be used at all (FR-101 requires the mill's existing cameras to work).
+        * **Provisional frame band**: no bed was traced AND the detector cannot ever emit
+          a `vehicle`, so the first mode has no input and the second has no drawing. The
+          whole frame narrowed to the bed band is used instead.
+
+        The third mode exists because the first two left a gap that swallowed every
+        shipped install. `calibration_store.DEFAULT_BED_BAND` has always promised what
+        happens with no zone drawn — "monitor the whole frame, with a band wide enough to
+        cover any bed. Less accurate than a drawn zone **and it still counts**, which is
+        the right trade — the Settings screen says 'not calibrated' so the operator can
+        fix it, whereas a narrow guessed band would report a confident zero" — and the
+        band was applied to a vehicle bbox that the shipped detector
+        (`models/sack-detector-cuval-v1`, classes `{"0": "sack"}`) cannot produce. So
+        `zones` came out empty on every frame, `counting_fsm._step_track` never found a
+        sack inside anything, and a fresh install counted zero for ever from a detector
+        that was seeing the sacks. The confident zero the docstring refused was what the
+        code did.
+
+        `frame_size` is `(width, height)` and is only read by the third mode: `Calibration`
+        carries no frame size (it is scaled to one at construction), so the frame has to
+        supply it. Optional so the two older modes keep the call signature they had, and
+        **refused rather than guessed** when the third mode needs it and it is absent —
+        inventing a frame size would put the counting region somewhere nobody chose.
         """
         if self.calibration.uses_fixed_bed:
             # One zone for the camera, present on every frame whether or not a truck
@@ -1274,6 +1364,39 @@ class CameraPipeline:
                     # allowed to do that only against a bed somebody measured — not
                     # against 0.9 of whatever box the detector drew round a truck.
                     bed_traced=True,
+                )
+            }
+        if self.uses_provisional_region:
+            if frame_size is None:
+                raise ValueError(
+                    "the provisional counting region needs the frame's size and none was "
+                    "given: no bed is traced for this camera and its detector has no "
+                    "`vehicle` class, so the region is the frame narrowed to the bed band"
+                )
+            frame_w, frame_h = frame_size
+            # One zone for the camera, on every frame, exactly like the fixed bed above —
+            # and for the same reason: it depends on no detection, so it cannot come and
+            # go. The band and the inset are the operator's own calibration values (or
+            # `DEFAULT_BED_BAND`), applied to the whole picture instead of to a truck.
+            return {
+                PROVISIONAL_BED_KEY: VehicleZone(
+                    vehicle_key=PROVISIONAL_BED_KEY,
+                    zone=interior_zone(
+                        (0.0, 0.0, float(frame_w), float(frame_h)),
+                        self.calibration.bed_band,
+                        self.calibration.bed_inset,
+                    ),
+                    # **False, and it must stay False.** `bed_traced` is not "this zone is
+                    # good enough to count against", it is the single gate on
+                    # `FsmParams.max_sack_bed_width_frac` — the one rule in this product
+                    # that takes a sack off an operator's count. That rule asks what
+                    # fraction of the BED's width one box spans, and it is licensed only
+                    # against a bed somebody measured. This zone is most of the picture,
+                    # so nearly every real sack box is a small fraction of it and a wide
+                    # box is not evidence of anything: setting this True would either do
+                    # nothing or decline real counts, depending on the camera, and in
+                    # neither case would it be measuring what the rule claims to measure.
+                    bed_traced=False,
                 )
             }
         zones: dict[str, VehicleZone] = {}

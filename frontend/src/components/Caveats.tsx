@@ -101,6 +101,13 @@ export const hasCaveats = (load: SessionSummary): boolean =>
  * tells the operator no truck was ever in shot about footage in which one was. It earns its
  * place here because without it that wrong sentence is what the page keeps showing.
  *
+ * `TRUCK_BED_GUESSED` is the fifth, and the only one of them that sits under a count that
+ * HAPPENED. With no truck bed marked out and a camera whose detector cannot recognise a truck,
+ * the server now counts against the whole picture narrowed to a wide strip rather than
+ * counting nothing — so the load has a total, and the total was taken against a guess. Without
+ * this the same camera says nothing at all, which reads as an ordinary measured count: the
+ * failure the four above it exist to end, with the sign reversed.
+ *
  * The list is kept as bare strings, one a line and no comments between them, because
  * `backend/tests/test_unexplained_zero.py` reads this declaration out of this file to prove
  * the page renders every kind the server writes.
@@ -110,6 +117,7 @@ export const COUNT_NOTE_KINDS = [
   'TRUCK_SEEN_PART_OF_THE_TIME',
   'TRUCK_BED_NOT_WATCHED',
   'TRUCK_OUTSIDE_WATCHED_PART',
+  'TRUCK_BED_GUESSED',
 ]
 
 /**

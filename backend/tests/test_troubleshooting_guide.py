@@ -1423,6 +1423,15 @@ COMPOSED_SENTENCES = _by_sentence(
         "so this is a count of that part and not of the whole load.",
     ),
     (
+        "app.services.counting_region (case 6, the guessed strip)",
+        "The sacks on this load were counted against a wide strip of the picture and not "
+        "against the truck bed: no truck bed has been marked out for this camera, and the "
+        "system cannot recognise the truck itself to work out where the bed is. A sack that "
+        "never went onto the truck can fall inside that strip and be counted. Mark out the "
+        "truck bed on this camera's picture so the next load is counted against the bed "
+        "itself.",
+    ),
+    (
         "app.services.counts (the agreement note)",
         "All 3 cameras counted 340 — they agree.",
     ),
@@ -1604,6 +1613,7 @@ def _sentences_every_builder_produces() -> dict[str, str]:
                 frames_with_truck_thrown_away=0,
                 bed_traced=False,
                 camera_named=True,
+                region_provisional=False,
             )
         ): "app.services.counting_region (case 1)",
         # SAC-76: a bed and a watched part that never meet, so no sack reaches the bed.
@@ -1616,6 +1626,7 @@ def _sentences_every_builder_produces() -> dict[str, str]:
                 frames_with_truck_thrown_away=0,
                 bed_traced=True,
                 camera_named=True,
+                region_provisional=False,
             )
         ): "app.services.counting_region (case 4, SAC-76)",
         # SAC-78: no bed, and the watched part shut out the truck one would be derived from.
@@ -1628,6 +1639,7 @@ def _sentences_every_builder_produces() -> dict[str, str]:
                 frames_with_truck_thrown_away=thrown_away,
                 bed_traced=False,
                 camera_named=True,
+                region_provisional=False,
             )
         ): "app.services.counting_region (case 5, SAC-78)",
         # Case 1 again on the upload path, whose six words differ — `RegionReport`, and no
@@ -1641,6 +1653,7 @@ def _sentences_every_builder_produces() -> dict[str, str]:
                 frames_with_truck_thrown_away=0,
                 bed_traced=False,
                 camera_named=False,
+                region_provisional=False,
             )
         ): "app.services.counting_region (case 1, upload wording)",
         # A region that came and went: the truck was in shot for part of the load.
@@ -1653,8 +1666,24 @@ def _sentences_every_builder_produces() -> dict[str, str]:
                 frames_with_truck_thrown_away=0,
                 bed_traced=True,
                 camera_named=True,
+                region_provisional=False,
             )
         ): "app.services.counting_region (partial coverage)",
+        # Case 6: no bed marked out and a detector with no `vehicle` class, so the load was
+        # counted against the frame narrowed to the bed band. The only one of these that
+        # sits under a load whose total is not nought.
+        said(
+            LiveLoadReport(
+                frames_analysed=analysed,
+                frames_with_region=analysed,
+                frames_with_sacks=with_sacks,
+                frames_with_sacks_thrown_away=0,
+                frames_with_truck_thrown_away=0,
+                bed_traced=False,
+                camera_named=True,
+                region_provisional=True,
+            )
+        ): "app.services.counting_region (case 6, the guessed strip)",
     }
 
 

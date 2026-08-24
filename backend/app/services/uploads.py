@@ -582,6 +582,14 @@ class UploadRunner:
             ),
             bed_traced=bool(getattr(calibration, "uses_fixed_bed", False)),
             camera_named=camera_id is not None,
+            # Read off the PIPELINE and not the calibration, because the mode is a fact
+            # about the pair: no traced bed AND a detector with no `vehicle` class. The
+            # pipeline is the only object holding both, and it settles the question once
+            # for the whole run so that this can be read once at the end of it.
+            # `getattr` for the same reason as its neighbours: a caller-supplied stub that
+            # does not answer counts against a region it derived some other way, which is
+            # what every such object did before this mode existed.
+            region_provisional=bool(getattr(pipeline, "uses_provisional_region", False)),
         ).note()
 
     #: The statuses a checkpoint is allowed to move between. Anything else — CANCELLED
