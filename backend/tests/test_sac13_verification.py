@@ -923,6 +923,9 @@ class TestFix3Fs404IsReachedFromProduction:
                 # of "the attributes it touches, and nothing else" has to carry this one too,
                 # or the method AttributeErrors before it ever reaches the adoption it tests.
                 self._recorder = None
+                # SAC-59: and the auto-archiver it triggers on a load closing. Same reason —
+                # `__call__` reads `self._archiver` on every transition.
+                self._archiver = None
                 self.coverage = _CoverageThatRecords()
 
         handler = _JustEnough()

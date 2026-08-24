@@ -39,18 +39,20 @@ is false for the largest thing in the zip.
 
 ## What happens when there is no video
 
-A live load records a video only when its camera's recording policy is On (FS-902,
-`camera_worker.SessionRecorder`); Off is the default (BRD OQ-14), so a load counted on an
-unconfigured camera — and an upload analysed before FS-806 wrote its annotated copy — has
-no `VIDEO_KINDS` asset to include. An archive for such a session therefore contains the
-manifest, the events and a README that **says so in as many words**, rather than quietly
-being a zip with no video in it. A reader who opens it must not have to work out whether
-the video is missing because nothing was recorded or because the archive is broken.
+This deployment records every live load start-to-end (`camera_worker.build_recorder`, the
+owner's override of BRD OQ-14's Off default), so a finished live load normally HAS a
+`VIDEO_KINDS` asset. The no-video path still exists, and matters, for the cases where there is
+genuinely none: a recording that FAILED (a codec that would not open, a disk that filled — the
+recorder writes a note and no asset), and an upload analysed before FS-806 wrote its annotated
+copy. An archive for such a session contains the manifest, the events and a README that **says
+so in as many words**, rather than quietly being a zip with no video in it. A reader who opens
+it must not have to work out whether the video is missing because none was recorded or because
+the archive is broken.
 
 (Until recently this said live recording produced *no* file at all — the recorder did not
 exist and the release notes carried FS-902 in their "deliberately not built" table. The
-recorder now exists; the no-video path above is what remains for the Off default and for a
-recording that failed, both of which are stated in the README rather than left to inference.)
+recorder now exists and runs for every load; the no-video path above is what remains for a
+recording that failed and for pre-FS-806 uploads, stated in the README rather than inferred.)
 """
 
 from __future__ import annotations

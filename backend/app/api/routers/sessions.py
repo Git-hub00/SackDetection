@@ -832,11 +832,18 @@ def start_load_at_area(
 
 # ── Session archive (SAC-59 · FS-1301, FS-1302) ────────────────────────────
 #
-# Two endpoints and the split is the point. `POST` builds the zip and puts it in the
-# object store; `GET` streams the stored object back. Building on the GET path instead
-# would rebuild identical bytes on every click, on the box whose CPU is already the
-# bottleneck — and would mean the thing the operator downloads had never been proved to
-# be in the store at all.
+# Two endpoints. `POST` builds the zip and puts it in the object store; `GET` streams the
+# stored object back, building it ONCE on demand if it is not there yet.
+#
+# The normal producer is neither of these: a load finishing auto-archives itself from the
+# camera worker (`camera_worker.SessionArchiver`), so by the time anyone downloads, the zip is
+# usually already stored and the GET is a pure stream. The GET's on-demand build is the fallback
+# for the two cases where it is not — a download that races the background archive that just
+# started, and a load whose worker died before its archive thread finished — so the operator
+# always gets the zip rather than a 404 for work that merely had not happened yet. It is
+# idempotent by key, so a build racing the auto-archive overwrites its own identical object
+# rather than duplicating it. `POST` stays because it still lets an operator force a fresh
+# archive after a correction, and answers with what was stored.
 
 archive_router = APIRouter(prefix="/api/sessions", tags=["sessions"])
 
@@ -914,28 +921,44 @@ def create_session_archive(
 def download_session_archive(
     session_id: int,
     db: Session = DbSession,
+    settings: Settings = AppSettings,
     store: ObjectStore | None = MaybeObjectStore,
 ) -> Response:
-    """Stream the stored zip.
+    """Stream the session's zip, building it on demand if it is not stored yet.
 
-    404 when no archive has been made yet, with a message naming the POST that makes
-    one. Building it here on demand would hide whether the object store is working: the
-    download would succeed while nothing had ever been stored, and the first anyone knew
-    of a broken MinIO would be the day they needed a six-month-old load.
+    A finished load auto-archives itself (`camera_worker.SessionArchiver`), so the object is
+    normally already in MinIO and this is a pure stream. When it is NOT — a download racing the
+    background archive, or a load whose worker restarted before its archive thread ran — this
+    builds it here rather than answering 404 for work that simply had not happened yet. That is
+    the owner's requirement: the zip is downloadable whenever, not only after someone POSTs.
+
+    A genuine store fault is still surfaced, not hidden: `exists` and the on-demand build both
+    raise `ObjectStoreError` on an unreachable MinIO, which becomes a 502 — "the store is down",
+    a different answer from "no archive yet". The build is idempotent by key, so racing the
+    auto-archive overwrites an identical object rather than duplicating it.
     """
     _session_or_404(db, session_id)
     store = _store_or_409(store)
     key = archive_key(session_id)
     try:
         if not store.exists(key):
-            raise HTTPException(
-                status_code=404,
-                detail=(
-                    f"no archive has been stored for session {session_id} — "
-                    f"POST /api/sessions/{session_id}/archive to create one"
-                ),
+            # Lazy fallback: build-and-store now. Reuses `archive_session` — the same builder the
+            # POST and the auto-archiver call — so there is one zip format and one store path, not
+            # a second one that could drift. It writes the object before the row, so a failed put
+            # leaves no download pointing at nothing.
+            archive_session(
+                db,
+                session_id,
+                store=store,
+                media_root=settings.media_root,
+                compress_level=settings.object_store.compress_level,
+                compress_video=settings.object_store.compress_video,
             )
         payload = store.get(key)
+    except ArchiveError as exc:
+        # The build was attempted and the dependency failed. 502: the request was fine, MinIO
+        # was not — and `archive_session` has already noted the failure on the session row.
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
     except ObjectStoreError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 

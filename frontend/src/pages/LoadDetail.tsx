@@ -5,9 +5,9 @@
  * corrected, is what was counted and who changed it — the counted number is never
  * overwritten, on this screen or in the file it downloads.
  *
- * There is no "what happened" timeline. The events belong to the count sheet and the pace
- * chart, both of which answer a question somebody actually has ("does this add up", "when
- * did it slow down"); a list of everything that happened answers none.
+ * There is no "what happened" timeline. The events belong to the pace chart, which answers a
+ * question somebody actually has ("when did it slow down"); a list of everything that
+ * happened answers none.
  */
 
 import { useState, type ReactNode } from 'react'
@@ -19,7 +19,6 @@ import { CorrectCountDialog } from '../components/LoadDialogs'
 import { PerCameraCard } from '../components/PerCamera'
 import { useToast } from '../components/Toast'
 import { Btn, Card, CardBody, CardHead, Empty, KV, Pill } from '../components/ui'
-import { countSheet, saveBlob } from '../countSheet'
 import {
   addMins,
   countedByCameras,
@@ -271,19 +270,6 @@ export function LoadDetail() {
               ⤓ Download clip
             </Btn>
           )}
-          <Btn
-            size="sm"
-            variant="ghost"
-            onClick={() => {
-              saveBlob(
-                new Blob([countSheet(detail, point)], { type: 'text/csv' }),
-                `${loadRef(detail.id)}-count-sheet.csv`,
-              )
-              toast('Count sheet saved')
-            }}
-          >
-            Count sheet
-          </Btn>
           <Btn size="sm" variant="ghost" onClick={() => setCorrecting(true)}>
             {detail.corrected_net !== null ? 'Change the correction' : 'Correct this count'}
           </Btn>

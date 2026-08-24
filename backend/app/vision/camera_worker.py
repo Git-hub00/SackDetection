@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import json
 import signal
+import threading
 import time
 from collections import deque
 from dataclasses import dataclass
@@ -1256,6 +1257,175 @@ class SessionRecorder:
             log.warning("session_recording_note_failed", session_id=session_id, error=str(exc))
 
 
+class SessionArchiver:
+    """Builds a finished load's SAC-59 zip and stores it in MinIO, off the counting path.
+
+    ## The gap this closes
+
+    SAC-59 built the archive — `session_archive.archive_session` zips a load's video, its
+    manifest and its event log and puts the bytes in MinIO — but nothing on the live path
+    ever CALLED it except an operator POSTing `/api/sessions/{id}/archive`. The owner wants
+    the VM's behaviour: a load finishes and its downloadable copy is simply *there*, without
+    anyone pressing a button. This class is the automatic caller.
+
+    ## Where it fires, and why that moment is race-free
+
+    Not here — `FrameHandler.__call__` drives it, on the one frame where an assignment
+    transition tells this worker a load has closed. The cross-process ordering is what makes
+    that moment the correct one:
+
+    1. the session manager finalises the load and **commits** it COMPLETED (`sessions._finalize`
+       through the store), THEN
+    2. publishes the assignment change on `session:assign`, THEN
+    3. this worker polls that change and calls `SessionRecorder.session_closed()`, which writes
+       `session.mp4` and registers its `MediaAsset` **synchronously** before returning.
+
+    So by the time `FrameHandler` asks this class to archive the load, the row is COMPLETED and
+    durable, and the video is on disk and registered. The zip `archive_session` builds therefore
+    carries the final count and the whole recording — never a half-written file or a mid-load
+    total. A load that closes because the truck left is archived within a frame of the video
+    being finished.
+
+    ## Never at the cost of the count
+
+    The zip-and-upload is I/O-bound — it reads the video off disk, deflates the text members and
+    PUTs several megabytes to MinIO — and the frame callback it is triggered from is the live
+    counting loop. So the heavy work runs on a **daemon thread**, and `archive` returns the
+    instant that thread is started; the counting loop never waits on a disk read or a network
+    round-trip. The thread takes a fresh `Session` from the factory and uses the thread-safe
+    object store, so it shares no mutable state with the pipeline. Every failure inside it is
+    swallowed to a log line, exactly as the recorder and the FS-901 stills are: a MinIO outage
+    delays a download, it never stalls or stops a camera. The object-store contract's own rule —
+    *counting never waits on it* — is kept because nothing on the frame path blocks here.
+
+    `store` may be `None`: an installation with no MinIO configured keeps counting and recording
+    to local disk and simply has no automatic archive. That is not an error — the download
+    endpoint answers the same "not configured" the POST does — so it is a silent no-op, not a
+    warning per finished load.
+    """
+
+    def __init__(
+        self,
+        factory,  # noqa: ANN001
+        store,  # noqa: ANN001 - ObjectStore | None; duck-typed so a fake store needs no import
+        media_root: Path | str,
+        *,
+        compress_level: int = 6,
+        compress_video: bool = False,
+    ) -> None:
+        self._factory = factory
+        self._store = store
+        self._media_root = media_root
+        self._compress_level = compress_level
+        self._compress_video = compress_video
+
+    def archive(self, session_id: int) -> threading.Thread | None:
+        """Kick off the archive of one finished load, returning at once.
+
+        Returns the daemon thread it started (so a test can join it) or None when there is no
+        object store to write to. Never raises: a failure to even start the thread must not be
+        the thing that stops a camera counting.
+        """
+        if self._store is None:
+            # No MinIO configured. Counting and local recording are unaffected; the download
+            # endpoint's lazy fallback answers the same "not configured". No row, no warning.
+            return None
+        try:
+            thread = threading.Thread(
+                target=self._run,
+                args=(int(session_id),),
+                name=f"session-archive-{session_id}",
+                # Daemon so a worker stopping never waits on an in-flight upload — a killed
+                # archive is rebuilt on demand by the download endpoint, so the count and the
+                # shutdown both come first.
+                daemon=True,
+            )
+            thread.start()
+        except Exception as exc:  # noqa: BLE001 - starting the archive must not stop counting
+            log.warning("session_auto_archive_not_started", session_id=session_id, error=str(exc))
+            return None
+        return thread
+
+    def _run(self, session_id: int) -> None:
+        """The heavy step, on its own thread: build the zip and store it. Guarded whole."""
+        from app.services.session_archive import archive_session
+
+        try:
+            with self._factory() as db:
+                result = archive_session(
+                    db,
+                    session_id,
+                    store=self._store,
+                    media_root=self._media_root,
+                    compress_level=self._compress_level,
+                    compress_video=self._compress_video,
+                )
+            log.info(
+                "session_auto_archived",
+                session_id=session_id,
+                key=result.key,
+                size=result.size,
+                videos=result.videos,
+            )
+        except Exception as exc:  # noqa: BLE001 - a lost archive must not stop the worker
+            # Includes ArchiveError (MinIO down / a store that refused the put): the load's
+            # counts are safe in PostgreSQL, `archive_session` has already noted the failure on
+            # the row, and the download endpoint will try again on demand.
+            log.warning("session_auto_archive_failed", session_id=session_id, error=str(exc))
+
+
+def build_recorder(settings: Settings, factory, camera: Camera) -> SessionRecorder:  # noqa: ANN001
+    """The full-session recorder for one camera — always built (owner override of BRD OQ-14).
+
+    FS-902 shipped `recording_policy` (OFF | ON | ASK) and the recorder was gated on it: OFF, the
+    default, built no recorder and produced no file. This deployment records EVERY loading
+    session start-to-end "like the VM", so the owner has explicitly overridden OQ-14's Off default
+    for this build — the policy column stays in the schema and the API still writes it, but the
+    live worker no longer consults it when deciding whether to record. A camera whose policy reads
+    OFF now still records.
+
+    `recording_retention_days` is still honoured: it flows into the recorder, whose own fallback
+    turns a NULL into the site's `DEFAULT_RECORDING_RETENTION_DAYS`, so a recording never becomes
+    a keep-forever file by accident.
+
+    A function rather than a line in `run()` for the SAC-75 reason the rest of the wiring is one:
+    `run()` is a process entry point under `# pragma: no cover`, so a gate hidden inside it is a
+    gate no in-process test can hold. Here, `test_session_recording.py` pins that a policy-OFF
+    camera records.
+    """
+    return SessionRecorder(
+        factory,
+        settings.media_root,
+        camera.id,
+        fps=settings.pipeline.fps,
+        retention_days=camera.recording_retention_days,
+    )
+
+
+def build_archiver(settings: Settings, factory) -> SessionArchiver:  # noqa: ANN001
+    """The auto-archiver for this worker, with the object store resolved once (guarded).
+
+    `build_object_store` raises when object storage is switched on but its credentials are unset;
+    caught here and turned into a store of None, because a misconfigured archive must degrade to
+    "no automatic archive" rather than crash a camera that is counting perfectly. The download
+    endpoint reports the same misconfiguration to an operator who asks for a zip.
+    """
+    from app.services.object_store import ObjectStoreError, build_object_store
+
+    try:
+        store = build_object_store(settings)
+    except ObjectStoreError as exc:
+        log.warning("session_archive_store_unavailable", error=str(exc))
+        store = None
+    return SessionArchiver(
+        factory,
+        store,
+        settings.media_root,
+        compress_level=settings.object_store.compress_level,
+        compress_video=settings.object_store.compress_video,
+    )
+
+
 class FrameHandler:
     """`CameraPipeline.on_frame` for a live worker: follow the assignment, then report.
 
@@ -1293,17 +1463,23 @@ class FrameHandler:
         reporter=None,  # noqa: ANN001
         images=None,  # noqa: ANN001
         recorder=None,  # noqa: ANN001
+        archiver=None,  # noqa: ANN001
     ) -> None:
         self._pipeline = pipeline
         self._gate = gate
         self._factory = factory
         self._camera_id = camera_id
         self._assignments = assignments
-        #: FS-902 full-session recorder, or None when this camera's policy is not On. Driven
-        #: on the SAME assignment transition as `images` below: a load opening starts a file
-        #: and a load closing finishes it, because one pipeline serves every load and the
-        #: recording has to be windowed to one of them.
+        #: FS-902 full-session recorder. Always built now (owner override of BRD OQ-14, see
+        #: `build_recorder`), so None only in tests. Driven on the SAME assignment transition as
+        #: `images` below: a load opening starts a file and a load closing finishes it, because
+        #: one pipeline serves every load and the recording has to be windowed to one of them.
         self._recorder = recorder
+        #: SAC-59 auto-archiver, or None in tests. Triggered on the assignment transition that
+        #: CLOSES a load — after the recorder has finished the video — so the finished load's zip
+        #: is built and stored in MinIO with no operator action. It threads its own heavy work,
+        #: so this stays off the counting path.
+        self._archiver = archiver
         #: The live worker's own `PipelineResult` — the object the pipeline counts into.
         #: Held so `LoadCoverage` can read the counters mid-run: `CameraPipeline.run()`
         #: creates the result internally and only returns it at end of stream, which for a
@@ -1365,6 +1541,14 @@ class FrameHandler:
                     self._recorder.session_closed(observation.ts)
                 if assigned != NO_SESSION:
                     self._recorder.session_opened(assigned, observation.ts)
+            # SAC-59 auto-archive. The load that just closed is finalised (the manager commits
+            # COMPLETED before it publishes the assignment this frame polled) and its video is
+            # written and registered (the `session_closed` above returns synchronously), so THIS
+            # is the race-free moment to build and store its zip. `archive` threads the heavy
+            # zip+upload and returns at once, so the counting loop never waits on MinIO. After
+            # the recorder block on purpose: the archive must see the video the close just wrote.
+            if self._archiver is not None and assigned != previous and previous != NO_SESSION:
+                self._archiver.archive(previous)
             log.info("session_assigned", camera_id=self._camera_id, session_id=assigned)
         if self._images is not None:
             self._images.offer(observation.ts, image, observation.vehicles)
@@ -1504,10 +1688,10 @@ def run(camera_id: int) -> None:  # pragma: no cover - the loop is a process ent
     #: which is why the reporter is built as early as it can be rather than last.
     reporter: LiveReporter | None = None
     images: VehicleImageCapture | None = None
-    #: FS-902 recorder, filled in below only when this camera's policy is On. In the
-    #: shutdown-state block for the same reason `images` is: the `finally` must be able to
-    #: close a load's file even when the worker is stopping mid-load — that is precisely the
-    #: session whose video somebody will want.
+    #: FS-902 recorder, built below for EVERY camera now (owner override of BRD OQ-14 — record
+    #: always, see `build_recorder`). In the shutdown-state block for the same reason `images`
+    #: is: the `finally` must be able to close a load's file even when the worker is stopping
+    #: mid-load — that is precisely the session whose video somebody will want.
     recorder: SessionRecorder | None = None
     try:
         settings = load_settings()
@@ -1542,26 +1726,21 @@ def run(camera_id: int) -> None:  # pragma: no cover - the loop is a process ent
             if camera.is_primary
             else None
         )
-        # FS-902 full-session recording. Gated PER CAMERA on the stored recording policy —
-        # the policy was written by the API and honoured by nothing until now (the
-        # release-notes deviation). Not restricted to the primary the way the stills are:
-        # `recording_policy` is a per-camera decision (FS-902), so a secondary that has it On
-        # records its own view, and two cameras each keeping their own footage is exactly the
-        # multi-camera evidence the archive lists file by file — the duplicate-still problem
-        # that makes the stills primary-only does not arise for whole distinct videos. Off is
-        # the default (BRD OQ-14), so an installation that has not asked for recording builds
-        # no recorder and pays nothing.
-        recorder = (
-            SessionRecorder(
-                factory,
-                settings.media_root,
-                camera.id,
-                fps=settings.pipeline.fps,
-                retention_days=camera.recording_retention_days,
-            )
-            if camera.recording_policy == "ON"
-            else None
-        )
+        # FS-902 full-session recording, now for EVERY camera. This deployment records every
+        # loading session start-to-end "like the VM", so the owner has explicitly overridden
+        # BRD OQ-14's Off default: `build_recorder` no longer consults `recording_policy` (the
+        # column stays, and the API still writes it — the live worker just stops gating on it),
+        # while `recording_retention_days` is still honoured. Not restricted to the primary the
+        # way the stills are: a secondary records its own view, and two cameras each keeping
+        # their own footage is exactly the multi-camera evidence the archive lists file by file —
+        # the duplicate-still problem that makes the stills primary-only does not arise for whole
+        # distinct videos.
+        recorder = build_recorder(settings, factory, camera)
+        # SAC-59 auto-archive. When a load finishes, its zip is built and stored in MinIO with no
+        # operator action — the VM behaviour the owner asked for. The archiver resolves the object
+        # store once (guarded: a misconfigured store degrades to "no automatic archive", never a
+        # crash) and hands the heavy zip+upload to a daemon thread, so counting never waits on it.
+        archiver = build_archiver(settings, factory)
         # Adopt whatever is already open BEFORE the first frame, so a restart mid-load
         # keeps counting instead of waiting for the next transition.
         opening = assignments.current(factory)
@@ -1646,6 +1825,7 @@ def run(camera_id: int) -> None:  # pragma: no cover - the loop is a process ent
             reporter=reporter,
             images=images,
             recorder=recorder,
+            archiver=archiver,
         )
         pipeline.persist_last_frame_ts = reporter.persist_last_frame_ts
         pipeline.last_frame_ts_interval_s = LAST_FRAME_INTERVAL_S

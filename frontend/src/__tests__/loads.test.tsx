@@ -12,7 +12,6 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { SessionDetail } from '../api/client'
 import { LoadDetail, PACE_CHART_HEIGHT, paceAbsence, paceBars } from '../pages/LoadDetail'
 import { Loads } from '../pages/Loads'
-import { countSheet } from '../countSheet'
 import {
   area,
   at,
@@ -632,17 +631,6 @@ describe('put on and taken off, on a load two cameras counted', () => {
     expect(screen.getByText('Sacks taken off').nextElementSibling).not.toHaveTextContent('9')
   })
 
-  it('quotes the same figures in the count sheet', () => {
-    const sheet = countSheet(twoCameras(), 'Main gate')
-    expect(sheet).toContain('counted,40')
-    expect(sheet).toContain('put on,42')
-    expect(sheet).toContain('taken off,2')
-    expect(sheet).toContain('final count,40')
-    // The sum of both cameras' events is not in the file either.
-    expect(sheet).not.toContain('counted,77')
-    expect(sheet).not.toContain('put on,79')
-  })
-
   /**
    * The two surfaces that ENUMERATE the log rather than reading a total.
    *
@@ -682,40 +670,6 @@ describe('put on and taken off, on a load two cameras counted', () => {
     expect(printed.reduce((total, n) => total + n, 0)).toBe(42)
     expect(printed.reduce((total, n) => total + n, 0)).not.toBe(79)
     expect(screen.getByText('42 put on, 2 taken off again')).toBeInTheDocument()
-  })
-
-  it('numbers the count sheet up to what was put on, not up to both cameras combined', () => {
-    const sheet = countSheet(realLog(), 'Main gate')
-    const putOn = (sheet.match(/,put on$/gm) ?? []).length
-    const takenOff = (sheet.match(/,taken off$/gm) ?? []).length
-    // A sheet whose header says `put on,42` and then numbers sacks 1 to 79 is a sheet that
-    // disagrees with itself, and with the gate register it exists to be checked against.
-    expect(putOn).toBe(42)
-    expect(takenOff).toBe(2)
-    expect(sheet).toContain('put on,42')
-    expect(sheet).toContain('\n42,')
-    expect(sheet).not.toContain('\n43,')
-    expect(sheet).not.toContain('\n79,')
-  })
-
-  it('still walks the whole log when one camera counted, where the log IS the truck', () => {
-    // The guard against fixing the two-camera case by breaking the ordinary one.
-    const sheet = countSheet(
-      detail({
-        loaded_count: 3,
-        removed_count: 1,
-        net_count: 2,
-        events: [
-          event(1, at('06:13')),
-          event(2, at('06:14')),
-          event(3, at('06:15')),
-          event(4, at('06:16'), 'REMOVE'),
-        ],
-      }),
-      'Main gate',
-    )
-    expect((sheet.match(/,put on$/gm) ?? []).length).toBe(3)
-    expect((sheet.match(/,taken off$/gm) ?? []).length).toBe(1)
   })
 
   it('leaves a one-camera load on the session figures, which are its own', async () => {
@@ -919,21 +873,6 @@ describe('a count that could not be attempted', () => {
     expect(view.container.textContent).not.toContain('Uploaded video analysis')
   })
 
-  it('carries the same sentence into the count sheet, quoted as one CSV field', () => {
-    const sheet = countSheet(unexplained(), 'Main gate')
-    const line = sheet.split('\n').find((row) => row.startsWith('about this count,'))
-    expect(line).toBe(`about this count,"${NO_BED}"`)
-    // Above the figure it explains, and the figure is unchanged.
-    expect(sheet.indexOf('about this count,')).toBeLessThan(sheet.indexOf('final count,'))
-    expect(sheet).toContain('final count,0')
-  })
-
-  it('leaves the count sheet alone when there is nothing to explain', () => {
-    const sheet = countSheet(unexplained({ notes: [] }), 'Main gate')
-    expect(sheet).not.toContain('about this count')
-    expect(sheet).toContain('final count,0')
-  })
-
   /**
    * SAC-76. The server's own words again, copied from `app/services/counting_region.py`.
    *
@@ -963,16 +902,6 @@ describe('a count that could not be attempted', () => {
     expect(view.container.querySelector('[role="alert"]')).toBeNull()
     // And the figure is left as the zero it was.
     expect(document.querySelector('.stat-value')).toHaveTextContent('0')
-  })
-
-  it('carries that sentence into the count sheet too', () => {
-    const sheet = countSheet(
-      unexplained({
-        notes: [{ kind: 'TRUCK_BED_NOT_WATCHED', message: BED_NOT_WATCHED, at: at('06:13') }],
-      }),
-      'Main gate',
-    )
-    expect(sheet.split('\n')).toContain(`about this count,"${BED_NOT_WATCHED}"`)
   })
 
   /**
@@ -1006,16 +935,6 @@ describe('a count that could not be attempted', () => {
     // was there — which is the sentence this kind exists to replace.
     expect(document.querySelector('.stat-value')).toHaveTextContent('0')
     expect(view.container.textContent).not.toContain('no whole truck was ever in shot')
-  })
-
-  it('carries that sentence into the count sheet as well', () => {
-    const sheet = countSheet(
-      unexplained({
-        notes: [{ kind: 'TRUCK_OUTSIDE_WATCHED_PART', message: TRUCK_SHUT_OUT, at: at('06:13') }],
-      }),
-      'Main gate',
-    )
-    expect(sheet.split('\n')).toContain(`about this count,"${TRUCK_SHUT_OUT}"`)
   })
 
   it('reports a partial count too, which is the same fault with a number on it', async () => {
@@ -1274,14 +1193,14 @@ describe('how the count built up', () => {
   })
 
   /**
-   * The per-sack times are in the payload, and the count sheet prints them.
+   * A load whose rows are all REMOVE still has per-sack times, and the card must not claim
+   * they were lost.
    *
-   * `paceBars` keeps only LOAD rows, so a load whose rows are all REMOVE has no bars — and
-   * the old sentence blamed retention for an emptiness the filter caused, on a payload that
-   * still had its times. Two surfaces, one payload: whatever this card says about the
-   * times, it cannot say they are gone.
+   * `paceBars` keeps only LOAD rows, so such a load has no bars — and the old sentence blamed
+   * retention for an emptiness the filter caused, on a payload that still had its times.
+   * Whatever this card says about the times, it cannot say they were not kept.
    */
-  it('does not claim the times are gone while the count sheet prints them', async () => {
+  it('does not claim the times are gone when the rows are all removals', async () => {
     const payload = detail({
       loaded_count: 7,
       removed_count: 2,
@@ -1298,11 +1217,6 @@ describe('how the count built up', () => {
     ).toBeInTheDocument()
     expect(screen.queryByText(/were not kept/)).toBeNull()
     expect(screen.queryByText(/counted nothing/)).toBeNull()
-    // The same payload through the count sheet, which is what caught the old wording out:
-    // both times print, at the times they happened.
-    const sheet = countSheet(payload, 'Main gate')
-    expect(sheet).toContain('-,06:13,taken off')
-    expect(sheet).toContain('-,06:14,taken off')
   })
 
   it('says the cameras counted nothing rather than blaming missing times', async () => {
@@ -1475,64 +1389,5 @@ describe('how the count built up', () => {
     expect(slices.reduce((a, b) => a + b, 0)).toBe(3)
     expect(slices[0]).toBe(1)
     expect(slices[11]).toBe(1)
-  })
-})
-
-describe('the count sheet', () => {
-  it('carries the correction and one line per real event', () => {
-    const sheet = countSheet(
-      detail({
-        corrected_net: 414,
-        corrections: [
-          {
-            id: 1,
-            original_net: 412,
-            corrected_net: 414,
-            reason: 'A sack was missed at the start',
-            evidence_ref: null,
-            actor: 'Sri Lakshmi Rice Mill',
-            created_at: at('07:31'),
-          },
-        ],
-        events: [event(1, at('06:13')), event(2, at('06:14')), event(3, at('06:45'), 'REMOVE')],
-      }),
-      'Main gate',
-    )
-    expect(sheet).toContain('load,L-1042')
-    expect(sheet).toContain('loading point,"Main gate"')
-    expect(sheet).toContain('counted,412')
-    expect(sheet).toContain('corrected to,414')
-    expect(sheet).toContain('corrected by,"Sri Lakshmi Rice Mill at 07:31"')
-    expect(sheet).toContain('final count,414')
-    expect(sheet).toContain('1,06:13,put on')
-    expect(sheet).toContain('2,06:14,put on')
-    expect(sheet).toContain('-,06:45,taken off')
-  })
-
-  it('carries what the count does not cover', () => {
-    const sheet = countSheet(
-      detail({ has_unverified_gap: true, preexisting_sacks: true, events: [event(1, at('06:13'))] }),
-      'Main gate',
-    )
-    // In the header, for the same reason the correction is: a sheet somebody checks against a
-    // register has to say what it does not cover.
-    expect(sheet).toContain('footage,some is missing')
-    expect(sheet).toContain('truck on arrival,already had sacks')
-  })
-
-  it('says nothing about coverage for a load with nothing to say', () => {
-    const sheet = countSheet(detail({ events: [event(1, at('06:13'))] }), 'Main gate')
-    expect(sheet).not.toContain('footage')
-    expect(sheet).not.toContain('on arrival')
-  })
-
-  it('says the per-sack rows were not kept rather than printing invented times', () => {
-    const sheet = countSheet(detail({ events: [] }), 'Main gate')
-    expect(sheet).toContain('no per-sack rows were kept for this load')
-    // The header still states the totals; what is absent is a per-sack line, and no time is
-    // invented to fill one in.
-    const rows = sheet.slice(sheet.indexOf('sack_number,time,what'))
-    expect(rows).not.toContain('put on')
-    expect(rows).not.toContain('taken off')
   })
 })

@@ -18,7 +18,6 @@ import userEvent from '@testing-library/user-event'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import css from '../index.css?raw'
 import caveatsSrc from '../components/Caveats.tsx?raw'
-import { countSheet } from '../countSheet'
 import { AlertBanners, newestFirst, severityWords } from '../components/AlertBanners'
 import { isShort } from '../components/Caveats'
 import { CameraTile } from '../components/CameraTile'
@@ -378,22 +377,21 @@ describe('the severity mark is actually visible', () => {
  * anti-pattern this repository keeps finding defects behind — it proves a string is in a
  * file, and what an operator sees is a render.
  *
- * So each of the eight is now rendered with a short load and the SENTENCE (or the pill, for
+ * So each of the seven is now rendered with a short load and the SENTENCE (or the pill, for
  * the two surfaces that carry a mark) is asserted on screen. The comment this replaces
  * argued that a rendering test per surface "would need each screen's whole fixture set" —
  * the fixtures were already here, mounted by other tests in this suite, which is what made
  * the argument wrong.
  */
 describe('every surface that prints a load total carries the caveat', () => {
-  it('names the same eight surfaces in Caveats.tsx as the code wires', () => {
+  it('names the same seven surfaces in Caveats.tsx as the code wires', () => {
     const table = [...caveatsSrc.matchAll(/^ \* \| (?!Surface|---)(.+?) \| (.+?) \| `(.+?)` \((`.+?`)\) \|$/gm)]
-    expect(table.length).toBe(8)
+    expect(table.length).toBe(7)
     const named = table.map((row) => row[4].replaceAll('`', ''))
     expect(new Set(named)).toEqual(
       new Set([
         'LoadTable.tsx',
         'LoadDetail.tsx',
-        'countSheet.ts',
         'CameraDetail.tsx',
         'LiveLoadCard.tsx',
         'Loads.tsx',
@@ -565,46 +563,12 @@ describe('a payload from a server that does not know about this field', () => {
     expect(view.container.querySelector('.pane')).not.toBeNull()
   })
 
-  it('leaves the count sheet with no caveat line, rather than failing to build', () => {
-    const csv = countSheet(withoutTheField(detail({ id: 1042, net_count: 118 })), 'Main gate')
-    expect(csv).toContain('final count,118')
-    expect(csv).not.toContain('about this count')
-  })
-
   it('and an EMPTY sentence is not a caveat either', () => {
     // Mi1: this guard had no test at all — dropping `.trim() !== ''` survived vitest and
     // tsc. Unreachable from today's `sentence()`, which returns null or words; it is the
-    // predicate that eight surfaces read, so what it does with a blank is worth one line.
+    // predicate that seven surfaces read, so what it does with a blank is worth one line.
     expect(isShort(load({ count_integrity: '' }))).toBe(false)
     expect(isShort(load({ count_integrity: '   ' }))).toBe(false)
     expect(isShort(load({ count_integrity: SHORT }))).toBe(true)
-    const csv = countSheet(detail({ id: 1042, net_count: 118, count_integrity: '' }), 'Main gate')
-    expect(csv).not.toContain('about this count')
-  })
-})
-
-describe('the count sheet somebody carries to the weighbridge', () => {
-  const short = (over = {}) =>
-    detail({ id: 1042, count_integrity: SHORT, net_count: 118, loaded_count: 118, ...over })
-
-  it('prints the caveat, above the final count', () => {
-    const csv = countSheet(short(), 'Main gate')
-    // The reviewer's finding, inverted: the file used to hold `final count,118` and nothing
-    // else for a load whose page read "could not be saved… check it against the weighbridge".
-    expect(csv).toContain(`about this count,"${SHORT}"`)
-    expect(csv.indexOf('about this count')).toBeLessThan(csv.indexOf('final count'))
-    expect(csv).toContain('final count,118')
-  })
-
-  it('is the server sentence verbatim, not a second wording', () => {
-    const csv = countSheet(short(), 'Main gate')
-    const line = csv.split('\n').find((row) => row.startsWith('about this count')) as string
-    expect(line.slice('about this count,'.length)).toBe(`"${SHORT}"`)
-  })
-
-  it('says nothing at all on a load whose total is whole', () => {
-    const csv = countSheet(detail({ count_integrity: null }), 'Main gate')
-    expect(csv).not.toContain('about this count')
-    expect(csv).not.toContain('weighbridge')
   })
 })

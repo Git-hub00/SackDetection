@@ -1,5 +1,5 @@
 /**
- * Which rows a load's breakdown is drawn from — the one question two surfaces answer by
+ * Which rows a load's breakdown is drawn from — the question the pace chart answers by
  * walking the event log instead of reading a total.
  *
  * `countingEvents` was written to stop the count sheet numbering sacks 1 to 79 under a header
@@ -28,17 +28,8 @@
 import { describe, expect, it } from 'vitest'
 import type { CountEvent, SessionDetail } from '../api/client'
 import { countingEvents, countingEventsWithheld, putOnTakenOff } from '../format'
-import { countSheet } from '../countSheet'
 import { paceAbsence, paceBars } from '../pages/LoadDetail'
 import { at, detail, tally } from './harness'
-
-/** What the sheet says where the breakdown cannot be stood behind. */
-const WITHHELD =
-  '-,-,the per-sack rows kept for this load do not match the totals above and are not listed'
-
-/** And where there were no per-sack rows at all. A different fact about the load, so a
- *  different sentence: these must never be printed for each other's case. */
-const NOT_KEPT = '-,-,no per-sack rows were kept for this load'
 
 const event = (
   id: number,
@@ -107,60 +98,6 @@ const crossChecked = (events: CountEvent[]): SessionDetail =>
     events,
   })
 
-interface Sheet {
-  counted: number
-  putOn: number
-  takenOff: number
-  finalCount: number
-  /** Every line below `sack_number,time,what` — per-sack rows and any note in their place. */
-  rows: string[]
-  numbered: string[]
-  removals: string[]
-  raw: string
-}
-
-/** The file read back the way somebody with a paper register reads it: the header figures,
- *  then the rows printed under them. */
-const read = (csv: string): Sheet => {
-  const start = csv.indexOf('sack_number,time,what')
-  const header = csv.slice(0, start)
-  const field = (name: string): number =>
-    Number(header.match(new RegExp(`^${name},(.*)$`, 'm'))?.[1])
-  const rows = csv
-    .slice(start)
-    .split('\n')
-    .slice(1)
-    .filter((row) => row !== '')
-  return {
-    counted: field('counted'),
-    putOn: field('put on'),
-    takenOff: field('taken off'),
-    finalCount: field('final count'),
-    rows,
-    numbered: rows.filter((row) => /^\d+,/.test(row)),
-    removals: rows.filter((row) => row.endsWith(',taken off')),
-    raw: csv,
-  }
-}
-
-/**
- * The header, asserted identically in every cross-checked case below.
- *
- * It is the count the server resolved and the winning camera's own pair, and it must not move
- * because the rows underneath did. A header that followed the enumeration would be a second
- * answer to a question that already has one — and the whole complaint is that the rows and the
- * header disagreed, which can be fixed from either end and must be fixed from the rows.
- */
-const expectResolvedHeader = (sheet: Sheet): void => {
-  expect(sheet.counted).toBe(40)
-  expect(sheet.finalCount).toBe(40)
-  expect(sheet.putOn).toBe(42)
-  expect(sheet.takenOff).toBe(2)
-  // The sum of both cameras is nowhere in the file.
-  expect(sheet.raw).not.toContain('put on,79')
-  expect(sheet.raw).not.toContain('counted,77')
-}
-
 describe('the rows a cross-checked load’s breakdown is drawn from', () => {
   it('enumerates nothing when no row in the log carries the winning camera, and says so', () => {
     // The reviewer's case, verbatim: the winner tallied 42 on and 2 off, and all 81 rows in
@@ -175,19 +112,8 @@ describe('the rows a cross-checked load’s breakdown is drawn from', () => {
     expect(countingEvents(load)).toEqual([])
     expect(countingEventsWithheld(load)).toBe(true)
 
-    const sheet = read(countSheet(load, 'Main gate'))
-    expectResolvedHeader(sheet)
-    // The fault as the reviewer found it: sacks numbered 1 to 79 under a header saying 42.
-    expect(sheet.numbered).toHaveLength(0)
-    expect(sheet.raw).not.toContain('\n79,')
-    expect(sheet.raw).not.toContain('\n1,')
-    // And the file says why, in place of the rows. Not the other sentence: these rows were
-    // kept — 81 of them — they simply cannot be shown to be this truck's.
-    expect(sheet.rows).toEqual([WITHHELD])
-    expect(sheet.rows).not.toContain(NOT_KEPT)
-
-    // The other surface that enumerates: no bars either, and the page has a sentence for a
-    // load with a count and no per-sack detail, which is why withholding costs no silence.
+    // No bars either, and the page has a sentence for a load with a count and no per-sack
+    // detail, which is why withholding costs no silence.
     expect(paceBars(load)).toEqual([])
     expect(paceAbsence(load)).not.toBeNull()
   })
@@ -206,14 +132,6 @@ describe('the rows a cross-checked load’s breakdown is drawn from', () => {
     expect(countingEvents(load)).toEqual([])
     expect(countingEventsWithheld(load)).toBe(true)
 
-    const sheet = read(countSheet(load, 'Main gate'))
-    expectResolvedHeader(sheet)
-    // Not 20. Twenty numbered sacks under a header of 42 is the same wrong answer as 79, only
-    // quieter: it under-states, and an under-stated sheet reconciles against a register by
-    // making the register look wrong.
-    expect(sheet.numbered).toHaveLength(0)
-    expect(sheet.raw).not.toContain('\n20,')
-    expect(sheet.rows).toEqual([WITHHELD])
     expect(paceBars(load)).toEqual([])
   })
 
@@ -231,17 +149,6 @@ describe('the rows a cross-checked load’s breakdown is drawn from', () => {
     expect(countingEvents(load).every((row) => row.camera_id === 1)).toBe(true)
     expect(countingEventsWithheld(load)).toBe(false)
 
-    const sheet = read(countSheet(load, 'Main gate'))
-    expectResolvedHeader(sheet)
-    // The rows and the header are the same arithmetic over the same events: 42 numbered sacks
-    // under `put on,42`, 2 removals under `taken off,2`.
-    expect(sheet.numbered).toHaveLength(sheet.putOn)
-    expect(sheet.numbered).toHaveLength(42)
-    expect(sheet.removals).toHaveLength(sheet.takenOff)
-    expect(sheet.numbered.at(-1)).toMatch(/^42,/)
-    expect(sheet.raw).not.toContain('\n43,')
-    expect(sheet.rows).not.toContain(WITHHELD)
-    expect(sheet.rows).not.toContain(NOT_KEPT)
     // And the chart sums to the figure printed beside it, not to both cameras' 79.
     expect(paceBars(load).reduce((total, n) => total + n, 0)).toBe(42)
     expect(paceAbsence(load)).toBeNull()
@@ -260,12 +167,6 @@ describe('the rows a cross-checked load’s breakdown is drawn from', () => {
 
     expect(countingEvents(load)).toEqual([])
     expect(countingEventsWithheld(load)).toBe(true)
-
-    const sheet = read(countSheet(load, 'Main gate'))
-    expectResolvedHeader(sheet)
-    expect(sheet.numbered).toHaveLength(0)
-    expect(sheet.raw).not.toContain('\n43,')
-    expect(sheet.rows).toEqual([WITHHELD])
   })
 })
 
@@ -293,27 +194,6 @@ describe('a load one camera counted', () => {
 
     expect(countingEvents(load)).toHaveLength(4)
     expect(countingEventsWithheld(load)).toBe(false)
-
-    const sheet = read(countSheet(load, 'Main gate'))
-    expect(sheet.counted).toBe(2)
-    expect(sheet.finalCount).toBe(2)
-    expect(sheet.putOn).toBe(3)
-    expect(sheet.numbered).toHaveLength(sheet.putOn)
-    expect(sheet.removals).toHaveLength(sheet.takenOff)
-    expect(sheet.rows).not.toContain(WITHHELD)
-  })
-
-  it('says the rows were not kept, not that they disagree, when the log was pruned', () => {
-    // 412 counted and no events at all: retention pruning, which leaves the total standing and
-    // takes the detail. The session counters and the log disagree here by 415 rows — and there
-    // is no camera whose rows these were supposed to be, so that disagreement is not a fault
-    // and must not be reported as one. The sentence for a pruned load is the pruned load's.
-    const sheet = read(countSheet(detail({ events: [] }), 'Main gate'))
-    expect(sheet.counted).toBe(412)
-    expect(sheet.finalCount).toBe(412)
-    expect(sheet.numbered).toHaveLength(0)
-    expect(sheet.rows).toEqual([NOT_KEPT])
-    expect(sheet.rows).not.toContain(WITHHELD)
   })
 })
 
@@ -371,15 +251,5 @@ describe('the put-on / taken-off pair', () => {
     const single = detail({ loaded_count: 5, removed_count: 1, net_count: 4, per_camera: [] })
     const pair = putOnTakenOff(single)
     expect([pair.loaded, pair.removed, pair.camera]).toEqual([5, 1, null])
-  })
-
-  it('prints the absence in the count sheet rather than 79 or the word null', () => {
-    const sheet = countSheet(preFields(), 'Main gate')
-    expect(sheet).toContain('put on,not recorded')
-    expect(sheet).toContain('taken off,not recorded')
-    expect(sheet).not.toContain('put on,79')
-    expect(sheet).not.toContain('null')
-    // The header the rows sit under is unaffected: the count is still resolved.
-    expect(sheet).toContain('counted,40')
   })
 })

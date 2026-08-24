@@ -8,12 +8,13 @@ what an operator is told when something is not there:
   500, because an installation with no MinIO is not broken; and not a success, because
   an operator told "archived" about bytes that went nowhere is the failure this whole
   project exists to avoid.
-* **no archive stored yet** → 404 naming the POST that makes one. Deliberately not
-  built-on-demand: a GET that quietly created the archive would succeed on a stack whose
-  object store had never worked, and the first anyone knew would be the day they needed
-  a six-month-old load.
+* **no archive stored yet** → built on demand and streamed (200). The owner's requirement is
+  that a load is downloadable whenever, not only after a POST: a finished load auto-archives
+  itself, and a download that races that background archive — or follows a worker restart —
+  still gets the zip rather than a 404 for work that merely had not happened yet.
 * **the store is down** → 502. The request was fine; the dependency was not, and the
-  two are not the same fault.
+  two are not the same fault — so it is not confused with "no archive yet", which now simply
+  builds one.
 """
 
 from __future__ import annotations
@@ -191,21 +192,33 @@ class TestDownloadingIt:
         assert manifest["session"]["id"] == session_id
         assert manifest["counts"]["loaded"] == 3
 
-    def test_an_unarchived_session_is_404_naming_the_post_that_fixes_it(self, client: Any) -> None:
-        """The GET does not build on demand, on purpose. Told plainly, because "404"
-        alone reads as a missing endpoint rather than as work not yet done."""
-        _use_store(client, MemoryStore())
-        session_id = _session(client)
+    def test_an_unarchived_session_is_built_on_demand(self, client: Any) -> None:
+        """The owner's requirement, and the change from the old 404: a load is downloadable
+        whenever. A finished load auto-archives itself, but a download that races the background
+        archive — or follows a worker restart — must still get the zip, so the GET builds it once
+        on demand and stores it rather than 404ing for work that merely had not happened yet."""
+        store = MemoryStore()
+        _use_store(client, store)
+        session_id = _session(client, loaded=3)
 
         response = client.get(f"/api/sessions/{session_id}/archive.zip")
 
-        assert response.status_code == 404
-        assert f"POST /api/sessions/{session_id}/archive" in response.json()["detail"]
+        assert response.status_code == 200
+        assert response.headers["content-type"] == "application/zip"
+        # It built the object and stored it: the on-demand build is a real archive, not a
+        # one-off stream, so the next reader (or a POST) finds it already there.
+        key = f"sessions/{session_id:06d}/session-{session_id:06d}.zip"
+        assert key in store.objects
+        with zipfile.ZipFile(io.BytesIO(response.content)) as zf:
+            assert zf.testzip() is None
+            manifest = json.loads(zf.read(f"session-{session_id:06d}/session.json"))
+        assert manifest["counts"]["loaded"] == 3
 
-    def test_an_unreachable_store_is_502_not_404(self, client: Any) -> None:
-        """The distinction the whole `exists` implementation exists for: "no archive
-        yet" invites the operator to make one, "MinIO is down" does not, and a 404 for
-        the second would send them to press a button that cannot work."""
+    def test_an_unreachable_store_is_502_not_a_build_attempt(self, client: Any) -> None:
+        """The distinction the whole `exists` implementation exists for: "no archive yet" now
+        builds one, but "MinIO is down" must not be mistaken for it. An unreachable store fails
+        the `exists` probe (and would fail the build too), so it is a 502 — the dependency is
+        down — not a 200 and not a 404."""
         _use_store(client, UnreachableStore())
         session_id = _session(client)
 

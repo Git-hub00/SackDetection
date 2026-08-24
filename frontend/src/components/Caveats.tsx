@@ -26,7 +26,6 @@
  * |---|---|---|
  * | Loads table | pill on the row | `LoadCaveatPills` (`LoadTable.tsx`) |
  * | A load's own page | full sentence under the figure | `CountIntegrity` (`LoadDetail.tsx`) |
- * | The downloaded count sheet | an `about this count` line | `countSheet` (`countSheet.ts`) |
  * | The camera screen | full sentence under the figure | `CountIntegrity` (`CameraDetail.tsx`) |
  * | The dashboard's live card | full sentence under the figure | `CountIntegrity` (`LiveLoadCard.tsx`) |
  * | The Loads running card | full sentence under the figure | `CountIntegrity` (`Loads.tsx`) |
@@ -42,7 +41,7 @@
  * not meant to be — a gap and a pre-loaded truck change how to read a figure, and there are
  * places (a grid tile, a modal) with room for a number and not for three sentences. This one
  * says the figure is WRONG, so the test it has to pass is only "does this surface show a
- * total", and all eight do.
+ * total", and all seven do.
  *
  * The Dashboard's banner strip is deliberately NOT on the list and cannot be: a count-write
  * failure is written CLOSED, so FS-602's `ended_at IS NULL` strip can never carry it. That is
@@ -73,8 +72,7 @@ export const hasCaveats = (load: SessionSummary): boolean =>
  * frames looked at, reported 0 with a green tick and nothing said. The server decides
  * which of those happened and writes the sentence (`app/services/counting_region.py`);
  * this shows it, VERBATIM, for the same reason the cross-check note is shown verbatim.
- * Re-wording it here would give the mill two versions of one fact — and the count sheet a
- * third.
+ * Re-wording it here would give the mill two versions of one fact.
  *
  * Filtered by kind rather than rendering every note. A load's record also carries its own
  * bookkeeping — which file was analysed, per-track counting notes, who pressed Start — and

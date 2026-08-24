@@ -21,11 +21,22 @@ So the assertions here are, in order of what they defend:
   (the SAC-75 lesson: a writer nothing calls is the same defect as no writer).
 * **A recording that fails is a note, never a dead asset** — the same rule the FS-901 stills
   and `AnnotatedWriter` keep: a missing video is stated, not left to be inferred.
+* **Every load records, policy OFF included** — the owner overrides BRD OQ-14 for this
+  deployment (record always, "like the VM"), so `build_recorder` builds a recorder for any
+  camera and a camera whose `recording_policy` reads OFF still produces a file. This replaces
+  the old "Off records nothing" expectation.
+* **A finished load auto-archives to MinIO** — `SessionArchiver`, driven by `FrameHandler` on
+  the assignment transition that closes a load, builds and stores the SAC-59 zip off the
+  counting path with no operator action. Fail-before/pass-after: without the `FrameHandler`
+  trigger a closed load leaves the store empty; with it the object lands automatically.
 """
 
 from __future__ import annotations
 
+import io
 import os
+import threading
+import zipfile
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -38,14 +49,17 @@ import sqlalchemy as sa
 from app.core.db import make_session_factory
 from app.models import MediaAsset, SessionRow
 from app.services import retention
-from app.services.session_archive import VIDEO_KINDS, build_session_zip
+from app.services.object_store import ObjectStoreError, StoredObject
+from app.services.session_archive import VIDEO_KINDS, archive_key, build_session_zip
 from app.vision.camera_worker import (
     DEFAULT_RECORDING_RETENTION_DAYS,
     NO_SESSION,
     NOTE_NO_SESSION_RECORDING,
     RECORDING_KIND,
     FrameHandler,
+    SessionArchiver,
     SessionRecorder,
+    build_recorder,
 )
 from tests.dbutil import fresh_migrated_engine
 
@@ -318,8 +332,10 @@ class TestFrameHandlerDrivesTheRecorder:
         assert videos == 1
 
     def test_no_recorder_is_a_silent_no_op(self, factory: Any, tmp_path: Path) -> None:
-        """A camera with recording Off builds no recorder (run() gates on the policy), and
-        the frame callback must carry frames exactly as before — no writes, no crash."""
+        """A `FrameHandler` built without a recorder must carry frames exactly as before — no
+        writes, no crash. Production now builds a recorder for every camera (`build_recorder`,
+        the always-on override of OQ-14), so this pins the None-safety of the collaborator
+        rather than a policy gate: a `recorder=None` still occurs in tests and defensively."""
         session_id = a_session(factory)
         handler = FrameHandler(
             pipeline=_fake_pipeline(),
@@ -336,3 +352,256 @@ class TestFrameHandlerDrivesTheRecorder:
             handler(_obs(float(i)), frame(i))
 
         assert assets(factory, session_id) == []
+
+
+# ── Always-on recording — the owner's override of BRD OQ-14 ──────────────────
+
+
+class TestAlwaysOnRecording:
+    """Record EVERY loading session, policy OFF included — "like the VM".
+
+    FS-902 gated the recorder on `recording_policy == "ON"`, and OFF (the default) recorded
+    nothing. The owner has overridden that for this deployment: `build_recorder` builds a
+    recorder for any camera and never consults the policy. This is where "Off records nothing"
+    used to be pinned; it is now the opposite. Tested through `build_recorder` rather than
+    `run()`, which is `# pragma: no cover`, so the always-on behaviour is a held assertion and
+    not an untestable line.
+    """
+
+    def _off_camera(self, retention_days: int | None = None) -> Any:
+        from app.models import Camera
+
+        camera = Camera(
+            name="c",
+            area_id=1,
+            stream_url="rtsp://x/1",
+            is_primary=True,
+            status="OK",
+            # The default this deployment overrides. A camera nobody switched On still records.
+            recording_policy="OFF",
+            recording_retention_days=retention_days,
+        )
+        camera.id = 4
+        return camera
+
+    def _settings(self, tmp_path: Path) -> Any:
+        from app.core.settings import load_settings
+
+        # Point the recorder at the test's own directory rather than the configured media root.
+        return load_settings().model_copy(update={"media_root": str(tmp_path)})
+
+    def test_a_camera_with_recording_off_still_records(self, factory: Any, tmp_path: Path) -> None:
+        recorder = build_recorder(self._settings(tmp_path), factory, self._off_camera())
+        assert isinstance(recorder, SessionRecorder), (
+            "recording OFF must still build a recorder — this deployment records always"
+        )
+
+        session_id = a_session(factory)
+        recorder.session_opened(session_id, ts=1_770_000_000.0)
+        for i in range(6):
+            recorder.on_frame(None, frame(i))
+        asset_id = recorder.session_closed()
+
+        assert asset_id is not None, "a policy-OFF camera produced no video — the gate is back"
+        [asset] = assets(factory, session_id, RECORDING_KIND)
+        assert asset.kind == "ANNOTATED"
+        assert asset.meta["frames"] == 6
+
+    def test_the_retention_window_is_still_honoured(self, factory: Any, tmp_path: Path) -> None:
+        """Task 1 keeps `recording_retention_days` behaviour: build_recorder passes it through,
+        and the recorder's own fallback turns a NULL into the 90-day default (tested elsewhere)."""
+        recorder = build_recorder(
+            self._settings(tmp_path), factory, self._off_camera(retention_days=7)
+        )
+        session_id = a_session(factory)
+        recorder.session_opened(session_id)
+        recorder.on_frame(None, frame(0))
+        recorder.session_closed()
+
+        [asset] = assets(factory, session_id, RECORDING_KIND)
+        assert asset.retention_until is not None
+        expected = datetime.now(UTC) + timedelta(days=7)
+        assert abs((asset.retention_until - expected).total_seconds()) < 3600
+
+
+# ── Auto-archive on finish — SAC-59, stored in MinIO with no button press ────
+
+
+class _FakeStore:
+    """Enough of `ObjectStore` for these tests, with an Event so a threaded put can be awaited.
+
+    The real object store has its own MinIO round-trip suite (`test_session_archive.py`); this
+    double exists so the auto-archive WIRING can be proved without a server. `stored` is set on
+    the first put, which lets a test wait on the archiver's daemon thread deterministically
+    rather than by sleeping.
+    """
+
+    def __init__(self) -> None:
+        self.bucket = "rec-test"
+        self.objects: dict[str, bytes] = {}
+        self.stored = threading.Event()
+
+    def put(self, key: str, data: bytes, *, content_type: str) -> StoredObject:
+        self.objects[key] = data
+        self.stored.set()
+        return StoredObject(bucket=self.bucket, key=key, size=len(data), etag="e")
+
+    def get(self, key: str) -> bytes:
+        return self.objects[key]
+
+    def exists(self, key: str) -> bool:
+        return key in self.objects
+
+    def remove(self, key: str) -> None:
+        self.objects.pop(key, None)
+
+
+class _BrokenStore(_FakeStore):
+    def put(self, key: str, data: bytes, *, content_type: str) -> StoredObject:
+        raise ObjectStoreError("the bucket is on fire")
+
+
+class _RecordingArchiver:
+    """Captures which sessions `FrameHandler` hands to `archive`, synchronously.
+
+    The real `SessionArchiver` threads its work; this double records the call itself, so the
+    wiring test is about WHETHER the finished load reaches the archiver, deterministically and
+    without a store or a thread. The end-to-end store test below uses the real archiver."""
+
+    def __init__(self) -> None:
+        self.archived: list[int] = []
+
+    def archive(self, session_id: int) -> None:
+        self.archived.append(session_id)
+
+
+class TestSessionArchiver:
+    """The archiver in isolation: a finished load's zip reaches the store, off the frame path."""
+
+    def test_a_finished_load_is_archived_to_the_store(self, factory: Any, tmp_path: Path) -> None:
+        session_id = a_session(factory)
+        # Give the load a recorded video so the stored zip is the full artefact, not just text.
+        recorder = SessionRecorder(factory, tmp_path, camera_id=4)
+        recorder.session_opened(session_id)
+        for i in range(5):
+            recorder.on_frame(None, frame(i))
+        recorder.session_closed()
+
+        store = _FakeStore()
+        thread = SessionArchiver(factory, store, tmp_path).archive(session_id)
+
+        assert thread is not None
+        thread.join(timeout=15)
+        assert not thread.is_alive(), "the archive thread did not finish"
+        key = archive_key(session_id)
+        assert key in store.objects, "finishing a load did not store its archive"
+        with zipfile.ZipFile(io.BytesIO(store.objects[key])) as zf:
+            assert zf.testzip() is None
+            assert f"session-{session_id:06d}/video/session.mp4" in zf.namelist()
+
+    def test_no_store_configured_is_a_silent_no_op(self, factory: Any, tmp_path: Path) -> None:
+        """An installation with no MinIO keeps counting and recording locally; it just has no
+        automatic archive. No thread, no crash, no warning per finished load."""
+        assert SessionArchiver(factory, None, tmp_path).archive(1) is None
+
+    def test_a_store_failure_never_escapes_the_archiver(
+        self, factory: Any, tmp_path: Path
+    ) -> None:
+        """The guard the class docstring promises: a MinIO that refuses the put costs the
+        archive and a note (written by `archive_session`), never an exception into the caller —
+        because the caller is the counting loop."""
+        session_id = a_session(factory)
+        thread = SessionArchiver(factory, _BrokenStore(), tmp_path).archive(session_id)
+        assert thread is not None
+        thread.join(timeout=15)
+        assert not thread.is_alive()
+        # Nothing stored, and crucially: joining returned rather than the process dying.
+        assert archive_key(session_id) not in _BrokenStore().objects
+
+
+class TestFrameHandlerAutoArchives:
+    """The wiring: `FrameHandler` must trigger the archive when — and only when — a load closes.
+
+    This is the fail-before/pass-after for the auto-archive. Remove the `self._archiver.archive`
+    call from `FrameHandler.__call__` and `test_a_load_closing_triggers_its_archive` fails: the
+    finished load never reaches the archiver, exactly the SAC-75 defect shape (a fix wired where
+    the frame loop cannot reach it)."""
+
+    def test_a_load_closing_triggers_its_archive(self, factory: Any, tmp_path: Path) -> None:
+        session_id = a_session(factory)
+        recorder = SessionRecorder(factory, tmp_path, camera_id=4)
+        archiver = _RecordingArchiver()
+        handler = FrameHandler(
+            pipeline=_fake_pipeline(),
+            gate=None,
+            factory=factory,
+            camera_id=4,
+            assignments=_FakeAssignments([session_id, None, NO_SESSION]),
+            result=object(),
+            recorder=recorder,
+            archiver=archiver,
+        )
+        handler.coverage = _NoCoverage()  # type: ignore[assignment]
+
+        handler(_obs(0.0), frame(0))  # load opens
+        handler(_obs(1.0), frame(1))  # frame recorded
+        handler(_obs(2.0), frame(2))  # assignment → NO_SESSION → load closes → archive triggered
+
+        assert archiver.archived == [session_id], (
+            "the finished load was not handed to the archiver — the download would only ever "
+            "exist if an operator POSTed the archive endpoint"
+        )
+
+    def test_a_load_that_only_opens_is_not_archived(self, factory: Any, tmp_path: Path) -> None:
+        """A load still in progress has not finished; archiving it would store a mid-load zip."""
+        session_id = a_session(factory)
+        archiver = _RecordingArchiver()
+        handler = FrameHandler(
+            pipeline=_fake_pipeline(),
+            gate=None,
+            factory=factory,
+            camera_id=4,
+            assignments=_FakeAssignments([session_id, None]),
+            result=object(),
+            recorder=SessionRecorder(factory, tmp_path, camera_id=4),
+            archiver=archiver,
+        )
+        handler.coverage = _NoCoverage()  # type: ignore[assignment]
+
+        handler(_obs(0.0), frame(0))  # opens
+        handler(_obs(1.0), frame(1))  # still open
+
+        assert archiver.archived == [], "a load that has only opened is not finished"
+
+    def test_finishing_a_load_stores_its_archive_automatically(
+        self, factory: Any, tmp_path: Path
+    ) -> None:
+        """End to end through the REAL frame callback and the REAL archiver: an assignment opens
+        a load, frames record, the next assignment closes it, and the zip lands in the store on
+        its own thread — no operator, no POST. This is requirement (2)."""
+        session_id = a_session(factory)
+        store = _FakeStore()
+        handler = FrameHandler(
+            pipeline=_fake_pipeline(),
+            gate=None,
+            factory=factory,
+            camera_id=4,
+            assignments=_FakeAssignments([session_id, None, None, NO_SESSION]),
+            result=object(),
+            recorder=SessionRecorder(factory, tmp_path, camera_id=4),
+            archiver=SessionArchiver(factory, store, tmp_path),
+        )
+        handler.coverage = _NoCoverage()  # type: ignore[assignment]
+
+        handler(_obs(0.0), frame(0))  # opens, first frame recorded
+        handler(_obs(1.0), frame(1))  # recorded
+        handler(_obs(2.0), frame(2))  # recorded
+        handler(_obs(3.0), frame(3))  # closes → archive threaded
+
+        assert store.stored.wait(timeout=15), "the finished load's archive never reached the store"
+        key = archive_key(session_id)
+        assert key in store.objects
+        with zipfile.ZipFile(io.BytesIO(store.objects[key])) as zf:
+            assert zf.testzip() is None
+            # The recorded video rode along, which is the whole point of archiving on finish.
+            assert f"session-{session_id:06d}/video/session.mp4" in zf.namelist()
