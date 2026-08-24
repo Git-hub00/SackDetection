@@ -600,6 +600,141 @@ class TestProbingACameraNow:
         assert client.post("/api/cameras/999999/test").status_code == 404
 
 
+# ── The field that was wrong, named by every route that refuses ────────────
+
+
+class TestTheKindThatWasWrongIsNamedByEveryRouteAndNotOnlyByTheHelper:
+    """FS-106, through the routes. Three routes refuse a camera; all three must say it.
+
+    **Driven through the HTTP endpoints on purpose, and that is the finding these tests
+    exist for.** The advice itself is `wrong_kind_advice`, and it was covered by calling
+    that function — so deleting the call from `_resolve_or_422` left the whole suite green
+    at 1,953 passed, and `POST /api/cameras/{id}/test` shipped without the consult at all:
+    it answered a CCTV URL stored under the phone option with *"clear Login and Password in
+    the app and type the address on its own"*, advice about an address whose only fault was
+    the dropdown beside it. A test that calls the helper proves the helper works; only a
+    test that goes through the route proves the route asks it.
+
+    The address below is the one that reaches this branch: `parse_endpoint` refuses
+    credentials because IP Webcam cannot carry them on the stream, which is true of a phone
+    and useless to an operator who has typed a CCTV URL under the wrong option.
+    """
+
+    CCTV_URL = "rtsp://cctv:s3cret@10.0.0.5:554/ch1"
+
+    @staticmethod
+    def _kind_advice() -> str:
+        """The sentence the module produces, so these assert the routes' words are ITS."""
+        from app.vision.sources import KIND_IPWEBCAM, wrong_kind_advice
+
+        advice = wrong_kind_advice(
+            KIND_IPWEBCAM,
+            TestTheKindThatWasWrongIsNamedByEveryRouteAndNotOnlyByTheHelper.CCTV_URL,
+        )
+        assert advice is not None, "the module itself no longer gives this advice"
+        return advice
+
+    def test_create_names_the_dropdown_and_not_the_password(self, client: Any) -> None:
+        area = _area(client)
+        response = client.post(
+            "/api/cameras",
+            json={
+                "name": "CCTV under the phone option",
+                "area_id": area["id"],
+                "stream_url": self.CCTV_URL,
+                "kind": "IPWEBCAM",
+            },
+        )
+
+        assert response.status_code == 422, response.text
+        assert response.json()["detail"] == self._kind_advice()
+        assert "clear Login and Password" not in response.text
+        assert "s3cret" not in response.text, "a refusal must never echo a credential"
+
+    def test_update_names_the_dropdown_and_not_the_password(
+        self, client: Any, monkeypatch: Any
+    ) -> None:
+        _allow_probe(monkeypatch)
+        area = _area(client)
+        camera_id = client.post(
+            "/api/cameras",
+            json={"name": "Was CCTV", "area_id": area["id"], "stream_url": "rtsp://probe-ok/1"},
+        ).json()["id"]
+
+        response = client.put(
+            f"/api/cameras/{camera_id}",
+            json={"stream_url": self.CCTV_URL, "kind": "IPWEBCAM"},
+        )
+
+        assert response.status_code == 422, response.text
+        assert response.json()["detail"] == self._kind_advice()
+        assert "clear Login and Password" not in response.text
+
+    def test_check_this_camera_now_names_the_dropdown_and_not_the_password(
+        self, client: Any, factory: Any
+    ) -> None:
+        """The route the browser can actually reach: the kind selector on the camera page
+        writes `kind` without re-probing, so a row like this one exists and **Check this
+        camera now** is the next thing anybody presses."""
+        area = _area(client)
+        with factory() as db:
+            camera = Camera(
+                name="Phone that is really a CCTV camera",
+                area_id=area["id"],
+                stream_url=self.CCTV_URL,
+                kind="IPWEBCAM",
+                status="OK",
+            )
+            db.add(camera)
+            db.commit()
+            camera_id = int(camera.id)
+
+        response = client.post(f"/api/cameras/{camera_id}/test")
+
+        assert response.status_code == 200, response.text
+        payload = response.json()
+        assert payload["ok"] is False
+        assert payload["detail"] == self._kind_advice()
+        assert "clear Login and Password" not in payload["detail"]
+        assert "s3cret" not in response.text, "a refusal must never echo a credential"
+        with factory() as db:
+            assert db.get(Camera, camera_id).status == "UNREACHABLE"
+
+    def test_a_mistyped_address_is_still_the_addresss_fault_through_the_route(
+        self, client: Any, monkeypatch: Any
+    ) -> None:
+        """The other half, and the defect the previous round introduced: a typo must not be
+        answered "the address itself does not need changing".
+
+        `rtsp:/…` — one slash short — is dialable as a phone at host `rtsp`, port 8080, so
+        the version of this check that asked only "would the other kind take it?" told an
+        operator who dropped a slash that their address was right and their dropdown wrong.
+        """
+        from app.vision import stream
+
+        monkeypatch.setattr(
+            stream,
+            "probe_stream",
+            lambda url, **kwargs: {"ok": False, "reason": "the stream could not be opened"},
+        )
+        area = _area(client)
+        response = client.post(
+            "/api/cameras",
+            json={
+                "name": "One slash short",
+                "area_id": area["id"],
+                "stream_url": "rtsp:/10.0.0.5:554/ch1",
+                "kind": "RTSP",
+            },
+        )
+
+        assert response.status_code == 422, response.text
+        detail = response.json()["detail"]["detail"]
+        assert "does not need changing" not in detail
+        assert "Phone running the IP Webcam app" not in detail
+        assert "Check the address as typed" in detail
+
+
 # ── Deleting a camera that has counted ─────────────────────────────────────
 
 
@@ -848,6 +983,75 @@ class TestNoCredentialReachesAnHttpResponse:
         # The host, port and path must survive, or the operator cannot tell which of
         # several cameras was refused.
         assert "10.0.0.5:554/ch1" in body
+
+    @pytest.mark.parametrize("kind", ["RTSP", "IPWEBCAM"])
+    def test_a_port_typo_beside_a_password_does_not_publish_the_password(
+        self, client: Any, kind: str
+    ) -> None:
+        """SAC-96's fifth surface, through the route that shows it.
+
+        Measured on the API before this fix, `POST /api/cameras` with
+        `rtsp://admin:s3cretpw@10.0.0.5:abc/ch1` answered 422 with that string verbatim,
+        password included. The path is `unusable_address_detail`'s `str(exc)` fallback:
+        `wrong_kind_advice` returns `None` for an unusable port, because an unusable port is
+        unusable for *every* kind, so no wrong-kind sentence is available to displace it.
+
+        Both kinds, because the fallback is reached from both and the chokepoint is shared.
+
+        Asserted on the absence of `s3cretpw` — the secret itself — and deliberately not on
+        the presence of any marker. "Contains an ellipsis" is satisfied by a body that
+        contains the ellipsis *and* the password; only the secret's absence is the property
+        anybody cares about.
+        """
+        area_id = client.post("/api/areas", json={"name": f"C {uuid4().hex[:6]}"}).json()["id"]
+        response = client.post(
+            "/api/cameras",
+            json={
+                "name": "Bad port",
+                "area_id": area_id,
+                "kind": kind,
+                "stream_url": "rtsp://admin:s3cretpw@10.0.0.5:abc/ch1",
+            },
+        )
+
+        assert response.status_code == 422
+        body = response.text
+        assert "s3cretpw" not in body, f"the password reached the response body: {body}"
+        assert "admin" not in body, "the account name reached the response body"
+        # And it is still a usable refusal: which address, and what is wrong with it.
+        assert "10.0.0.5" in body
+        assert "port" in body
+
+    def test_the_chokepoint_redacts_a_credential_it_is_handed_by_any_future_raise(
+        self,
+    ) -> None:
+        """The layer the route test above cannot kill on its own, tested where it lives.
+
+        Mutating `unusable_address_detail`'s fallback back to a bare `str(exc)` **survived
+        the whole suite**: `parse_endpoint` no longer echoes the address, so with that fix
+        in place there is no input left that reaches the fallback dirty. Two layers, one
+        test between them — which means the outer layer was decoration, and a reviewer
+        would have been right to say so.
+
+        `AddressError` is raised in more than one place in `sources.py`, and nothing stops
+        the next one being written without a `redacted()`. So the chokepoint's own contract
+        is asserted directly, with an exception carrying a raw credential: whatever it is
+        handed, what it returns does not contain the password. Removing either layer now
+        fails a test.
+        """
+        from app.api.routers.system import unusable_address_detail
+        from app.vision.sources import AddressError
+
+        leaky = AddressError(
+            "'rtsp://admin:s3cretpw@10.0.0.5:abc/ch1' does not have a usable port: nope"
+        )
+
+        detail = unusable_address_detail(
+            "IPWEBCAM", "rtsp://admin:s3cretpw@10.0.0.5:abc/ch1", leaky
+        )
+
+        assert "s3cretpw" not in detail, f"the chokepoint passed a credential through: {detail}"
+        assert "admin" not in detail
 
     def test_the_same_holds_for_an_ip_webcam_probe(self, client: Any) -> None:
         area_id = client.post("/api/areas", json={"name": f"C {uuid4().hex[:6]}"}).json()["id"]

@@ -22,6 +22,22 @@ moment, saves the evidence, and routes it to operator review.
 > single difference decides whether you need a relay, and it is the first section of the
 > guide. Cameras on a local stack: §9a.
 
+> ### ➜ Running, but not doing what you expect: [`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md)
+>
+> For somebody at a mill in front of the dashboard, organised by **what they can see**
+> rather than by which subsystem is at fault — a camera that will not connect, a picture
+> with the count stuck at zero, `Camera Offline` on a camera that is plainly on, several
+> cameras where only some work, a count that looks wrong, a page that will not load. Any
+> number of cameras, any mix of makes, direct on the LAN or pushed through the relay.
+>
+> It opens with **what working actually looks like**, screen by screen, because somebody
+> who cannot recognise the working state cannot diagnose the broken one. Every message it
+> quotes is the exact string the code produces, with the file and line of the component
+> that renders it — and where a sentence exists that no screen shows, it says so.
+>
+> Connecting a camera in the first place is [`ops/first-camera.md`](ops/first-camera.md);
+> RTSP addresses by make are [`ops/camera-brands.md`](ops/camera-brands.md).
+
 ## Status: pilot, not production
 
 Read this before quoting anything about accuracy.
@@ -242,10 +258,19 @@ provable with no inference runtime installed at all.
 > before migrating. Never point it at a database another process is using — including
 > your own dev database. Failures that move around between runs are the symptom.
 
-[`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs four jobs — backend
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs **five** jobs — backend
 (ruff, format, mypy, tests, plus a **100 % branch coverage gate on the counting
 engine**), security (bandit, `pip-audit` over both the shipped closure and the full
-environment), compose validation including the GPU overlay, and frontend.
+environment), compose validation including the GPU overlay, ops-scripts, and frontend
+(`npm ci`, `npm test -- --run`, `npm run build`, `npm audit`, lines 239-257). This said
+"four jobs" and listed four of the five; `ops-scripts` has been in the file since it was
+written. Counted from the file rather than from memory, because a stale count here is
+what a claim that a job does not exist at all gets built on.
+
+None of it has ever executed: every run of every job completes `failure` in 1-3 seconds
+with no steps and `runner_id: 0` (**SAC-77**), so these are the gates a contributor has
+to run locally — the workflow file is a description of what should happen, not evidence
+that it did.
 
 ## Repository layout
 

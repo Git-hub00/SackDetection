@@ -14,6 +14,16 @@ an installed dependency in it — and every error message is the text that reall
 appeared. Where something could not be executed here, it says so and says why, rather
 than describing what would probably happen.
 
+> ### ➜ Already running, and something is wrong? [`docs/TROUBLESHOOTING.md`](TROUBLESHOOTING.md)
+>
+> This document is about *getting it installed*, and §10 below covers the errors an
+> install throws. The other document is for when it is **installed and behaving oddly** —
+> organised by what you can see on a screen rather than by which part is at fault: a
+> camera that will not connect, a picture with a count stuck at zero, `Camera Offline` on
+> a camera that is plainly on, several cameras where only some work, a count that looks
+> wrong. It starts with **what working actually looks like**, screen by screen, because
+> that is how you tell whether you have a problem at all.
+
 ---
 
 ## Read this first: where you run the stack decides whether your camera works
