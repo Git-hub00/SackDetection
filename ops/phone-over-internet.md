@@ -186,7 +186,131 @@ Two things about this are load-bearing, and neither is enforced for you.
 > and a camera tile goes Offline until it does. Nothing else in the stack restarts. Schedule
 > it, rather than discovering it mid-load.
 
-### 2. On the VM — start the ingest service
+### 2. On the VM — check the preconditions, then start the ingest service
+
+**Before you start the profile — one prerequisite.** The preflight below parses
+`ops/mediamtx.yml` with a real YAML parser, so it needs **python3 with PyYAML**. A check
+that cannot run must not report success, so a host without it is **refused (exit 3)**
+rather than waved through — which makes PyYAML a hard prerequisite for deploying the
+ingest profile, not a convenience:
+
+```bash
+python3 -c 'import yaml'          # silence = you have it
+sudo apt install python3-yaml     # Debian/Ubuntu;  or:  pip install PyYAML
+```
+
+**macOS/Linux — then run this first:**
+
+```bash
+./ops/preflight-ingest.sh      # exit 0 = safe to start; exit 3 = it says what to run
+```
+
+`ops/deploy.sh` runs it for you whenever a deploy includes the ingest profile. Run it by
+hand when you are starting `mediamtx` yourself, which is what the rest of this section
+does. It checks the three things nothing else can:
+
+1. `ops/mediamtx.yml` **exists and is a regular, non-empty file**.
+2. **Publishing to every path it declares requires a password.** Not "the file mentions
+   authentication" — for each declared path it looks for a `publish` grant and checks that
+   the grant needs a credential. A config that declares `phone/live` and carries no
+   `authInternalUsers` block reads as complete and, measured against mediamtx 1.9.3,
+   accepts video from anyone: with that key absent MediaMTX uses a built-in `user: any`
+   default rather than failing closed.
+3. The ingest credentials in `.env` are not still `.env.example` placeholders.
+
+Those are independent failures — any one alone loses the port — and none is visible to
+`docker compose config`, which reads the file and never looks at the host.
+
+**If you deliberately rendered an open config** with `./ops/make-ingest-config.sh --open`,
+the preflight refuses it, because nothing in the file distinguishes an `--open` render from
+a config that has lost its credentials. Say which it is:
+
+```bash
+INGEST_ALLOW_ANONYMOUS=1 ./ops/preflight-ingest.sh    # or: --allow-anonymous
+```
+
+That variable also reaches the check through `ops/deploy.sh`. It acknowledges anonymous
+publishing only — it is not a `--force`, and a missing or unreadable config is still
+refused with it set. With anonymous publishing on, **the firewall is the only control on
+port 1935**: restrict the ingest rule to the publisher's address, and re-check it whenever
+that address changes (§1).
+
+> **What the preflight does not tell you.** It reads the config **file**. MediaMTX also
+> takes configuration from its environment and the environment wins, and **one variable is
+> enough** — measured against `mediamtx:1.9.3`, with the verdict read from the server log
+> because `ffmpeg` exits 0 even on a publish the server refused:
+>
+> | environment | anonymous publish |
+> |---|---|
+> | *(none)* | `closed: authentication failed` |
+> | `MTX_AUTHINTERNALUSERS_0_PERMISSIONS_0_ACTION=publish` | **`is publishing to path 'phone/live'`** |
+> | `MTX_AUTHINTERNALUSERS_0_USER=any` | `closed: authentication failed` |
+>
+> So the **permission** variable is the whole recipe and the user variable is decoration.
+> This paragraph previously said it took **two** variables together; that understated the
+> exposure, which is the worse direction to be wrong in. The mechanism is that the
+> environment form *appends* a list entry rather than replacing the list — the file's own
+> credential keeps working alongside it — and an entry appended by the permission variable
+> alone has an **empty user and an empty password**, which authorises everyone: on that
+> container an anonymous publish and a publish with deliberately wrong credentials are both
+> accepted.
+>
+> No compose file in this repository passes an `MTX_AUTH*` variable, and tests assert that
+> for every compose filename `docker compose` loads (**both** `.yml` and `.yaml`), for what
+> `docker compose` resolves for each documented `-f` invocation with the GPU overlay
+> included, **and** for what a bare `docker compose --profile ingest config` resolves —
+> which is this section's own recipe, and the only one that reads
+> `docker-compose.override.y{a,}ml`. A clean preflight is still a statement about the file
+> on disk at that moment, not a certificate for the running server.
+
+**Windows:** there is no full PowerShell twin of that script, but the part that decides
+whether the port is safe now runs on its own:
+
+```powershell
+.\ops\check-ingest.ps1 -ConfigOnly      # exit 0 = safe, exit 3 = refused
+.\ops\check-ingest.ps1 -ConfigOnly -AllowAnonymous   # acknowledge an -Open render
+```
+
+Same exit codes as `preflight-ingest.sh`, and the same verdicts: missing, a directory,
+empty, **no `authInternalUsers` block at all**, a publish grant with no user name, a
+publish grant whose password is empty, anonymous publishing, and a declared path with no
+authenticated publisher. It refuses anything it cannot classify.
+
+Until round 4 of SAC-93 it did none of that: it read the **first** `- user:` line in the
+file and printed `[ OK ] publishing requires a password` for a config measured as
+*accepting* an anonymous publish, and printed **nothing at all** when the
+`authInternalUsers` block was missing — which is the breach itself. On Windows that was
+the only check an operator had.
+
+It is still weaker than `preflight-ingest.sh`, and the reason is stated rather than
+implied: PowerShell has no YAML parser in the box, so it is a line walk rather than a real
+parse. It refuses what it cannot read, so a **failure** from it is a failure; a **pass**
+from it is weaker than a pass from the shell script. What actually stops a bad start on
+Windows is still `docker-compose.yml` itself: see the box below.
+
+> **What happens if you skip this.** Nothing dangerous, now. `docker-compose.yml` passes
+> the config path to MediaMTX as an argument and mounts `./ops` as a directory, so
+> MediaMTX opens the file itself and **exits 1** when it cannot:
+> `open /ops/mediamtx.yml: no such file or directory`, or
+> `read /ops/mediamtx.yml: is a directory`. The container crash-loops under
+> `restart: unless-stopped` and nothing ever listens.
+>
+> It was dangerous before SAC-93. The mount used to name the single file
+> (`./ops/mediamtx.yml:/mediamtx.yml:ro`), and Docker **fabricates a missing bind-mount
+> source as an empty directory** — so a tree where the generator had never run got a
+> directory created at that path, and depending on the Docker version MediaMTX either
+> crash-looped or came up on its **built-in defaults**. Those defaults are `user: any`
+> with a `publish` permission and an empty IP list: anyone on the internet who found
+> port 1935 could publish video into the counter. `${MTX_PUBLISH_PASS:?...}` did not
+> catch it, because `:?` fires only on unset or empty and every placeholder
+> `.env.example` ships is a non-empty string.
+>
+> **If your tree has a directory at `ops/mediamtx.yml`**, that is the leftover. It is
+> empty and nothing reads it. `rmdir ops/mediamtx.yml` (PowerShell:
+> `Remove-Item -Recurse ops\mediamtx.yml`) and run the generator — it cannot overwrite a
+> directory and fails with a bare `Is a directory` until you do.
+
+Then start it:
 
 ```powershell
 docker compose --profile ingest up -d --force-recreate mediamtx
@@ -210,7 +334,7 @@ docker compose --profile ingest ps mediamtx
 docker compose logs mediamtx --tail 5
 ```
 
-Expect `Up …` and a **fresh** `configuration loaded from /mediamtx.yml` line. The
+Expect `Up …` and a **fresh** `configuration loaded from /ops/mediamtx.yml` line. The
 timestamp on that line is the only proof the file you just rendered is in effect.
 
 To see what the server is actually using, read the file **on the host**:
@@ -390,7 +514,9 @@ Its verdict is the fastest thing to paste to anyone helping you.
 | `authentication failed` persists after re-rendering | The container was reused and kept the old config | `docker compose --profile ingest up -d --force-recreate mediamtx`, then check the timestamp on `configuration loaded` |
 | `Select-String` on the config prints nothing | You ran it inside the container | Read the host file; the image has no `cat` |
 | `docker compose` errors before starting anything | `MTX_PUBLISH_*` unset in `.env` | Set them, then run the generator. Required in `-Open` mode too, though the values are ignored |
-| `mediamtx` exits immediately | `ops/mediamtx.yml` missing or stale | Run `ops/make-ingest-config.sh` (or `ops/make-ingest-config.ps1` on Windows) and start again |
+| MediaMTX log: `open /ops/mediamtx.yml: no such file or directory` | The generator has not run. This is the container refusing to start rather than starting with no publish auth (SAC-93) | `./ops/make-ingest-config.sh` (Windows: `.\ops\make-ingest-config.ps1`), then `up -d --force-recreate mediamtx` |
+| MediaMTX log: `read /ops/mediamtx.yml: is a directory` | The leftover directory an older `docker-compose.yml` had Docker create. Empty, and nothing reads it | `rmdir ops/mediamtx.yml` (PowerShell: `Remove-Item -Recurse ops\mediamtx.yml`), then run the generator. It cannot overwrite a directory and fails with a bare `Is a directory` until you do |
+| `mediamtx` exits immediately, log says something else | `ops/mediamtx.yml` stale or malformed | Run `./ops/preflight-ingest.sh` for a named cause, then `ops/make-ingest-config` and start again |
 | MediaMTX log: `path 'phone/live' is not configured` | Old config declaring `phone` only | `git pull`, re-run the generator, `up -d --force-recreate mediamtx` |
 | MediaMTX log: `path 'X' is not configured` for some other X | The URL path and the declared path differ | Both segments joined must equal one of the paths in `MTX_INGEST_PATHS` — the generator prints the list it declared |
 | `authentication failed` on a **second** camera with the right password typed in | `MTX_INGEST_PATHS` is positional and the entries were reordered, so `_2`'s credentials now belong to a different path | Compare the pairing the generator printed against the camera you are pointing where. Nothing validates it — the print is the check |

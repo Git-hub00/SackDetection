@@ -31,6 +31,214 @@ release note that deletes last week's fault list reads as a product that never h
 
 ---
 
+## Security — the same class again: the guard that could not see the file it claimed to protect (SAC-93)
+
+Recorded immediately below the placeholder-guard note on purpose. That note ends with
+"it will happen again in some other file", and this is that, in the same file, four days
+later.
+
+### What was wrong
+
+`docker-compose.yml` bind-mounted the ingest config as a **single file**:
+
+```yaml
+- ./ops/mediamtx.yml:/mediamtx.yml:ro
+```
+
+`ops/mediamtx.yml` is gitignored — it holds the publish password — and does not exist
+until `ops/make-ingest-config.*` renders it. **Docker fabricates a missing bind-mount
+source as an empty directory.** So starting the ingest profile on a tree where the
+generator had never run created a directory at that path, and MediaMTX got no config.
+MediaMTX with no config runs on its built-in defaults, and those defaults are
+`user: any`, action `publish`, `ips: []` — anonymous publishing from any address, on the
+one port this stack publishes to the internet, in front of a system with no login of its
+own (BRD C6, R-06).
+
+**What that directory then did depended on the Docker version, and this note used to
+state the worse outcome unconditionally.** Corrected, with what was actually measured:
+
+| Docker / runc | `docker run` with a directory over the image's `/mediamtx.yml` | Outcome |
+|---|---|---|
+| **29.3.1** (measured here) | **exit 125**, `runc create failed: ... not a directory: Are you trying to mount a directory onto a file` | container never starts — fail-closed, crash-loop |
+| runtimes that permit a directory over a file | container starts, MediaMTX finds no usable config | **anonymous publishing** — the breach |
+
+The directory fabrication is version-independent; its *consequence* is not. On Docker
+29.3.1 the directory route is not exploitable, so an operator on a current Docker was
+never reachable **by that path**. Two things are still true and are why this shipped:
+the pilot VM's Docker version at the time was not 29.3.1 and was not recorded, and the
+route that does **not** depend on any Docker version is the one below — a config file
+that exists and carries no credentials. `ops/phone-over-internet.md` and the
+`docker-compose.yml` comment already said "depending on the Docker version"; this page
+did not, and a release note that overstates a breach is as unusable as one that
+understates it.
+
+Two documented paths reached it, both measured on a clean archive of `2d96fc7`:
+
+| | Placeholder path | Real-password path |
+|---|---|---|
+| What the operator did | `cp .env.example .env` — the documented first step | filled `.env` with a real 43-character random password, forgot the generator |
+| `docker compose --profile ingest config -q` | **exit 0** | **exit 0** |
+| `ops/deploy.sh --dry-run` (`COMPOSE_PROFILES=ingest`) | exit 3 — the `REPLACE_ME` scan catches it | **exit 0 — every check in the repository passed** |
+| `ops/mediamtx.yml` | absent | absent |
+
+The second column is the worse one, and it is the one an operator following the security
+advice lands in: `grep -n mediamtx.yml ops/deploy.sh` returned **nothing**. Nothing
+anywhere checked that the file existed.
+
+### The claim that made it invisible
+
+`docker-compose.yml` said, in a comment above the `:?` guards, that they were "checked
+before any mount happens, so it also prevents Docker silently creating a DIRECTORY named
+mediamtx.yml when the generator has not been run." **`${VAR:?}` fires only on unset or
+empty.** Every placeholder `.env.example` ships is a non-empty string, so the guard did
+not fire, and it has no way to test for a file in any case.
+`docs/LOCAL-SETUP.md` printed `docker compose --profile ingest config --quiet # exit 0`
+under the heading "all three configurations validate", which read as evidence that the
+profile was ready to start. Both statements are corrected.
+
+The existing test asserted `":?" in str(environment[key])` — the guard's **presence**.
+It would have passed on every broken version above. That is the recurring shape in this
+project: *a check that tests whether a guard is written, not whether it works.*
+
+### What it is now
+
+The precondition is the file, because the file is what matters:
+
+* `docker-compose.yml` mounts `./ops` (tracked, therefore always present, so Docker never
+  invents it) and passes `command: ["/ops/mediamtx.yml"]`. MediaMTX opens the file itself
+  and **fails closed**: exit 1 with `open /ops/mediamtx.yml: no such file or directory`,
+  or exit 1 with `read /ops/mediamtx.yml: is a directory`. This closes the raw
+  `docker compose --profile ingest up` path, not only the deploy path.
+* `ops/preflight-ingest.sh` gives the readable version — missing, directory, wrong type,
+  empty, un-rendered template, or a placeholder credential in `.env`, each with the
+  command that fixes it. `ops/deploy.sh` runs it whenever a run deploys the ingest
+  profile; `ops/phone-over-internet.md` §2 tells a hand-started operator to run it.
+* Placeholder refusal and file existence are **separate checks**, because they are
+  separate failures and either one alone loses the port.
+
+Measured after the change: the real-password path is exit **3** where it was exit 0, and
+`docker compose --profile ingest up mediamtx` with the file absent leaves the container
+exiting 1 in a restart loop with nothing ever listening on 1935.
+
+### And then the same defect again, one level in
+
+Review of the change above found that **"the file exists" was still the wrong
+precondition**, and that the fix had taken the shape of the thing it was fixing.
+
+A config that declares `phone/live` and carries **no `authInternalUsers` block at all**
+passed every check and printed *"Port 1935 will start with the credentials in
+ops/mediamtx.yml."* There were no credentials in it. Measured against
+`bluenviron/mediamtx:1.9.3`: with that key absent MediaMTX does **not** fail closed — it
+falls back to a built-in `user: any` + `publish` default, and an `ffmpeg` publish carrying
+no credentials is accepted (`is publishing to path 'phone/live'`). A hand-edit, a restored
+backup, or a copy of a pre-1.x template all land there, and unlike the directory route
+this one **does not depend on the Docker version**.
+
+The message was the worse half. A gate that stays quiet leaves you where you were; a gate
+that states a protection you do not have spends the trust you would have used to look.
+
+**What the check is now.** Not "does the file exist", and not "does the file contain the
+string `authInternalUsers`" — that would have been the next false guard, because **every
+correct config contains `user: any`**: the camera worker reads the stream back over the
+unpublished port 8554 and is anonymous on purpose. The question is scoped to the action.
+For every path the config declares, is there a `publish` grant, and does it require a
+credential?
+
+| config shape | anonymous publish (measured) | preflight |
+|---|---|---|
+| full render | refused | **exit 0** |
+| no `authInternalUsers` key | **accepted** | exit 3 |
+| `authInternalUsers:` present but empty | refused (deny-all) | exit 3 |
+| `--open` render (`user: any` + publish) | accepted, by design | exit 3, or **0** with `INGEST_ALLOW_ANONYMOUS=1` |
+| empty file | refused (`path ... is not configured`) | exit 3 |
+| unparseable YAML | — | exit 3 |
+
+`--open` is a supported mode whose control is the firewall rather than the config, and
+**nothing in the file distinguishes a deliberate `--open` render from a config that lost
+its credentials** — so the script refuses both and only the operator can say which it is,
+with `INGEST_ALLOW_ANONYMOUS=1`. Turning a silent state into a stated one is the point.
+
+**What it still cannot tell you, now said out loud in the passing message.** MediaMTX also
+takes configuration from its environment, and the environment wins. **One variable is
+enough**: measured against `mediamtx:1.9.3`, with the verdict read from the server log
+because `ffmpeg` exits 0 even on a publish the server refused, adding
+`MTX_AUTHINTERNALUSERS_0_PERMISSIONS_0_ACTION=publish` alone to a container running the fully
+authenticated config makes an anonymous publish succeed — `is publishing to path
+'phone/live'`. `MTX_AUTHINTERNALUSERS_0_USER=any` alone does **not**; it gives
+`authentication failed`. An earlier draft of this note said the recipe was **both**
+variables together. It is one, and the correction moves in the direction that matters:
+the two-variable form understated the exposure. The mechanism is that the environment form
+appends a list entry instead of replacing the list, so the file's own credential keeps
+working — and an entry appended by the permission variable alone carries an empty user and
+an empty password, which authorises everyone, anonymous and wrong-credentialled alike.
+
+The preflight reads a **file**. Tests assert that **no** compose file in the repository
+passes an `MTX_AUTH*` variable, across every filename `docker compose` loads (both `.yml`
+and `.yaml`, both the `compose` and `docker-compose` stems); that nothing `docker compose`
+resolves for a documented `-f` invocation does either — the base file alone was the
+earlier check, and the documented GPU invocation is
+`-f docker-compose.yml -f docker-compose.gpu.yml`, so an overlay was the way past it; and
+that nothing a **bare** `docker compose --profile ingest config` resolves does either.
+That last one is the documented invocation, and it is the only one that reads
+`docker-compose.override.y{a,}ml`: every `-f` replaces compose's automatic discovery, so a
+`docker-compose.override.yaml` carrying the one-variable recipe passed both of the other
+sweeps. Nothing covers a change made between that exit and the container start.
+
+The check parses the config with a real YAML parser and **refuses anything it cannot read
+as authenticated** — including a host with no PyYAML, where the answer is unknown rather
+than fine. PyYAML is therefore a **hard prerequisite** for deploying the ingest profile,
+and it is now written down where an operator meets it: `ops/phone-over-internet.md` §2 and
+the ingest note in `docs/LOCAL-SETUP.md`. It does not enumerate bad configs, it requires a
+good one, which is what stops the next unanticipated shape becoming the third round of
+this.
+
+### `ops/check-ingest.ps1` was reporting the breach as a pass
+
+The Windows self-check decided whether publishing needed a password by reading the
+**first** `- user:` line in the config and nothing else. So it printed
+
+```
+[ OK ] publishing requires a password
+```
+
+for a config whose publisher entry is `user: ""` / `pass: ""` — measured against
+`mediamtx:1.9.3`, verdict from the server log, that config **accepts an anonymous
+publish**. And with no `authInternalUsers` block at all it said **nothing whatsoever**
+about authentication, which is the breach itself. On Windows this was the only check an
+operator had.
+
+It now computes the verdict from every entry, per declared path, refuses anything it
+cannot classify, and exits with the same codes as `ops/preflight-ingest.sh` (0 pass,
+3 refused) so the two platforms cannot disagree about the same file. It is executed by
+tests rather than searched: every previous test on it was a string search, and no string
+search can catch a script printing the string a search would look for.
+
+### The compose sweep read fewer files than production does
+
+`docker compose` loads `docker-compose.override.yml` **and** `.yaml` by itself, and every
+`-f` on the command line **replaces** that automatic discovery. The sweeps had a
+`docker-compose*.yml` glob and always passed explicit `-f`, so a
+`docker-compose.override.yaml` setting `MTX_AUTHINTERNALUSERS_0_PERMISSIONS_0_ACTION:
+publish` was invisible to both while a bare `docker compose --profile ingest up` — the
+documented command — loaded it. Fixed in both directions: the discovery patterns now cover
+both extensions and both stems, and a third sweep resolves a **bare** `docker compose
+config` with no `-f` at all. A test proves that sweep really reads an auto-discovered
+override rather than passing because there was nothing to find.
+
+An `environment:` entry whose **variable name** is interpolated (`- ${INJECT}`, with
+`INJECT` set in a gitignored `.env`) is now **refused** rather than read: the name is not
+in the file, and the resolved sweeps run against `.env.example` while production resolves
+`.env`, so neither could see it. Interpolation in the *value* is unaffected — the name
+stays legible there.
+
+### If your tree already has the directory
+
+`rmdir ops/mediamtx.yml` (PowerShell: `Remove-Item -Recurse ops\mediamtx.yml`), then run
+the generator. It is empty and nothing reads it, and the generator cannot overwrite a
+directory — it fails with a bare `Is a directory` until the folder is gone.
+
+---
+
 ## Security — the placeholder guard had stopped guarding anything
 
 On `main` since SAC-82 (`e4de2a9`). **Not deployed**: applying it recreates `mediamtx` and
