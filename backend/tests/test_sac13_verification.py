@@ -919,6 +919,10 @@ class TestFix3Fs404IsReachedFromProduction:
                 self._result = None
                 self._reporter = None
                 self._images = None
+                # FS-902: FrameHandler.__call__ now also drives a session recorder. A mock
+                # of "the attributes it touches, and nothing else" has to carry this one too,
+                # or the method AttributeErrors before it ever reaches the adoption it tests.
+                self._recorder = None
                 self.coverage = _CoverageThatRecords()
 
         handler = _JustEnough()

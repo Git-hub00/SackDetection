@@ -355,7 +355,7 @@ class TestTheLoadSaysItsTotalIsShort:
         assert one == (
             "A sack counted on this load could not be saved, so this total may be lower "
             "than what was counted. Check it against the weighbridge before you use this "
-            "figure, and see Alerts for what failed and when."
+            "figure."
         )
 
         # A SECOND sack, not a second attempt at the first — see the test below, which is
@@ -366,7 +366,7 @@ class TestTheLoadSaysItsTotalIsShort:
         assert two == (
             "2 sacks counted on this load could not be saved, so this total may be lower "
             "than what was counted. Check it against the weighbridge before you use this "
-            "figure, and see Alerts for what failed and when."
+            "figure."
         )
 
     def test_a_row_with_no_sack_on_it_gives_a_floor_and_says_so(self, factory: Any) -> None:
@@ -396,8 +396,7 @@ class TestTheLoadSaysItsTotalIsShort:
         assert said == (
             "At least one sack counted on this load could not be saved, and the record does "
             "not say how many. This total may be lower than what was counted. Check it "
-            "against the weighbridge before you use this figure, and see Alerts for what "
-            "failed and when."
+            "against the weighbridge before you use this figure."
         )
         assert "3 sacks" not in said, "three rows with no identity are not three sacks"
 

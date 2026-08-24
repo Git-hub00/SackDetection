@@ -157,7 +157,7 @@ count written down beside it.
 | Item | Reason |
 |---|---|
 | NVR catch-up fetching | TDD §11 leaves the recorder protocol to deployment. The seam exists (`FootageSource`), and an unconfigured NVR produces an honest `UNVERIFIED` gap with the red mark — never a silent resume. |
-| Full-session recording (FS-902) | The policy, retention column and API exist; the recorder writing the MP4 does not. Policy defaults to Off (BRD OQ-14). |
+| Full-session recording (FS-902) | Now built: the recorder (`camera_worker.SessionRecorder`) writes the session's annotated MP4 when the policy is On, stored as an `ANNOTATED` asset and picked up by the SAC-59 archive. Policy defaults to Off (BRD OQ-14). |
 | Authentication | C6, by decision. Consequence recorded as NFR-501/R-06. |
 | Dedicated cameras where placement cannot meet the target (FR-102) | A procurement decision, not software. Nothing here can satisfy it. |
 | Validation set with trusted manual counts (DR-102) | Needs the mill. It is also the single thing blocking NFR-204 and therefore the bring-up banner. |

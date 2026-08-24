@@ -902,7 +902,7 @@ class CameraPipeline:
                     sacks=sacks,
                     vehicles=vehicles,
                     track_states=self.fsm.states(),
-                    zones={key: vz.zone for key, vz in zones.items()},
+                    zones=self._drawable_zones(zones),
                     net=loaded - removed,
                     loaded=loaded,
                     removed=removed,
@@ -1308,6 +1308,19 @@ class CameraPipeline:
         """
         return not self.calibration.uses_fixed_bed and not self._detector_can_emit_vehicle()
 
+    @staticmethod
+    def _drawable_zones(zones: dict[str, VehicleZone]) -> dict[str, Box]:
+        """The zone boxes the overlay draws — every zone whose `draw` flag is set.
+
+        The provisional full-frame region sets `draw=False`: it spans the whole picture, so
+        drawing it is a border on the frame edge labelled with an internal key, not a
+        counting region worth showing. It still counts; it is only not drawn. A traced bed
+        and a vehicle-derived zone each mark out a real part of the picture and stay drawn.
+        A named method, not an inline comprehension, so "the provisional region is not
+        drawn" is a property a test can pin rather than a clause one edit could drop.
+        """
+        return {key: vz.zone for key, vz in zones.items() if vz.draw}
+
     def _derive_zones(
         self,
         vehicles: list[TrackedObject],
@@ -1371,32 +1384,36 @@ class CameraPipeline:
                 raise ValueError(
                     "the provisional counting region needs the frame's size and none was "
                     "given: no bed is traced for this camera and its detector has no "
-                    "`vehicle` class, so the region is the frame narrowed to the bed band"
+                    "`vehicle` class, so the region is the whole frame"
                 )
             frame_w, frame_h = frame_size
             # One zone for the camera, on every frame, exactly like the fixed bed above —
-            # and for the same reason: it depends on no detection, so it cannot come and
-            # go. The band and the inset are the operator's own calibration values (or
-            # `DEFAULT_BED_BAND`), applied to the whole picture instead of to a truck.
+            # and for the same reason: it depends on no detection, so it cannot come and go.
+            #
+            # It is the WHOLE frame, not narrowed to the bed band. Every camera points at its
+            # own angle, so there is no one band that is "the bed" across cameras — a fixed
+            # 0.35–0.95 strip is the bed on none of them — and a sack anywhere in shot is a
+            # sack to count. A sack is still counted only ONCE: the FSM dedups per
+            # (track, vehicle_key), and it commits only after a track has been seen stably,
+            # so a still sack that was already in shot when the session opened is adopted as
+            # a ghost (FS-404) rather than counted. `bed_band`/`bed_inset` are left for the
+            # traced-bed and vehicle-derived zones, which are a measured or detected shape a
+            # band legitimately trims; there is no such shape to trim here.
             return {
                 PROVISIONAL_BED_KEY: VehicleZone(
                     vehicle_key=PROVISIONAL_BED_KEY,
-                    zone=interior_zone(
-                        (0.0, 0.0, float(frame_w), float(frame_h)),
-                        self.calibration.bed_band,
-                        self.calibration.bed_inset,
-                    ),
-                    # **False, and it must stay False.** `bed_traced` is not "this zone is
-                    # good enough to count against", it is the single gate on
-                    # `FsmParams.max_sack_bed_width_frac` — the one rule in this product
-                    # that takes a sack off an operator's count. That rule asks what
-                    # fraction of the BED's width one box spans, and it is licensed only
-                    # against a bed somebody measured. This zone is most of the picture,
-                    # so nearly every real sack box is a small fraction of it and a wide
-                    # box is not evidence of anything: setting this True would either do
-                    # nothing or decline real counts, depending on the camera, and in
-                    # neither case would it be measuring what the rule claims to measure.
+                    zone=Box(0.0, 0.0, float(frame_w), float(frame_h)),
+                    # **False, and it must stay False.** `bed_traced` is the single gate on
+                    # `FsmParams.max_sack_bed_width_frac` — the one rule that takes a sack
+                    # off a count — and that rule asks what fraction of a MEASURED bed's
+                    # width one box spans. This zone is the whole picture, which nobody
+                    # measured, so the rule has no denominator it could honestly apply.
                     bed_traced=False,
+                    # Not drawn. A rectangle round the entire frame is a border on the
+                    # picture edge, not a counting region worth showing — and it was being
+                    # drawn labelled with the internal key "frame-band". `overlay.render`
+                    # skips zones with draw=False; every other zone stays drawn.
+                    draw=False,
                 )
             }
         zones: dict[str, VehicleZone] = {}

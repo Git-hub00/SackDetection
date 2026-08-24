@@ -75,6 +75,13 @@ class VehicleZone:
     #: the first and not the second, and defaulting to False means a zone that never
     #: says where it came from is treated as the second.
     bed_traced: bool = False
+    #: Whether the overlay draws this zone's box. False for the provisional full-frame
+    #: region: it spans the whole picture, so a rectangle round it is only a border on the
+    #: frame edge carrying an internal key ("frame-band") as its label — noise, not
+    #: information. The zone still counts every sack inside it; only the drawing is
+    #: suppressed. Every other zone (a traced bed, a vehicle-derived zone) stays drawn,
+    #: because those DO mark out a part of the picture the operator benefits from seeing.
+    draw: bool = True
 
 
 @dataclass(frozen=True)

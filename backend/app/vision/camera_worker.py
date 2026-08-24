@@ -32,6 +32,8 @@ import signal
 import time
 from collections import deque
 from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
 
 import structlog
 
@@ -40,7 +42,7 @@ from app.core.heartbeat import BEAT_INTERVAL_S, beat
 from app.core.logging import configure_logging
 from app.core.redisbus import frames_key, live_lag_key, make_redis, observations_channel
 from app.core.settings import Settings, load_settings
-from app.models import Camera, SystemState
+from app.models import Camera, MediaAsset, SystemState
 from app.services.alerts import AlertService
 from app.services.events import CommitSink, EventCommitter
 from app.services.recovery import LAST_FRAME_KEY, WAITING_KEY
@@ -996,6 +998,264 @@ class LiveReporter:
             log.debug("publish_failed", error=str(exc))
 
 
+#: `media_assets.kind` for a live full-session recording. ANNOTATED and NOT FULL_VIDEO,
+#: and the choice is forced rather than free: the only frame the pipeline ever hands this
+#: path is the one it has already drawn the overlay onto — `CameraPipeline` renders the
+#: boxes, zones and +1 flash and then calls `on_frame(observation, annotated)`, so the raw
+#: frame never leaves the pipeline. A file of those frames labelled FULL_VIDEO would claim a
+#: rawness it does not have. ANNOTATED is the honest kind, and it is the right one for the
+#: two readers that matter: it is in `session_archive.VIDEO_KINDS`, so the SAC-59 archive
+#: includes it, and in `retention.EXPIRABLE_KINDS`, so FS-904 can expire it on its retention.
+RECORDING_KIND = "ANNOTATED"
+
+#: FS-902 default retention when a camera's policy is On but no explicit window was set.
+#: 90 days is FS-904's fixed clip-retention window and `SiteSettings.clip_retention_days`'s
+#: own default; a recording kept forever by accident is the opposite of what an Off-by-default
+#: privacy policy intends, so the absence of a per-camera number falls back to the site's, not
+#: to "never expire".
+DEFAULT_RECORDING_RETENTION_DAYS = 90
+
+#: Session-note kind for a load whose recording was switched on but produced no file. The
+#: same rule the archive README and the FS-901 stills keep: a missing video is STATED, so a
+#: reader can tell "recording failed" from "recording was off" from "the archive is broken".
+NOTE_NO_SESSION_RECORDING = "NO_SESSION_RECORDING"
+
+
+class SessionRecorder:
+    """FS-902 full-session recording — the recorder the release notes said did not exist.
+
+    ## The gap this closes
+
+    `docs/release-notes.md` carries FS-902 in its "deliberately not built" table: *"Turning
+    the recording policy On produces no file. The policy, retention and download all exist;
+    the recorder does not."* SAC-59 then built the archive on top of that hole — a live load
+    could be zipped and stored, and the zip came back with the manifest, the events and a
+    README reading THIS ARCHIVE CONTAINS NO VIDEO, because nothing on the live path had ever
+    written one. The upload path has had its `AnnotatedWriter` since FS-806; the live path,
+    which is the product rather than the diagnostic tool, had nothing — so a mill counting
+    locally got a videoless zip while an uploaded file archived with its footage. That
+    asymmetry is this class.
+
+    ## Why it is shaped like `VehicleImageCapture` and not like `AnnotatedWriter`
+
+    One instance per camera worker, driven by `FrameHandler` across the worker's whole life:
+    `session_opened` when a load attaches, `on_frame` per frame, `session_closed` when it
+    detaches. That is `VehicleImageCapture`'s lifecycle exactly, and for its reason — one
+    `CameraPipeline` serves every load a worker ever sees, swapping `session_id` in and out,
+    so a per-session artefact has to be opened and closed on the assignment transition. The
+    upload path constructs one `AnnotatedWriter` per file because a file *is* one session;
+    the live path cannot.
+
+    The mp4 mechanics, though, are `AnnotatedWriter`'s and are deliberately identical to it:
+    the writer opens lazily on the first frame because the frame size is not known until then,
+    `mp4v` because it is in every OpenCV build, and a failure becomes a note on the session
+    rather than a row pointing at a file that will not play. This is a sibling of that class —
+    the two keep the same kind of footage for the two ways it reaches this system — not a
+    fork of the pipeline.
+
+    ## Never at the cost of the count
+
+    Every method swallows its own failures. A disk that fills or a codec that will not open
+    costs the recording and a session note that says so; it does not raise into the frame
+    callback, because `on_frame` runs inside `CameraPipeline`'s loop and a lost video must
+    never be the thing that stops a camera counting. That is the rule `AnnotatedWriter`, the
+    FS-901 stills and `LoadCoverage` all keep, and it is why this is gated on the recording
+    policy at construction rather than deciding per frame: a worker whose camera is Off builds
+    no recorder at all and pays nothing.
+    """
+
+    def __init__(
+        self,
+        factory,  # noqa: ANN001
+        media_root: Path | str,
+        camera_id: int | None,
+        *,
+        fps: float = 12.0,
+        retention_days: int | None = None,
+    ) -> None:
+        self._factory = factory
+        self._root = Path(media_root)
+        self._camera_id = camera_id
+        #: Playback fps stamped into the container. The live path is analysed far below this
+        #: (SAC-45), but the writer needs a nominal rate and `AnnotatedWriter` uses the same
+        #: config value for the same reason; a truer per-frame timeline is not worth a second
+        #: mechanism when the file exists to be watched beside a dashboard, not broadcast.
+        self._fps = max(1.0, float(fps))
+        self._retention_days = (
+            int(retention_days) if retention_days else DEFAULT_RECORDING_RETENTION_DAYS
+        )
+        self._session_id: int | None = None
+        #: The open `cv2.VideoWriter`, or None between loads. Typed `Any` like
+        #: `AnnotatedWriter`'s: cv2's writer has no usable stub, and pinning it to `object`
+        #: only buys a cast at every `.write`.
+        self._writer: Any = None
+        self._path: Path | None = None
+        self._frames = 0
+        self._failed: str | None = None
+
+    # ── Lifecycle ──────────────────────────────────────────────────────────
+
+    def session_opened(self, session_id: int, ts: float | None = None) -> None:
+        """Start recording a new load, discarding anything half-open from the last one.
+
+        The file itself opens lazily on the first frame — the frame size is not known until
+        then, and guessing it produces a video the player renders squashed. A writer left
+        open by a missing `session_closed` (there should be none, but the frame callback is
+        not a place to assume) is released without registering, so it cannot leak a handle.
+        """
+        self._release_writer()
+        self._session_id = int(session_id)
+        self._writer = None
+        self._path = None
+        self._frames = 0
+        self._failed = None
+
+    def on_frame(self, observation: object, image: object) -> None:  # noqa: ANN001
+        """Write one annotated frame. Never raises — a lost video must not lose the count."""
+        if self._session_id is None or self._failed is not None or image is None:
+            return
+        try:
+            import cv2
+
+            if self._writer is None:
+                height, width = int(image.shape[0]), int(image.shape[1])  # type: ignore[attr-defined]
+                directory = self._root / "sessions" / str(self._session_id)
+                directory.mkdir(parents=True, exist_ok=True)
+                self._path = directory / "session.mp4"
+                # `cv2.VideoWriter.fourcc`, not the module-level alias: the alias is absent
+                # from the typed stubs and from some builds. Same note as `AnnotatedWriter`.
+                fourcc = cv2.VideoWriter.fourcc(*"mp4v")
+                self._writer = cv2.VideoWriter(str(self._path), fourcc, self._fps, (width, height))
+                if not self._writer.isOpened():
+                    self._fail("the video writer could not be opened for this frame size")
+                    return
+            self._writer.write(image)
+            self._frames += 1
+        except Exception as exc:  # noqa: BLE001 - evidence is never worth the count
+            self._fail(str(exc))
+
+    def session_closed(self, ended_ts: float | None = None) -> int | None:
+        """Close the load's file and register it, or note why there is none. Returns the id.
+
+        Called on the assignment transition and again from the worker's shutdown `finally`,
+        so a load cut short by the process stopping still keeps what it recorded — the load
+        that ends because the worker died is exactly the one somebody will want the video of.
+        Idempotent on a session with nothing open: a second call after the file is registered
+        returns None rather than writing a duplicate.
+        """
+        session_id = self._session_id
+        if session_id is None:
+            return None
+        self._session_id = None
+
+        writer, self._writer = self._writer, None
+        if writer is not None:
+            try:
+                writer.release()
+            except Exception as exc:  # noqa: BLE001
+                self._fail(f"the video could not be closed cleanly: {exc}")
+
+        if self._failed is not None or self._path is None or self._frames == 0:
+            # Only note when recording was actually attempted for this load. A load that
+            # opened and closed without a single frame reaching the writer is not worth a
+            # note beyond the ones the coverage path already writes; a load that FAILED is.
+            if self._failed is not None:
+                self._note_unavailable(session_id, self._failed)
+            return None
+        if not self._path.is_file() or self._path.stat().st_size == 0:
+            # The empty-file shape a missing codec leaves behind. A row pointing at it would
+            # give the archive a video member that will not open.
+            self._note_unavailable(session_id, "the session recording came out empty")
+            return None
+        return self._register(session_id)
+
+    # ── Writing ────────────────────────────────────────────────────────────
+
+    def _register(self, session_id: int) -> int | None:
+        from datetime import UTC, datetime, timedelta
+
+        assert self._path is not None
+        now = datetime.now(UTC)
+        try:
+            with self._factory() as db:
+                asset = MediaAsset(
+                    kind=RECORDING_KIND,
+                    path=str(self._path),
+                    size_bytes=self._path.stat().st_size,
+                    camera_id=self._camera_id,
+                    session_id=session_id,
+                    ts_start=now,
+                    ts_end=now,
+                    # FS-902/FS-904: a live recording expires on its retention, unlike an
+                    # upload (which is exempt). NULL would mean "keep forever", which an
+                    # Off-by-default privacy policy must not do by accident.
+                    retention_until=now + timedelta(days=self._retention_days),
+                    meta={
+                        "frames": self._frames,
+                        "fps": self._fps,
+                        "codec": "mp4v",
+                        "source": "LIVE",
+                    },
+                )
+                db.add(asset)
+                db.commit()
+                db.refresh(asset)
+                asset_id = int(asset.id)
+        except Exception as exc:  # noqa: BLE001 - a lost row must not stop the worker
+            log.warning("session_recording_row_failed", session_id=session_id, error=str(exc))
+            return None
+        log.info(
+            "session_recording_written",
+            session_id=session_id,
+            camera_id=self._camera_id,
+            asset_id=asset_id,
+            frames=self._frames,
+        )
+        return asset_id
+
+    def _release_writer(self) -> None:
+        writer, self._writer = self._writer, None
+        if writer is None:
+            return
+        try:
+            writer.release()
+        except Exception as exc:  # noqa: BLE001 - releasing a stray handle is best-effort
+            log.debug("session_recording_release_failed", error=str(exc))
+
+    def _fail(self, reason: str) -> None:
+        if self._failed is None:
+            self._failed = reason
+            log.warning("session_recording_failed", camera_id=self._camera_id, reason=reason)
+
+    def _note_unavailable(self, session_id: int, reason: str) -> None:
+        """Say why a load that was being recorded has no video, rather than leaving it bare.
+
+        Through `SqlSessionStore.append_note`, not a read-modify-write of `sessions.notes`:
+        its append is a single SQL `||`, so this note and one the session manager writes
+        while finalising the same load concatenate instead of one erasing the other — the
+        same reason `LoadCoverage` writes through the store.
+        """
+        from datetime import UTC, datetime
+
+        try:
+            from app.services.session_store import SqlSessionStore
+            from app.services.sessions import SessionNote
+
+            SqlSessionStore(self._factory).append_note(
+                session_id,
+                SessionNote(
+                    kind=NOTE_NO_SESSION_RECORDING,
+                    message=(
+                        "recording was on for this camera but no session video was produced: "
+                        f"{reason}. The counts and the event list are unaffected."
+                    ),
+                    ts=datetime.now(UTC).timestamp(),
+                ),
+            )
+        except Exception as exc:  # noqa: BLE001 - a lost note must not stop the worker
+            log.warning("session_recording_note_failed", session_id=session_id, error=str(exc))
+
+
 class FrameHandler:
     """`CameraPipeline.on_frame` for a live worker: follow the assignment, then report.
 
@@ -1032,12 +1292,18 @@ class FrameHandler:
         opening: int = NO_SESSION,
         reporter=None,  # noqa: ANN001
         images=None,  # noqa: ANN001
+        recorder=None,  # noqa: ANN001
     ) -> None:
         self._pipeline = pipeline
         self._gate = gate
         self._factory = factory
         self._camera_id = camera_id
         self._assignments = assignments
+        #: FS-902 full-session recorder, or None when this camera's policy is not On. Driven
+        #: on the SAME assignment transition as `images` below: a load opening starts a file
+        #: and a load closing finishes it, because one pipeline serves every load and the
+        #: recording has to be windowed to one of them.
+        self._recorder = recorder
         #: The live worker's own `PipelineResult` — the object the pipeline counts into.
         #: Held so `LoadCoverage` can read the counters mid-run: `CameraPipeline.run()`
         #: creates the result internally and only returns it at end of stream, which for a
@@ -1091,9 +1357,23 @@ class FrameHandler:
                     self._images.session_closed(observation.ts)
                 if assigned != NO_SESSION:
                     self._images.session_opened(assigned, observation.ts)
+            # FS-902. The recording is windowed to the load exactly as the stills are: the
+            # closing load's file is finished before the opening load's is started, because
+            # the worker can be moved straight from one truck to the next between two frames.
+            if self._recorder is not None and assigned != previous:
+                if previous != NO_SESSION:
+                    self._recorder.session_closed(observation.ts)
+                if assigned != NO_SESSION:
+                    self._recorder.session_opened(assigned, observation.ts)
             log.info("session_assigned", camera_id=self._camera_id, session_id=assigned)
         if self._images is not None:
             self._images.offer(observation.ts, image, observation.vehicles)
+        # After `offer`: the recorder keeps every frame of the open load, where the stills
+        # keep only the best few, so it must see the same frame the reporter is about to
+        # publish. Guarded internally on whether a load is open, so a frame between trucks
+        # is a cheap no-op here rather than a branch to remember.
+        if self._recorder is not None:
+            self._recorder.on_frame(observation, image)
         if self._reporter is not None:
             self._reporter.on_frame(observation, image)
 
@@ -1224,6 +1504,11 @@ def run(camera_id: int) -> None:  # pragma: no cover - the loop is a process ent
     #: which is why the reporter is built as early as it can be rather than last.
     reporter: LiveReporter | None = None
     images: VehicleImageCapture | None = None
+    #: FS-902 recorder, filled in below only when this camera's policy is On. In the
+    #: shutdown-state block for the same reason `images` is: the `finally` must be able to
+    #: close a load's file even when the worker is stopping mid-load — that is precisely the
+    #: session whose video somebody will want.
+    recorder: SessionRecorder | None = None
     try:
         settings = load_settings()
         factory = make_session_factory(make_engine(settings.database_url))
@@ -1257,6 +1542,26 @@ def run(camera_id: int) -> None:  # pragma: no cover - the loop is a process ent
             if camera.is_primary
             else None
         )
+        # FS-902 full-session recording. Gated PER CAMERA on the stored recording policy —
+        # the policy was written by the API and honoured by nothing until now (the
+        # release-notes deviation). Not restricted to the primary the way the stills are:
+        # `recording_policy` is a per-camera decision (FS-902), so a secondary that has it On
+        # records its own view, and two cameras each keeping their own footage is exactly the
+        # multi-camera evidence the archive lists file by file — the duplicate-still problem
+        # that makes the stills primary-only does not arise for whole distinct videos. Off is
+        # the default (BRD OQ-14), so an installation that has not asked for recording builds
+        # no recorder and pays nothing.
+        recorder = (
+            SessionRecorder(
+                factory,
+                settings.media_root,
+                camera.id,
+                fps=settings.pipeline.fps,
+                retention_days=camera.recording_retention_days,
+            )
+            if camera.recording_policy == "ON"
+            else None
+        )
         # Adopt whatever is already open BEFORE the first frame, so a restart mid-load
         # keeps counting instead of waiting for the next transition.
         opening = assignments.current(factory)
@@ -1268,6 +1573,11 @@ def run(camera_id: int) -> None:  # pragma: no cover - the loop is a process ent
             # sighting is genuinely gone. Opening the capture anyway is still right: the
             # final image is the one that shows the loaded truck, and that is still ahead.
             images.session_opened(opening, time.time())
+        if recorder is not None and opening != NO_SESSION:
+            # A restart mid-load records only the frames THIS worker sees — the ones before
+            # the restart were written by a process that is gone. That is the honest span, the
+            # same one `LoadCoverage` reports over.
+            recorder.session_opened(opening, time.time())
         if opening != NO_SESSION:
             # Seed the burned-in NET from the durable counters. `opening_counters` exists
             # for exactly this and was unset, so a worker restarted mid-load drew NET 0
@@ -1335,6 +1645,7 @@ def run(camera_id: int) -> None:  # pragma: no cover - the loop is a process ent
             opening=opening,
             reporter=reporter,
             images=images,
+            recorder=recorder,
         )
         pipeline.persist_last_frame_ts = reporter.persist_last_frame_ts
         pipeline.last_frame_ts_interval_s = LAST_FRAME_INTERVAL_S
@@ -1416,6 +1727,14 @@ def run(camera_id: int) -> None:  # pragma: no cover - the loop is a process ent
                 images.session_closed()
             except Exception as exc:  # noqa: BLE001 - a lost still is not a lost shutdown
                 log.warning("final_images_failed", camera_id=camera_id, error=str(exc))
+        if recorder is not None:
+            # Finish the file for a load cut short by the stop, for the same reason the
+            # stills are written here: the load that ends because the worker died is the one
+            # whose footage is most likely to be asked for. Guarded the same way.
+            try:
+                recorder.session_closed()
+            except Exception as exc:  # noqa: BLE001 - a lost video is not a lost shutdown
+                log.warning("final_recording_failed", camera_id=camera_id, error=str(exc))
         if reporter is not None:
             # The worker is stopping, so the camera is no longer being watched. Saying so
             # is the whole point: a stale OK is what this module exists to prevent.

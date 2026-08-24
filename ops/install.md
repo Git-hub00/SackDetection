@@ -122,9 +122,14 @@ Primary commits nothing.
    camera in a bay is fixed-bed, the Loading areas panel says so, and that bay must be
    driven with **Start loading / End loading** rather than Auto. One camera anywhere in
    the bay with a view of the vehicle removes the limitation for the whole bay.
-5. **Set the recording policy per camera.** ⚠️ **Recording currently writes no file**
-   (FS-902 deviation, TDD §2.2) — the policy is stored and the retention honoured, but
-   nothing produces the MP4. Leave it Off until that is built.
+5. **Set the recording policy per camera.** Set it to **On** for a camera whose loads you
+   want to keep and download (FS-902). The worker then records that camera's session video
+   to the media volume as an `ANNOTATED` MP4, and the session archive (POST
+   `/api/sessions/{id}/archive`) includes it in the downloadable zip. It records the
+   annotated view — the boxes and the +1s — because that is the frame the pipeline produces;
+   the retention you set here is honoured. **Off is the default** (BRD OQ-14, unattended
+   sessions): a camera left Off records nothing and its archives contain the count sheet
+   without a video, which the zip's README states plainly.
 6. **Check `/api/health`, not a Settings page.**
 
    > This step used to read *"Check Settings → System. Every service chip

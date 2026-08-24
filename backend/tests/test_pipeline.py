@@ -1714,20 +1714,31 @@ class TestTheProvisionalGateDoesNotOverfire:
         zones = pipeline._derive_zones([vehicle], frame_size=(320, 240))  # noqa: SLF001
         assert list(zones) == ["vehicle-1"]
         assert PROVISIONAL_BED_KEY not in zones
+        # A vehicle-derived zone IS drawn: the change hid only the full-frame provisional
+        # border, not real regions, so the overlay still shows where the truck was found.
+        assert "vehicle-1" in CameraPipeline._drawable_zones(zones)  # noqa: SLF001
 
-    def test_a_sack_only_detector_with_no_bed_enters_provisional(self) -> None:
-        """The other edge: sack-only class map, no bed, so the frame-band region — with a
-        single stable key and `bed_traced` False so the width rule cannot fire on it."""
+    def test_a_sack_only_detector_covers_the_whole_frame_and_draws_no_box(self) -> None:
+        """The other edge: sack-only class map, no bed, so the provisional region — the
+        WHOLE frame (every camera points at its own angle, so no fixed band is the bed),
+        one stable key, `bed_traced` False so the width rule cannot fire on it, and `draw`
+        False so no box is drawn round the picture and the overlay is handed nothing for it."""
         pipeline = self._pipeline_with(SimpleNamespace(class_map={0: "sack"}), CALIBRATION)
         assert pipeline.uses_provisional_region is True
 
         first = pipeline._derive_zones([], frame_size=(320, 240))  # noqa: SLF001
         second = pipeline._derive_zones([], frame_size=(320, 240))  # noqa: SLF001
         assert list(first) == list(second) == [PROVISIONAL_BED_KEY]
-        assert not first[PROVISIONAL_BED_KEY].zone.is_degenerate()
-        assert first[PROVISIONAL_BED_KEY].bed_traced is False, (
-            "the frame band is not a measurement of a bed, so the width rule must stay off it"
+        zone = first[PROVISIONAL_BED_KEY]
+        # The whole frame, not a band trimmed out of it — a fixed 0.35–0.95 strip is the
+        # bed on no camera, and the operator's cameras each point differently.
+        assert (zone.zone.x1, zone.zone.y1, zone.zone.x2, zone.zone.y2) == (0.0, 0.0, 320.0, 240.0)
+        assert zone.bed_traced is False, (
+            "the whole frame is not a measurement of a bed, so the width rule must stay off it"
         )
+        assert zone.draw is False, "a border round the whole picture is noise, not a region"
+        # The box the user saw labelled 'frame-band' is gone: the overlay gets no zone for it.
+        assert PROVISIONAL_BED_KEY not in CameraPipeline._drawable_zones(first)  # noqa: SLF001
 
     def test_a_detector_of_unknown_capability_keeps_todays_behaviour(self) -> None:
         """A detector with no `class_map` reads as unknown, which must mean 'assume it can

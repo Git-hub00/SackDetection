@@ -518,12 +518,14 @@ def outstanding(rows: Iterable[AlertRow], *, stored: set[SackKey] | None = None)
     return Outstanding(sacks=max(len(identified), 1), exact=False)
 
 
-#: The two halves every form of the sentence ends with. One string so a reworded direction
+#: The direction every form of the sentence ends with. One string so a reworded direction
 #: cannot end up on the load's page and not on the count sheet.
-_DIRECTION = (
-    "Check it against the weighbridge before you use this figure, "
-    "and see Alerts for what failed and when."
-)
+#:
+#: It used to end "…and see Alerts for what failed and when." The dedicated Alerts screen
+#: has been removed, so that clause pointed the operator at a page that no longer exists;
+#: it is dropped rather than repointed, because the sentence already names what failed and
+#: the weighbridge check is the action that actually matters.
+_DIRECTION = "Check it against the weighbridge before you use this figure."
 
 
 def sentence(rows: Sequence[AlertRow], *, stored: set[SackKey] | None = None) -> str | None:
