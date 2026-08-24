@@ -244,7 +244,14 @@ export function ShortCountPill({ load }: { load: SessionSummary }) {
 
 export const countNotes = (load: SessionDetail): SessionNote[] =>
   (load.notes ?? []).filter(
-    (note) => COUNT_NOTE_KINDS.includes(note.kind) && note.message.trim() !== '',
+    (note) =>
+      COUNT_NOTE_KINDS.includes(note.kind) &&
+      // Not shown on the load page at the owner's request: the guessed-bed note
+      // ("…counted against a wide strip of the picture and not against the truck bed…").
+      // It is still recorded on the session and still listed in COUNT_NOTE_KINDS, so the
+      // backend↔frontend parity check stays exact — it is only not rendered here.
+      note.kind !== 'TRUCK_BED_GUESSED' &&
+      note.message.trim() !== '',
   )
 
 export const flaggedCountNotes = (load: SessionDetail): SessionNote[] =>
