@@ -195,6 +195,33 @@ describe('the cameras screen', () => {
     expect(screen.getByLabelText('Which loading point')).toHaveValue('9')
   })
 
+  /**
+   * The FIRST loading point, added from the camera form on a mill that has none yet.
+   *
+   * Until a point exists `area_id` is null, so the dropdown's value was `__add` — the add
+   * option was the one already showing. A native `<select>` raises no change event when the
+   * option already selected is chosen again, so on the day a mill sets this up the single
+   * control that adds its first point did nothing when clicked, and no camera could be added
+   * at all. The sibling test above never caught it because it starts with a point already in
+   * the list, so the add option is never what is pre-selected — a fixture kinder than a new
+   * install. This one starts empty, the way a new install is.
+   */
+  it('opens the add-point box from the camera form on a mill with no points yet', async () => {
+    api = fakeApi({
+      '/api/areas': [],
+      '/api/cameras': [],
+      '/api/sessions': sessionsRoute([]),
+    })
+    mount(<Cameras />)
+    await userEvent.click(await screen.findByRole('button', { name: '+ Add a camera' }))
+    const select = screen.getByLabelText('Which loading point') as HTMLSelectElement
+    // The add option must not be the one already selected, or clicking it changes nothing.
+    expect(select.value).not.toBe('__add')
+    // And choosing it opens the loading-point box — the click that has to work first of all.
+    await userEvent.selectOptions(select, '__add')
+    expect(await screen.findByLabelText('Name it the way the yard calls it')).toBeInTheDocument()
+  })
+
   /** Both cases assert the row that was WRITTEN, because that stored flag is what makes a
    *  camera part of the cross-check — and the screen it lands on renders from the response. */
   it('makes the first camera at a loading point count the sacks there', async () => {

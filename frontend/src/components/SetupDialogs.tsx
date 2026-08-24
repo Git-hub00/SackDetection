@@ -241,12 +241,24 @@ export function AddCameraDialog({
         <select
           className="select"
           id="cPoint"
-          value={draft.area_id ?? '__add'}
+          value={draft.area_id ?? '__none'}
           onChange={(e) => {
             if (e.target.value === '__add') setAddingPoint(true)
-            else setDraft({ ...draft, area_id: Number(e.target.value) })
+            else if (e.target.value !== '__none') setDraft({ ...draft, area_id: Number(e.target.value) })
           }}
         >
+          {/* On a mill with no loading points yet, area_id is null and this disabled
+              placeholder is what the box shows. Without it the select's value would be
+              "__add" and the add option would be the one already selected — and a native
+              <select> fires no change event when the option already showing is picked again,
+              so the single control that adds the FIRST point would do nothing when clicked.
+              The placeholder keeps "＋ Add a loading point…" a real change from what is shown,
+              which is the click that has to work on the day a mill sets this up. */}
+          {draft.area_id === null && (
+            <option value="__none" disabled>
+              Choose a loading point…
+            </option>
+          )}
           <option value="__add">＋ Add a loading point…</option>
           {areas.length > 0 && <option disabled>──────────</option>}
           {areas.map((area) => (
