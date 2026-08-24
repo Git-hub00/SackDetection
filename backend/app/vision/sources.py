@@ -82,6 +82,50 @@ KIND_RTSP = "RTSP"
 KIND_IPWEBCAM = "IPWEBCAM"
 KINDS = (KIND_RTSP, KIND_IPWEBCAM)
 
+#: What each kind is CALLED on the screen that adds a camera — the exact strings in
+#: `KIND_WORDS` in `frontend/src/yard.ts`, pinned to them by a test.
+#:
+#: Duplicated across the stack on purpose. A refusal that says "change the kind of camera"
+#: has to name the option the operator is looking at, and "IPWEBCAM" is not on the screen
+#: anywhere: the dropdown says *Phone running the IP Webcam app*. Telling somebody to pick a
+#: value they cannot find is the same class of defect as telling them to check an address
+#: that was never wrong.
+KIND_WORDS: dict[str, str] = {
+    KIND_RTSP: "CCTV camera over RTSP",
+    KIND_IPWEBCAM: "Phone running the IP Webcam app",
+}
+
+#: The URL schemes each kind's address may be **written with** — `""` meaning none typed.
+#:
+#: This exists because `well_formed` had no way to fail an `RTSP` address. Its two other
+#: halves are read off `candidate_urls`, and `candidate_urls(KIND_RTSP, x) == [x]`, so both
+#: comparisons compared a string to itself: `well_formed(KIND_RTSP, ·)` was provably
+#: identical to `accepts(KIND_RTSP, ·)` — measured over 22 strings, not one differed. The
+#: docstring called that "trivially and *provably*" correct, and that phrasing was the hole:
+#: a tautology is not a proof of anything except its own emptiness.
+#:
+#: The scheme is the one thing about an `RTSP` address that a URL parser cannot normalise
+#: into agreement with itself, and it is load-bearing precisely for `RTSP`, because
+#: `inspect_endpoint` files **everything that is not http/https** under RTSP. So
+#: `rtp://10.0.0.5:554/ch1` — `rtsp` with a letter dropped, the likeliest typo of the scheme
+#: there is — was dialled as RTSP, came back as a normal unreachable host, and was reported
+#: as a complete address. It is not one; nothing speaks `rtp` here.
+#:
+#: Read off the **typed** scheme for both kinds, not off the candidates, and that asymmetry
+#: is the point. `IPWEBCAM` rebuilds its candidates from `parse_endpoint`, discarding the
+#: typed scheme, so a check on the candidates' schemes is vacuous there in exactly the way
+#: the authority check was vacuous for `RTSP` — `gopher://192.168.1.42:8080/video` would
+#: rebuild to three `http`/`rtsp` URLs and pass. One rule, asked of what the operator wrote.
+#:
+#: `IPWEBCAM` admits `""` because the dialog's help text asks for a bare `host:port`, and
+#: `http`/`https`/`rtsp` because those are the three the app itself serves and the operator
+#: pastes. `RTSP` admits no empty scheme: a bare `host:port` has no host as far as
+#: `_dial_target` is concerned, so `accepts` already refuses it and this adds nothing there.
+KIND_SCHEMES: dict[str, frozenset[str]] = {
+    KIND_RTSP: frozenset({"rtsp", "rtsps"}),
+    KIND_IPWEBCAM: frozenset({"", "http", "https", "rtsp"}),
+}
+
 #: IP Webcam's own default port. Every screenshot in `ops/` shows `:8080`, and an
 #: operator who types only an IP means this.
 DEFAULT_IPWEBCAM_PORT = 8080
@@ -331,7 +375,14 @@ def parse_endpoint(address: str, *, default_port: int = DEFAULT_IPWEBCAM_PORT) -
     try:
         port = parsed.port
     except ValueError as exc:
-        raise AddressError(f"{text!r} does not have a usable port: {exc}") from exc
+        # SAC-96. `redacted(text)` and NOT `text!r`: an RTSP URL legitimately carries
+        # `user:pass@`, and a *port* typo is the one address fault that can coexist with a
+        # correct password — `rtsp://admin:s3cretpw@10.0.0.5:abc/ch1` was echoed whole into
+        # an HTTP 422 body and into structlog, on a stack with no authentication of its own
+        # (R-06). This is the message that reaches an operator through
+        # `unusable_address_detail`, because `wrong_kind_advice` returns `None` for an
+        # unusable port (it is unusable for every kind), so the fallback is what shows.
+        raise AddressError(f"{redacted(text)!r} does not have a usable port: {exc}") from exc
     host = parsed.hostname
     if not host:
         raise AddressError(
@@ -356,6 +407,28 @@ def parse_endpoint(address: str, *, default_port: int = DEFAULT_IPWEBCAM_PORT) -
     return Endpoint(host=host, port=port or default_port)
 
 
+def _authority(parsed: SplitResult) -> str:
+    """The host and port of a parse, with any userinfo gone, and **without raising**.
+
+    `SplitResult.port` raises `ValueError` for a port that is not a number — and that is
+    precisely the address SAC-96 turns on: `rtsp://admin:s3cretpw@10.0.0.5:abc/ch1`, a port
+    typo alongside a real password. Both redaction helpers read `.port` outside their own
+    `try`, so **both raised on the one input class they exist to make safe**, and the
+    unredacted string went out through the handler above them instead. A redaction helper
+    that throws on the address it is handed is not a redaction helper.
+
+    So the port is taken as the **text** it was written as. That cannot be a credential:
+    userinfo ends at the `@` and this reads only what follows it — the bracket case first,
+    because a `:` inside `[2001:db8::1]` is not a port separator.
+    """
+    host = parsed.hostname or ""
+    authority = f"[{host}]" if ":" in host else host
+    after_userinfo = parsed.netloc.rpartition("@")[2]
+    tail = after_userinfo.rpartition("]")[2] if "]" in after_userinfo else after_userinfo
+    port = tail.rpartition(":")[2] if ":" in tail else ""
+    return f"{authority}:{port}" if port else authority
+
+
 def _without_credentials(parsed: SplitResult) -> str:
     """The address as typed, with any userinfo replaced by a fixed marker.
 
@@ -363,12 +436,8 @@ def _without_credentials(parsed: SplitResult) -> str:
     that happens to contain an `@` or a `:` cannot survive a substring removal — which is
     exactly the shape of redaction bug that leaks the thing it was written to hide.
     """
-    host = parsed.hostname or ""
-    authority = f"[{host}]" if ":" in host else host
-    if parsed.port is not None:
-        authority = f"{authority}:{parsed.port}"
     scheme = f"{parsed.scheme}://" if parsed.scheme else ""
-    return f"{scheme}\u2026@{authority}"
+    return f"{scheme}\u2026@{_authority(parsed)}"
 
 
 def redacted(url: str) -> str:
@@ -398,10 +467,11 @@ def redacted(url: str) -> str:
         return "<unreadable address>"
     if not (parsed.username or parsed.password):
         return url
-    host = parsed.hostname or ""
-    authority = f"[{host}]" if ":" in host else host
-    if parsed.port is not None:
-        authority = f"{authority}:{parsed.port}"
+    # `_authority` and not a `.port` read of its own: `.port` raises for a port that is not
+    # a number, and that raise escaped this function — past its own `except ValueError`,
+    # which only wraps `urlsplit` — on `rtsp://admin:s3cretpw@10.0.0.5:abc/ch1`. The caller
+    # then reported the address unredacted. See `_authority` (SAC-96).
+    authority = _authority(parsed)
     rest = url.split(f"@{authority}", 1)[-1] if f"@{authority}" in url else ""
     scheme = f"{parsed.scheme}://" if parsed.scheme else ""
     return f"{scheme}\u2026@{authority}{rest}"
@@ -463,6 +533,287 @@ def candidate_urls(kind: str, address: str) -> list[str]:
     urls = [f"http://{endpoint}{path}" for path in IPWEBCAM_MJPEG_PATHS]
     urls.append(f"rtsp://{endpoint}{IPWEBCAM_RTSP_PATH}")
     return urls
+
+
+def accepts(kind: str, address: str) -> bool:
+    """Whether `address` is a **dialable** address for `kind` — one this server can dial.
+
+    Not "does it look plausible": every candidate this kind would build has to come out
+    with a host and a port to dial. That is the same question `connect_only` asks, asked
+    without dialling anything, so a `True` here and a refusal later cannot disagree about
+    the shape of the address.
+
+    Dialable is a weaker claim than *well formed*, and the difference is a defect this
+    module shipped: `parse_endpoint` is deliberately lenient, so `rtsp:/10.0.0.5:554/ch1`
+    — one slash short of a scheme — is dialable as a phone at host `rtsp`, port 8080.
+    Nothing about that address is right, so nothing may be said about it on the strength of
+    this function alone. `well_formed` is the question to ask before *advising* anybody.
+
+    An unknown kind is `False` rather than an exception, because the only caller is working
+    out what to *suggest* and a suggestion is not worth a 500.
+    """
+    try:
+        urls = candidate_urls(kind, address)
+    except AddressError:
+        return False
+    return bool(urls) and all(_dial_target(url)[2] is None for url in urls)
+
+
+def _typed_parts(address: str) -> tuple[str, str]:
+    """The authority and the path the operator actually wrote, split where they wrote it.
+
+    Deliberately **not** `urlsplit`: the strings this exists to tell apart are exactly the
+    ones a URL parser normalises away. `rtsp:/10.0.0.5:554/ch1` has to come back as the
+    authority `rtsp:` and the path `/10.0.0.5:554/ch1`, because that is what
+    `parse_endpoint` really reads it as — a host called `rtsp` — and not as anything
+    containing `10.0.0.5`.
+    """
+    text = address.strip()
+    body = text.split("://", 1)[1] if "://" in text else text
+    authority, slash, rest = body.partition("/")
+    return authority, f"{slash}{rest}"
+
+
+def _typed_scheme(address: str) -> str:
+    """The scheme the operator actually wrote, or `""` if they wrote none.
+
+    Deliberately **not** `urlsplit(...).scheme`, for the same reason as `_typed_parts`:
+    `urlsplit` reports a scheme for strings that do not have one. `rtsp:/10.0.0.5:554/ch1`
+    comes back from it as scheme `rtsp` — which would make a mistyped scheme indistinguish-
+    able from a correct one on the exact input this check exists to catch. Only a literal
+    `://` separates a scheme from an authority, so only a literal `://` is read as one.
+    """
+    text = address.strip()
+    return text.split("://", 1)[0].lower() if "://" in text else ""
+
+
+def _dials_the_port_it_names(url: str) -> bool:
+    """Whether the port this URL will be dialled at is the port it says.
+
+    `_dial_target` computes `port or _default_port(scheme)`, and `0` is falsy — so a typed
+    `:0` is silently read as "no port given" and replaced. Measured: `rtsp://10.0.0.5:0/ch1`
+    dials `10.0.0.5:554`. Nothing listens on port 0 by definition (to `bind` it means "pick
+    one for me"), so an operator who typed it has typed a mistake, and a substitution they
+    did not ask for must not be reported back to them as an address that needs no changing.
+
+    **This guard cannot fire for `IPWEBCAM`, structurally — and that is not a defect.**
+    `well_formed` asks it of the *candidates*, and `IPWEBCAM` builds its candidates through
+    `parse_endpoint`, which computes `port or default_port` and so has already substituted
+    `8080` before any candidate exists. Measured: `192.168.1.42:0` yields three candidates
+    all naming `:8080`, and every one of them satisfies this function. What refuses that
+    address is the **authority** check one step further down — typed `192.168.1.42:0`
+    against dialled `192.168.1.42:8080`, which `_same_authority` rejects because the
+    substitution changed a port the operator actually wrote. So the shape is caught, by a
+    different gate than a reader of this docstring would expect. Written down because the
+    warning about exactly this shape sits a screen above, and a reader who finds it here is
+    entitled to know which of the two guards is the one doing the work.
+    """
+    try:
+        return urlsplit(url).port != 0
+    except ValueError:
+        # No readable port at all. `accepts` refuses these already; this is not the
+        # function that gets to decide, so it declines rather than guessing.
+        return False
+
+
+def _same_authority(typed: str, dialled: str) -> bool:
+    """Whether `dialled` is the authority `typed` names, with at most a port filled in.
+
+    A defaulted port is allowed because it is documented and intended: an operator who
+    types only an IP means IP Webcam's own 8080 (`parse_endpoint`). Anything else — a
+    different host, or a host taken from a fragment of a mistyped scheme — is the parser
+    reading a machine the operator did not name, and no advice may be built on it.
+    """
+    if typed == dialled:
+        return True
+    host, colon, port = dialled.rpartition(":")
+    return bool(colon and port) and typed == host
+
+
+def well_formed(kind: str, address: str) -> bool:
+    """Whether `address` is an address for `kind` **as typed** — the question advice needs.
+
+    `accepts` asks whether a host and port can be got out of the string. That is the wrong
+    question to build a sentence on, because `parse_endpoint` gets a host and port out of
+    strings that are simply mistyped: it reads `//{text before the first slash}`, so a
+    scheme one character short leaves a bare word in front and that word becomes the host.
+    Measured on this module before this check existed, every one of these was "a complete
+    address for a phone", and the first two do not contain the operator's host at all:
+
+        rtsp:/10.0.0.5:554/ch1   -> host 'rtsp',     port 8080
+        rtsp//10.0.0.5:554/ch1   -> host 'rtsp',     port 8080
+        10.0.0.5:554/ch1         -> host '10.0.0.5', port 554, '/ch1' discarded
+
+    So `well_formed` asks the whole question:
+
+    * the authority every candidate dials must be the authority the operator **wrote**,
+      with nothing but a defaulted port added (`_same_authority`); and
+    * a path they wrote must be one this kind actually dials — for a phone the app's own
+      endpoints, which is why `192.168.1.42:8080/video` is well formed and
+      `10.0.0.5:554/ch1` is not; and
+    * the **scheme** they wrote must be one this kind is dialled over (`KIND_SCHEMES`),
+      and the port a candidate names must be the port it is dialled at.
+
+    Those first two halves are read off `candidate_urls`. **The third cannot be, and the
+    reason is the defect this function shipped with.** `candidate_urls(KIND_RTSP, x)` is
+    `[x]`, so for `RTSP` both of the first two comparisons compare a string to itself:
+    `_same_authority(a, a)` is True by its first line and `p in {p}` is True. The whole
+    rule collapsed to `accepts`, its own first line — measured over 22 strings, `well_formed`
+    and `accepts` did not differ on one of them under `RTSP`. An earlier version of this
+    docstring described that as passing "trivially and *provably*"; it was neither. A
+    tautology proves nothing but its own emptiness, and the cost was four addresses —
+    `rtp://…`, `rstp://…`, `http://…?x=1`, `rtsp://…:0/…` — reported to an operator as
+    complete addresses needing no change, on a commit whose purpose was deleting that
+    sentence.
+
+    So the scheme is asked of what the operator **wrote**, for both kinds. Reading it off
+    the candidates would be vacuous for `IPWEBCAM` in the mirror-image way: that kind
+    rebuilds its candidates through `parse_endpoint` and throws the typed scheme away, so
+    `gopher://192.168.1.42:8080/video` would rebuild into three `http`/`rtsp` URLs and pass.
+    One rule, asked once, of the string in front of the operator.
+
+    **Not all four gates are live on both paths, and a reader should not assume they are.**
+    Measured over a spread of correct and mistyped addresses, which gate rejects what:
+
+        gate                RTSP    IPWEBCAM
+        scheme              yes     yes
+        port-0              yes     never (see `_dials_the_port_it_names`)
+        authority           never   yes
+        path                never   yes
+
+    The two `never`s are structural, not accidents of the sample. `candidate_urls(RTSP, x)`
+    is `[x]`, so for `RTSP` the authority and path checks compare the typed string against
+    itself — `_same_authority(a, a)` is True by its first line and `p in {p}` is True. That
+    is the same tautology this function shipped with, still present in those two clauses;
+    what changed is that it is no longer the *whole* rule, because the scheme and port-0
+    gates read the typed string instead of the candidates and so are non-vacuous for `RTSP`.
+    And `IPWEBCAM` cannot reach the port-0 gate for the reason that function documents.
+
+    So `KIND_SCHEMES` is the only gate firing for both kinds, which is why it carries the
+    weight it does and why both halves of it are pinned behaviourally in the tests. Keeping
+    the two vacuous clauses is deliberate: they cost nothing, they are correct, and they
+    become live the day a kind is added whose `candidate_urls` rewrites what it was given.
+    """
+    if not accepts(kind, address):
+        return False
+    if _typed_scheme(address) not in KIND_SCHEMES.get(kind, frozenset()):
+        return False
+    try:
+        candidates = candidate_urls(kind, address)
+    except AddressError:  # pragma: no cover - `accepts` was True, so this parsed already
+        return False
+    if not all(_dials_the_port_it_names(url) for url in candidates):
+        return False
+    typed_authority, typed_path = _typed_parts(address)
+    dialled = [_typed_parts(url) for url in candidates]
+    if not all(_same_authority(typed_authority, authority) for authority, _ in dialled):
+        return False
+    return typed_path in ("", "/") or typed_path in {path for _, path in dialled}
+
+
+def kind_that_fits(address: str, *, other_than: str) -> str | None:
+    """The kind this string is a well-formed address for, if it fits another one.
+
+    `well_formed` and not `accepts`: a kind that can merely squeeze an endpoint out of a
+    typo must not be offered as the fix for it. Driven off `KINDS`, so a kind added to this
+    module is considered here the day it is added rather than the day somebody remembers
+    this function exists.
+    """
+    return next(
+        (kind for kind in KINDS if kind != other_than and well_formed(kind, address)),
+        None,
+    )
+
+
+def wrong_kind_advice(kind: str, address: str) -> str | None:
+    """The refusal to give when the address is fine and the KIND is what is wrong.
+
+    The defect this exists for, measured on the deployed API: `POST /api/cameras` with
+    `{"stream_url": "127.0.0.1:8081", "kind": "RTSP"}` answered
+
+        127.0.0.1:8081 could not be opened: that address has no host in it to dial …
+        Check the address as typed — this server could not turn it into a host and port
+        to dial.
+
+    Every clause of that is about the address, and the address parses perfectly well — as
+    the other kind of camera, the one the *same dialog's help text* tells operators to
+    type that way. So the operator was sent to re-read the one thing that was right, and
+    the field that was actually wrong was never mentioned. A refusal must never blame the
+    address when the address is valid for a kind this system supports.
+
+    `None` when the string is not a well-formed address for another kind either — then the
+    address really is the problem and whatever the caller was going to say is the honest
+    thing to say.
+
+    **The rule is `well_formed`, not `accepts`, and the difference is the whole of the
+    second defect this function has had.** Asking only "would the other kind dial it?"
+    turned every mistyped scheme into a claim that the address was fine: a dropped slash
+    leaves a bare word in front, `parse_endpoint` reads that word as the host, and
+
+        rtsp:/10.0.0.5:554/ch1 is not an address this server can dial as "CCTV camera over
+        RTSP", but it is a complete address for "Phone running the IP Webcam app" … the
+        address itself does not need changing.
+
+    is a wrong answer stated as a fact — the address is a typo, it names no host called
+    `10.0.0.5` to anything, and the operator was sent to change the one field that was
+    right. A string that is malformed is reported as malformed whatever kind is selected;
+    only a well-formed address for another kind buys this sentence.
+
+    The wording stays deliberately conditional ("if that is what this camera is"). A bare
+    `host:port` is *also* what an RTSP URL with its `rtsp://` dropped looks like, and this
+    cannot tell those apart; what it can do is name the kind whose address shape this
+    genuinely is and stop claiming the address is wrong. Every candidate and its own
+    failure still rides in `attempts`, so nothing is hidden — only the advice changes.
+
+    **A residual this deliberately does not fix, and it is a class rather than a case.**
+    A bare single-label word typed as `RTSP` gets the phone sentence:
+
+        rtsp     -> 'rtsp' is not an address for "CCTV camera over RTSP", but it is a
+        http        complete address for "Phone running the IP Webcam app" …
+        rtsps       the address itself does not need changing.
+        https
+        myphone
+
+    Every one of those is a well-formed phone address and the sentence is true of every one
+    of them, `myphone` included — `KIND_HELP` invites a bare host, and a single-label
+    hostname is a real thing on a mill LAN. An operator who typed `rtsp` and stopped
+    probably meant a URL, but *this function cannot know that*: telling `rtsp` apart from
+    `myphone` needs a scheme-word blacklist — a list of single-label words that are schemes
+    and therefore assumed not to be hostnames — which is
+    a guess about intent, and refusing to guess about intent is the whole of what the two
+    rounds above bought. A blacklist would also break the operator whose camera really is
+    called `http`.
+
+    So it stays, stated rather than discovered: pinned by `KNOWN_RESIDUAL` in
+    `test_camera_sources.py`, which asserts this *current* behaviour so that a future change
+    to it is a deliberate decision with a test to update rather than an accident. It is
+    listed here and not only there because this docstring is where a maintainer meets the
+    function, and the previous round left the residual undocumented while describing it as
+    disclosed — a grep for it found only the mechanism of the defect being *fixed*.
+    """
+    # The kind that was tried gets asked FIRST, and a well-formed address for it ends this.
+    # `rtsp://cam/1` is also dialable as an IP Webcam address (host `cam`, port 8080
+    # assumed), so a version of this that only asked "would another kind take it?" would
+    # answer an unreachable CCTV camera with "that is a phone address" — replacing the
+    # push-route advice, which is the pilot's most likely failure, with a sentence that is
+    # simply untrue.
+    if well_formed(kind, address):
+        return None
+    other = kind_that_fits(address, other_than=kind)
+    if other is None or kind not in KIND_WORDS:
+        return None
+    tried, suggested = KIND_WORDS[kind], KIND_WORDS[other]
+    # "is not an address for" and NOT "is not an address this server can dial as", which is
+    # what this said while the rule was `accepts`. Under `well_formed` the sentence is also
+    # reached by an address the chosen kind CAN dial and should not — `rtsp://10.0.0.5:554/ch1`
+    # chosen as a phone is dialled three times before it fails — so "cannot dial" would have
+    # become a second false clause the moment the first one was fixed.
+    return (
+        f'{redacted(address.strip())} is not an address for "{tried}", '
+        f'but it is a complete address for "{suggested}". If that is what this camera is, '
+        f'change "What kind of camera" to "{suggested}" and add it again — the address '
+        "itself does not need changing."
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -961,9 +1312,23 @@ def failure_detail(kind: str, address: str, attempts: tuple[Attempt, ...]) -> st
     `RTSP_FIXES` and keyed on what `connect_only` established after the decode failed —
     which is the difference between "check the password" and "this server cannot reach
     that network at all, push the stream to it instead".
+
+    **Every one of those fixes is advice about the address, so none of them may be given
+    when the address is not what is wrong.** `wrong_kind_advice` is consulted first and
+    names the kind this exact string is a *well-formed* address for; only if it is not one
+    for any other kind does the address get blamed. See that function for the measurement,
+    and for why "would another kind dial it?" is not the same question.
     """
     if not attempts:
         return f"No address could be built for {address!r}."
+    # Before any of the per-failure advice, because all of it is advice about the ADDRESS
+    # and this is the case where the address is not what is wrong. `wrong_kind_advice`
+    # returns `None` unless another kind takes this exact string as a well-formed address,
+    # so a genuinely broken address — a mistyped scheme included — still gets the sentences
+    # below (FS-106).
+    misdirected = wrong_kind_advice(kind, address)
+    if misdirected is not None:
+        return misdirected
     if kind != KIND_IPWEBCAM:
         first = attempts[0]
         text = f"{redacted(first.url)} could not be opened: {first.detail}."

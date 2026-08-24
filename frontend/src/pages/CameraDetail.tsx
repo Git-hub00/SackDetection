@@ -11,8 +11,9 @@
 
 import { useCallback, useState, type ReactNode } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
-import { api, type CameraProbe } from '../api/client'
+import { api, type CameraKind, type CameraProbe } from '../api/client'
 import { CameraBanners } from '../components/CameraBanners'
+import { CountIntegrity } from '../components/Caveats'
 import { CameraPicture, NoPicture, isConnected } from '../components/CameraPicture'
 import { CountingPill } from '../components/CountingPill'
 import { LoadActionDialogs, finishedWords, useLoadActions } from '../components/LoadActions'
@@ -40,12 +41,7 @@ import { useFetch } from '../hooks/useFetch'
 import { useNow } from '../hooks/useNow'
 import { useRunningLoads } from '../hooks/useLoads'
 import { useLive } from '../ws/LiveContext'
-import { countingCams, pointName, runningAt } from '../yard'
-
-const KIND_WORDS: Record<string, string> = {
-  RTSP: 'CCTV camera over RTSP',
-  IPWEBCAM: 'Phone running the IP Webcam app',
-}
+import { countingCams, KIND_WORDS, pointName, runningAt } from '../yard'
 
 export function CameraDetail() {
   const { id } = useParams()
@@ -120,6 +116,43 @@ export function CameraDetail() {
       } catch (exc: unknown) {
         setError(exc instanceof Error ? exc.message : String(exc))
         toast(`${labelOf(key)} could not be changed on ${camera.name}`, '!')
+      } finally {
+        setSaving(false)
+      }
+    },
+    [camera, cameras, toast],
+  )
+
+  /**
+   * Correct what kind of source this camera is.
+   *
+   * `CameraPatch.kind` has existed since SAC-65/SAC-68 with **no caller in this app at
+   * all**, and the gap is not academic: until the add dialog started sending a kind, the API
+   * applied its `RTSP` default to every camera, so every phone added from the browser before
+   * this build is stored as a CCTV camera. Those rows exist on the deployed system now. With
+   * no control here the only way to correct one is to delete the camera and add it again,
+   * which throws away its calibration, its history and its place in the loads it has already
+   * counted — to change one enum.
+   *
+   * Written without re-probing, which is the server's design and the reason this is a select
+   * and not part of the address form: `POST /api/cameras/{id}/test` is the call that probes,
+   * so a phone that is switched off right now can still have its kind corrected. "Check this
+   * camera now" is one button along when they want the probe.
+   */
+  const changeKind = useCallback(
+    async (kind: CameraKind) => {
+      if (!camera || kind === camera.kind) return
+      setSaving(true)
+      setWriteError(null)
+      try {
+        await api.updateCamera(camera.id, { kind })
+        cameras.reload()
+        toast(`${camera.name} is now a ${KIND_WORDS[kind]}`)
+      } catch (exc: unknown) {
+        // Both, for the reason the counts_sacks button below gives: the toast says what did
+        // not happen, the note keeps the server's own reason on screen after it has gone.
+        setWriteError(exc instanceof Error ? exc.message : String(exc))
+        toast(`${camera.name} is still a ${KIND_WORDS[camera.kind]} — that could not be changed`, '!')
       } finally {
         setSaving(false)
       }
@@ -275,6 +308,12 @@ export function CameraDetail() {
                   <span className="stat-value num" style={{ fontSize: 44 }}>
                     {nfmt(loadCount(load))}
                   </span>
+                  {/* FS-305, and one of the two surfaces `Caveats.tsx` named and did not
+                      have. This is the screen somebody watches while the truck is loaded,
+                      44px of figure and nothing to say it was short by one. Directly under
+                      the number, before the KV rows, because a caveat below a table of
+                      details is a caveat read after the figure has been used. */}
+                  <CountIntegrity load={load} />
                 </div>
                 <div style={{ marginTop: 'var(--s4)' }}>
                   <KV
@@ -419,7 +458,26 @@ export function CameraDetail() {
                 rows={[
                   ['Loading point', point],
                   ['Counts sacks here', camera.counts_sacks ? 'Yes' : 'No — extra view only'],
-                  ['What it is', KIND_WORDS[camera.kind] ?? camera.kind],
+                  [
+                    'What it is',
+                    // A control, not a label. See `changeKind`: a phone added before the
+                    // dialog sent a kind is stored as a CCTV camera and there was no way
+                    // back except deleting it.
+                    <select
+                      className="select"
+                      aria-label="What kind of camera"
+                      key="kind"
+                      disabled={saving}
+                      value={camera.kind}
+                      onChange={(e) => void changeKind(e.target.value as CameraKind)}
+                    >
+                      {(Object.keys(KIND_WORDS) as CameraKind[]).map((kind) => (
+                        <option key={kind} value={kind}>
+                          {KIND_WORDS[kind]}
+                        </option>
+                      ))}
+                    </select>,
+                  ],
                   [
                     'Address',
                     <span className="sub" style={{ fontWeight: 400 }} key="a">

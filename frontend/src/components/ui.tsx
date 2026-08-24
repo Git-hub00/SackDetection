@@ -67,7 +67,27 @@ export function Stat({
   )
 }
 
-export type Tone = 'live' | 'done' | 'off' | 'idle'
+/**
+ * `short` is the only tone that says the number beside it is WRONG.
+ *
+ * The other four describe a state — counting, finished, idle, offline. This one is for a
+ * load whose total is known to be lower than what the cameras counted (FS-305), and it
+ * carries the FS-601 `red` severity because a row that is short must not be scannable as a
+ * clean one. It is deliberately not reused for anything else: a tone that means "wrong
+ * number" and is also used for "needs a look" means neither.
+ *
+ * **`alarm` exists because that rule was broken by the change that wrote it.** The FS-604
+ * queue rendered `severity === 'red' ? 'short' : 'idle'`, so a camera outage and a storage
+ * warning both arrived wearing the tone reserved for "your total is wrong" — the exact
+ * collapse the paragraph above forbids, in the same commit. `alarm` is the tone for a red
+ * FS-601 condition that is not a lost count: same weight on the page, because red is red,
+ * and a different word so the two are distinguishable in the source and in a test.
+ *
+ * Both are red to look at. The distinction they keep is about MEANING, and it is kept where
+ * it can be checked: `Alerts.tsx` picks `short` only for a row whose `extra.fault` says a
+ * count was lost, which is the same fact `count_integrity` derives the load's sentence from.
+ */
+export type Tone = 'live' | 'done' | 'off' | 'idle' | 'short' | 'alarm'
 
 export function Pill({
   tone,

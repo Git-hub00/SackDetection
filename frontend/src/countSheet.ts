@@ -10,10 +10,15 @@
  * * **The header carries the correction.** A sheet printing only the final number would be
  *   a sheet nobody could check against the screen it came from: a corrected 597 and a
  *   counted 597 would be identical on paper.
+ * * **And it carries every caveat the screen carries.** This file is the one surface that
+ *   LEAVES the building: it is printed, carried to the weighbridge and read hours later by
+ *   somebody who cannot go back and check the screen. A caveat the screen shows and the sheet
+ *   omits is therefore worse here than anywhere else, and `count_integrity` was omitted —
+ *   found by downloading the file, not by reading this comment.
  */
 
 import type { SessionDetail } from './api/client'
-import { countNotes } from './components/Caveats'
+import { countNotes, isShort } from './components/Caveats'
 import {
   countedByCameras,
   countingEvents,
@@ -67,6 +72,20 @@ export function countSheet(load: SessionDetail, pointName: string): string {
     // mill checks by hand. The server's own sentence, so the sheet and the screen cannot
     // word one fact two ways.
     ...countNotes(load).map((note) => `about this count,${csvQuote(note.message)}`),
+    // Whether the figure below is SHORT — FS-305, and the gap a reviewer found by actually
+    // downloading this file. `Caveats.tsx` asserted that "the table, the load's page, the
+    // camera screen and the downloaded count sheet all say the same thing", and for a load
+    // whose page read "5 sacks… Check it against the weighbridge" this file said
+    // `final count,118` and nothing else. The one surface with no caveat was the sheet
+    // somebody carries TO the weighbridge — the only one of the four that leaves the screen,
+    // gets printed, and is read hours later by a person who cannot go back and look.
+    //
+    // Above `final count` and in the same `about this count` channel as the coverage note,
+    // because a caveat under the number is a caveat somebody has already used the number
+    // without. The server's sentence verbatim, for the reason every other line here is: the
+    // sheet and the screen must not word one fact two ways, and the count of lost sacks is
+    // part of the wording.
+    ...(isShort(load) ? [`about this count,${csvQuote(load.count_integrity as string)}`] : []),
     `final count,${loadCount(load)}`,
     '',
     'sack_number,time,what',

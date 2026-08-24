@@ -42,6 +42,10 @@ export function Cameras() {
         name: draft.name.trim() || 'New camera',
         area_id: draft.area_id,
         stream_url: draft.address.trim(),
+        // SAC-65/SAC-68. Sent explicitly. Omitting it made the server apply its `RTSP`
+        // default to every camera, which silently put an IP Webcam phone through the
+        // single-fixed-URL probe and refused it.
+        kind: draft.kind,
         // The first camera at a point counts by default; a second one does not until
         // somebody says so. Two cameras counting is a deliberate cross-check, not an
         // accident of installation order.

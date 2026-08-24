@@ -407,6 +407,18 @@ class Alert(Base):
     __table_args__ = (
         # The review queue (FS-604) is exactly this partial index.
         Index("ix_alerts_unreviewed", "reviewed_at", postgresql_where=text("reviewed_at IS NULL")),
+        # The per-LOAD reads, which had no index at all and were sequential scans of a table
+        # that never shrinks — FS-604 says nothing auto-expires from it. One of them is on
+        # the per-sack commit path (`EventCommitter._resolve_system_alert` runs on every
+        # counted sack, and `_raise_system_alert` runs when the database is already the thing
+        # struggling), and it measured +32 ms per sack at 200k rows on a machine whose floor
+        # is 4.0 fps with one camera. The other is the loads page's own read.
+        #
+        # `code` is in the key because both readers narrow on it, and it is real columns
+        # rather than a partial index on `extra->>'fault'` on purpose: an index whose
+        # predicate restates the fault marker stops applying, silently, the day that string
+        # is spelled differently anywhere else.
+        Index("ix_alerts_session_code", "session_id", "code"),
     )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)

@@ -831,7 +831,7 @@ class CameraPipeline:
             elif commit.status == "duplicate":
                 # The FSM only emits an event it considers new, so a committing
                 # sink answering "already there" means the two disagree about what
-                # is stored. FS-304's key is (track, vehicle, type) while the
+                # is stored. FS-304's key is (track, vehicle_key, type) while the
                 # table's is (session, camera, track, type), so this is reachable
                 # for one sack moved between two trucks — and it drops a real
                 # count. Never treated as benign.
@@ -1338,6 +1338,12 @@ class CameraPipeline:
             camera_id=self.camera_id,
             track_id=event.track_id,
             vehicle_label=self.vehicle_label,
+            # `vehicle_label` above is ONE STRING PER SESSION — `self.vehicle_label` is a
+            # single field, fed from the session's own label — so it says which load this is
+            # and nothing about which truck the sack went onto. `vehicle_key` is the FSM's
+            # per-truck discriminator and is the identity the count-write alert path keys on;
+            # passing it only inside `extra` (as this did) kept it out of that path entirely.
+            vehicle_key=event.vehicle_key,
             type=event.kind,
             ts=utc_from_ts(frame.ts),
             confidence=event.confidence,

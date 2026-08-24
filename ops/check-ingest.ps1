@@ -279,8 +279,11 @@ function Test-IngestConfig {
         Note "A declared path with no publish grant accepts nothing at all."
         return $declared
     }
-    Ok "publishing requires a password on every declared path"
+    Ok "ADVISORY: the config FILE requires a password on every declared path"
     Note "Append ?user=USER&pass=PASS to the Larix URL. If that fails, re-render with -Open."
+    Note "ADVISORY ONLY: this Windows check inspects the file. It does NOT evaluate an external"
+    Note "authMethod (http/jwt), and cannot certify the running server. ops/preflight-ingest.sh"
+    Note "is the authoritative gate; run it, or the container preflight, before trusting this."
     Note "This reads the FILE. MediaMTX also takes configuration from its environment and the"
     Note "environment wins — one variable is enough — so this is not a verdict on the server."
     return $declared
@@ -311,7 +314,9 @@ if ($ConfigOnly) {
         Write-Host "Config verdict: ANONYMOUS PUBLISHING, acknowledged. The firewall is the only control." -ForegroundColor Red
     }
     else {
-        Write-Host "Config verdict: publishing requires a password on every declared path." -ForegroundColor Green
+        Write-Host "Config verdict (ADVISORY): the config FILE requires a password on every declared path." -ForegroundColor Yellow
+        Write-Host "  Advisory only — not a verdict on the running server (the environment can override," -ForegroundColor Yellow
+        Write-Host "  and an external authMethod is not evaluated here). ops/preflight-ingest.sh is the gate." -ForegroundColor Yellow
     }
     exit 0
 }

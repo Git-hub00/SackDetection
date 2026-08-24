@@ -14,7 +14,7 @@ import { useState, type ReactNode } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
 import { api, mediaUrl, type SessionDetail } from '../api/client'
 import { BarChart } from '../components/BarChart'
-import { CountNotes, FlaggedCountNotes, LoadCaveats } from '../components/Caveats'
+import { CountIntegrity, CountNotes, FlaggedCountNotes, LoadCaveats } from '../components/Caveats'
 import { CorrectCountDialog } from '../components/LoadDialogs'
 import { PerCameraCard } from '../components/PerCamera'
 import { useToast } from '../components/Toast'
@@ -322,7 +322,13 @@ export function LoadDetail() {
                   </span>
                 )
               )}
-              {/* Whether this count could be attempted at all — first, because it is the
+              {/* A count that was made and could not be saved — FIRST, above even the
+                  coverage note, because it is the only line here that says the figure
+                  directly above it is WRONG rather than saying what it does not cover.
+                  This is the surface somebody settles a dispute on; a total that is short
+                  by one has to say so here or the mill acts on it. */}
+              <CountIntegrity load={detail} />
+              {/* Whether this count could be attempted at all — next, because it is the
                   one line that can mean the figure above it was never a measurement. A
                   zero here reading exactly like a measured zero is this project's
                   defining failure; the sentence is the server's own words. */}

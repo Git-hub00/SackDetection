@@ -14,6 +14,16 @@ an installed dependency in it — and every error message is the text that reall
 appeared. Where something could not be executed here, it says so and says why, rather
 than describing what would probably happen.
 
+> ### ➜ Already running, and something is wrong? [`docs/TROUBLESHOOTING.md`](TROUBLESHOOTING.md)
+>
+> This document is about *getting it installed*, and §10 below covers the errors an
+> install throws. The other document is for when it is **installed and behaving oddly** —
+> organised by what you can see on a screen rather than by which part is at fault: a
+> camera that will not connect, a picture with a count stuck at zero, `Camera Offline` on
+> a camera that is plainly on, several cameras where only some work, a count that looks
+> wrong. It starts with **what working actually looks like**, screen by screen, because
+> that is how you tell whether you have a problem at all.
+
 ---
 
 ## Read this first: where you run the stack decides whether your camera works
@@ -84,7 +94,7 @@ unverified step as a tested one is the exact failure this project keeps correcti
 | Docker Compose path (§4) | executed | not executed. Docker Desktop is the supported route and the compose files contain nothing platform-specific — no `platform:` pin, no host paths, no `network_mode: host` | not executed. Docker Desktop on the WSL2 backend |
 | Backend/frontend directly (§5) | executed | not executed | not executed |
 | Tests (§6) | executed | not executed | not executed. **The `python3` spelling in §6 is wrong on Windows** — see §1a |
-| `ops/find-camera.sh`, `ops/push-camera.sh` | **partly.** Executed: argument handling, `--help`, IPv4 and MAC validation, URL-encoding, credential masking, the ARP-table parser against captured real output of `ip neigh` / `arp -an` / `arp -a`, the `ffprobe` call, `bash -n`, `shellcheck`. **Not** executed: the network sweep and the relay — this host has no `ping`, `arp`, `ip` or `ifconfig` installed, and no camera | not executed. macOS branches inside the scripts are marked `# UNVERIFIED (macOS)` at each line | n/a — Windows uses the `.ps1` twins |
+| `ops/find-camera.sh`, `ops/push-camera.sh` | **partly.** Executed: argument handling, `--help`, IPv4 and MAC validation, URL-encoding, credential masking, the `ffprobe` call, `bash -n`, `shellcheck`. `find-camera.sh` is additionally run **end to end** — both list mode and select mode — against captured real output of `ip neigh` / `arp -an` / `arp -a` fed in through its `SACK_FAKE_ARP_TABLE` test hook (`backend/tests/test_find_camera_twins.py`: 281 tests, 403 assertions). **An earlier version of this row claimed "every mutation an independent reviewer aimed at it is killed". That was false when written.** Round three of the review confirmed three of the reviewer's mutations (M3, M4, M5) still survived; they were absent from the list I checked because the review summary named them without describing them, and I reported the list as complete. Mutation results are only worth quoting per round, with the round named. **Not "every failure path" — that claim was false and was measured: 5 of the script's 8 failure exits are reached by the suite.** The three that are not: an unsupported OS and both ARP readers being absent cannot be produced on this host, and the empty-table branch is unreachable *through the hook by construction* — an empty `SACK_FAKE_ARP_TABLE` turns the hook off rather than supplying an empty table. Those three are source-reviewed only. **Not** executed: the network sweep itself and the relay — this host has no `ping`, `arp`, `ip` or `ifconfig` installed, and no camera | not executed. macOS branches inside the scripts are marked `# UNVERIFIED (macOS)` at each line | **partly, and this changed on 23 Aug.** PowerShell 7.4.6 is now installed on this host, so `find-camera.ps1` is **executed** — 13 tests run the real file under `pwsh`: it is parsed, list mode and select mode are run against captured `arp -a` output through the same `SACK_FAKE_ARP_TABLE` hook, a MAC typo and an empty `-Mac` are refused, failures are read off stderr, and the real `NormMac` is compared with the real `norm_mac` on 20 spellings. At `677e767`, in round four, when the file was first executed under pwsh, twelve behavioural mutations were run against it and all twelve were killed by exit code — a result that holds for that head and round, not a standing claim about every mutation. Running it found a real defect the twin comparison had not: a camera that had moved was reported as two devices. **Not** executed here: the ping sweep itself (no `ping` on this host) and anything needing a real Windows `arp` |
 | `backend/requirements.txt` | resolved and dry-run-installed here | **not installed on macOS** | **not installed on Windows** |
 
 **Nothing in this document was run on a Mac or on Windows.** The macOS and Windows
@@ -146,6 +156,78 @@ configured.
 > **On Windows that command is spelled differently, and the wrong spelling fails in a
 > confusing way.** See §1a — Windows. Everywhere else in this document, `python3` means
 > `py -3` on Windows.
+
+### The second trap: two people running the suite at once destroy each other's results
+
+**If anything else on this machine might be running `pytest` at the same time, pass
+`--basetemp`.** Pytest's `tmp_path` factory puts its scratch under a per-user directory —
+`/tmp/pytest-of-<user>` — and it *rotates* it, deleting older `pytest-N` directories to keep
+the last few. Two runs by the same user therefore delete each other's temporary files
+mid-flight, and what you get is not a clean failure:
+
+```
+$ python3 -m pytest -q                       # while another run was in progress
+401 errors    FileNotFoundError: [Errno 2] No such file or directory: '/tmp/pytest-of-root/pytest-0'
+
+$ python3 -m pytest -q --basetemp=/some/private/dir/basetemp   # same tree, same commit
+1947 passed, 5 skipped                        # exit 0
+```
+
+Both runs were on the same commit against the same database. **Four hundred and one of those
+errors were an artefact of sharing a directory**, and every one of them is an `ERROR` rather
+than a `FAILED` — a distinction worth learning, because errors mean the test never got to run
+its assertions.
+
+**Why this is worth a section rather than a footnote.** Pytest reports errors with a non-zero
+exit code, exactly as it reports real failures. So if you are mutation-testing — break the
+code, run the suite, and treat a non-zero exit as "the mutation was caught" — **a concurrent
+run makes a mutation that nothing catches look caught.** That is a false negative in the one
+technique this project uses to check whether its tests can fail at all.
+
+### Two different disasters, and the error text is how you tell them apart
+
+An earlier episode here produced *"663 errors, identically in the baseline and in the
+mutant"*. It was first written up as caused by the `-p no:randomly` flag that happened to be
+on the command line. Then it was written up — **by me, in this section, and that was also
+wrong** — as caused by the tmp-directory race above. Neither is right, and the second guess
+was made while correcting the first, which is worth more than the answer.
+
+**Reproduced deliberately and diagnosed: 663 is the number of tests in this suite that need a
+database, and 663 errors means the database is gone.** The signature is unmissable once you
+read it:
+
+```
+E  psycopg.OperationalError: connection failed: connection to server at "127.0.0.1", port 55390 failed:
+   Connection refused
+```
+
+On the run that finally settled it, the cause was that **the Docker daemon on the host had
+died**, taking the test database with it mid-run. `docker info` said
+`Cannot connect to the Docker daemon`. It came back with `nohup dockerd &` and the suite was
+clean.
+
+So there are **two** large-error-count failures and they are not the same thing:
+
+| errors | error text | cause |
+|---|---|---|
+| ~401 | `FileNotFoundError: .../pytest-of-root/pytest-N` | two runs sharing a basetemp |
+| ~663 | `psycopg.OperationalError: ... Connection refused` | no database — check `docker info` and your container |
+
+**Read the error text before attributing a number.** Both give a non-zero exit, both look
+catastrophic, and both are environmental rather than anything about the code — so in a mutation
+sweep either one manufactures a kill. Three different explanations have now been offered for
+the 663 figure and two of them were wrong, each stated confidently, which is the argument for
+reading the traceback rather than the count.
+
+Do not pass `-p no:randomly` — the suite genuinely depends on `pytest-randomly` being active —
+but it was never the cause of this.
+
+The habit that avoids all of it: give every run its own basetemp **and** its own database,
+and tear both down afterwards.
+
+```
+python3 -m pytest -q --basetemp="$MYDIR/basetemp"
+```
 
 ---
 
@@ -455,10 +537,18 @@ Five lines need real values for a local run:
 
 > **The database password is written twice, and not the same way both times.**
 > `POSTGRES_PASSWORD` takes it literally. `DATABASE_URL` is a URL, so `: / ? # @ %` in
-> the password must be percent-encoded there (`@` → `%40`). A raw `@` makes the host
-> read as `<rest-of-password>@postgres` and every service reports `failed to resolve
-> host`, which looks like a network fault and is not one. **A password of letters and
-> digits only avoids the entire subject.** `.env.example` has the full table.
+> the password must be percent-encoded there (`@` → `%40`, `%` → `%25`). A raw `@` makes
+> the host read as `<rest-of-password>@postgres` and every service reports `failed to
+> resolve host`, which looks like a network fault and is not one. Measured, because this
+> line has been wrong in both directions: `make_url("postgresql+psycopg://user:Admin@sack123@postgres:5432/db")`
+> returns `host='sack123@postgres'` — **SQLAlchemy splits the credentials off at the first
+> `@`, not the last**, which is the whole reason `app/core/db.py` refuses a host containing
+> one. `:`, `/`, `?` and `#` in a `DATABASE_URL` password do parse correctly; encode them
+> anyway, one rule beats a rule with exceptions. A camera RTSP URL behaves the *opposite*
+> way — `urllib` splits at the last `@`, so there a raw `@` parses correctly and `/`, `?`,
+> `#` are what end the authority — and a correction that carried the RTSP result across to this
+> paragraph was wrong. **A password of letters and digits only avoids the entire subject.**
+> `.env.example` has the full table.
 
 ### `cp .env.example .env` on its own makes `docker compose config` pass — and the stack still will not work
 
@@ -1135,10 +1225,37 @@ in a single afternoon — `.3`, `.196`, `.126`, `.50` — because every DHCP ser
 lease table when it restarts or the cable is unplugged, and both happen repeatedly while a
 camera is being mounted. So find it by MAC, which does not change.
 
-Replace the MAC below with your camera's own. Your make may also ship a discovery tool
-that finds a camera with no DHCP lease at all — the ones per make are listed in
-[`ops/first-camera.md`](../ops/first-camera.md) §2, along with ONVIF discovery, which is
-make-independent.
+Your make may also ship a discovery tool that finds a camera with no DHCP lease at all —
+the ones per make are listed in [`ops/first-camera.md`](../ops/first-camera.md) §2, along
+with ONVIF discovery, which is make-independent.
+
+**Start by listing everything.** With no MAC given, the script prints every device that
+answered, each with its hardware address and its three URLs. That is the right first
+command when you have several cameras, or one whose label you have not read yet:
+
+| Platform | Command |
+|---|---|
+| **macOS / Linux** | `./ops/find-camera.sh --subnet 192.168.1` |
+| **Windows** | `.\ops\find-camera.ps1 -Subnet 192.168.1` |
+
+It looks like this — note that not everything listed is a camera; your own machine and the
+router answer ARP too, so the way to tell is to open each `http://` page:
+
+```
+  OK 3 device(s) answered on 192.168.1
+
+  OK 192.168.1.1   (3c:84:6a:11:22:33)
+  Web page   http://192.168.1.1
+  RTSP       rtsp://admin:<password>@192.168.1.1:554/video/live?channel=1&subtype=1
+  Relay it   ./ops/push-camera.sh --camera-ip 192.168.1.1
+
+  OK 192.168.1.108   (0a:1b:2c:3d:4e:5f)
+  ...
+```
+
+**Then follow one camera by its MAC.** Once you know which address is which camera, pass
+its hardware address and the script picks out that one. Any spelling works — colons,
+dashes, upper case, lower case, or the twelve run-together digits printed on the label:
 
 | Platform | Command |
 |---|---|
@@ -1540,7 +1657,7 @@ Stated so nothing in this document is mistaken for something it is not:
 | The RTSP address for a particular make, and ONVIF discovery | [`ops/camera-brands.md`](../ops/camera-brands.md) |
 | Running several cameras at once, and what it costs | [`ops/first-camera.md`](../ops/first-camera.md) §7, and §9a.8 above |
 | Every way a camera can fail, and what to do about each | [`ops/first-camera.md`](../ops/first-camera.md) §8, [`docs/failure-messages.md`](failure-messages.md) |
-| Finding a camera whose address keeps moving | [`ops/find-camera.sh`](../ops/find-camera.sh) (macOS/Linux), [`ops/find-camera.ps1`](../ops/find-camera.ps1) (Windows) |
+| Listing every camera on a subnet, or finding one whose address keeps moving | [`ops/find-camera.sh`](../ops/find-camera.sh) (macOS/Linux), [`ops/find-camera.ps1`](../ops/find-camera.ps1) (Windows) |
 | Host prep on a new machine, firewall, backups | [`ops/install.md`](../ops/install.md) |
 | Deploying to a server, verification, rollback | [`ops/DEPLOY.md`](../ops/DEPLOY.md) |
 | A camera the stack cannot reach | [`ops/push-camera.sh`](../ops/push-camera.sh) (macOS/Linux), [`ops/push-camera.ps1`](../ops/push-camera.ps1) (Windows), [`ops/first-camera.md`](../ops/first-camera.md) §0b |

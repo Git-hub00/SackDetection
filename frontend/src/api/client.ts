@@ -54,6 +54,18 @@ export interface SessionSummary {
   last_count_at: string | null
   alert_count: number
   unreviewed_alert_count: number
+  /**
+   * FS-305. The server's sentence saying a count on this load could not be saved, so the
+   * total is lower than what was counted — or `null` when there is nothing to say.
+   *
+   * Rendered VERBATIM, for the reason `Caveats.tsx` and `CameraBanners.tsx` give: the
+   * words are the value, and a second version of them here would give the mill two
+   * accounts of one fact and the count sheet a third.
+   *
+   * `null` on every clean load, which is the load-bearing half. A page that marks every
+   * load trains the mill to scroll past the mark.
+   */
+  count_integrity: string | null
   /** Some window of this session went unwatched — the count may be incomplete. */
   has_unverified_gap: boolean
   /**
@@ -107,15 +119,70 @@ export interface Alert {
   session_id: number | null
   camera_id: number | null
   code: string
+  /**
+   * `red` or `orange`, from the FS-601 catalogue.
+   *
+   * **Two values, and they cannot say everything that matters.** `CAMERA_OFFLINE` and a
+   * failed count write are both `red`, and they are not the same claim: one says sacks
+   * may have gone unseen, the other says a sack WAS seen and its total is short. The
+   * distinction lives in `code` and in `message`, never in this field — so nothing here
+   * may treat red as one meaning.
+   */
   severity: string
   message: string
+  /** The FS-601 catalogue's heading for `code`, built server-side. Rendered verbatim. */
+  banner: string
   started_at: string
   ended_at: string | null
   evidence_asset_id: number | null
   reviewed_at: string | null
-  /** Evidence provenance: `clip` is complete | partial | unavailable | failed. */
-  extra: { clip?: string; clip_coverage?: number; reason?: string } | null
+  /**
+   * Whatever the writer of this row put on it. Two families of key so far, and the type
+   * declares both because a type that declares one makes the other unreadable.
+   *
+   * Evidence provenance: `clip` is complete | partial | unavailable | failed, with
+   * `clip_coverage` when partial, and `evidence`/`evidence_reason` where there was never
+   * going to be footage (SAC-57).
+   *
+   * The count-write fault (FS-305): `fault`, and then WHICH sack it was — `event_type` and
+   * `track_id` — plus `attempts`, and `resolved_at` once the retry landed. These were on the
+   * wire with nothing declared and nothing reading them, so `tsc` would have rejected the
+   * first component that tried: a channel that exists end to end and cannot be consumed,
+   * which is the shape of failure this whole area exists to close. `Alerts.tsx` reads them.
+   *
+   * Optional and loosely typed on purpose. This is a JSONB column written by several
+   * services and by builds of different ages — a row from a deployed database may carry
+   * none of these — so every read is a narrowing, never an assumption.
+   */
+  extra: {
+    clip?: string
+    clip_coverage?: number
+    reason?: string
+    evidence?: string
+    evidence_reason?: string
+    fault?: string
+    event_type?: string
+    track_id?: number
+    /** Which vehicle the sack was going onto. Part of the sack's identity, because the
+     *  counting engine's key is (track, vehicle, type) and the table's is not. */
+    vehicle?: string
+    attempts?: number
+    resolved_at?: string | null
+  } | null
 }
+
+/** Written into `extra.fault` by the count-write failure path. Mirrors
+ *  `app/services/count_integrity.COUNT_WRITE_FAULT`; the name is the wire contract. */
+export const COUNT_WRITE_FAULT = 'count_write_failed'
+
+/** What a count-write failure's message has always begun with. Mirrors
+ *  `app/services/count_integrity.COUNT_WRITE_MESSAGE_PREFIX`.
+ *
+ *  The fallback for rows written before `extra.fault` existed — `extra` NULL on every one of
+ *  them in the pilot's own table. Declared here, beside the marker, so the load's sentence
+ *  and the FS-604 queue recognise the same set of rows: they did not, and the queue was the
+ *  half that could not see the legacy rows the sentence pointed it at. */
+export const COUNT_WRITE_MESSAGE_PREFIX = 'Event write failed'
 
 export interface Gap {
   id: number
@@ -416,6 +483,106 @@ export const NO_RESPONSE_MESSAGE =
   'the cameras record straight to the database and do not go through this screen. ' +
   'If the system was just restarted, wait a moment and try again; otherwise it needs starting.'
 
+/**
+ * The sentence to show for a refusal body, or `null` to fall back to the status line.
+ *
+ * **One function, because this is the THIRD time this parse has been wrong in this file.**
+ * The first was SAC-81 — reading `detail.error` before `detail.detail`, which threw away
+ * the diagnosis and put "the stream could not be opened" on screen for a server that had
+ * already worked out that the address is unreachable and the stream has to be pushed. The
+ * second was the copy of that parse in `uploadFile`, where a plain-string `detail` was
+ * dropped and `500 could not store the upload: [Errno 28] No space left on device` reached
+ * an operator as `500 Internal Server Error`. Both were the same defect: the server said
+ * something useful and the client replaced it with a status code. The pattern is what needs
+ * fixing, not each instance, so both call sites now come here and a fourth copy has nowhere
+ * to grow. (`CameraOut.banners` shipped with no consumer at all while two tickets claiming
+ * to surface it were closed — same family, one field over.)
+ *
+ * The third instance, fixed here: **FastAPI's own validation errors are an ARRAY**, and
+ * `typeof [] === 'object'` in JavaScript, so an array walked into the object branch, found
+ * no `.detail` and no `.error`, and left the status line standing. Measured against a real
+ * 422 from `POST /api/cameras` with an unknown `kind`:
+ *
+ * | what the operator saw | what the server said |
+ * |---|---|
+ * | `422 Unprocessable Entity` | `Input should be 'RTSP' or 'IPWEBCAM'` |
+ *
+ * The array is checked before the object branch because `typeof [] === 'object'` would
+ * otherwise send it there. **That ordering is defensive rather than load-bearing, and this
+ * comment used to overstate it**: measured by moving the block below the object branch,
+ * behaviour is identical (tsc 0, vitest 0), because an array carries neither `detail` nor
+ * `error`, so the object branch falls through and returns `null`. Deleting the block is
+ * what breaks (vitest 1). So it is the BRANCH that is load-bearing; the position keeps it
+ * true of any future object branch that reads a key an array could have — `length`, say —
+ * rather than of this one.
+ */
+/**
+ * What each body field is CALLED on the screen the operator is looking at.
+ *
+ * The same reason `KIND_WORDS` exists, one level down: a refusal has to name something the
+ * operator can see. FastAPI names the field from the schema, so a camera added with the
+ * address cleared said
+ *
+ *     stream_url: String should have at least 1 character
+ *
+ * beside a box labelled **Camera address** — a column name and a Python type in a sentence
+ * meant for a mill. A field with no entry here keeps its API name, which is honest: an
+ * unrecognised field is better named badly than named wrongly.
+ *
+ * `cameras.test.tsx` renders the dialog and looks each of these words up as a LABEL, so a
+ * relabelled field cannot leave this table pointing at words that are no longer on screen.
+ */
+export const FIELD_WORDS: Record<string, string> = {
+  name: 'Give it a name',
+  area_id: 'Which loading point',
+  kind: 'What kind of camera',
+  stream_url: 'Camera address',
+}
+
+export function refusalMessage(detail: unknown): string | null {
+  // The API's refusal messages are written for operators (the exact FS-802 upload strings,
+  // for instance), so they are surfaced verbatim instead of being replaced by a generic
+  // failure.
+  if (typeof detail === 'string') return detail || null
+  if (Array.isArray(detail)) {
+    // FastAPI: `[{loc: ['body','kind'], msg: "Input should be 'RTSP' or 'IPWEBCAM'", …}]`.
+    // The field is named from `loc` because "Input should be …" alone does not say WHICH
+    // input, and a body with several bad fields is several sentences — in the screen's
+    // words, via `FIELD_WORDS`, because `loc` carries the schema's.
+    const lines = detail
+      .map((item) => {
+        const entry = item as { loc?: unknown; msg?: unknown }
+        if (typeof entry?.msg !== 'string' || !entry.msg) return null
+        const where = Array.isArray(entry.loc)
+          ? entry.loc
+              .filter((part) => part !== 'body' && typeof part !== 'number')
+              .map((part) => FIELD_WORDS[String(part)] ?? String(part))
+              .join('.')
+          : ''
+        return where ? `${where}: ${entry.msg}` : entry.msg
+      })
+      .filter((line): line is string => line !== null)
+    return lines.length > 0 ? lines.join('; ') : null
+  }
+  if (detail && typeof detail === 'object') {
+    // SAC-81: `detail` before `error`. A refused camera answers with BOTH — `error` is the
+    // headline that fits every failure ("the stream could not be opened") and `detail` is
+    // the sentence that says which one it actually was and what to do about it. Reading
+    // `error` first threw the whole diagnosis away at the door, so a server that had worked
+    // out "this address is not reachable from here, push the stream instead" still put "the
+    // stream could not be opened" on the screen. That is half of the owner's "didnt show
+    // any warning message": there was a message, and it was the one sentence that says
+    // nothing.
+    const shape = detail as { detail?: unknown; error?: unknown }
+    // Recursive on `detail`, so a nested array or string is read by the same rules rather
+    // than by a second set written here.
+    const inner = 'detail' in shape ? refusalMessage(shape.detail) : null
+    if (inner) return inner
+    if ('error' in shape) return String(shape.error)
+  }
+  return null
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   let response: Response
   try {
@@ -436,23 +603,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     try {
       const body = await response.json()
       detail = body?.detail ?? body
-      // The API's refusal messages are written for operators (the exact FS-802
-      // upload strings, for instance), so they are surfaced verbatim instead of
-      // being replaced by a generic failure.
-      if (typeof detail === 'string') message = detail
-      else if (detail && typeof detail === 'object') {
-        // SAC-81: `detail` before `error`. A refused camera answers with BOTH — `error`
-        // is the headline that fits every failure ("the stream could not be opened") and
-        // `detail` is the sentence that says which one it actually was and what to do
-        // about it. Reading `error` first threw the whole diagnosis away at the door, so
-        // a server that had worked out "this address is not reachable from here, push the
-        // stream instead" still put "the stream could not be opened" on the screen. That
-        // is half of the owner's "didnt show any warning message": there was a message,
-        // and it was the one sentence that says nothing.
-        const shape = detail as { detail?: unknown; error?: unknown }
-        if (typeof shape.detail === 'string' && shape.detail) message = shape.detail
-        else if ('error' in shape) message = String(shape.error)
-      }
+      message = refusalMessage(detail) ?? message
     } catch {
       /* a non-JSON error body: the status line is all we have */
     }
@@ -588,25 +739,13 @@ export const api = {
     if (!response.ok) {
       const body = await response.json().catch(() => ({}))
       const detail = body?.detail ?? body
-      // SAC-81's parse, and this was the second copy of it with the bug still in.
-      //
-      // A `detail` that is a plain STRING was thrown away here and replaced by the status
-      // line. That is not a hypothetical shape: the one refusal on this route that carries a
-      // string is the one that matters most — `500 could not store the upload: [Errno 28] No
-      // space left on device`. So a full disk reported itself as "500 Internal Server Error",
-      // which is the SAC-81 failure exactly: the server worked out the diagnosis and named the
-      // fix, and the client discarded it at the door.
-      //
-      // `detail` before `error` for the same reason `request` does it: a refusal can carry
-      // both, and `error` is the headline that fits every failure while `detail` is the
-      // sentence that says which one this was.
-      let message = `${response.status} ${response.statusText}`
-      if (typeof detail === 'string' && detail) message = detail
-      else if (detail && typeof detail === 'object') {
-        const shape = detail as { detail?: unknown; error?: unknown }
-        if (typeof shape.detail === 'string' && shape.detail) message = shape.detail
-        else if ('error' in shape) message = String(shape.error)
-      }
+      // This route used to hold its own copy of the parse — the second of the three
+      // described on `refusalMessage`, and it dropped a plain-string `detail`, which is the
+      // shape of the one refusal here that matters most: `500 could not store the upload:
+      // [Errno 28] No space left on device` reached the operator as "500 Internal Server
+      // Error". It shares the one function now; a copy is how the next shape gets missed in
+      // one place and handled in the other.
+      const message = refusalMessage(detail) ?? `${response.status} ${response.statusText}`
       throw new ApiError(response.status, message, detail)
     }
     return (await response.json()) as Upload
@@ -744,7 +883,29 @@ export type LiveMessage =
       ts: string
     }
   | { t: 'session'; session_id: number; status: SessionStatus }
-  | { t: 'alert'; id: number; code: string; severity: string; camera_id: number | null; session_id: number | null }
+  // `event` is what the server calls this: `opened` for a new incident, `updated` when an
+  // open one's text changed (a disk going from "will stop at 95%" to "has STOPPED"),
+  // `closed` when the condition ended, and `reviewed` when somebody ticked a row. The first
+  // three change what the banner strip should be showing, which is why the consumer
+  // refetches on any of them rather than only on `opened` — a banner that will not clear is
+  // as misleading as one that never appeared; `reviewed` changes the rail badge and the
+  // queue, which is why `_announce_review` publishes it.
+  //
+  // `reviewed` was missing from this union while the server published it (round one's F12,
+  // round two's Mi2). Harmless in effect, because the hook keys on `t` alone — and wrong
+  // about its own wire, so `tsc` would have REJECTED a correct `message.event === 'reviewed'`
+  // check. A type that forbids the true statement is the shape of defect this file's own
+  // `extra` block was just widened to end.
+  | {
+      t: 'alert'
+      event?: 'opened' | 'updated' | 'closed' | 'reviewed'
+      id: number
+      code: string
+      severity: string
+      message?: string
+      camera_id: number | null
+      session_id: number | null
+    }
   | { t: 'camera'; camera_id: number; status: CameraStatus; analysis_fps?: number }
   | { t: 'upload'; upload_id: number; status: string; progress: number; eta_seconds: number | null }
 

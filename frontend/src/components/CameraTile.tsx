@@ -18,6 +18,7 @@
 import type { Camera, SessionSummary } from '../api/client'
 import { watchingWords } from '../categories'
 import { loadCount, nfmt } from '../format'
+import { ShortCountPill } from './Caveats'
 import { CameraBanners } from './CameraBanners'
 import { CameraPicture, NoPicture, isConnected } from './CameraPicture'
 import { CountingPill } from './CountingPill'
@@ -67,7 +68,14 @@ export function CameraTile({
               Watching
             </Pill>
           ) : load ? (
-            <CountingPill lastCountAt={load.last_count_at} />
+            <>
+              {/* A tile showing 118 for a load that lost a sack must not be scannable as a
+                  clean tile — the mark, not the sentence, because this is a picture with a
+                  number on it and there is no room for a sentence. The coverage pills stay
+                  off the tile on purpose; "this number is wrong" is the one that cannot. */}
+              <ShortCountPill load={load} />
+              <CountingPill lastCountAt={load.last_count_at} />
+            </>
           ) : (
             <Pill tone="idle" dot>
               Waiting for a truck

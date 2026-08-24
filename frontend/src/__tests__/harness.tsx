@@ -19,6 +19,7 @@ import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import { vi } from 'vitest'
 import type { ReactElement } from 'react'
 import type {
+  Alert,
   Area,
   Camera,
   ConnectionState,
@@ -258,6 +259,10 @@ export const load = (over: Partial<SessionSummary> = {}): SessionSummary => {
     last_count_at: at('06:49'),
     alert_count: 0,
     unreviewed_alert_count: 0,
+    // `null` by default, so every existing fixture describes a load whose total is whole.
+    // A fixture that defaulted this to a sentence would put the short-count mark on every
+    // test's load and make the one test that cares about it prove nothing.
+    count_integrity: null,
     has_unverified_gap: false,
     final_count: 412,
     ...over,
@@ -334,6 +339,24 @@ export const areaToday = (over: Record<string, unknown> = {}) => ({
 })
 
 /** Enough for any screen to render without a 404. Individual tests override. */
+export const alert = (over: Partial<Alert> = {}): Alert => ({
+  id: 7001,
+  session_id: null,
+  camera_id: 1,
+  code: 'CAMERA_OFFLINE',
+  severity: 'red',
+  message: 'Main gate — loading side has sent nothing since 06:31.',
+  // The FS-601 catalogue heading, as the server builds it. A fixture that left this blank
+  // would let a component fall back to the raw code and still pass.
+  banner: 'Camera Offline — Sack Count May Be Incomplete',
+  started_at: at('06:31'),
+  ended_at: null,
+  evidence_asset_id: null,
+  reviewed_at: null,
+  extra: null,
+  ...over,
+})
+
 export const DEFAULT_ROUTES: ApiRoutes = {
   '/api/site': site(),
   '/api/areas': [area()],
@@ -341,6 +364,10 @@ export const DEFAULT_ROUTES: ApiRoutes = {
   '/api/sessions': page([]),
   '/api/dashboard/today': dashboard({ loads_running: 0 }),
   '/api/areas/1/today': areaToday(),
+  // An empty list by default, and NOT absent: without a fixture the strip renders "Alerts
+  // could not be read", which is correct behaviour and would put an error banner on every
+  // screen in this suite. The default a test should get is a mill with nothing wrong.
+  '/api/alerts': [],
 }
 
 // ── mounting ──────────────────────────────────────────────────────────────

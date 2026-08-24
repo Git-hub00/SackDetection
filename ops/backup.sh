@@ -4,7 +4,34 @@ set -euo pipefail
 
 # Cron runs with an arbitrary cwd; docker compose discovers its file from cwd
 # and the tar paths below are relative — anchor to the repo root.
-SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+# `readlink -f` is GNU. The BSD readlink on macOS before 12.3 has no -f: it prints a usage
+# line to stderr and NOTHING to stdout, and that empty string flows through `dirname ""` ->
+# `.` and `cd . && pwd` -> $PWD, so the line below silently resolves to the PARENT of
+# wherever the operator was standing. `set -e` never fires, because every command
+# substitution in the chain "succeeds". So it is probed, with a POSIX fallback, and it
+# refuses rather than guessing. ops/package.sh carries the same probe and the reason why.
+if [ -n "$(readlink -f "$0" 2>/dev/null || true)" ]; then
+    resolve_path() { readlink -f "$1"; }
+elif [ -n "$(realpath "$0" 2>/dev/null || true)" ]; then
+    resolve_path() { realpath "$1"; }
+else
+    resolve_path() {
+        local p="$1" d b n=0
+        while [ -L "$p" ]; do
+            n=$((n + 1)); [ "$n" -le 40 ] || return 1
+            d="$(dirname "$p")"; b="$(readlink "$p")" || return 1
+            case "$b" in /*) p="$b" ;; *) p="${d}/${b}" ;; esac
+        done
+        d="$(cd "$(dirname "$p")" 2>/dev/null && pwd)" || return 1
+        printf '%s/%s' "$d" "$(basename "$p")"
+    }
+fi
+SCRIPT_PATH="$(resolve_path "$0" 2>/dev/null || true)"
+if [ -z "$SCRIPT_PATH" ] || [ ! -f "$SCRIPT_PATH" ]; then
+    printf 'FAILED  cannot resolve this script'"'"'s own path from %s; refusing to guess the repository root\n' "$0" >&2
+    exit 1
+fi
+SCRIPT_DIR="$(cd "$(dirname "$SCRIPT_PATH")" && pwd)"
 cd "${SCRIPT_DIR}/.."
 
 BACKUP_DIR="${BACKUP_DIR:-/data/backups}"

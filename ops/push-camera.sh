@@ -26,11 +26,15 @@
 #
 # WHAT THIS DOES THAT DOING IT BY HAND DOES NOT
 #
-#   * URL-ENCODES THE PASSWORDS. A camera password containing `@` -- `Pass@12345` is a
-#     real example -- splits an RTSP URL at the wrong place, because `@` is the separator
-#     between credentials and host. `rtsp://admin:Pass@12345@10.0.0.5:554/...` parses as
-#     host `12345@10.0.0.5`. The stream then fails in a way that looks EXACTLY like a
-#     wrong password and is not one. This is the most common self-inflicted failure here.
+#   * URL-ENCODES THE PASSWORDS. The password sits inside a URL, so a character that ends
+#     the authority ends the address with it. Measured against a URL parser: a raw `/`,
+#     `?` or `#` breaks the URL outright -- `rtsp://admin:Mill/North@10.0.0.5:554/live`
+#     does not parse at all, because the authority stops at the first `/` and the port
+#     becomes the text `Mill`. The stream then fails in a way that looks EXACTLY like a
+#     wrong password and is not one. A raw `@` is NOT one of these: the parser splits
+#     userinfo at the LAST `@`, so `Mill@North` survives unencoded. Everything outside
+#     `A-Za-z0-9.~_-` is encoded anyway, so there is one rule to remember instead of a
+#     list of exceptions to it.
 #   * PROVES THE CAMERA WITH ffprobe BEFORE STARTING THE RELAY, so a camera fault and a
 #     relay fault cannot be confused for each other.
 #   * FINDS THE STREAM PATH RATHER THAN GUESSING IT. A 404 means RTSP answered and the
@@ -50,7 +54,7 @@
 # WHAT IS VERIFIED, AND WHAT IS NOT
 #   Verified by running, on Linux:
 #     * argument parsing, --help, and the refusal of a password given as an argument;
-#     * the URL-encoder -- Pass@12345 -> Pass%4012345, a:b/c?d#e%f -> a%3Ab%2Fc%3Fd%23e%25f,
+#     * the URL-encoder -- Mill/North -> Mill%2FNorth, a:b/c?d#e%f -> a%3Ab%2Fc%3Fd%23e%25f,
 #       round-tripped through a URL parser back to the right host, user and password;
 #     * MAC normalisation and IPv4 validation (999.999.1.1 rejected);
 #     * the ARP table parser, against captured real output of `ip neigh`, `arp -an`
@@ -70,9 +74,12 @@
 #
 # USAGE
 #   ./ops/push-camera.sh                                   # discover, then prompt
-#   ./ops/push-camera.sh --camera-ip 192.168.137.50
-#   ./ops/push-camera.sh --camera-ip 192.168.137.50 --vm-host 203.0.113.10
-#   ./ops/push-camera.sh --camera-ip 192.168.137.50 --reencode      # camera sends H.265
+#   ./ops/push-camera.sh --camera-ip 192.168.1.108
+#   ./ops/push-camera.sh --camera-ip 192.168.1.108 --vm-host 203.0.113.10
+#   ./ops/push-camera.sh --camera-ip 192.168.1.108 --reencode       # camera sends H.265
+#
+#   Addresses above are examples. 192.168.1.108 is a common factory static; yours is
+#   whatever the camera actually answers on -- ops/find-camera.sh will tell you.
 
 set -euo pipefail
 
@@ -308,10 +315,16 @@ IFS= read -rs PUB_PASS; printf '\n'
 [ -n "$PUB_USER" ] || { bad "Empty ingest user."; exit 1; }
 [ -n "$PUB_PASS" ] || { bad "Empty ingest password."; exit 1; }
 
-# THE important function. `@ : / ? # &` are URL separators and the password sits inside a
-# URL. An unencoded `@` in a password splits the URL at the wrong place and the stream
-# fails in a way that looks exactly like a wrong password. Verified on Linux against
-# Pass@12345 -> Pass%4012345, round-tripped through a URL parser.
+# THE important function. `/ ? #` end the authority of a URL and the password sits inside
+# the authority, so an unencoded one of those makes the address unparseable -- measured:
+# the port of `rtsp://admin:Mill/North@10.0.0.5:554/live` comes out as the text `Mill` --
+# and the stream then fails in a way that looks exactly like a wrong password. `@` and `:`
+# do parse correctly (userinfo splits at the last `@`, user from password at the first
+# `:`), and are encoded anyway so that there is one rule here and not three.
+# Verified on Linux against Mill/North -> Mill%2FNorth, round-tripped through a URL parser.
+#
+# Note for anyone reading a working URL back: a URL parser does NOT percent-decode the
+# password it hands you, so a `%40` here stays `%40` there. ffmpeg does the decoding.
 # ASCII passwords only: this walks bytes, so a non-ASCII character is encoded byte-wise,
 # which is what RFC 3986 wants but has not been tested against a camera.
 urlencode() {
@@ -332,8 +345,8 @@ PUB_USER_ENC="$(urlencode "$PUB_USER")"
 PUB_PASS_ENC="$(urlencode "$PUB_PASS")"
 
 # ffmpeg and ffprobe echo the URL they were given -- credentials and all -- into their own
-# error text. Verified: a failed probe printed
-#     rtsp://admin:Pass%4012345@192.0.2.1:554/...: Connection refused
+# error text. Verified: a failed probe printed its whole URL back, credentials included --
+#     rtsp://admin:<the encoded password>@192.0.2.1:554/...: Connection refused
 # So every line of their output goes through this before it is displayed. The repository
 # already holds this line: a camera refusal from the API quotes the address with the
 # username and password replaced, because a password in a log line is a leaked password

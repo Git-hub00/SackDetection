@@ -35,6 +35,12 @@ and reading its stdout, its exit code and the camera row afterwards.
 
 Rows marked **NOT TRIGGERED** are exactly that. They are not assumed good.
 
+**This document is a dated audit snapshot, and the rows below are the state it found.** They
+are not edited when the code changes, because a row rewritten in place loses the finding that
+justified the work. What changed afterwards is recorded in dated sections at the end — §7 for
+the fixes made in the audit pass itself, and **§10 for everything after it**. Sections 1.2, 2
+and 5 have rows §10 supersedes; each one is named there.
+
 ## Headline
 
 | | |
@@ -137,9 +143,9 @@ nothing else.
 | 2g | The loads table refresh fails over rows already read | Refuse the second poll | Rows stay, with *"The loads could not be read: …"* above them | **PASS** — stale-with-a-warning, deliberately | — |
 | 2h | Removing a loading point that still has a camera | **Measured** | 409 quoting the server verbatim: *"still has 1 camera on it (Dock cam)"* | **PASS** | — |
 | 2i | The live feed goes quiet | Kill Redis; the socket stays open and mute | `CountingPill` stops calling the count current and says when the last one landed. The watchdog makes silence measurable. | **PASS** — the best-handled failure in the product | — |
-| 2j | A count event cannot be written | Break the `count_events` insert | A `SYSTEM` alert row *"Event write failed — count unchanged: …"*. **The frontend consumes no alerts at all** (§5b), so: the sack was counted, the write failed, the total is low by one, and no screen says so. | **FAIL** — silent wrong count | **P1** |
+| 2j | A count event cannot be written | Break the `count_events` insert | A `SYSTEM` alert row *"Event write failed — count unchanged: …"*. **The frontend consumes no alerts at all** (§5b), so: the sack was counted, the write failed, the total is low by one, and no screen says so. | **FAIL** — silent wrong count · **closed, see §10 (23 Aug 2026)** | **P1** |
 | 2k | A presence sighting cannot be written | Same | Pipeline note *"a human seen on track 4 could not be recorded — the human count is low by one"*. Written to `result.notes`, which on the live path nothing persists. | **FAIL** — silent | P2 |
-| 2l | A count is suppressed as a duplicate the engine thought was new | One sack moved between two trucks | `SYSTEM` alert *"… count not stored"* → §5b → nowhere | **FAIL** — silent | P2 |
+| 2l | A count is suppressed as a duplicate the engine thought was new | One sack moved between two trucks | `SYSTEM` alert *"… count not stored"*, **and the load's own sentence**: the suppressed count is one the engine decided and the table refused, so the total is short by it and every one of the eight surfaces says so | **FAIL** — silent · **closed, see §10 (23 Aug 2026)** | P2 |
 | 2m | Timezone `TZ` is not a real timezone | `TZ=Asia/Kolkatta` | 503 *"the plant timezone TZ='Asia/Kolkatta' is not a timezone this system knows …; today's figures would be computed on the wrong day boundary, so they are not being computed at all"* | **PASS** — refuses rather than silently using UTC, which in a +05:30 yard would file a shift under the wrong day | — |
 | 2n | The count sheet download | Always available | Built in the browser from data already on screen; cannot fail against the network | **PASS** | — |
 | 2o | *Download clip* when the file is gone from the volume | Unmount or hand-delete the media volume; the `media_assets` row survives | `<a href download>` on `/api/media/{id}`. A 410 *"the media file is no longer on disk"* is a JSON body the browser will not show — Chromium reports a failed download with no reason. Retention deletes the row with the file, so this is the unmounted-volume and hand-deleted case, not the ordinary one. | **FAIL** — silent | P2 |
@@ -306,3 +312,187 @@ Marked unaudited rather than assumed good.
   directly against the parse.
 * **The browser-level rows** (2o, 3j, 4n) were reasoned from the measured Chromium
   behaviour already recorded in `CameraPicture.tsx` and `live.py`, not re-measured.
+
+---
+
+## 10. After the audit — dated changes
+
+§7 records what the audit pass itself fixed. This section records what happened to these rows
+**afterwards**, newest first. The rows above are left as the audit found them: a row rewritten
+in place destroys the evidence that justified the work, and a reader six months from now
+cannot tell an audit finding from a later edit.
+
+### 23 August 2026 (later) — a lost presence sighting turns a load's sack figure into a floor
+
+Recorded because it is user-visible, it is not what any row above describes, and nobody had
+written it down. **It is not a defect and is deliberately not fixed** — the direction is the
+conservative one — but the wording it produces says more than the reader will take it to mean.
+
+`count_integrity`'s sentence is about **sacks**. The alert row it reads is written by
+`EventCommitter._raise_system_alert` for *any* count-write failure, and that includes the
+HUMAN/VEHICLE/ANIMAL presence events of row 2k's surface, which go through the same committer.
+A presence sighting has no truck behind it, so `CameraPipeline._presence_draft` passes no
+`vehicle_key` and the alert row carries `extra["vehicle_key"] = None`. That row still names a
+sack-shaped identity, but one that cannot be told apart from another crossing of the same
+track — so it is counted, and it makes the whole answer a floor:
+
+| Rows outstanding on the load | `Outstanding` | The sentence every surface prints |
+|---|---|---|
+| one lost sack, identity written | `sacks=1, exact=True` | *"A sack counted on this load could not be saved, so this total may be lower than what was counted."* |
+| that sack **plus a failed presence write** | `sacks=2, exact=False` | *"At least 2 sacks counted on this load could not be saved, and the record does not say how many."* |
+
+Measured, not argued: the presence row's identity is
+`(1, 'HUMAN', 9, None, '2026-08-14T10:00:00+00:00')` and `is_discriminating` is `False`.
+
+So one lost sack and one lost person read as *"At least 2 sacks"*. The figure is a floor and a
+floor never understates a shortfall, which is why it stands: forcing it back to an exact count
+is review Mo1's defect reintroduced, and the surfaces that print it are the ones that go to the
+weighbridge. What it is not is precise about *what* was lost. The honest reading of that
+sentence today is "at least two counted things on this load were not saved, and at least one of
+them was a sack".
+
+Not fixed here, and not by widening this sentence either — separating the two counts is
+reconciliation work and belongs with SAC-94, which already owns the FS-604 row that this
+channel and the queue can disagree about.
+
+### 23 August 2026 — row 2j is closed, and §1.2 and §5 are superseded
+
+**Row 2j (P1, the single worst thing left): closed.** *"A count event cannot be written"* — the
+sack was counted, the write failed, the total was low by one, and no screen said so.
+
+Three surfaces now carry it, because `GET /api/alerts` and `SessionDetail.alerts` had served
+the fact all along and nothing in `frontend/src/` had fetched either:
+
+| What | Where |
+|---|---|
+| A sentence on the load, derived from its outstanding count-write alerts | `app/services/count_integrity.py` → `SessionSummary.count_integrity` |
+| The FS-602 banner strip, on `active=true` | `components/AlertBanners.tsx`, `pages/Dashboard.tsx` |
+| The FS-604 review queue at `/alerts`, with the four filters and *Mark reviewed* | `pages/Alerts.tsx`, `hooks/useAlerts.ts` |
+
+**Every surface that prints a load's total carries the sentence**, and that list is written
+down in `Caveats.tsx` with a test asserting it against the components: the loads table, the
+load's own page, the **downloaded count sheet**, the camera screen, the dashboard's live card,
+the Loads running card, the Finish dialog and the camera grid tile. The count sheet is called
+out because it is the one surface that leaves the building — printed, carried to the
+weighbridge, read hours later by somebody who cannot go back and look — and it was the surface
+that had no caveat while the header of `Caveats.tsx` asserted it did.
+
+**Two defects in the first version of that work, found by independent review and fixed here
+(SAC-91).** Both are worth recording, because both turned a *silent* wrong count into a
+*stated* one that was wrong in a new way, which is not an improvement:
+
+* **The sentence counted alert rows, not sacks.** `SackPipeline._drain_retry_queue`
+  re-attempts every queued draft once per frame and each failure wrote another row, so one
+  lost sack said *"5 sacks counted on this load could not be saved"* — measured, and measured
+  again on the pilot database as six rows inside 69 seconds on one session. `extra["track_id"]`
+  now identifies the sack, `_raise_system_alert` coalesces onto that identity (the FS-304
+  dedup quadruple) and counts attempts on the row, and the sentence counts **distinct sacks**.
+  Where a row cannot say which sack — rows written before `extra` existed are in deployed
+  databases now, with `extra` NULL — the sentence gives a floor and says the record does not
+  settle how many, rather than counting rows.
+* **A retry that succeeded left the load flagged for ever**, over a total that was by then
+  correct. `EventCommitter` now stamps `extra["resolved_at"]` when the count becomes durable
+  (on `committed`, and on a `duplicate` whose stored row is proved to be **this** sack), and
+  the sentence is derived from what is **outstanding** rather than from what ever failed. The
+  row stays in the FS-604 queue with its resolution on it, because FS-604 says nothing
+  auto-expires and a write that failed and recovered is an episode a reviewer should see.
+
+  The qualification on `duplicate` is not a detail — see 2l below. And because a stamp written
+  by a best-effort second transaction can simply not be written at all, the API's sentence is
+  reconciled against `count_events` at read time: an outstanding row whose sack is durably
+  stored is a recovered one, whatever the bookkeeping says. The surface reads the count, not a
+  description of the count.
+
+**Rows above that this supersedes:**
+
+* **§1.2's heading** — *"Nothing in the frontend renders it… `grep banners src/` returns the
+  type declaration and nothing else"* — has been false since `b32abef` and `68058ac`
+  (22–23 August 2026). All five sentences 1.2a–e reach the screen, on the grid tile and the
+  camera's own page, and §7 already records the fix. The heading is the stale part, not the
+  table.
+* **§5b** — *"`GET /api/alerts`, and `SessionDetail.alerts` · Consumers in `src/`: **none**"* —
+  is superseded by this section. Both have consumers, and the queue §5b called out as needing
+  a screen of its own has one.
+* **§5's framing sentence** — *"whole diagnostic channels that exist end-to-end on the wire and
+  have no consumer"* — still holds for 5a, 5c and 5d, which are unchanged and still have none.
+* **§8's first two bullets** (*"5b, the alert queue (P1 for row 2j)"* and *"2j/2k/2l at the
+  source"*) are closed for 2j **and now for 2l**. **2k is not**: a presence sighting that
+  cannot be written still goes to `result.notes`, which nothing on the live path persists.
+
+  **2l's earlier declination described the opposite failure and is withdrawn.** It read:
+  *"`count_integrity` recognises the count-write fault only, deliberately, so a load is never
+  told its total is short because a sack was counted twice."* A sack counted twice is an
+  over-count, and 2l is not that. 2l is a count the engine decided and the table **refused**:
+  `pipeline.py` says of that answer that it "drops a real count. Never treated as benign", so
+  the total is too LOW by it, which is precisely what this channel is for. The sentence was
+  written about a fault in the other direction and then used to decline a fault in this one.
+
+  The same confusion had produced a live defect on the write side, found by round two of the
+  review (B1): `EventCommitter` treated a `duplicate` as proof the count was stored, cleared
+  the load's short-count flag on it, and a load short by two read clean on all eight surfaces.
+  It is closed by asking the stored row **which sack it is** — the table's key is `(session,
+  camera, track, type)` and the engine's is `(track, vehicle, type)`, and the difference is
+  exactly one sack moved between two trucks. A duplicate that belongs to a different sack now
+  raises the count-write alert instead of clearing one, which is what closes 2l as a
+  by-product: the fault already wrote a SYSTEM row that no load sentence claimed, and now the
+  load says its total is short.
+
+**Not closed, and not attempted here:** 2o (the clip download), 3h (naming Postgres on
+screen), 5a, 5c and 5d. §8's reasoning for each still stands.
+
+## 11. Added 23 August 2026 — the operator scripts, which this document had never covered
+
+**Appended rather than folded into the sections above.** Everything before this line is one
+measurement pass with its own date and its own method statement (§"How this was measured"); a
+later finding edited into it would make that pass look like it had found something it did not.
+So this is a section, and it says when.
+
+**The gap it fills: §1 is called "The camera path" and stops at the API.** It never covered
+`ops/find-camera.*` or `ops/push-camera.*`, which are the first things an operator runs and the
+only things they run before anything works. A tool that says *"Nothing answered on
+192.168.137.1-254"* when the camera is fine is a wrong answer stated confidently — the exact
+standard §"The standard" sets — and it went unaudited because the audit's scope was drawn
+around the product rather than around what an operator meets.
+
+Every row below was **triggered**, on both twins where both have the path, and the text is what
+came back. The `.sh` was run under `bash`; the `.ps1` under PowerShell 7.4.6. Both accept a
+fixed ARP table through `SACK_FAKE_ARP_TABLE` and a fixed set of host addresses through
+`SACK_FAKE_HOST_IP`, and both announce loudly on **stdout and stderr** when either hook is set,
+so a run redirected to a file cannot hide that the numbers are not real.
+
+| | condition | what the operator sees | verdict |
+|---|---|---|---|
+| **10a** | this machine is on more than one range, and no `--subnet` given | `X  This machine is on 2 ranges, and only you know which one the camera is on.` then *"Nothing here can tell them apart — a counting server usually has one leg on the camera network and one on the office network"*, then one ready-to-run command per range | *measured, both twins.* Refuses rather than guessing. The alternative — deriving from the default route — would pick the office leg and report the camera missing |
+| **10b** | no sweepable address on this machine | `X  This machine has no ordinary IPv4 address, so there is no range to sweep.` then how to check, then how to name the range by hand | *measured, both twins.* Loopback, link-local, `0.x` and multicast are all excluded, so a DHCP failure reads as a DHCP failure |
+| **10c** | no way to *read* this machine's addresses | `X  None of 'ip', 'hostname' or 'ifconfig' is available, so this machine cannot` / `X  be asked which range it is on. That is not the same as having no address.` | *measured on the `.sh`* by running it with a `PATH` holding everything except the three readers. **This row exists because the first version reported it as 10b** — a claim the tool had no evidence for, on a host that has an address and no tool to read it with |
+| **10d** | `--subnet` / `-Subnet` given with an empty value | `X  --subnet was given an empty value.` / `Omit --subnet entirely to derive it from this machine.` | *measured, both twins.* `--subnet "$CAMERA_SUBNET"` with that variable unset is the shape this arrives in; deriving instead would sweep a range the operator never saw named |
+| **10e** | a typo in the MAC | `X  '0a:1b:2c:3d:4e:5G' is not a MAC address.` and the accepted spellings | *measured, both twins.* A typo is refused, never silently repaired — an earlier version stripped the bad character and found a **different device**, reporting it with exit 0 |
+| **10f** | one hardware address on two or more addresses, none marked current | `CAUTION: 3 addresses in the ARP table carry this hardware address, and` / `arp -a does not say which is current. The one above is a guess between:` then each address, then `arp -d *` | *measured on the `.ps1`* (Windows `arp -a` has no freshness column, so every duplicate is a tie there) and on the `.sh` with all rows STALE. The `.sh` stays **silent** when `ip neigh` marks one REACHABLE, because then it is not a guess |
+| **10g** | nothing answered, and the range was **derived** | `That range came from this machine's own address, so it is the right range and nothing on it answered.` | *measured.* Distinct from 10h on purpose |
+| **10h** | nothing answered, and the range was **named by the operator** | `You named that range. If the camera is on a different one, this sweep could not have seen it — omit --subnet and this machine's own range is used.` | *measured.* Two failures that look identical and have opposite remedies; sending the 10g operator to re-check a number they never typed wastes the trip |
+
+### The row that is a missing message rather than a wrong one
+
+| | condition | what the operator sees | verdict |
+|---|---|---|---|
+| **10i** | the `ingest` profile is started with `ops/mediamtx.yml` absent | **nothing.** `docker compose --profile ingest config -q` exits **0** | ***measured, and it is a defect — SAC-93.*** `${VAR:?}` fires only on unset-or-empty and `.env.example` ships non-empty placeholders, so the guard is inert on the documented path. Docker then creates a **directory** where the config should be and mediamtx boots on built-in defaults: **no publish password on port 1935.** A refusal belongs here and there is none |
+
+10i is the shape this document exists to find, arriving from the opposite direction: not a
+message that says the wrong thing, but a **silence where a refusal was believed to be**. It was
+recorded as a passing check in a separate audit precisely because the check exits 0.
+
+### What is still not covered
+
+* **`ops/push-camera.*` failure text is not audited.** The default-value refusals are tested,
+  but the relay's own failure paths — a rejected publish, a dropped connection mid-stream, a
+  wrong stream path — are not, and needing a real ingest server plus a real camera is why.
+* **Neither twin has run on the platform it is for.** The `.sh` has never run on macOS and the
+  `.ps1` has never run on Windows; PowerShell 7.4.6 on Linux exercises the parser and the
+  control flow, not `arp -a` or `Get-NetAdapterStatistics`. Every macOS branch is marked
+  `# UNVERIFIED (macOS)` at the line.
+* **The sweep itself.** This host has no `ping`, so no address was ever swept from it. What is
+  audited is the parsing of captured real output, not the commands that produce it.
+* **Two messages changed on branches still under review** and are deliberately absent here
+  rather than recorded as shipped: the camera-kind refusal on PR #22, and the troubleshooting
+  guide's Redis-outage tells on PR #24. A message that has not been merged has not shipped, and
+  this document records what an operator meets.
