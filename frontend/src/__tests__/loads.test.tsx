@@ -770,7 +770,10 @@ describe('a load whose count does not cover everything', () => {
     await screen.findByText('L-1042')
     const rows = view.container.querySelectorAll('tbody tr')
     expect(within(rows[0] as HTMLElement).getByText('some footage missing')).toBeInTheDocument()
-    expect(within(rows[1] as HTMLElement).getByText('arrived with sacks')).toBeInTheDocument()
+    // "arrived with sacks" was removed from the table at the owner's request: a load that
+    // arrived already loaded is no longer marked on the row (it is still recorded and still
+    // explained on the load's own page).
+    expect(within(rows[1] as HTMLElement).queryByText('arrived with sacks')).toBeNull()
     // The clean one carries neither.
     expect(within(rows[2] as HTMLElement).queryByText('some footage missing')).toBeNull()
     expect(within(rows[2] as HTMLElement).queryByText('arrived with sacks')).toBeNull()

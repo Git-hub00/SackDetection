@@ -312,21 +312,17 @@ describe('the loads table', () => {
     expect(document.querySelector('.pill--short')).toBeNull()
   })
 
-  it('shows how many flags on a row nobody has looked at, and nothing when none', () => {
-    // FS-604: "Session records and history rows display their unreviewed-alert count until
-    // zero." Until zero: a column of noughts trains the eye to stop reading the column.
+  it('does not mark a row with an unreviewed-flag count', () => {
+    // The "to look at" review badge was removed from the loads table at the owner's request.
+    // The unreviewed count is still tracked on the load; it is simply no longer shown on the row.
     mount(
       <LoadTable
-        rows={[
-          load({ id: 1042, unreviewed_alert_count: 3 }),
-          load({ id: 1043, unreviewed_alert_count: 0 }),
-        ]}
+        rows={[load({ id: 1042, unreviewed_alert_count: 3 })]}
         areas={[area()]}
         onOpen={() => {}}
       />,
     )
-    expect(screen.getByText('3 to look at')).toBeInTheDocument()
-    expect(screen.queryByText('0 to look at')).toBeNull()
+    expect(screen.queryByText(/to look at/)).toBeNull()
   })
 })
 

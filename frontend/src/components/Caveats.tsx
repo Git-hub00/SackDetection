@@ -58,7 +58,6 @@ export const GAP_SHORT = 'some footage missing'
 /** The truck was carrying sacks before this load started, so they are not in the count. */
 export const PREEXISTING_SENTENCE =
   'This truck already had sacks on it when the load started, so they are not in this count.'
-export const PREEXISTING_SHORT = 'arrived with sacks'
 
 export const hasCaveats = (load: SessionSummary): boolean =>
   load.has_unverified_gap || load.preexisting_sacks
@@ -343,12 +342,10 @@ export function LoadCaveatPills({ load }: { load: SessionSummary }) {
           <Pill tone="off">{GAP_SHORT}</Pill>
         </>
       )}
-      {load.preexisting_sacks && (
-        <>
-          {' '}
-          <Pill tone="off">{PREEXISTING_SHORT}</Pill>
-        </>
-      )}
+      {/* The "arrived with sacks" pill was removed from the loads table at the owner's
+          request. A truck arriving already loaded is still recorded (`preexisting_sacks`),
+          still explained on the load's own page (`LoadCaveats` → `PREEXISTING_SENTENCE`),
+          and still excluded from the count — it is only no longer marked on the table row. */}
     </>
   )
 }

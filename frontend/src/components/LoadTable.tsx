@@ -115,21 +115,6 @@ export function LoadTable({
                   <LoadCaveatPills load={load} />
                 </td>
                 <td className="r">
-                  {/* FS-604: "Session records and history rows display their unreviewed-alert
-                      count until zero." Until zero, and not "always": a 0 beside every clean
-                      row is a column of noughts that trains the eye to stop reading the
-                      column, and then the row with a 3 in it looks like all the rest.
-
-                      The number links nowhere on purpose — the row itself opens the load,
-                      and a second target inside a clickable row is two answers to one
-                      click. */}
-                  {load.unreviewed_alert_count > 0 && (
-                    <>
-                      <span className="pill pill--idle" title="Flagged, and nobody has looked yet">
-                        {load.unreviewed_alert_count} to look at
-                      </span>{' '}
-                    </>
-                  )}
                   <Pill tone={ended.tone}>{ended.words}</Pill>
                 </td>
               </tr>
