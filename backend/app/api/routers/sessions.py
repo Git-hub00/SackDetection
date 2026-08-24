@@ -70,7 +70,6 @@ from app.services.events import OPEN_SESSION_STATUSES
 from app.services.object_store import ObjectStore, ObjectStoreError
 from app.services.recovery import NOT_VERIFIED
 from app.services.session_archive import ArchiveError, archive_key, archive_session
-from app.vision.categories import narrow, to_payload
 
 log = structlog.get_logger("sessions-api")
 
@@ -483,18 +482,11 @@ def _session_detail(db: Session, row: SessionRow) -> SessionDetail:
     detail.count_integrity = _count_integrity(db, [session_id]).get(session_id)
     # LOAD and REMOVE only, and the filter is load-bearing rather than tidy.
     #
-    # `count_events` also holds HUMAN, VEHICLE and ANIMAL rows — one per individual, written
-    # by the same committer (SAC-41). `CountEventOut.type` is `Literal["LOAD", "REMOVE"]`,
-    # so `model_validate` raises on one of those rows and the whole load page answers 500.
-    # Measured before this line existed: a session with two LOAD events returned 200 with
-    # two events; inserting a single HUMAN row turned the same request into a 500. Any load
-    # where a person walked past had an unopenable detail page, on a site that had people
-    # counting switched on — which is a shipped, operator-selectable feature.
-    #
-    # Filtering rather than widening the type, because this list is the per-sack list
-    # (FS-805, FS-806's jump-to-event). Presence events are one-per-individual and are
-    # reported as the four counts, never enumerated beside the sacks; putting a person in
-    # the sack list would make the sack list wrong in a subtler way than a 500 does.
+    # `count_events` only ever holds LOAD/REMOVE rows now, but an older database may still
+    # carry orphan HUMAN/VEHICLE/ANIMAL rows from before the category feature was removed.
+    # `CountEventOut.type` is `Literal["LOAD", "REMOVE"]`, so `model_validate` would raise
+    # on one of those rows and answer the whole load page 500 — the filter keeps this list
+    # to the sack events (FS-805, FS-806's jump-to-event) so a legacy row cannot break it.
     detail.events = [
         _event_out(event)
         for event in db.execute(
@@ -691,16 +683,13 @@ start_router = APIRouter(prefix="/api/sessions", tags=["sessions"])
 area_loads_router = APIRouter(prefix="/api/areas", tags=["sessions"])
 
 
-def _open_load(
-    db: Session, settings: Settings, *, area_id: int, detect_categories: list[str] | None
-) -> SessionRow:
+def _open_load(db: Session, settings: Settings, *, area_id: int) -> SessionRow:
     """Open a load BY HAND at this loading point, and return the stored row.
 
-    The whole of FS-405 Start Loading: the one-open-load-per-area refusal, the SAC-43
-    empty-selection refusal, the notes that explain the load's own zeros afterwards, and
-    the SAC-50 assignment announcement. Called by `POST /api/sessions/start` and by
-    `POST /api/areas/{id}/loads`, which differ only in where the area comes from and what
-    they answer with.
+    The whole of FS-405 Start Loading: the one-open-load-per-area refusal, the
+    MANUAL_START note, and the SAC-50 assignment announcement. Called by
+    `POST /api/sessions/start` and by `POST /api/areas/{id}/loads`, which differ only in
+    where the area comes from and what they answer with.
     """
     existing = (
         db.execute(
@@ -722,43 +711,6 @@ def _open_load(
     notes = [
         {"kind": "MANUAL_START", "message": "started from the dashboard", "at": now.isoformat()}
     ]
-    # SAC-42. What to count for this load, chosen when the operator presses Start.
-    #
-    # `None` (the field omitted) is left NULL rather than filled in from the cameras, and
-    # that is the whole reason the column is nullable: NULL resolves to whatever the cameras
-    # are set to *and follows them if they change*, while a copied-in list would freeze this
-    # load against settings the operator may have been about to fix. Every existing caller
-    # of this endpoint omits it and means exactly that.
-    selection = None if detect_categories is None else narrow(detect_categories)
-    if selection is not None and not selection:
-        # SAC-43 / FS-1206. A load must count SOMETHING. Asked for directly, and
-        # right: an operator
-        # presses Start to begin counting, so a load that counts nothing is a load that
-        # will produce an empty record while the video looks like it is working — the exact
-        # shape of failure this project refuses.
-        #
-        # Enforced here rather than only in the dashboard. The API is what a load is created
-        # through, and a rule that lives only in one client is a rule the next client will
-        # not have. A CAMERA may still be set to nothing (that is how you stop one counting
-        # without deleting it); a LOAD may not.
-        raise HTTPException(
-            status_code=422,
-            detail=(
-                "select at least one category to count — a load that counts nothing "
-                "would produce an empty record while the cameras appear to be working"
-            ),
-        )
-    if selection is not None:
-        # Noted on the record, not only stored in a column. A load that counted no people
-        # because the operator unticked People at the start must say so on its own history
-        # row — otherwise the zero is indistinguishable from a camera that missed them.
-        notes.append(
-            {
-                "kind": "CATEGORIES_CHOSEN",
-                "message": "counting " + (", ".join(sorted(selection)) or "nothing"),
-                "at": now.isoformat(),
-            }
-        )
     row = SessionRow(
         type="LIVE",
         area_id=area_id,
@@ -766,7 +718,6 @@ def _open_load(
         status="ACTIVE",
         mode="MANUAL",
         started_at=now,
-        detect_categories=None if selection is None else to_payload(selection),
         notes=notes,
     )
     db.add(row)
@@ -785,7 +736,7 @@ def start_session(
     Refuses when the area already has an open session: FS-503 allows exactly one,
     and a second would split one truck's load across two records.
     """
-    row = _open_load(db, settings, area_id=body.area_id, detect_categories=body.detect_categories)
+    row = _open_load(db, settings, area_id=body.area_id)
     return _summary(db, row)
 
 
@@ -802,9 +753,8 @@ def start_load_at_area(
     to pass: the identical state transition through the identical code. `_open_load` is what
     both this route and `POST /api/sessions/start` call, so they are two ways of addressing
     one action and not two implementations of it — two paths to one state is how this project
-    produced SAC-62. The three refusals are FS-406's three: the 409 that names the load
-    already open here, the 404 below, and `_open_load`'s 422 for an explicitly empty category
-    selection, which is not the same as omitting one.
+    produced SAC-62. The two refusals are FS-406's: the 409 that names the load already open
+    here, and the 404 below.
 
     The same state transition as `POST /api/sessions/start` — literally the same function
     — addressed the way the screens address a loading point. 409 when a load is already
@@ -813,20 +763,14 @@ def start_load_at_area(
     Answers with the full `SessionDetail` rather than a summary because the caller is a
     screen that is about to show the load it just started, including the per-camera
     breakdown; a summary would send it straight back for the detail it was always going to
-    need. The body is optional so `POST` with no body at all means "count whatever the
-    cameras are set to", which is what pressing Start with the ticks untouched means.
+    need. The body is optional so `POST` with no body at all is a valid Start.
     """
     if db.get(LoadingArea, area_id) is None:
         # 404 rather than the 409 an open load gets: the loading point does not exist, and
         # answering "a load is already open here" about a place that is not there would
         # send somebody looking for a truck.
         raise HTTPException(status_code=404, detail="area not found")
-    row = _open_load(
-        db,
-        settings,
-        area_id=area_id,
-        detect_categories=(body.detect_categories if body is not None else None),
-    )
+    row = _open_load(db, settings, area_id=area_id)
     return _session_detail(db, row)
 
 

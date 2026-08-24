@@ -205,7 +205,6 @@ export const camera = (over: Partial<Camera> = {}): Camera => ({
   calibration: null,
   recording_policy: 'ALWAYS',
   recording_retention_days: 30,
-  detect_categories: ['sack', 'human', 'vehicle'],
   detect_model: null,
   ...over,
 })
@@ -247,10 +246,6 @@ export const load = (over: Partial<SessionSummary> = {}): SessionSummary => {
     loaded_count: 415,
     removed_count: 3,
     net_count: 412,
-    human_count: 6,
-    vehicle_count: 1,
-    animal_count: 0,
-    detect_categories: null,
     corrected_net: null,
     started_at: at('06:12'),
     ended_at: at('06:50'),
@@ -308,7 +303,6 @@ export const dashboard = (over: Record<string, unknown> = {}) => ({
   sacks_today: 1226,
   loads_finished: 3,
   loads_running: 1,
-  people_today: 19,
   busiest_area: { id: 1, name: 'Main gate', loads: 2 },
   week: [
     { day: '2026-08-13', sacks: 1562 },

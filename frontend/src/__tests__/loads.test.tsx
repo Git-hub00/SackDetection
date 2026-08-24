@@ -56,10 +56,8 @@ describe('the loads table', () => {
   /**
    * The columns, asserted as a list, so a change to them is a decision and not a drift.
    *
-   * People was removed at the product owner's request after they looked at the real table:
-   * on their data it read 0 in every row, and it was occupying a column of a table meant to
-   * be read across a room. The figure is not deleted — `human_count` is still counted,
-   * still stored, and still on the load's own page as "People seen".
+   * There is no People column: the multi-category count (people/vehicles/animals) was
+   * removed from the product and the table shows sacks only.
    *
    * Asserted on the full ordered list rather than `queryByText('People')` being null,
    * because that weaker form passes just as happily if the whole table failed to render.
@@ -83,7 +81,7 @@ describe('the loads table', () => {
       '/api/areas': [area(), area({ id: 2, name: 'Godown 2 dock' })],
       '/api/sessions': sessionsRoute([], [
         load({ id: 1042 }),
-        load({ id: 1041, area_id: 2, net_count: 568, loaded_count: 568, removed_count: 0, human_count: 8 }),
+        load({ id: 1041, area_id: 2, net_count: 568, loaded_count: 568, removed_count: 0 }),
       ]),
     })
     const { view } = mount(<Loads />)

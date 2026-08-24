@@ -13,7 +13,6 @@ Overlay grammar (UX §2):
   orange  CROSSING / INSIDE_PENDING / EXIT_PENDING (in-flight)
   blue    COUNTED_INSIDE
   vehicle box + label chip; toggleable interior-zone outline
-  cyan/fuchsia/yellow  person / vehicle / animal — counted per category, never cargo
   running NET count top-left; "+1"/"−1" flash for flash_ms at commit
   diagnostics (track ids, confidences) hidden unless enabled (FR-902)
 """
@@ -64,38 +63,6 @@ COLOR_COUNTED = bgr(HEX_COUNTED)
 COLOR_CRITICAL = bgr(HEX_CRITICAL)
 COLOR_CHROME = bgr(HEX_CHROME)
 COLOR_TEXT = (255, 255, 255)
-
-#: SAC-40/41 presence classes — people, animals, road vehicles. Each now has its own
-#: counter, so each gets its own colour: an operator watching "People 3, Animals 1" has
-#: to be able to see which box made which number go up, and one shared colour would make
-#: that impossible without reading every chip.
-#:
-#: All three sit outside the five counting tokens above, which carry sack-state meaning.
-#: Nothing here may reuse green, orange or blue — a person drawn in "counted" blue would
-#: read as cargo.
-HEX_HUMAN = "#0891b2"  # cyan-600
-HEX_VEHICLE = "#c026d3"  # fuchsia-600
-HEX_ANIMAL = "#ca8a04"  # yellow-600
-COLOR_HUMAN = bgr(HEX_HUMAN)
-COLOR_VEHICLE = bgr(HEX_VEHICLE)
-COLOR_ANIMAL = bgr(HEX_ANIMAL)
-
-#: FS-1206: box colours are defined once, from the same hex values the dashboard
-#: uses, so a box and the figure counting it cannot drift to different colours.
-PRESENCE_COLORS: dict[str, tuple[int, int, int]] = {
-    "human": COLOR_HUMAN,
-    "vehicle": COLOR_VEHICLE,
-    "animal": COLOR_ANIMAL,
-}
-
-#: The chip text. The operator-facing word for `vehicle` is "Vehicle" even though the
-#: detection class behind it is `road_vehicle` — that name is a safety boundary in the
-#: code (it must never reach the session lifecycle) and has no business in a loading bay.
-PRESENCE_LABELS: dict[str, str] = {
-    "human": "Person",
-    "vehicle": "Vehicle",
-    "animal": "Animal",
-}
 
 #: FS-601 severity per banner: red for an outage or missing evidence, orange for
 #: an advisory. Drawing every chip red made a critical outage indistinguishable
@@ -155,24 +122,6 @@ class FlashEvent:
     bbox: BBox
 
 
-@dataclass(frozen=True)
-class PresenceBox:
-    """One person / vehicle / animal to draw, named by its operator-facing category.
-
-    Deliberately not a `TrackedObject`, even though a tracked object is where it comes
-    from: it carries no track id and no class name, so nothing downstream can mistake it
-    for cargo or feed it to the counting FSM. The type is the guarantee.
-
-    `category` rather than `class_name` on purpose. This is the boundary between the
-    detector's vocabulary and the operator's, and the crossing happens once, at
-    construction, rather than in every colour and label lookup.
-    """
-
-    bbox: BBox
-    category: str
-    confidence: float
-
-
 @dataclass
 class OverlayStyle:
     box_thickness: int = 2
@@ -204,15 +153,6 @@ class OverlayStyle:
     #: having stopped reacting: boxes moved, the number changed a second later, and
     #: nothing connected the two.
     show_flashes: bool = True
-    #: Draw the people, vehicles and animals being counted (SAC-41). On everywhere by
-    #: default, including kept artefacts: "who was standing at the tailgate when that
-    #: count happened" is exactly the question an evidence clip gets asked, and a clip
-    #: that dropped the boxes could not answer it.
-    #:
-    #: This is a RENDERING switch, not the operator's checkbox. An unselected category
-    #: never reaches this function at all — it is not detected. Turning this off hides
-    #: boxes for categories that are still being counted, which is why it stays on.
-    show_presence: bool = True
 
 
 @dataclass
@@ -231,10 +171,6 @@ class OverlayInput:
     flashes: list[FlashEvent] = field(default_factory=list)
     banners: list[str] = field(default_factory=list)
     vehicle_labels: dict[int, str] = field(default_factory=dict)
-    #: SAC-41: the people, vehicles and animals currently tracked, one box each.
-    #: Separate from `sacks`/`vehicles` because those two lists are what the counting FSM
-    #: reasons over, and nothing in here may enter that reasoning.
-    presence: list[PresenceBox] = field(default_factory=list)
     bring_up_model: bool = False
     #: FR-1307 requires the session status on saved video, not only in the UI.
     session_status: str = ""
@@ -301,20 +237,14 @@ def render(overlay: OverlayInput, style: OverlayStyle | None = None) -> np.ndarr
                 cv2.LINE_AA,
             )
 
-    # 2. People, vehicles and animals (SAC-41), UNDER the counting boxes. A worker
-    #    leaning over the bed overlaps the sacks he is loading on almost every frame,
-    #    and drawing him on top would hide the one colour the count depends on.
-    if style.show_presence:
-        _draw_presence(canvas, overlay, style, font)
-
-    # 3. Vehicles with label chips.
+    # 2. Vehicles with label chips.
     for vehicle in sorted(overlay.vehicles, key=lambda v: v.track_id):
         x1, y1, x2, y2 = (int(v) for v in vehicle.bbox)
         cv2.rectangle(canvas, (x1, y1), (x2, y2), COLOR_CHROME, style.box_thickness)
         label = overlay.vehicle_labels.get(vehicle.track_id, f"Vehicle {vehicle.track_id}")
         _chip(canvas, label, (x1, max(0, y1 - 6)), COLOR_CHROME, style, font)
 
-    # 4. Sacks, colored by counting state.
+    # 3. Sacks, colored by counting state.
     for sack in sorted(overlay.sacks, key=lambda s: s.track_id):
         state = overlay.track_states.get(sack.track_id)
         if state in GHOST_STATES:
@@ -452,41 +382,6 @@ def _count_contradicts_states(overlay: OverlayInput) -> bool:
     if not overlay.commits_enabled or overlay.loaded > 0:
         return False
     return any(overlay.track_states.get(sack.track_id) in _COUNTED_STATES for sack in overlay.sacks)
-
-
-def _draw_presence(
-    canvas: np.ndarray,
-    overlay: OverlayInput,
-    style: OverlayStyle,
-    font: int,
-) -> None:
-    """People, vehicles and animals — each in its own colour, none of them cargo.
-
-    FS-1206.
-
-    Thinner boxes than the counting grammar, because the honest message is "the system
-    can see this, and it is not a sack". A person drawn at the same weight as a sack
-    invites the reading that they were counted as one, and the one thing this overlay
-    must never do is imply a count that did not happen.
-
-    Sorted, like everything else here: evidence clips are regenerated from stored
-    observations and must come out byte-identical (TDD §9), so draw order cannot
-    depend on whatever order the detector happened to return.
-    """
-    import cv2
-
-    thickness = max(1, style.box_thickness - 1)
-    for box in sorted(overlay.presence, key=lambda b: (b.category, b.bbox)):
-        x1, y1, x2, y2 = (int(v) for v in box.bbox)
-        # An unmapped category still gets drawn, under its own name and in the neutral
-        # chrome: "there is something here we did not expect" is information, and
-        # silently dropping it would make a mis-configured model look like a blind one.
-        colour = PRESENCE_COLORS.get(box.category, COLOR_CHROME)
-        cv2.rectangle(canvas, (x1, y1), (x2, y2), colour, thickness)
-        label = PRESENCE_LABELS.get(box.category, box.category)
-        if style.show_diagnostics:
-            label = f"{label} {box.confidence:.2f}"
-        _chip(canvas, label, (x1, max(0, y1 - 6)), colour, style, font)
 
 
 def _chip(

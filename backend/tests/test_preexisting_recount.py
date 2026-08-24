@@ -70,7 +70,17 @@ CARRIED = (80.0, 10.0, 200.0, 130.0)
 
 
 def _fsm(**overrides: Any) -> CountingFsm:
-    params = FsmParams()
+    # These tests isolate the SAC-39 ghost-footprint / pre-existing-adoption mechanism,
+    # which tells a standing pile from a load by FOOTPRINT (box size and IoU against a
+    # registered ghost), not by motion. The orthogonal moving-only guard
+    # (`min_load_travel_frac`, tested on its own in test_counting_fsm.py) is disabled here
+    # deliberately: with it on, a stationary re-detection is held back by lack of movement
+    # regardless of the ghost check, so a broken footprint check would be *masked* rather
+    # than exposed — test_a_carried_sack_over_the_pile_still_counts and
+    # test_a_normal_track_is_no_barrier would pass even if the ghost check wrongly ghosted
+    # them. The two guards running together at their shipped defaults is covered separately
+    # by TestBothGuardsShipTogether below. An individual test may override it.
+    params = FsmParams(min_load_travel_frac=0.0)
     for key, value in overrides.items():
         setattr(params, key, value)
     return CountingFsm(params)
@@ -182,6 +192,46 @@ class TestARedetectedGhostIsStillAGhost:
         from app.core.settings import load_settings
 
         assert load_settings().fsm.ghost_footprint_iou > 0.0
+
+
+class TestBothGuardsShipTogether:
+    """The class above isolates the ghost mechanism (moving guard off) so a footprint
+    regression cannot hide behind movement. This one does the opposite: it runs BOTH the
+    ghost-footprint check AND the moving-only guard at their shipped `FsmParams()` defaults,
+    in the fixed-bed mode where SAC-39 was actually measured — the whole frame is the zone,
+    so nothing is ever seen 'outside' it and `seen_outside` is vacuous by construction. The
+    owner's rule ("count sacks being loaded, not sacks at rest") and SAC-39 ("don't count
+    the standing pile") agree here, and the point of this test is that they do not fight:
+    the pile stays uncounted and a sack genuinely carried across the bed still counts.
+    """
+
+    def test_a_re_detected_standing_pile_stays_uncounted(self) -> None:
+        """Both guards on: a small box re-detected where a registered ghost sits, that
+        never moves, is suppressed. Either mechanism alone would do it; shipping both is
+        belt-and-suspenders, and this pins that they do not somehow combine into a count."""
+        fsm = CountingFsm(FsmParams())  # every guard at its shipped default
+        fsm.register_ghost(1, "bed", 0.0)
+        _step(fsm, 0.0, {1: PILE})
+        assert _dwell_past(fsm, 10.0, 2, PILE_JITTERED) == []
+
+    def test_a_sack_carried_across_the_bed_still_counts(self) -> None:
+        """Both guards on, fixed-bed: a 40 px sack marched across the bed moves several
+        times its own width, so the moving guard passes; it never overlaps a ghost, so the
+        footprint check never fires. It must count exactly once — the load the owner wants
+        kept. This is the scenario the old `test_a_carried_sack_*` fixture only *described*:
+        it held its 'carried' box still, which a real carried sack never is."""
+        fsm = CountingFsm(FsmParams())
+        events = []
+        ts = 0.0
+        x = 60.0  # starts well inside BED (0..400); nothing is ever outside the bed here
+        # Run past t_confirm_in_s so the dwell completes while the box keeps travelling.
+        while ts <= fsm.params.t_confirm_in_s * 2:
+            box = (x, 40.0, x + 40.0, 80.0)
+            events += _step(fsm, ts, {1: box}).events
+            ts += fsm.params.nominal_interval_s
+            x += 6.0  # 6 px/frame — past half a 40 px sack within a few frames
+        assert [e.kind for e in events] == ["LOAD"]
+        assert not fsm.tracks[1].seen_outside  # proved it counted on MOVEMENT, not FS-404
 
 
 class TestTheUploadPathAdoptsWhatWasAlreadyThere:

@@ -93,6 +93,19 @@ class FsmCfg(_Section):
     #: either — a key that changes which counts are flagged is a key an operator has to
     #: have written down, and a missing one stops the process instead of guessing.
     exit_continuity_iou: float = Field(ge=0, le=1)
+    #: The moving-only rule: a sack never seen clear of a vehicle zone must travel at least
+    #: this fraction of its own width before it is counted; 0 disables it. See
+    #: FsmParams.min_load_travel_frac for the rule and its scope. No default — like the two
+    #: above, this key changes the count a mill acts on (it suppresses at-rest sacks), so an
+    #: operator has to have written it down; a config that predates the rule stops rather
+    #: than silently acquiring it.
+    min_load_travel_frac: float = Field(ge=0, le=4)
+    #: How much a box must overlap its own previous frame for that frame to count as travel
+    #: toward `min_load_travel_frac`; 0 disables the gate. See FsmParams.min_travel_continuity_iou
+    #: — it stops a single tracker identity jump (IoU 0 with the last frame) from arming the
+    #: moving-only rule and letting an at-rest sack count. No default, for the same reason as
+    #: its companion above.
+    min_travel_continuity_iou: float = Field(ge=0, le=1)
 
 
 class TrackerCfg(_Section):
@@ -235,11 +248,6 @@ class ModelCfg(_Section):
     #: starting the app is itself a write and there is no such thing as an empty
     #: registry to test against.
     autoregister: bool = True
-    #: SAC-40: a general-purpose detector run beside the mill model so the video also
-    #: shows people, vehicles and animals. Empty string switches it off. It cannot
-    #: affect the count — the trackers consume only `sack` and `vehicle`.
-    context: str = ""
-    context_confidence: float = Field(default=0.45, ge=0.0, le=1.0)
     #: FS-201. The V2 primary detector (YOLOE). Present with defaults even when the config
     #: file omits the section, so an existing deployment picks up V2 without a config edit;
     #: V1 (`active`) remains the automatic fallback. NOT a model selector.

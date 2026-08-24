@@ -9,11 +9,9 @@
 
 import { useState } from 'react'
 import type { Area, Camera, CameraKind } from '../api/client'
-import { watching, type CategoryKey } from '../categories'
 import { useNow } from '../hooks/useNow'
 import { KIND_CANDIDATES, KIND_WORDS } from '../yard'
 import { Btn, Field, Modal, Note } from './ui'
-import { NOTHING_TICKED, WhatToCount } from './WhatToCount'
 
 export interface CameraDraft {
   name: string
@@ -32,7 +30,6 @@ export interface CameraDraft {
    * path was unreachable from the browser while the screen advertised it.
    */
   kind: CameraKind
-  categories: CategoryKey[]
 }
 
 /**
@@ -192,7 +189,6 @@ export function AddCameraDialog({
     // CCTV is what nearly every camera at a mill is, and it is what the prefilled address
     // above is an example of, so it stays the default.
     kind: 'RTSP',
-    categories: watching(null),
   })
   const [addingPoint, setAddingPoint] = useState(false)
 
@@ -220,7 +216,7 @@ export function AddCameraDialog({
           <Btn onClick={onClose}>Cancel</Btn>
           <Btn
             variant="primary"
-            disabled={draft.categories.length === 0 || draft.area_id === null || busy}
+            disabled={draft.area_id === null || busy}
             onClick={() => onCreate(draft)}
           >
             {busy ? 'Adding…' : 'Add camera'}
@@ -307,21 +303,6 @@ export function AddCameraDialog({
           operator to work out, because the two are not interchangeable: a bare host:port
           is not an RTSP URL, and typing one under the wrong kind is refused. */}
       <p className="sub">{KIND_HELP[draft.kind]}</p>
-      <div style={{ marginTop: 'var(--s3)' }}>
-        <span className="field-label">What should it count?</span>
-        <div style={{ marginTop: 'var(--s2)' }}>
-          <WhatToCount
-            chosen={draft.categories}
-            onToggle={(key, next) =>
-              setDraft((was) => ({
-                ...was,
-                categories: next ? [...was.categories, key] : was.categories.filter((k) => k !== key),
-              }))
-            }
-          />
-        </div>
-      </div>
-      {draft.categories.length === 0 && <Note>{NOTHING_TICKED}</Note>}
       {/* Mounted only while the request is out, so its clock starts when the button was
           pressed and stops existing when the answer arrives. */}
       {busy && <WhileProbing address={draft.address} kind={draft.kind} />}

@@ -21,8 +21,6 @@ import { RemoveCameraDialog } from '../components/SetupDialogs'
 import { TodayHere } from '../components/TodayHere'
 import { useToast } from '../components/Toast'
 import { Btn, Card, CardBody, CardHead, Empty, KV, Note } from '../components/ui'
-import { NOTHING_TICKED, WhatToCount } from '../components/WhatToCount'
-import { labelOf, watching, watchingWordsFor, type CategoryKey } from '../categories'
 import {
   dayLabel,
   dayIndex,
@@ -56,10 +54,6 @@ export function CameraDetail() {
   const running = useRunningLoads()
   const [saving, setSaving] = useState(false)
   const [removing, setRemoving] = useState(false)
-  // A failed tick, shown under the ticks. The control that sets this lives inside the
-  // "Start a load" card and so does its sentence: a failure has to appear beside the thing
-  // that failed, not somewhere else on the screen.
-  const [error, setError] = useState<string | null>(null)
   /**
    * A failed write from the "This camera" card, shown in that card.
    *
@@ -98,30 +92,6 @@ export function CameraDetail() {
       navigate(`/loads/${finished.id}`)
     },
   })
-
-  /** A tick on this camera is written straight to the camera and the stored value is what
-   *  the screen then shows. A checkbox that flips locally and fails quietly is how an
-   *  operator ends up sure a category is being counted when it is not. */
-  const toggleCategory = useCallback(
-    async (key: CategoryKey, next: boolean) => {
-      if (!camera) return
-      const current = watching(camera.detect_categories)
-      const wanted = next ? [...current, key] : current.filter((k) => k !== key)
-      setSaving(true)
-      setError(null)
-      try {
-        await api.updateCamera(camera.id, { detect_categories: wanted })
-        cameras.reload()
-        toast(`${labelOf(key)} ${next ? 'will be counted' : 'will not be counted'} on ${camera.name}`)
-      } catch (exc: unknown) {
-        setError(exc instanceof Error ? exc.message : String(exc))
-        toast(`${labelOf(key)} could not be changed on ${camera.name}`, '!')
-      } finally {
-        setSaving(false)
-      }
-    },
-    [camera, cameras, toast],
-  )
 
   /**
    * Correct what kind of source this camera is.
@@ -194,7 +164,6 @@ export function CameraDetail() {
   }
 
   const connected = isConnected(camera)
-  const chosen = watching(camera.detect_categories)
   const counters = countingCams(allCameras, camera.area_id)
 
   return (
@@ -270,14 +239,6 @@ export function CameraDetail() {
                     <i className="swatch" style={{ background: 'var(--c2)' }} />
                     Sacks
                   </span>
-                  <span>
-                    <i className="swatch" style={{ background: 'var(--c1)' }} />
-                    People
-                  </span>
-                  <span>
-                    <i className="swatch" style={{ background: 'var(--c4)' }} />
-                    Trucks
-                  </span>
                   <span style={{ marginLeft: 'auto' }}>
                     A green <b>+1</b> marks each sack as it is counted.
                   </span>
@@ -347,7 +308,6 @@ export function CameraDetail() {
                         </span>,
                       ],
                       ['Started by', startedBy(load.mode)],
-                      ['Counting', watchingWordsFor(load.detect_categories, camera.detect_categories)],
                       // Only when true, and stated as a fact about what was watched rather
                       // than as a warning about the figure above it.
                       ...(load.has_unverified_gap
@@ -412,25 +372,13 @@ export function CameraDetail() {
             <Card>
               <CardHead title="Start a load" />
               <CardBody>
-                <p className="sub">
-                  Tick what this camera should look for, then start. Counting begins the moment
-                  you press it.
-                </p>
-                <div style={{ marginTop: 'var(--s3)' }}>
-                  <WhatToCount
-                    chosen={chosen}
-                    disabled={saving}
-                    onToggle={(key, next) => void toggleCategory(key, next)}
-                  />
-                </div>
-                {chosen.length === 0 && <Note>{NOTHING_TICKED}</Note>}
-                {error && <Note>{error}</Note>}
+                <p className="sub">Counting begins the moment you press it.</p>
                 <div style={{ marginTop: 'var(--s4)' }}>
                   <Btn
                     variant="primary"
                     size="lg"
                     block
-                    disabled={chosen.length === 0 || !connected}
+                    disabled={!connected}
                     onClick={() => {
                       const area = allAreas.find((a) => a.id === camera.area_id)
                       if (area) actions.openStart(area, camera)

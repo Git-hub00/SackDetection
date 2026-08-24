@@ -156,7 +156,77 @@ def test_first_sighting_inside_zone_starts_crossing() -> None:
     h = Harness()
     h.step([sack(1, IN_A)])
     assert h.state(1) == CROSSING
-    for _ in range(16):
+    # A first-inside load is carried into place, so it travels — which the moving-only rule
+    # (min_load_travel_frac) requires of a sack never seen outside a vehicle zone. It stays
+    # well inside ZONE_A (100-200) the whole time. (A sack that only ever sat still would be
+    # at rest, not a load; that case is test_a_stationary_sack_first_seen_inside_... below.)
+    for i in range(16):
+        h.step([sack(1, (IN_A[0] + float(i), IN_A[1]))])
+    assert len(h.loads()) == 1
+
+
+def test_a_stationary_sack_first_seen_inside_does_not_count() -> None:
+    """Moving-only rule (owner): count sacks being LOADED, not sacks at rest.
+
+    A sack that is only ever seen sitting still inside the zone — a pre-existing stack, or
+    one placed before the camera saw it, and NEVER seen outside — is at rest, not a load. It
+    is held in INSIDE_PENDING no matter how long it dwells; it must not become a count.
+
+    Before the moving-only guard this dwelled and counted (loaded==1), which is exactly the
+    "it counts sacks at rest" the owner asked to stop — so this is the fail-before/pass-after.
+    """
+    h = Harness()
+    for _ in range(30):  # far past the 1.5 s dwell threshold
+        h.step([sack(1, IN_A)])  # same spot every frame; never outside a zone
+    assert len(h.loads()) == 0
+    assert h.state(1) == INSIDE_PENDING  # held, having earned its dwell but not moved
+
+
+def test_the_same_at_rest_sack_counts_the_moment_it_moves() -> None:
+    """...and the instant that at-rest sack is carried across the bed it commits, having
+    already earned its dwell — proving the rule gates on MOVEMENT, not on more time."""
+    h = Harness()
+    for _ in range(30):
+        h.step([sack(1, IN_A)])
+    assert len(h.loads()) == 0  # still at rest, still uncounted
+    for i in range(1, 6):  # now moves; crosses the half-width threshold within a few frames
+        h.step([sack(1, (IN_A[0] + 3.0 * i, IN_A[1]))])
+    assert len(h.loads()) == 1
+
+
+# A box whose id teleports one frame (IoU 0 with its own previous box) — the tracker's
+# re-identification branch landing a live id on a different object, the jump the
+# `exit_continuity_iou` docstring measured at t=41.26 on clip 1. It is inside ZONE_A so
+# `seen_outside` stays False (the moving-only rule applies) and the displacement, 30 px,
+# clears the 10 px (0.5 x 20) threshold — so an all-time-max `max_travel` would be armed by
+# this single frame. IoU((140,140,160,160),(170,140,190,160)) = 0: the boxes do not touch.
+JUMP_A = (180.0, 150.0)
+
+
+def test_a_single_box_jump_does_not_arm_the_moving_guard() -> None:
+    """A one-frame identity jump is not the sack moving, and must not let an at-rest sack
+    count. `max_travel` is an all-time max, so without the continuity gate one teleport frame
+    would arm it forever; the gate rejects a frame that does not overlap its predecessor. The
+    sack sits still apart from that one frame, so it must stay uncounted."""
+    h = Harness()
+    for _ in range(10):
+        h.step([sack(1, IN_A)])  # at rest, inside the zone, never outside
+    h.step([sack(1, JUMP_A)])  # ONE frame: the id teleports (IoU 0 with the previous box)
+    for _ in range(20):
+        h.step([sack(1, IN_A)])  # back at rest for the remainder
+    assert len(h.loads()) == 0
+    assert h.state(1) == INSIDE_PENDING  # held: the jump was not credited as travel
+
+
+def test_without_the_continuity_gate_the_single_jump_would_count_it() -> None:
+    """Fail-before control. `min_travel_continuity_iou=0` restores the raw all-time-max
+    metric: the one teleport frame credits 30 px of 'travel', clears the 10 px threshold, and
+    the resting sack books a +1 — the exact at-rest count the gate removes."""
+    h = Harness(FsmParams(min_travel_continuity_iou=0.0))
+    for _ in range(10):
+        h.step([sack(1, IN_A)])
+    h.step([sack(1, JUMP_A)])
+    for _ in range(20):
         h.step([sack(1, IN_A)])
     assert len(h.loads()) == 1
 
@@ -798,8 +868,18 @@ def test_iou_exactly_at_ambiguity_threshold_is_not_ambiguous() -> None:
     b = (145.0, 140.0, 165.0, 160.0)
     assert abs(_iou_of(a, b) - 0.6) < 1e-9
     h.step([sack_bbox(1, a), sack_bbox(2, b)])
-    for _ in range(20):
-        h.step([sack_bbox(1, a), sack_bbox(2, b)])
+    # Both boxes travel together (a pure translation, so their mutual IoU stays exactly 0.6)
+    # to satisfy the moving-only rule; they stay inside ZONE_A (100-200). The thing under
+    # test is the ambiguity threshold, not stillness — two objects at IoU 0.6 are not the
+    # same object and both count.
+    for i in range(1, 21):
+        dx = float(i)
+        h.step(
+            [
+                sack_bbox(1, (a[0] + dx, a[1], a[2] + dx, a[3])),
+                sack_bbox(2, (b[0] + dx, b[1], b[2] + dx, b[3])),
+            ]
+        )
     assert len(h.loads()) == 2
     assert h.alerts == []
 

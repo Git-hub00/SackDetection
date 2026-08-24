@@ -134,7 +134,7 @@ export function Dashboard() {
           </CardBody>
         </Card>
       ) : (
-        <div className="grid g4">
+        <div className="grid g3">
           <Card>
             <CardBody>
               <Stat
@@ -150,15 +150,6 @@ export function Dashboard() {
                 label="Trucks loaded"
                 value={figure(day.loads_finished, 'none yet')}
                 note={day.loads_running ? `${day.loads_running} still going` : 'all finished'}
-              />
-            </CardBody>
-          </Card>
-          <Card>
-            <CardBody>
-              <Stat
-                label="People seen"
-                value={figure(day.people_today, 'not counted')}
-                note="each person once"
               />
             </CardBody>
           </Card>

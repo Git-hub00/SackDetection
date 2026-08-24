@@ -206,35 +206,6 @@ class TestStartingALoadByHand:
     def test_a_point_that_does_not_exist_is_a_404(self, client: Any) -> None:
         assert client.post("/api/areas/999999/loads", json={}).status_code == 404
 
-    def test_the_categories_chosen_at_the_start_are_stored_on_the_load(
-        self, client: Any, factory: Any
-    ) -> None:
-        """SAC-42. Stored on the row so a completed load still explains its own zeros after
-        somebody changes the camera's settings."""
-        area = _area(client)
-        load_id = client.post(
-            f"/api/areas/{area['id']}/loads", json={"detect_categories": ["sack", "human"]}
-        ).json()["id"]
-        with factory() as db:
-            stored = db.get(SessionRow, load_id)
-            assert stored is not None
-            assert sorted(stored.detect_categories["selected"]) == ["human", "sack"]
-            assert "CATEGORIES_CHOSEN" in [note["kind"] for note in stored.notes]
-
-    def test_a_load_that_would_count_nothing_is_refused(self, client: Any, factory: Any) -> None:
-        """SAC-43/FS-1206, and it must hold on this route too: a load that counts nothing
-        produces an empty record while the video looks like it is working."""
-        area = _area(client)
-        response = client.post(f"/api/areas/{area['id']}/loads", json={"detect_categories": []})
-        assert response.status_code == 422
-        with factory() as db:
-            assert (
-                db.execute(
-                    select(sa.func.count(SessionRow.id)).where(SessionRow.area_id == area["id"])
-                ).scalar_one()
-                == 0
-            ), "nothing was opened"
-
     def test_this_route_and_sessions_start_open_the_same_kind_of_load(
         self, client: Any, factory: Any
     ) -> None:

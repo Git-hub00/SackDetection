@@ -44,14 +44,6 @@ import structlog
 
 from app.core.timebase import utc_from_ts
 from app.services.events import CommitResult, CommitSink, EventDraft
-from app.vision.categories import (
-    ALL_CATEGORIES,
-    CATEGORY_OF_CLASS,
-    COUNTS_EVENTS,
-    EVENT_TYPE,
-    Category,
-    narrow,
-)
 from app.vision.counting_fsm import (
     CountingFsm,
     FrameInput,
@@ -79,8 +71,7 @@ from app.vision.health import (
     static_cell_mask,
 )
 from app.vision.observations import FrameObservation, TrackedObject
-from app.vision.overlay import FlashEvent, OverlayInput, OverlayStyle, PresenceBox, render
-from app.vision.presence import PresenceCounter, Sighting
+from app.vision.overlay import FlashEvent, OverlayInput, OverlayStyle, render
 from app.vision.stream import Frame, FrameSource, Sampler
 from app.vision.tracker import TrackerBundle
 
@@ -467,15 +458,6 @@ class CameraPipeline:
     max_retry_queue: int = 256
     #: Drives FS-104 shed/recover and keeps the FSM's nominal interval truthful.
     sampler: Sampler | None = None
-    #: SAC-41. Called once per processed frame to learn which categories the operator has
-    #: selected. A callable rather than a value because the answer changes while the
-    #: pipeline runs — an operator ticks a box mid-load — and a value captured at
-    #: construction would mean the checkbox only took effect on the next worker restart.
-    #:
-    #: None means "whatever the detector was built with", which is what every offline
-    #: caller (upload, catch-up, tests) wants: their selection was decided when their
-    #: detector was.
-    categories: Callable[[], frozenset[Category]] | None = None
     #: Monotonic source for measuring per-frame processing cost (injectable).
     monotonic: Callable[[], float] = time.perf_counter
 
@@ -495,13 +477,6 @@ class CameraPipeline:
         self._static_mask: tuple[tuple[tuple[int, int], int, int], np.ndarray] | None = None
         self._adopted_reference = False
         self._preexisting_done = False
-        # SAC-41. Built from whatever the detector currently has, so a pipeline given no
-        # `categories` callable behaves exactly as it did before this ticket.
-        initial = narrow(getattr(self.detector, "categories", ALL_CATEGORIES))
-        self._presence = PresenceCounter(
-            params=self.tracker.sacks.params, categories=initial - COUNTS_EVENTS
-        )
-        self._selected: frozenset[Category] = initial
         self._first_media_ts: float | None = None
         self._retry_queue: list[EventDraft] = []
         self._recent_media_ts: list[float] = []
@@ -748,19 +723,16 @@ class CameraPipeline:
             # Wall time: health is about the real world, not the media timeline.
             self.health.on_frame(frame.ts, quality)
 
-        self._apply_selection()
-
         try:
             detections = self.detector.detect(frame.image)
         except Exception as exc:
             raise _FatalPipelineError(f"detector failed: {exc}") from exc
         in_zone: list[Detection] = []
         # SAC-76. The rejected half of the same filter, counted instead of dropped in
-        # silence. This tally is only the category counted as loading events
-        # (`COUNTS_EVENTS`, i.e. sacks): the presence categories are counted on the WHOLE
-        # frame further down, so a person outside the watched part is not a lost count and
-        # says nothing about where the bed was drawn. Tallied here, where the fact is
-        # known, and added to the result beside `frames_processed` at the end of the frame.
+        # silence. This tally is only sacks — the class counted as loading events — because
+        # a sack thrown away by the loading-zone filter is a count that was in the picture
+        # and never tested against the bed. Tallied here, where the fact is known, and
+        # added to the result beside `frames_processed` at the end of the frame.
         sacks_thrown_out = 0
         # SAC-78. The same filter's other loss, and the one that made the diagnosis say
         # something false: with no hand-traced bed the counting region comes from a
@@ -773,11 +745,8 @@ class CameraPipeline:
                 in_zone.append(detection)
                 continue
             # Two independent questions about one discarded box, so neither `if` can
-            # silence the other. They cannot both be true of today's classes — the vehicle
-            # tracker's class is `vehicle` and `CATEGORY_OF_CLASS` maps `road_vehicle` —
-            # but chaining them would make that coincidence load-bearing, and a fifth
-            # category added to `categories.py` would then stop this counter dead.
-            if CATEGORY_OF_CLASS.get(detection.class_name) in COUNTS_EVENTS:
+            # silence the other.
+            if detection.class_name == "sack":
                 sacks_thrown_out += 1
             if self._would_have_been_tracked_as_a_vehicle(detection):
                 vehicles_thrown_out += 1
@@ -874,26 +843,6 @@ class CameraPipeline:
 
         self._counters = (loaded, removed)
 
-        # SAC-41. Presence counting for every selected category except sacks, on the
-        # WHOLE frame rather than `in_zone`: the counting zone is the truck bed, and "how
-        # many people were here" is a question about the yard. Committed through the same
-        # sink a sack goes through, so a presence total is reconstructible from its event
-        # rows exactly as a sack total is (DR-103).
-        presence, sightings = self._presence.update(detections, frame.video_ts)
-        for sighting in sightings:
-            commit = self.sink.commit(self._presence_draft(sighting, frame))
-            result.commit_results.append(commit)
-            if commit.status == "failed":
-                # Not queued for retry like a sack event. A retry needs the track to
-                # still mean the same individual, and by the time the queue drains the
-                # tracker may have expired and reissued that id — so a retried presence
-                # event could credit a different person. Said out loud instead.
-                self._note_failure(
-                    result,
-                    f"a {sighting.category} seen on track {sighting.track_id} could not be "
-                    f"recorded — the {sighting.category} count is low by one",
-                )
-
         if self.on_frame is not None:
             annotated = render(
                 OverlayInput(
@@ -909,14 +858,6 @@ class CameraPipeline:
                     flashes=[f for f in flashes if frame.video_ts - f.ts <= self._flash_window_s],
                     banners=self.health.banners() if self.health else [],
                     vehicle_labels={v.track_id: self.vehicle_label for v in vehicles},
-                    presence=[
-                        PresenceBox(
-                            bbox=obj.bbox,
-                            category=CATEGORY_OF_CLASS[obj.class_name],
-                            confidence=obj.confidence,
-                        )
-                        for obj in presence
-                    ],
                     session_status=self.session_status,
                     commits_enabled=self.sink.commits_events,
                 ),
@@ -1253,15 +1194,11 @@ class CameraPipeline:
         so exactly those detections are the ones that could have produced a vehicle track
         and therefore, through `_derive_zones`, a counting region.
 
-        The two near-misses both make the note lie in the same direction, blaming an
-        operator's drawing for something else:
-
-        * `CATEGORY_OF_CLASS[...] == "vehicle"` is the presence category, whose detection
-          class is `road_vehicle` (see `categories.py`) — a different question, counted
-          over the whole frame further down, and never an input to the counting region.
-        * a `vehicle` box BELOW `activation_confidence` would have been dropped by the
-          tracker whether the watched part kept it or not, so it never had a region in it.
-          Counting it would fire the note on a camera where the truck was never trackable.
+        The near-miss to avoid: a `vehicle` box BELOW `activation_confidence` would have
+        been dropped by the tracker whether the watched part kept it or not, so it never
+        had a region in it. Counting it would fire the note on a camera where the truck was
+        never trackable — which is why the tracker's own `activation_confidence` gates this
+        rather than any vehicle-ish box at any confidence.
         """
         vehicles = self.tracker.vehicles
         return (
@@ -1424,50 +1361,6 @@ class CameraPipeline:
             )
             zones[key] = VehicleZone(vehicle_key=key, zone=zone)
         return zones
-
-    def _apply_selection(self) -> None:
-        """Follow the operator's checkboxes, at most once per frame (SAC-41).
-
-        FS-1202 for the detector half, FS-1203 for the counter half.
-
-        Both the detector and the presence counter are told, because they enforce
-        different halves of the same rule: the detector stops *inferring* an unselected
-        category, and the counter stops *tracking* one. Telling only the detector would
-        leave a tracker holding stale tracks that a later refactor could count from.
-        """
-        if self.categories is None:
-            return
-        selected = narrow(self.categories())
-        if selected == self._selected:
-            return
-        self._selected = selected
-        setter = getattr(self.detector, "set_categories", None)
-        if callable(setter):
-            setter(selected)
-        self._presence.set_categories(selected - COUNTS_EVENTS)
-        log.info("pipeline_categories_applied", camera_id=self.camera_id, selected=sorted(selected))
-
-    def _presence_draft(self, sighting: Sighting, frame: Frame) -> EventDraft:
-        """One newly seen individual, as a committable event.
-
-        `track_id` is the presence tracker's, and the dedup constraint is on
-        (session, camera, track, type) — so a person and a sack may legitimately share a
-        track number without colliding, because their types differ. That is why the
-        category travels in `type` rather than in `extra`: a discriminator inside a JSONB
-        column is not part of a unique constraint, and dedup is the entire mechanism
-        making these counts one-per-individual.
-        """
-        return EventDraft(
-            session_id=self.session_id,
-            camera_id=self.camera_id,
-            track_id=sighting.track_id,
-            vehicle_label=self.vehicle_label,
-            type=EVENT_TYPE[sighting.category],  # type: ignore[arg-type]
-            ts=utc_from_ts(frame.ts),
-            confidence=sighting.confidence,
-            source=self.source_tag,  # type: ignore[arg-type]
-            extra={"video_ts": frame.video_ts, "category": sighting.category},
-        )
 
     def _draft(self, event: FsmEvent, frame: Frame) -> EventDraft:
         # Stored ``ts`` is always the system clock (DR-104 single time base);

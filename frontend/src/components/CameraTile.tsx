@@ -16,7 +16,6 @@
  */
 
 import type { Camera, SessionSummary } from '../api/client'
-import { watchingWords } from '../categories'
 import { loadCount, nfmt } from '../format'
 import { ShortCountPill } from './Caveats'
 import { CameraBanners } from './CameraBanners'
@@ -87,9 +86,6 @@ export function CameraTile({
           {counting
             ? 'this camera counts the sacks here'
             : 'a second view of the same place — it does not count'}
-        </div>
-        <div className="meta">
-          {counting ? 'Counts' : 'Looks for'}: {watchingWords(camera.detect_categories)}
         </div>
         <CameraBanners camera={camera} />
         <div className="open-hint">Open camera →</div>

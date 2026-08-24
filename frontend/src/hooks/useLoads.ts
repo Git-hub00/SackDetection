@@ -44,7 +44,6 @@ interface LiveTotals {
   loaded: number
   removed: number
   net: number
-  human: number
   /** When the count was committed. Compared against the fetched row's `last_count_at` so
    *  the overlay is dropped exactly when the server's own figure has caught up with it,
    *  rather than on a timer that could drop it while it was still the newer of the two. */
@@ -111,7 +110,6 @@ export function useRunningLoads(): RunningLoads {
               loaded: message.loaded,
               removed: message.removed,
               net: message.net,
-              human: message.human_count,
               ts: message.ts,
             },
           }))
@@ -141,7 +139,6 @@ export function useRunningLoads(): RunningLoads {
       loaded_count: live.loaded,
       removed_count: live.removed,
       net_count: live.net,
-      human_count: live.human,
       // The load's figure, resolved by the server on the same read that produced the
       // message. No ranking is re-derived here — that is what put a two-camera sum on the
       // live card once already.

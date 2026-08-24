@@ -1,10 +1,10 @@
 /**
  * Settings.
  *
- * Two things are being pinned: that the screen is the five cards the product owner approved
- * and not the six it used to be, and that every control on it writes to the server and then
- * shows what the server stored. A setting that flips locally and fails quietly is worse than
- * one that refuses, because the operator walks away believing it.
+ * Two things are being pinned: that the screen is the four cards the product owner approved,
+ * and that every control on it writes to the server and then shows what the server stored. A
+ * setting that flips locally and fails quietly is worse than one that refuses, because the
+ * operator walks away believing it.
  */
 
 import { screen, waitFor, within } from '@testing-library/react'
@@ -22,7 +22,7 @@ afterEach(() => {
 })
 
 describe('what the screen is made of', () => {
-  it('is the five cards, in order', async () => {
+  it('is the four cards, in order', async () => {
     api = fakeApi()
     const { view } = mount(<Settings />)
     await screen.findByText('Loading points')
@@ -30,7 +30,6 @@ describe('what the screen is made of', () => {
     expect(titles).toEqual([
       'Loading points',
       'How loads start',
-      'What each camera counts',
       'How long to keep recordings',
       'Where the count is cross-checked',
     ])
@@ -74,23 +73,12 @@ describe('when the settings cannot be read', () => {
     expect(screen.queryByText(/No loading points yet/)).toBeNull()
   })
 
-  it('quotes the server instead of saying there are no cameras', async () => {
-    api = fakeApi({ '/api/cameras': new Refuse(503, 'the API is restarting') })
-    mount(<Settings />)
-    expect(
-      await screen.findByText('The cameras could not be read: the API is restarting'),
-    ).toBeInTheDocument()
-    expect(screen.queryByText('No cameras yet.')).toBeNull()
-  })
-
   it('says it is still reading rather than guessing, while the request hangs', async () => {
     api = fakeApi({ '/api/areas': new Hang(), '/api/cameras': new Hang() })
     mount(<Settings />)
     // A hang is not an empty mill either: for as long as it lasts the screen knows nothing.
     expect(await screen.findAllByText('Reading the loading points…')).toHaveLength(2)
-    expect(screen.getByText('Reading the cameras…')).toBeInTheDocument()
     expect(screen.queryByText(/No loading points yet/)).toBeNull()
-    expect(screen.queryByText('No cameras yet.')).toBeNull()
   })
 
   it('still says the mill is empty when it really is', async () => {
@@ -98,7 +86,6 @@ describe('when the settings cannot be read', () => {
     mount(<Settings />)
     // The sentence is not gone — it is only shown when the emptiness was actually read.
     expect(await screen.findByText('No loading points yet. Add one to attach a camera.')).toBeInTheDocument()
-    expect(screen.getByText('No cameras yet.')).toBeInTheDocument()
   })
 })
 
@@ -257,56 +244,6 @@ describe('how loads start', () => {
   })
 })
 
-describe('what each camera counts', () => {
-  it('turns a category off on that camera and shows the stored result', async () => {
-    let cams = [camera({ detect_categories: ['sack', 'human'] })]
-    api = fakeApi({
-      '/api/cameras': () => cams,
-      'PUT /api/cameras/1': (body: { detect_categories: string[] }) => {
-        cams = [{ ...cams[0], detect_categories: body.detect_categories }]
-        return cams[0]
-      },
-    })
-    mount(<Settings />)
-    const card = (await screen.findByText('What each camera counts')).closest('.card') as HTMLElement
-    const people = within(card).getByRole('button', { name: 'People' })
-    expect(people).toHaveClass('pill--live')
-    await userEvent.click(people)
-    await waitFor(() =>
-      expect(within(card).getByRole('button', { name: 'People' })).toHaveClass('pill--off'),
-    )
-    expect(cams[0].detect_categories).toEqual(['sack'])
-    expect(screen.getByRole('status')).toHaveTextContent(
-      'People will not be counted on Main gate — loading side',
-    )
-  })
-
-  it('warns when a camera has nothing ticked', async () => {
-    api = fakeApi({ '/api/cameras': [camera({ detect_categories: [] })] })
-    mount(<Settings />)
-    expect(
-      await screen.findByText('nothing ticked — no load can start on this camera'),
-    ).toBeInTheDocument()
-  })
-
-  it('says a change could not be saved rather than leaving the pill flipped', async () => {
-    api = fakeApi({
-      '/api/cameras': [camera({ detect_categories: ['sack'] })],
-      'PUT /api/cameras/1': new Refuse(500, 'the camera row is locked'),
-    })
-    mount(<Settings />)
-    const card = (await screen.findByText('What each camera counts')).closest('.card') as HTMLElement
-    await userEvent.click(within(card).getByRole('button', { name: 'Animals' }))
-    // The action and the server's own reason, as two parts of one line — and the same
-    // sentence in the toast, which is what somebody watching the pill will see move.
-    await waitFor(() => expect(screen.getByText('the camera row is locked')).toBeInTheDocument())
-    expect(
-      screen.getAllByText('Animals could not be changed on Main gate — loading side'),
-    ).toHaveLength(2)
-    expect(within(card).getByRole('button', { name: 'Animals' })).toHaveClass('pill--off')
-  })
-})
-
 describe('how long recordings are kept', () => {
   it('offers the stored value as selected, and writes a change', async () => {
     let stored = site({ clip_retention_days: 14 })
@@ -374,22 +311,5 @@ describe('where the count is cross-checked', () => {
     const none = within(card).getByText('Rear yard').closest('.row') as HTMLElement
     expect(within(none).getByText('nothing counting')).toBeInTheDocument()
     expect(within(none).getByText('A load started here would count nothing.')).toBeInTheDocument()
-  })
-
-  it('does not count a camera whose Sacks tick is off as a counting camera', async () => {
-    api = fakeApi({
-      '/api/areas': [area()],
-      '/api/cameras': [
-        camera({ id: 1, detect_categories: ['sack'] }),
-        // Flagged as counting here, but not looking for sacks: it counts nothing, and
-        // presenting it as a cross-check would explain a load of zero as a mystery.
-        camera({ id: 2, name: 'Main gate — wide', detect_categories: ['human'] }),
-      ],
-    })
-    mount(<Settings />)
-    const card = (await screen.findByText('Where the count is cross-checked')).closest(
-      '.card',
-    ) as HTMLElement
-    expect(within(card).getByText('one camera')).toBeInTheDocument()
   })
 })

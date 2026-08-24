@@ -65,7 +65,6 @@ LAST_FRAME_INTERVAL_S = 1.0
 
 def build_pipeline(settings: Settings, factory, camera: Camera, session_id: int):  # noqa: ANN201
     """Assemble the live pipeline for one camera."""
-    from app.services.detection_settings import SelectionWatcher
     from app.services.events import EventDraft  # noqa: F401 - re-exported for typing
     from app.vision.counting_fsm import CountingFsm, FsmParams
     from app.vision.health import CameraHealth
@@ -90,13 +89,6 @@ def build_pipeline(settings: Settings, factory, camera: Camera, session_id: int)
     # camera is sharper there and close to blind elsewhere, so the choice belongs on the
     # camera rather than on the installation.
     detector = _detector(settings, factory, model=camera.detect_model)
-    # SAC-41/42. The live worker follows this camera's checkboxes, and the open load's
-    # choice ahead of them. The DB is the authority on a short TTL rather than an
-    # announcement channel, so a worker that was restarted or whose camera was offline
-    # converges on its own instead of holding a stale selection with nothing on screen to
-    # say so — and starting a load takes effect without touching the worker.
-    # FS-1205: the watcher, not a subscription, is the mechanism.
-    watcher = SelectionWatcher(factory, camera_id=camera.id, area_id=camera.area_id)
     return CameraPipeline(
         camera_id=camera.id,
         session_id=session_id,
@@ -117,7 +109,6 @@ def build_pipeline(settings: Settings, factory, camera: Camera, session_id: int)
             # reporter that does not exist yet on the first transition.
         ),
         detector=detector,
-        categories=lambda: watcher.current,
         tracker=TrackerBundle(
             model_version_name=detector.model_version_name,
             sacks=SackTracker(params),
@@ -248,9 +239,9 @@ def _detector(settings: Settings, factory=None, *, model: str | None = None):  #
 
     `build_counting_detector`, not `build_detector` directly: how to decode a model
     (input size, objectness column, class map) travels in a sidecar beside the
-    weights, and the context model that adds people, animals and road vehicles is
-    attached in the same one place — so an upload and its own live camera cannot
-    decode the same file differently or see a different set of classes in it.
+    weights, and both workers build the detector through the same one place — so an
+    upload and its own live camera cannot decode the same file differently or see a
+    different set of classes in it.
 
     `model` is this camera's own detector (SAC-61) or None for the global default.
     """

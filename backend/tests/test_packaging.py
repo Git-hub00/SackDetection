@@ -493,7 +493,7 @@ class TestTheBundleHasWhatADeploymentNeeds:
         than hard-coded, so switching the active model cannot leave this test passing on
         the wrong file."""
         cfg = yaml.safe_load((bundle / "config" / "config.yaml").read_text(encoding="utf-8"))
-        named = [cfg["model"]["active"], cfg["model"]["context"]]
+        named = [cfg["model"]["active"]]
         named = [n for n in named if n and n != "auto"]
         assert named, "config/config.yaml names no model at all"
         for rel in named:

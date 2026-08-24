@@ -51,7 +51,6 @@ export function Cameras() {
         // accident of installation order.
         is_primary: camerasAt(allCameras, draft.area_id).length === 0,
         counts_sacks: camerasAt(allCameras, draft.area_id).length === 0,
-        detect_categories: draft.categories,
       })
       setAdding(false)
       toast(`${created.name} added`)

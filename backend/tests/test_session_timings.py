@@ -285,9 +285,6 @@ class TestTheRowCarriesWhatAnOperatorNeeds:
         assert row.loaded_count == 1
         assert row.removed_count == 0
         assert row.net_count == 1
-        assert row.human_count == 0
-        assert row.vehicle_count == 0
-        assert row.animal_count == 0
         assert row.vehicle_label == "Vehicle 1"
         assert row.status == "COMPLETED"
         assert row.mode == "MANUAL"

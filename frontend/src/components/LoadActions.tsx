@@ -13,7 +13,6 @@
 
 import { useCallback, useState } from 'react'
 import { api, type Area, type Camera, type SessionDetail } from '../api/client'
-import type { CategoryKey } from '../categories'
 import { loadCount, loadName, nfmt } from '../format'
 import { useToast } from './Toast'
 import { FinishLoadDialog, StartLoadDialog } from './LoadDialogs'
@@ -31,7 +30,7 @@ export interface LoadActions {
   close: () => void
   busy: boolean
   error: string | null
-  start: (categories: CategoryKey[]) => Promise<void>
+  start: () => Promise<void>
   finish: () => Promise<void>
 }
 
@@ -65,12 +64,12 @@ export function useLoadActions({
   }, [])
 
   const start = useCallback(
-    async (categories: CategoryKey[]) => {
+    async () => {
       if (!startTarget) return
       setBusy(true)
       setError(null)
       try {
-        const load = await api.startLoadAt(startTarget.area.id, categories)
+        const load = await api.startLoadAt(startTarget.area.id)
         toast(`Counting started at ${startTarget.area.name}`)
         const camera = startTarget.camera
         setStartTarget(null)
@@ -126,11 +125,10 @@ export function LoadActionDialogs({
         <StartLoadDialog
           pointName={actions.startTarget.area.name}
           cameraName={actions.startTarget.camera.name}
-          cameraCategories={actions.startTarget.camera.detect_categories}
           busy={actions.busy}
           error={actions.error}
           onClose={actions.close}
-          onStart={(categories) => void actions.start(categories)}
+          onStart={() => void actions.start()}
         />
       )}
       {actions.finishTarget && (

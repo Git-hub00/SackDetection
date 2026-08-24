@@ -131,19 +131,17 @@ class TestAnUploadsCountsAreStored:
         assert stored == 3
         assert _row(factory, session_id).loaded_count == 3
 
-    def test_removals_and_categories_land_as_well(self, factory: Any) -> None:
-        """Not only LOAD. The refusal was per-statement, so REMOVE and the presence
-        categories were being dropped by the same guard — and a REMOVE that vanishes
-        makes the net count too HIGH, which is the direction an operator disputes."""
+    def test_removals_land_as_well(self, factory: Any) -> None:
+        """Not only LOAD. The refusal was per-statement, so REMOVE was being dropped by the
+        same guard — and a REMOVE that vanishes makes the net count too HIGH, which is the
+        direction an operator disputes."""
         session_id = _session(factory, kind="UPLOAD", status="PROCESSING")
         committer = EventCommitter(factory, publisher=None)
         committer.commit(_draft(session_id, track=21))
         committer.commit(_draft(session_id, track=22))
         committer.commit(_draft(session_id, track=21, kind="REMOVE"))
-        committer.commit(_draft(session_id, track=31, kind="HUMAN"))
         row = _row(factory, session_id)
         assert (row.loaded_count, row.removed_count, row.net_count) == (2, 1, 1)
-        assert row.human_count == 1
 
 
 class TestSac50sProtectionIsStillThere:
@@ -185,37 +183,6 @@ class TestTheTwoStatusSetsAreDeliberatelyDifferent:
     def test_processing_counts_but_is_not_an_open_live_load(self) -> None:
         assert "PROCESSING" in COUNTABLE_SESSION_STATUSES
         assert "PROCESSING" not in OPEN_SESSION_STATUSES
-
-    def test_an_upload_in_progress_does_not_pin_the_live_category_selection(
-        self, factory: Any
-    ) -> None:
-        """The reason the sets are not merged.
-
-        `resolve_selection` looks for the open load whose choice is in force. If an upload
-        being analysed counted as that load, running an analysis would silently change what
-        the live cameras were counting — a worse fault than the one being fixed, and harder
-        to see.
-        """
-        from app.services.detection_settings import resolve_selection
-
-        area = None
-        with factory() as db:
-            area = LoadingArea(name=f"bay-{uuid4().hex[:8]}")
-            db.add(area)
-            db.commit()
-            area_id = int(area.id)
-        upload_id = _session(factory, kind="UPLOAD", status="PROCESSING")
-        with factory() as db:
-            db.execute(
-                sa.update(SessionRow)
-                .where(SessionRow.id == upload_id)
-                .values(detect_categories={"selected": ["sack"]})
-            )
-            db.commit()
-        with factory() as db:
-            selection = resolve_selection(db, area_id=area_id, camera_id=None)
-        # Everything, i.e. the default — NOT the upload's sack-only choice.
-        assert "human" in selection
 
 
 class TestThroughTheRealPipeline:

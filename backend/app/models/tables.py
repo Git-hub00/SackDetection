@@ -115,10 +115,6 @@ class Camera(Base):
     # hardware is far below the frames per second it sends (SAC-45). Nullable because
     # "not measured yet" and "measured as slow" must not read alike.
     analysis_fps: Mapped[float | None] = mapped_column(REAL, nullable=True)
-    # SAC-42. Which categories THIS camera detects. NULL means "not chosen" and falls
-    # through to counting everything — distinct from an explicit empty list, which means
-    # "count nothing" and is a decision somebody made.
-    detect_categories: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     # SAC-61 · FS-1402. Which SACK DETECTOR this camera runs. NULL = global `model.active`.
     #
     # A detector fine-tuned on one camera is sharper there and close to blind elsewhere,
@@ -128,9 +124,8 @@ class Camera(Base):
     # of them reappeared in the same place three seconds later, while the model fine-tuned
     # on that camera put **0%** there — and ran in ~54 ms against ~296 ms.
     #
-    # NULL rather than a copied-in default, for the same reason `detect_categories` is
-    # nullable: NULL follows the global setting when somebody changes it, a copied value
-    # freezes this camera against a decision that has moved on.
+    # NULL rather than a copied-in default: NULL follows the global setting when somebody
+    # changes it, a copied value freezes this camera against a decision that has moved on.
     detect_model: Mapped[str | None] = mapped_column(Text, nullable=True)
     probe: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     calibration: Mapped[dict | None] = mapped_column(JSONB, nullable=True)  # FS-103, versioned
@@ -192,30 +187,6 @@ class SessionRow(Base):
     net_count: Mapped[int] = mapped_column(
         Integer, Computed("loaded_count - removed_count", persisted=True)
     )
-    # SAC-41. One counter per operator-selectable category. NOT rolled into `net_count`
-    # or into any total: a person is not a unit of cargo, and a single "objects counted"
-    # figure would be a number nobody could act on.
-    #
-    # These count DISTINCT INDIVIDUALS SEEN, where loaded_count counts loading events.
-    # The difference is not cosmetic — a sack is counted when it settles on the bed,
-    # while a person is counted the first time they are tracked — so the two are labelled
-    # differently everywhere they are shown.
-    human_count: Mapped[int] = mapped_column(
-        Integer, nullable=False, default=0, server_default=text("0")
-    )
-    vehicle_count: Mapped[int] = mapped_column(
-        Integer, nullable=False, default=0, server_default=text("0")
-    )
-    animal_count: Mapped[int] = mapped_column(
-        Integer, nullable=False, default=0, server_default=text("0")
-    )
-    # SAC-42. What was chosen for THIS load, captured when it started.
-    #
-    # Not derived from the camera at read time. A completed load's counts have to be
-    # readable a month later, and "why does this load show no people?" is only answerable
-    # if what was being counted at the time travels on the row — a camera's current
-    # setting is not evidence about a load that finished before somebody changed it.
-    detect_categories: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     # Latest correction for display; the original AI counts above never change (BR-23).
     corrected_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
     model_version_id: Mapped[int | None] = mapped_column(
@@ -328,9 +299,9 @@ class SessionCameraCount(Base):
     # question the whole table exists to answer.
     camera_id: Mapped[int] = mapped_column(ForeignKey("cameras.id"), nullable=False)
     # This camera's own +1s and -1s, on the same meanings FS-301 gives the session
-    # counters. NOT NULL DEFAULT 0 rather than nullable, for the reason SAC-41's category
-    # counters are: a camera that is counting and has seen nothing has counted zero, and a
-    # blank in that position would read as a number that went missing.
+    # counters. NOT NULL DEFAULT 0 rather than nullable: a camera that is counting and has
+    # seen nothing has counted zero, and a blank in that position would read as a number
+    # that went missing.
     loaded_count: Mapped[int] = mapped_column(
         Integer, nullable=False, default=0, server_default=text("0")
     )

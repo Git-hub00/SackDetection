@@ -322,23 +322,6 @@ def test_the_busiest_point_is_the_one_with_the_most_loads_and_is_null_when_there
     assert today["busiest_area"] == {"id": busy, "name": busy_name, "loads": 3}
 
 
-def test_people_seen_today_is_reported_and_never_joined_to_the_sack_total(
-    client: Any, factory: Any, zone: ZoneInfo
-) -> None:
-    """SAC-41. A person is not a unit of cargo."""
-    with factory() as db:
-        area_id = _area(db)
-        camera_id = _camera(db, area_id)
-        load_id = _load(db, area_id, _midday(zone))
-
-    sacks = _count(factory, load_id, camera_id, 12)
-    people = _count(factory, load_id, camera_id, 4, event_type="HUMAN", first_track=700)
-
-    today = client.get("/api/dashboard/today").json()
-    assert today["people_today"] == people
-    assert today["sacks_today"] == sacks, "the people did not land in the sack total"
-
-
 def test_an_upload_analysis_is_not_a_load_at_a_loading_point(
     client: Any, factory: Any, zone: ZoneInfo
 ) -> None:

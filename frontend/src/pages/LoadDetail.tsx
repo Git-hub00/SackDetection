@@ -462,7 +462,6 @@ export function LoadDetail() {
                   'Final count',
                   <span className="num strong-num" key="f">{nfmt(count)}</span>,
                 ],
-                ['People seen', <span className="num" key="h">{nfmt(detail.human_count)}</span>],
                 ['Started by', startedBy(detail.mode)],
                 // The cameras that counted this load, where that is recorded; otherwise the
                 // camera counting at this point now. Named rather than left off: "which

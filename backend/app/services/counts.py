@@ -56,17 +56,11 @@ from app.models import Camera, CountEvent, SessionCameraCount, SessionRow
 
 #: Sack event type → the `session_camera_counts` column it increments.
 #:
-#: A deliberate copy of the two sack entries in `events.COUNTER_COLUMN` rather than an
-#: import of it: `events` imports THIS module to do the per-camera write, so importing it
-#: back would be a cycle. `test_load_counts.py` asserts the two mappings agree on both
-#: keys, so a rename in either place fails a test instead of silently leaving the
-#: per-camera tally frozen while the session counter climbs.
-#:
-#: HUMAN/VEHICLE/ANIMAL are absent on purpose. They are one-per-individual presence
-#: events (SAC-41), not sack movements, and a per-camera row created by one of them would
-#: be a camera that "counted" with a tally of zero — which would then make a
-#: single-counting-camera load look like a two-camera cross-check and put a fabricated
-#: agreement on the screen.
+#: A deliberate copy of `events.COUNTER_COLUMN` rather than an import of it: `events`
+#: imports THIS module to do the per-camera write, so importing it back would be a cycle.
+#: `test_load_counts.py` asserts the two mappings agree, so a rename in either place fails
+#: a test instead of silently leaving the per-camera tally frozen while the session counter
+#: climbs.
 SACK_EVENT_COLUMN: dict[str, str] = {"LOAD": "loaded_count", "REMOVE": "removed_count"}
 
 #: The UNIQUE that makes the per-camera write an upsert rather than a race. Named rather

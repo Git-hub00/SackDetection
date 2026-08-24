@@ -20,18 +20,11 @@ export const camerasAt = (cameras: Camera[], areaId: number): Camera[] =>
   cameras.filter((camera) => camera.area_id === areaId)
 
 /**
- * The cameras that contribute a sack count at this loading point.
- *
- * Both conditions matter: the camera is marked as counting sacks here AND sacks are among
- * the things it is watching. A camera flagged to count with the Sacks tick removed counts
- * nothing, and showing it as a counting camera would explain a load of zero as a mystery.
+ * The cameras that contribute a sack count at this loading point: the ones marked as
+ * counting sacks here.
  */
 export const countingCams = (cameras: Camera[], areaId: number): Camera[] =>
-  camerasAt(cameras, areaId).filter(
-    (camera) =>
-      camera.counts_sacks &&
-      (camera.detect_categories === null || camera.detect_categories.includes('sack')),
-  )
+  camerasAt(cameras, areaId).filter((camera) => camera.counts_sacks)
 
 /** Whose picture stands for this loading point: a counting camera, else any camera. */
 export const mainCam = (cameras: Camera[], areaId: number): Camera | undefined =>

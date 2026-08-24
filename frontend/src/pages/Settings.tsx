@@ -3,35 +3,27 @@
  *
  * Packed into two columns so a short card never leaves a tall empty gap beside it.
  *
- * "What each camera counts" is the same setting as the ticks on a camera's own screen, seen
- * whole. It is here because "is anything switched off somewhere I have forgotten about" is
- * not a question anybody can answer four screens at a time — and editing here edits the
- * camera, so there is still only one stored value.
- *
  * "Where the count is cross-checked" answers the question the two-camera count raises:
  * where am I getting a second opinion, and where am I trusting one camera on its own. It
  * cannot be read off the camera list, which is sorted by camera rather than by place.
  */
 
 import { useState } from 'react'
-import { useNavigate } from 'react-router-dom'
 import { api, ApiError, type Area } from '../api/client'
 import { AddPointDialog } from '../components/SetupDialogs'
 import { useToast } from '../components/Toast'
 import { Btn, Card, CardBody, CardHead, EmptyBecause, Note, Pill, Toggle } from '../components/ui'
-import { CATEGORIES, watching } from '../categories'
 import { plural } from '../format'
 import { useFetch } from '../hooks/useFetch'
 import { useSite } from '../site/SiteProvider'
 import { useLive } from '../ws/LiveContext'
-import { camerasAt, countingCams, pointName } from '../yard'
+import { camerasAt, countingCams } from '../yard'
 
 /** The choices offered for how long a load's video is kept. Counts are kept for good. */
 const KEEP_DAYS = [7, 14, 30, 60, 90]
 
 export function Settings() {
   const { resyncKey } = useLive()
-  const navigate = useNavigate()
   const toast = useToast()
   const { site, error: siteError, save } = useSite()
   const areas = useFetch(() => api.areas(), [resyncKey])
@@ -192,85 +184,6 @@ export function Settings() {
                   can always start one by hand from a camera.
                 </div>
               </Toggle>
-            )}
-          </CardBody>
-        </Card>
-
-        <Card>
-          <CardHead title="What each camera counts" />
-          <CardBody>
-            {allCameras.length === 0 ? (
-              <EmptyBecause
-                error={cameras.error}
-                known={cameras.data !== null}
-                subject="The cameras"
-                empty="No cameras yet."
-              />
-            ) : (
-              allCameras.map((camera) => {
-                const chosen = watching(camera.detect_categories)
-                return (
-                  <div key={camera.id} style={{ padding: '9px 0' }} className="ruled">
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--s3)' }}>
-                      <div style={{ flex: 1 }}>
-                        <b>{camera.name}</b>
-                        <div className="sub">
-                          {pointName(allAreas, camera.area_id)}
-                          {camera.counts_sacks ? ' · counts the sacks here' : ' · second view'}
-                        </div>
-                      </div>
-                      <Btn size="sm" variant="ghost" onClick={() => navigate(`/cameras/${camera.id}`)}>
-                        Open
-                      </Btn>
-                    </div>
-                    <div
-                      style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 6 }}
-                    >
-                      {CATEGORIES.map((category) => {
-                        const on = chosen.includes(category.key)
-                        return (
-                          <button
-                            type="button"
-                            key={category.key}
-                            className={`pill ${on ? 'pill--live' : 'pill--off'}`}
-                            style={{
-                              cursor: 'pointer',
-                              border: `1px solid ${on ? 'var(--success)' : 'var(--border)'}`,
-                            }}
-                            title={
-                              on
-                                ? `Counted — click to stop counting ${category.label.toLowerCase()} here`
-                                : `Not counted — click to start counting ${category.label.toLowerCase()} here`
-                            }
-                            disabled={busy}
-                            onClick={() =>
-                              void write(
-                                `${category.label} could not be changed on ${camera.name}`,
-                                async () => {
-                                  await api.updateCamera(camera.id, {
-                                    detect_categories: on
-                                      ? chosen.filter((k) => k !== category.key)
-                                      : [...chosen, category.key],
-                                  })
-                                  cameras.reload()
-                                },
-                                `${category.label} ${on ? 'will not be counted' : 'will be counted'} on ${camera.name}`,
-                              )
-                            }
-                          >
-                            {category.label}
-                          </button>
-                        )
-                      })}
-                      {chosen.length === 0 && (
-                        <span className="sub">
-                          nothing ticked — no load can start on this camera
-                        </span>
-                      )}
-                    </div>
-                  </div>
-                )
-              })
             )}
           </CardBody>
         </Card>

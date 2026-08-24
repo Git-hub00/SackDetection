@@ -7,7 +7,6 @@
  */
 
 import { describe, expect, it } from 'vitest'
-import { ALL_KEYS, watching, watchingWords, watchingWordsFor } from '../categories'
 import {
   addMins,
   dayIndex,
@@ -196,29 +195,6 @@ describe('how a load is referred to', () => {
   })
 })
 
-describe('what is being counted', () => {
-  it('treats never-configured as all four, and empty as nothing', () => {
-    // The two are opposite claims and must not collapse into each other.
-    expect(watching(null)).toEqual(ALL_KEYS)
-    expect(watching([])).toEqual([])
-    expect(watchingWords(null)).toBe('Sacks, People, Trucks, Animals')
-    expect(watchingWords([])).toBe('nothing ticked')
-  })
-
-  it('uses the yard’s words, not the API’s', () => {
-    expect(watchingWords(['sack', 'human', 'vehicle', 'animal'])).toBe(
-      'Sacks, People, Trucks, Animals',
-    )
-  })
-
-  it('prefers the load’s own selection over the camera’s', () => {
-    // The camera's is a standing preference; the load's is what was actually being counted
-    // while that truck was filled.
-    expect(watchingWordsFor(['sack'], ['sack', 'human'])).toBe('Sacks')
-    expect(watchingWordsFor(null, ['sack', 'human'])).toBe('Sacks, People')
-  })
-})
-
 describe('the mill and its cameras', () => {
   const cams = [
     camera({ id: 1, area_id: 1, counts_sacks: true }),
@@ -231,11 +207,6 @@ describe('the mill and its cameras', () => {
     // More than one is the cross-check, so this is a list.
     expect(countingCams(cams, 1).map((c) => c.id)).toEqual([1, 2])
     expect(countingCams(cams, 2).map((c) => c.id)).toEqual([4])
-  })
-
-  it('leaves out a camera whose Sacks tick is off', () => {
-    const off = [camera({ id: 1, counts_sacks: true, detect_categories: ['human'] })]
-    expect(countingCams(off, 1)).toEqual([])
   })
 
   it('picks the picture for a point, and only a reachable one to watch', () => {

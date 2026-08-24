@@ -29,16 +29,6 @@ export interface SessionSummary {
   loaded_count: number
   removed_count: number
   net_count: number
-  /** SAC-41 per-category totals. These count DISTINCT INDIVIDUALS SEEN, where
-   *  `loaded_count` counts loading events — a different question, so they are never
-   *  added to it or to each other. The UI says "seen" for exactly that reason. */
-  human_count: number
-  vehicle_count: number
-  animal_count: number
-  /** SAC-42. What was being counted during THIS load — on the row, so a completed load
-   *  still explains its own zeros after somebody changes a camera's settings. `null` means
-   *  the load did not pin a choice and followed the cameras. */
-  detect_categories: string[] | null
   corrected_net: number | null
   started_at: string | null
   ended_at: string | null
@@ -308,10 +298,6 @@ export interface Camera {
   calibration: Record<string, unknown> | null
   recording_policy: string
   recording_retention_days: number | null
-  /** SAC-42. Which categories this camera detects. `null` means never configured — it is
-   *  counting everything — and is deliberately different from `[]`, which is an operator
-   *  having chosen to count nothing. The screen has to tell those apart. */
-  detect_categories: string[] | null
   /** SAC-61. Which sack detector this camera runs. `null` means "the global default",
    *  and that is different from a copied-in path: a null follows `model.active` when
    *  somebody changes it, a stored path freezes this camera against a decision that has
@@ -402,7 +388,6 @@ export interface DashboardToday {
   sacks_today: number
   loads_finished: number
   loads_running: number
-  people_today: number
   busiest_area: { id: number; name: string; loads: number } | null
   /** Seven entries, oldest first, today last. */
   week: { day: string; sacks: number }[]
@@ -658,7 +643,6 @@ export const api = {
     /** NOT in contract §3, which only adds these to the response. Reported. */
     kind?: CameraKind
     counts_sacks?: boolean
-    detect_categories?: string[]
   }) => request<Camera>('/api/cameras', { method: 'POST', body: JSON.stringify(body) }),
   /**
    * Change one or more of a camera's settings.
@@ -675,7 +659,6 @@ export const api = {
         | 'name'
         | 'stream_url'
         | 'is_primary'
-        | 'detect_categories'
         | 'detect_model'
         /** `counts_sacks` is written from the camera screen's toggle and from Settings.
          *  NOT in contract §3 — reported to the orchestrator. */
@@ -694,15 +677,10 @@ export const api = {
   sessions: (filters: Record<string, unknown> = {}) =>
     request<Paged<SessionSummary>>(`/api/sessions${query(filters)}`),
   session: (id: number) => request<SessionDetail>(`/api/sessions/${id}`),
-  // `detect_categories` omitted rather than sent as null when the operator did not
-  // choose: omitted means "follow the cameras, including if they change", which is a
-  // different and better default than freezing today's settings onto the load.
-  startSession: (area_id: number, detect_categories?: string[]) =>
+  startSession: (area_id: number) =>
     request<SessionSummary>('/api/sessions/start', {
       method: 'POST',
-      body: JSON.stringify(
-        detect_categories === undefined ? { area_id } : { area_id, detect_categories },
-      ),
+      body: JSON.stringify({ area_id }),
     }),
   endSession: (id: number) =>
     request<SessionSummary>(`/api/sessions/${id}/end`, { method: 'POST' }),
@@ -772,15 +750,12 @@ export const api = {
   /**
    * Start a load by hand at this loading point.
    *
-   * `detect_categories` is omitted rather than sent as null when the operator did not
-   * change the ticks: omitted means "follow the cameras, including if they change",
-   * which is a different and better default than freezing today's settings onto the
-   * load. 409 when a load is already open here.
+   * 409 when a load is already open here.
    */
-  startLoadAt: (areaId: number, detect_categories?: string[]) =>
+  startLoadAt: (areaId: number) =>
     request<SessionDetail>(`/api/areas/${areaId}/loads`, {
       method: 'POST',
-      body: JSON.stringify(detect_categories === undefined ? {} : { detect_categories }),
+      body: JSON.stringify({}),
     }),
 
   /**
@@ -873,13 +848,7 @@ export type LiveMessage =
        *  cameras count into one load. */
       loaded: number
       removed: number
-      // Every total, on every message. The screen advances its figures from this, so a
-      // payload carrying only the sack pair would leave People frozen until a reload —
-      // right in the database and stale on the screen.
-      human_count: number
-      vehicle_count: number
-      animal_count: number
-      event: 'LOAD' | 'REMOVE' | 'HUMAN' | 'VEHICLE' | 'ANIMAL'
+      event: 'LOAD' | 'REMOVE'
       ts: string
     }
   | { t: 'session'; session_id: number; status: SessionStatus }

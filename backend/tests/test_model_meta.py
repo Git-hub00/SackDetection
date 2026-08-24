@@ -19,7 +19,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from app.vision.detect import COCO_CONTEXT_MAP, CompositeDetector, postprocess_yolo
+from app.vision.detect import YoloOnnxDetector, postprocess_yolo
 from app.vision.model_meta import (
     DEFAULT_CLASSES,
     DEFAULT_INPUT_SIZE,
@@ -256,51 +256,23 @@ class TestTheShippedDefault:
 class TestBuildCountingDetector:
     """SAC-40: one place builds the detector both workers run.
 
-    The camera worker and the upload worker each had their own copy of these three
-    steps. FS-804 requires an upload to be analysed by the same model version as the
-    live session it is compared against — and "same version" has to mean the same
-    decoding and the same set of classes, or the comparison is between two different
-    systems that happen to share a filename.
+    The camera worker and the upload worker each had their own copy of these steps.
+    FS-804 requires an upload to be analysed by the same model version as the live session
+    it is compared against — and "same version" has to mean the same decoding and the same
+    set of classes, or the comparison is between two different systems that happen to share
+    a filename.
     """
 
     @staticmethod
-    def _settings(active: str, context: str = "", confidence: float = 0.45):
-        return SimpleNamespace(
-            model=SimpleNamespace(active=active, context=context, context_confidence=confidence)
-        )
+    def _settings(active: str):
+        return SimpleNamespace(model=SimpleNamespace(active=active))
 
-    def test_the_context_model_is_attached_when_configured(self, tmp_path: Path) -> None:
-        primary = write(tmp_path, {"layout": "yolov5", "classes": {"0": "sack"}})
-        context = tmp_path / "coco.onnx"
-        context.write_bytes(b"x")
-        built = build_counting_detector(self._settings(str(primary), str(context)))
-        # Asserted on behaviour, not on the object graph: the composite has to still
-        # report the COUNTING model's version, because that string is what a session
-        # row claims produced its numbers.
-        assert built.model_version_name == primary.stem
-        assert isinstance(built, CompositeDetector)
-        assert built._context is not None
-        assert built._context.class_map == dict(COCO_CONTEXT_MAP)
-        assert built._context.min_confidence == 0.45
-
-    def test_no_context_configured_is_the_primary_alone(self, tmp_path: Path) -> None:
+    def test_the_v1_detector_is_the_mill_model_alone(self, tmp_path: Path) -> None:
         primary = write(tmp_path, {"layout": "yolov5", "classes": {"0": "sack"}})
         built = build_counting_detector(self._settings(str(primary)))
-        assert built._context is None
-        assert built.model_version_name == primary.stem
-
-    def test_a_missing_context_model_does_not_stop_the_worker(self, tmp_path: Path) -> None:
-        """The counting model is essential; the context model is decoration.
-
-        A worker that refused to start because the extra model was missing would
-        trade a complete outage for a cosmetic regression. It is logged instead —
-        and the sacks keep being counted.
-        """
-        primary = write(tmp_path, {"layout": "yolov5", "classes": {"0": "sack"}})
-        built = build_counting_detector(
-            self._settings(str(primary), str(tmp_path / "not-there.onnx"))
-        )
-        assert built._context is None
+        # The bare mill detector, reporting its own version — the string a session row
+        # claims produced its numbers.
+        assert isinstance(built, YoloOnnxDetector)
         assert built.model_version_name == primary.stem
 
     def test_a_missing_counting_model_still_refuses_to_start(self, tmp_path: Path) -> None:

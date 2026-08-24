@@ -28,7 +28,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Literal, Protocol
 
-from app.vision.geometry import BBox, Box, center, iou, overlap_area, width_fraction
+from app.vision.geometry import BBox, Box, Point, center, iou, overlap_area, width_fraction
 
 # Track states (FSD FS-301 table; LOST_* per FS-302).
 OUTSIDE = "OUTSIDE"
@@ -192,6 +192,12 @@ class FsmParams:
             ghost_footprint_iou=fsm.ghost_footprint_iou,
             exit_continuity_iou=fsm.exit_continuity_iou,
             max_sack_bed_width_frac=pipeline.max_sack_bed_width_frac,
+            # Optional so a config predating the moving-only rule keeps the shipped default
+            # rather than failing to load.
+            min_load_travel_frac=getattr(fsm, "min_load_travel_frac", cls.min_load_travel_frac),
+            min_travel_continuity_iou=getattr(
+                fsm, "min_travel_continuity_iou", cls.min_travel_continuity_iou
+            ),
         )
 
     t_confirm_in_s: float = 1.5
@@ -348,6 +354,42 @@ class FsmParams:
     #: the two paths the product ships.
     max_sack_bed_width_frac: float = 0.80
 
+    #: Moving-only rule (owner request: count sacks being LOADED, not sacks already at
+    #: rest on the bed). Before a +1, a sack that was never seen clear of a vehicle zone
+    #: (`seen_outside` False) must have travelled at least this fraction of its OWN width
+    #: from where it was first seen. A pre-existing stack or a sack placed before the camera
+    #: saw it sits still — its `max_travel` stays at detector-jitter size — while a sack
+    #: carried onto the truck crosses several times its width, so 0.5 (half a sack width)
+    #: sits well clear of jitter and well below any real load's travel.
+    #:
+    #: WHERE IT APPLIES. The gate is on `seen_outside`, not on the calibration mode. It
+    #: applies to ANY track never observed clear of a vehicle zone: most obviously under a
+    #: fixed-bed calibration, where the zone is the whole frame and nothing is ever
+    #: "outside", but also to a sack whose FIRST detection on a normal vehicle-derived
+    #: camera is already inside the bed (an occluded approach). A load approaching a normal
+    #: bed from outside is `seen_outside=True` before it lands and is UNAFFECTED — that is
+    #: the common path and it counts exactly as before.
+    #:
+    #: KNOWN TRADEOFF (undercount direction, which is the invisible one). A genuine load
+    #: whose only detections are already at rest inside a zone — tossed in and first seen
+    #: after it stopped, or seen only through a gap once settled — has `max_travel ≈ 0` and
+    #: is NOT counted. That is inherent to "count only moving sacks": a sack only ever seen
+    #: at rest is indistinguishable from a pre-existing pile sack, and the owner's rule
+    #: chooses not to count it. 0 disables the rule (every dwelling sack counts, the
+    #: pre-SAC behaviour), which is why it is a tunable and not a literal.
+    min_load_travel_frac: float = 0.5
+    #: The moving-only rule feeds on `max_travel`, an all-time maximum of displacement from
+    #: the origin. A single frame whose box does not overlap its own previous frame at all
+    #: is a tracker identity jump (a live id landing on a different object — IoU 0.0, exactly
+    #: what `exit_continuity_iou` documents), NOT the sack moving, and crediting it would arm
+    #: the guard permanently and let an at-rest sack count. So a travel update is taken only
+    #: when the box overlaps its predecessor by at least this much. 0.01 is "the boxes must
+    #: overlap at all", the same bar `exit_continuity_iou` uses and for the same measured
+    #: reason (real motion is a few px a frame, IoU 0.8+; identity jumps sit at exactly 0.0).
+    #: It is a SEPARATE knob from `exit_continuity_iou` so that raising the exit threshold on
+    #: jumpy footage cannot silently under-credit fast-but-real travel. 0 disables the gate.
+    min_travel_continuity_iou: float = 0.01
+
 
 @dataclass
 class _Track:
@@ -380,6 +422,15 @@ class _Track:
     #: CROSSING exactly like the sack that just arrived, so "is it inside now" cannot
     #: separate them — "did we watch it get there" can.
     seen_outside: bool = False
+    #: The centroid this track was first seen at, and the greatest distance (px) it has
+    #: since moved from it. Together they answer "did this sack actually move, or is it at
+    #: rest" — the moving-only rule (`min_load_travel_frac`). A sack that only ever sat
+    #: still in the bed (a pre-existing stack, or one placed before the camera saw it) keeps
+    #: `max_travel` at detector-jitter size; a sack carried onto the truck travels several
+    #: times its own width. Distance from the FIRST sighting, not frame-to-frame, so jitter
+    #: cannot accumulate into false movement.
+    origin_center: Point | None = None
+    max_travel: float = 0.0
     committed: set[tuple[str, str]] = field(default_factory=set)  # (vehicle, kind) — FS-304
 
 
@@ -592,6 +643,35 @@ class CountingFsm:
             # tracker has just vouched for this identity again, and the evidence bar for
             # a −1 after that is a fresh, full `t_confirm_out_s` of being outside.
             track.exit_unverified = False
+
+        # Movement, updated BEFORE the state dispatch so `_advance_entry` sees this frame's
+        # travel when it decides whether to count. Distance from the FIRST sighting (not the
+        # previous frame) so a stationary box's detector jitter cannot accumulate into false
+        # movement — the moving-only rule reads `max_travel` at commit time.
+        #
+        # `max_travel` is an all-time MAX, so it must be fed only by REAL motion: a single
+        # frame where this id's box teleports (the tracker's re-identification branch putting
+        # a live id onto a different object — IoU 0.0 with its own previous frame, the exact
+        # jump `exit_continuity_iou` documents at t=41.26 on clip 1) would otherwise arm the
+        # guard forever, and a sack that only ever sat still would then dwell and count — the
+        # very +1 the moving-only rule exists to remove. So a frame whose box does not overlap
+        # its own previous frame at all is not credited as travel. Displacement is measured
+        # from the origin, not summed per-frame, so one continuous frame at the far position
+        # still credits the whole distance — a genuinely moving sack loses nothing, only a
+        # teleport-and-return is rejected. `min_travel_continuity_iou` (0.01 = "the boxes must
+        # overlap at all", the same bar as `exit_continuity_iou`) is its own knob so raising
+        # the exit threshold on jumpy footage cannot silently under-credit fast real motion;
+        # 0 disables the gate (every frame credited, the pre-fix behaviour).
+        here = center(obs.bbox)
+        if track.origin_center is None:
+            track.origin_center = here
+        elif (
+            self.params.min_travel_continuity_iou <= 0.0
+            or iou(obs.bbox, track.last_bbox) >= self.params.min_travel_continuity_iou
+        ):
+            dx = here[0] - track.origin_center[0]
+            dy = here[1] - track.origin_center[1]
+            track.max_travel = max(track.max_travel, (dx * dx + dy * dy) ** 0.5)
 
         # Only elapsed time up to max_dwell_credit_s counts toward a dwell: a
         # detection gap is an absence, and an absence is not presence.
@@ -918,6 +998,21 @@ class CountingFsm:
                 track.low_conf_alerted = True
             track.dwell = 0.0  # retry when confidence recovers
             return
+
+        # Moving-only rule (owner: count sacks being LOADED, not sacks at rest). A sack
+        # counts only if we watched it arrive from clear of every vehicle zone
+        # (`seen_outside`, the FS-404 signal) OR it has visibly travelled at least
+        # `min_load_travel_frac` of its own width. A box that only ever sat still on the bed
+        # — a pre-existing stack, or one placed before the camera ever saw it — is at rest,
+        # not a load being placed, and is held in INSIDE_PENDING without a count. Deliberately
+        # NOT resetting the dwell: the instant such a sack does move past the threshold it
+        # commits, having already earned its presence time. Measured against the sack's OWN
+        # width so it is scale-independent; skipped entirely when the fraction is 0 (disabled).
+        min_frac = self.params.min_load_travel_frac
+        if min_frac > 0.0 and not track.seen_outside:
+            sack_width = max(0.0, obs.bbox[2] - obs.bbox[0])
+            if track.max_travel < min_frac * sack_width:
+                return
 
         vehicle_key, tie_break_used = self._attribute(track, obs, containing)
         track.state = COUNTED_INSIDE

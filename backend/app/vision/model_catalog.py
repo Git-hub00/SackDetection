@@ -26,11 +26,10 @@ malformed sidecar, an unknown layout, a `role` this build does not know — each
 puts a `problem` on the entry. Omitting it would leave an operator who has just installed
 a model staring at a list that does not contain it, with nothing anywhere saying why.
 
-**The context model is never offered as a counting detector.** COCO class 0 is `person`.
-A camera pointed at a COCO export would count workers as sacks, at plausible confidence,
-with "sack" drawn on every box — wrong, and invisible on any screen that shows only the
-total. Two independent guards keep it out: the `role` in its sidecar, and the path
-configured as `model.context`.
+**A COCO context export is never offered as a counting detector.** COCO class 0 is
+`person`. A camera pointed at such an export would count workers as sacks, at plausible
+confidence, with "sack" drawn on every box — wrong, and invisible on any screen that shows
+only the total. The `role: context` in its sidecar keeps it out of this list.
 """
 
 from __future__ import annotations
@@ -192,17 +191,11 @@ def available_detectors(settings: Settings) -> list[DetectorChoice]:
     question asked before "what else is there".
     """
     default_path = (settings.model.active or "").strip()
-    context_path = (getattr(settings.model, "context", "") or "").strip()
     if not SHIPPED_MODELS.is_dir():
         return []
 
     out: list[DetectorChoice] = []
     for weights in sorted(SHIPPED_MODELS.glob("*.onnx")):
-        if context_path and _relative(weights) == context_path:
-            # Guard one of two: this install's own context model, whatever its sidecar
-            # says. Belt and braces is deliberate here — the cost of a wrong entry in
-            # this list is a camera counting people as sacks.
-            continue
         meta: ModelMeta | None
         problem: str | None
         try:
@@ -211,7 +204,10 @@ def available_detectors(settings: Settings) -> list[DetectorChoice]:
             meta, problem = None, str(exc)
         else:
             if meta.role != ROLE_COUNTING:
-                continue  # Guard two: the file says it is not for counting.
+                # The file's own sidecar says it is not for counting. The cost of a wrong
+                # entry in this list is a camera counting people as sacks, so a COCO
+                # context export (`role: context`) is kept out here.
+                continue
             problem = None
         out.append(_describe(weights, default_path, meta, problem))
     out.sort(key=lambda c: (not c.is_default, c.name))

@@ -133,7 +133,6 @@ def session_with_counts(factory: Any) -> int:
             ended_at=AT + timedelta(minutes=9),
             loaded_count=3,
             removed_count=1,
-            detect_categories={"selected": ["sack", "human"]},
         )
         db.add(row)
         db.flush()
@@ -197,9 +196,6 @@ class TestWhatIsInTheZip:
             "removed": 1,
             "net": 2,
             "corrected": None,
-            "human_seen": 0,
-            "vehicle_seen": 0,
-            "animal_seen": 0,
             "events_in_log": 4,
             "per_camera": [],
             "consolidated": None,
@@ -219,10 +215,8 @@ class TestWhatIsInTheZip:
             "caveats"
         ]
 
-        assert caveats["detect_categories"] == {"selected": ["sack", "human"]}
         assert caveats["counts_are_derived_from"] == "events.csv"
         assert caveats["sack_counts_are_loading_events"] is True
-        assert caveats["presence_counts_are_distinct_individuals_seen"] is True
 
     def test_the_event_log_matches_the_counters(
         self, factory: Any, session_with_counts: int, tmp_path: Any

@@ -118,6 +118,19 @@ fsm:
   # Measured on real mill footage: without it one stationary sack in the stacked
   # wall behind the bed was counted three times in 148 s. 0 disables the check.
   ghost_footprint_iou: 0.5
+  # Moving-only rule (owner: count sacks being LOADED, not sacks at rest). A sack never
+  # seen clear of a vehicle zone must travel at least this fraction of its OWN width from
+  # where it was first seen before it counts; a pre-existing stack or a sack placed before
+  # the camera saw it sits still and is not counted. 0.5 = half a sack width, well clear of
+  # detector jitter and well below any real load's travel. 0 disables the rule.
+  min_load_travel_frac: 0.5
+  # How much a box must overlap its own previous frame for that frame to be credited as
+  # travel toward min_load_travel_frac. A single tracker identity jump (a live id landing on
+  # a different object, IoU 0 with its last box) is not the sack moving, and crediting it
+  # would arm the rule forever and let an at-rest sack count. 0.01 = "the boxes must overlap
+  # at all", the same bar as exit_continuity_iou. A separate knob so raising exit_continuity
+  # on jumpy footage cannot silently under-credit fast-but-real travel. 0 disables the gate.
+  min_travel_continuity_iou: 0.01
 
 tracker:
   min_iou: 0.2                  # association floor
@@ -216,53 +229,6 @@ model:
   # decision that hides the warning without validating anything. The real verdict
   # stays visible on Settings and in GET /api/system/settings either way.
   banner: true
-  # SAC-40/43. A second, general-purpose detector run BESIDE the mill model so the video
-  # also shows people, vehicles and animals, each with its own counter. It never touches
-  # the sack count: the trackers consume only `sack` and `vehicle`, so a context class
-  # cannot reach one.
-  #
-  # **yolov8m, chosen by measurement on this site's own clip** (81 frames, 352x288):
-  #
-  #             people found      lorry found        false animals   ms/frame*
-  #   yolov8n   4  (top 0.72)     0  — none at all   32 (top 0.59)   137
-  #   yolov8s   40 (top 0.84)     12 (top 0.30)      47 (top 0.69)   274
-  #   yolov8m   55 (top 0.82)     59 (top 0.55)      24 (top 0.53)   408
-  #
-  #   * on the build host. MEASURED ON THE DEPLOYMENT VM after it was resized to 16 vCPU
-  #     (Standard_D16as_v5), inside the api container, on a 1280x720 frame:
-  #       sack model alone   275 ms/frame  -> 3.6 fps ceiling
-  #       sack + yolov8m     470 ms/frame  -> 2.1 fps ceiling
-  #     The earlier estimate of ~1.2 s/frame for yolov8m there was extrapolated from a
-  #     4-vCPU host and was badly wrong; ONNX Runtime scales well across cores on this
-  #     model. Numbers measured beat numbers projected, which is why these replace them.
-  #
-  # yolov8n cannot see a lorry AT ALL on this camera, so shipping it while an operator has
-  # a Vehicles checkbox would be shipping a counter that never moves. yolov8m also finds
-  # 6.5x more people and, usefully, FEWER false animals.
-  #
-  # **The cost is real and is not hidden**, but it is smaller than first estimated: on the
-  # 16-vCPU VM the context model adds 195 ms to a 275 ms frame, so ticking all four
-  # categories costs about 40% of the rate rather than the 3x first projected. The SAC-45
-  # banner still fires below 4 fps and will stay up. Unticking the context categories skips
-  # this model entirely; unticking Sacks skips the mill model instead. That is the point of
-  # the checkboxes being per camera.
-  #
-  # There is NO accuracy-for-speed trade available by shrinking the model. Measured over the
-  # same 60 seconds of the clip at 2.0 / 1.0 / 0.5 fps, yolov8m counted 4/3/1 people and
-  # 2/1/0 vehicles; yolov8n counted NOTHING at any of them. Its handful of per-frame
-  # detections are scattered, and a count needs three CONSECUTIVE frames above the floor.
-  #
-  # So: to get frame rate back, UNTICK CATEGORIES — do not switch to yolov8n, which spends
-  # 137 ms a frame to count nothing. `""` switches context detection off completely and is
-  # the honest way to say "sacks only" in config rather than per camera.
-  context: models/coco-context-yolov8m.onnx
-  # The MODEL-level floor only: below this a box is not worth carrying at all. What reaches
-  # the screen is decided per class by CONTEXT_MIN_CONFIDENCE in detect.py, because the
-  # classes are not equally trustworthy here — measured over those same 81 frames, people
-  # scored up to 0.82 with no large false boxes, while every one of 24 animal detections was
-  # cargo or a person in dark clothing. Keep this equal to the LOWEST per-class floor there
-  # (currently 0.40); raise it and you silently raise the floor for people too.
-  context_confidence: 0.40
   # FS-201. The V2 PRIMARY detector: Ultralytics YOLOE open-vocabulary segmentation, one
   # model for both sack and vehicle. It replaces the trained-ONNX + COCO-context pair on
   # the default path; `active` above is now ONLY the automatic startup fallback, used when

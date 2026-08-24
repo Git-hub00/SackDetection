@@ -219,10 +219,8 @@ class TestTheDetectorListing:
 # ── 2 & 3. The stored value reaches both workers ───────────────────────────
 
 
-def _settings(tmp_path: Path, default: Path, *, context: str = "") -> Any:
-    return SimpleNamespace(
-        model=SimpleNamespace(active=str(default), context=context, context_confidence=0.45)
-    )
+def _settings(tmp_path: Path, default: Path) -> Any:
+    return SimpleNamespace(model=SimpleNamespace(active=str(default)))
 
 
 def _weights(tmp_path: Path, name: str) -> Path:

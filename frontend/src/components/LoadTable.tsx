@@ -66,11 +66,9 @@ export function LoadTable({
             <th>When</th>
             <th>How long</th>
             <th className="r">Sacks</th>
-            {/* No People column. Removed at the product owner's request: on real data it was
-                0 in every row, so it spent a column of a table people read at a distance
-                saying nothing. The figure itself is not deleted — `human_count` is still
-                counted, still stored, and still shown on the load's own screen, where a
-                reader has come looking for detail rather than scanning. */}
+            {/* No People column: the multi-category count (people/vehicles/animals) has been
+                removed from the product — the UI counts sacks only. The trailing unlabelled
+                column carries the Finished/Counting pill. */}
             <th />
           </tr>
         </thead>

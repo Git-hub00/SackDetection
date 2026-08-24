@@ -17,28 +17,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, model_validator
-
-
-def _selection_list(value: object) -> object:
-    """`{"selected": [...]}` in the database, a plain list on the wire (SAC-42).
-
-    The column keeps the dict shape `system_state` uses, so one `parse_selection` reads
-    every layer and there is no second storage format to keep in step. The API exposes a
-    list because that is what a client wants, and this converts between them ONCE rather
-    than at each of the four fields that carry a selection.
-
-    `None` passes through untouched, and that matters: it means "not chosen", which is a
-    different thing from `[]` ("count nothing") everywhere this value is read.
-    """
-    if isinstance(value, dict):
-        selected = value.get("selected")
-        return selected if isinstance(selected, list) else []
-    return value
-
-
-#: A stored selection, as the wire sees it.
-SelectionList = Annotated[list[str] | None, BeforeValidator(_selection_list)]
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 Severity = Literal["red", "orange"]
 SessionStatus = Literal["ACTIVE", "DEPARTING", "COMPLETED", "PROCESSING", "FAILED"]
@@ -128,22 +107,12 @@ class CameraIn(Model):
     #: Several cameras in one area may have it, and that is the cross-check rather than a
     #: mistake — see `CameraOut.counts_sacks`.
     counts_sacks: bool = False
-    #: SAC-42. What this camera should detect, chosen while adding it. Omitted leaves the
-    #: column NULL, which resolves to "everything" and follows the global setting if it
-    #: changes — a different and better default than freezing today's list onto the row.
-    detect_categories: list[str] | None = None
 
 
 class CameraPatch(Model):
     name: Annotated[str, Field(min_length=1, max_length=120)] | None = None
     stream_url: Annotated[str, Field(min_length=1, max_length=2000)] | None = None
     is_primary: bool | None = None
-    #: SAC-42. Which categories this camera detects. `None` here means "not part of this
-    #: request" — every other field on a PATCH means the same thing — so a selection is
-    #: cleared back to the default by sending `null` explicitly is NOT possible, and does
-    #: not need to be: an operator clears it by ticking everything, which is what "not
-    #: chosen" resolves to anyway.
-    detect_categories: list[str] | None = None
     #: SAC-61. Which sack detector this camera runs. `""` clears it back to the global
     #: default; `None` means "not part of this request", like every other field here.
     #:
@@ -238,10 +207,6 @@ class CameraOut(Model):
     calibration: dict | None = None
     recording_policy: str
     recording_retention_days: int | None = None
-    #: SAC-42. `None` means this camera has never been configured and is counting
-    #: everything — deliberately distinct from `[]`, which is an operator having chosen to
-    #: count nothing. The UI has to be able to tell those apart to render the right thing.
-    detect_categories: SelectionList = None
     #: SAC-61. This camera's own sack detector, or `None` for the global default.
     #:
     #: Reported so an operator can see WHICH model produced a count on WHICH camera. A
@@ -380,16 +345,6 @@ class SessionSummary(Model):
     loaded_count: int
     removed_count: int
     net_count: int
-    #: SAC-41 per-category totals. These count DISTINCT INDIVIDUALS SEEN, where
-    #: `loaded_count` counts loading events — a different question, so they are never
-    #: summed with it or with each other. The UI labels them "seen" for that reason.
-    human_count: int = 0
-    vehicle_count: int = 0
-    animal_count: int = 0
-    #: SAC-42. What was being counted during THIS load. On the row rather than looked up
-    #: from the camera, so a completed load still explains its own zeros after somebody
-    #: changes the camera's settings.
-    detect_categories: SelectionList = None
     #: Aliased to the DDL's `corrected_count` column. The alias is deliberate: the
     #: API speaks of a net figure (it is compared against `net_count`), the schema
     #: column is named `corrected_count`, and writing to a name the table does not
@@ -551,35 +506,6 @@ class SessionArchiveOut(Model):
 
 class SessionStartIn(Model):
     area_id: int
-    #: SAC-42. What to count for THIS load, asked when the operator presses Start. Omitted
-    #: means "whatever the cameras are already set to" — the honest reading of a client
-    #: that did not ask, and what every existing caller of this endpoint means.
-    detect_categories: list[str] | None = None
-
-
-class DetectionCategoriesOut(Model):
-    """Which categories are being detected and counted (SAC-41).
-
-    `available` travels with `selected` so the dashboard renders the checkbox list from
-    the server's own vocabulary rather than a hard-coded copy of it. A fifth category
-    added to the backend would otherwise be countable and invisible.
-    """
-
-    available: list[str]
-    selected: list[str]
-    #: Seconds a change can take to reach the workers. Sent rather than hard-coded in the
-    #: UI because it is the backend's TTL, and a screen that claimed "applied instantly"
-    #: would be lying by up to this much.
-    apply_delay_s: float
-    #: True when sacks are NOT selected. Automatic load start/end is driven by the mill
-    #: model's vehicle class, and that model does not run when sacks are unselected, so
-    #: loads must then be started and ended by hand. Surfaced rather than left for an
-    #: operator to discover when a load fails to open.
-    manual_sessions_required: bool
-
-
-class DetectionCategoriesIn(Model):
-    selected: list[str]
 
 
 class Page(Model):
@@ -754,11 +680,10 @@ class LoadStartIn(Model):
 
     No `area_id`: it is in the path. That is the whole difference from `SessionStartIn`,
     and both go through one function so two routes cannot open a load two ways.
-    """
 
-    #: SAC-42. What to count for THIS load. Omitted means "whatever the cameras are
-    #: already set to", which is the honest reading of a client that did not ask.
-    detect_categories: list[str] | None = None
+    An empty body is allowed (`POST` with nothing), which is what pressing Start with no
+    extra options means.
+    """
 
 
 class DayBarOut(Model):
@@ -805,9 +730,6 @@ class DashboardTodayOut(Model):
     #: about a day: it is read against the live cards on the same screen, and a load that
     #: began at 23:50 and is still counting is still counting.
     loads_running: int
-    #: Distinct people seen on today's loads (SAC-41). Never summed with sacks — a person
-    #: is not a unit of cargo.
-    people_today: int
     #: `null` when nothing has been loaded today. A busiest point of "— , 0 loads" would
     #: be a claim the mill did not make.
     busiest_area: BusiestAreaOut | None = None

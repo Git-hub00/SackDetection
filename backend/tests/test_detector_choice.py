@@ -49,8 +49,8 @@ from app.vision.model_catalog import (
 from app.vision.model_meta import BadModelMeta, load_meta
 
 
-def _settings(active: str = "", context: str = "") -> Any:
-    return SimpleNamespace(model=SimpleNamespace(active=active, context=context))
+def _settings(active: str = "") -> Any:
+    return SimpleNamespace(model=SimpleNamespace(active=active))
 
 
 @pytest.fixture()
@@ -93,29 +93,14 @@ class TestTheContextModelIsNeverOfferedForCounting:
 
         COCO class 0 is `person`. A camera set to a COCO export would count workers as
         sacks — a wrong number, at plausible confidence, with the right word on every box.
-        No later stage can detect it, so it has to be impossible to select.
+        No later stage can detect it, so it has to be impossible to select. The `role:
+        context` in its sidecar is the guard that keeps it out.
         """
         _install(models_dir, "sack-real", meta={"classes": {"0": "sack"}})
         _install(models_dir, "coco-context", meta={"role": "context", "classes": {"0": "person"}})
 
         offered = [c.name for c in available_detectors(_settings())]
         assert offered == ["sack-real"]
-
-    def test_the_configured_context_model_is_excluded_even_with_no_sidecar(
-        self, models_dir: Path
-    ) -> None:
-        """The second of two independent guards, and it is not redundant.
-
-        A context model whose sidecar has been deleted, or that predates the `role` field,
-        would otherwise fall through to the "no sidecar means counting" default — which is
-        the right default for every model that predates the field, and exactly wrong for
-        this one.
-        """
-        _install(models_dir, "sack-real", meta={"classes": {"0": "sack"}})
-        _install(models_dir, "coco-bare")  # no sidecar at all
-
-        settings = _settings(context="models/coco-bare.onnx")
-        assert [c.name for c in available_detectors(settings)] == ["sack-real"]
 
     def test_selecting_the_context_model_by_path_is_refused(self, models_dir: Path) -> None:
         """Not merely absent from the list — refused when named directly.

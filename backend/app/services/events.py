@@ -34,11 +34,10 @@ from app.services.counts import (
 
 log = structlog.get_logger("events")
 
-#: LOAD/REMOVE are sack loading events. HUMAN/VEHICLE/ANIMAL are one-per-individual
-#: presence events (SAC-41, FS-1203) — the table's UNIQUE (session, camera, track, type)
-#: is what makes them one-per-individual, so no second dedup mechanism exists to
-#: disagree. BR-26 states the scope that constraint gives, and its two consequences.
-EventType = Literal["LOAD", "REMOVE", "HUMAN", "VEHICLE", "ANIMAL"]
+#: LOAD/REMOVE are the sack loading events, and the only event types this system commits.
+#: The table's UNIQUE (session, camera, track, type) is the FS-304 dedup that makes each
+#: crossing count once. BR-26 states the scope that constraint gives, and its consequences.
+EventType = Literal["LOAD", "REMOVE"]
 
 #: Event type → the `sessions` column it increments. A dict rather than a chain of
 #: conditionals because `commit` must reject a type it has no column for: the invariant
@@ -47,9 +46,6 @@ EventType = Literal["LOAD", "REMOVE", "HUMAN", "VEHICLE", "ANIMAL"]
 COUNTER_COLUMN: dict[str, str] = {
     "LOAD": "loaded_count",
     "REMOVE": "removed_count",
-    "HUMAN": "human_count",
-    "VEHICLE": "vehicle_count",
-    "ANIMAL": "animal_count",
 }
 EventSource = Literal["LIVE", "CATCHUP", "UPLOAD"]
 
@@ -81,9 +77,9 @@ class EventDraft:
     #: ``extra`` and never reached the alert path at all, so the count-write identity was
     #: built out of a per-session constant and collapsed every sack in a session into one.
     #:
-    #: ``None`` for a draft with no truck behind it — a presence sighting (`_presence_draft`),
-    #: an offline replay, a hand-built draft. Such a draft cannot be told apart from another
-    #: crossing of its track by truck, only by `ts`.
+    #: ``None`` for a draft with no truck behind it — an offline replay, a hand-built draft.
+    #: Such a draft cannot be told apart from another crossing of its track by truck, only
+    #: by `ts`.
     vehicle_key: str | None = None
 
 
@@ -105,8 +101,8 @@ class CommitResult:
     net: int | None = None
 
 
-#: The statuses of an **open live load** (FS-402). Used to find the load whose category
-#: selection is currently in force — see `detection_settings.resolve_selection`.
+#: The statuses of an **open live load** (FS-402). Used to find whether a loading point
+#: already has a load in progress — see `sessions._open_load` and `dashboard`.
 OPEN_SESSION_STATUSES = ("ACTIVE", "DEPARTING")
 
 #: The session statuses a count may be committed to (SAC-50, corrected in SAC-62).
@@ -123,10 +119,10 @@ OPEN_SESSION_STATUSES = ("ACTIVE", "DEPARTING")
 #: a fix for a neighbouring one.
 #:
 #: The two sets are deliberately separate rather than one widened set. "Is this session
-#: accepting counts?" and "is there an open live load pinning a category selection?" are
-#: different questions, and answering the second with this set would let an upload in
-#: progress override what the live cameras are counting. Conflating them is what caused the
-#: fault; naming them apart is the fix.
+#: accepting counts?" and "does this loading point already have an open live load?" are
+#: different questions, and answering the second with this set would treat an upload in
+#: progress as an open live load. Conflating them is what caused the fault; naming them
+#: apart is the fix.
 #:
 #: `MONITORING` is deliberately absent: a sack seen before a load exists has no load to be
 #: counted into, and inventing one would be worse than not counting it.
@@ -390,13 +386,12 @@ class EventCommitter(CommitSink):
         )
 
     def _read_counters(self, session_id: int) -> dict[str, int]:
-        """Every counter on the row, read back after the increment.
+        """The load's counters on the row, read back after the increment.
 
-        All five, not just the sack pair, because the websocket message below is what the
-        dashboard's live figures advance on. A payload carrying only loaded/removed would
-        leave the People figure frozen until the operator reloaded the page — and a
+        The websocket message below is what the dashboard's live figures advance on, so a
         counter that is right in the database and stale on screen is the failure this
-        project is least willing to ship.
+        project is least willing to ship — hence the read-back rather than trusting the
+        pipeline's own running tally.
 
         SAC-67 adds `count`: **the load's resolved figure**, which is what a screen should
         print. It is not the same number as `net` once two cameras count into one load —
@@ -412,9 +407,6 @@ class EventCommitter(CommitSink):
                     SessionRow.loaded_count,
                     SessionRow.removed_count,
                     SessionRow.net_count,
-                    SessionRow.human_count,
-                    SessionRow.vehicle_count,
-                    SessionRow.animal_count,
                     # SAC-67. The resolved count comes back in the SAME statement, as the
                     # SQL rendering of the ranking — the one `final_count_sql` owns and that
                     # `test_load_counts.py` pins against the Python function shape by shape.
@@ -428,21 +420,13 @@ class EventCommitter(CommitSink):
                     final_count_sql().label("count"),
                 ).where(SessionRow.id == session_id)
             ).one()
-            # The presence keys are suffixed `_count` and the sack keys are not, which
-            # looks inconsistent and is deliberate. `loaded`/`removed`/`net` are the
-            # existing wire names and renaming them would break every client mid-upgrade.
-            # `vehicle` is ALREADY TAKEN on this message by the vehicle *label*
-            # ("Vehicle 1"), so a counter published under that name would silently
-            # overwrite a string with a number — the message would still parse, and the
-            # session label on screen would become an integer.
+            # `loaded`/`removed`/`net` are the existing wire names and renaming them would
+            # break every client mid-upgrade, so they keep their unsuffixed spelling.
             return {
                 "loaded": row.loaded_count,
                 "removed": row.removed_count,
                 "net": row.net_count,
                 "count": row.count,
-                "human_count": row.human_count,
-                "vehicle_count": row.vehicle_count,
-                "animal_count": row.animal_count,
             }
 
     def _publish(self, draft: EventDraft, counters: dict[str, int]) -> None:
@@ -751,11 +735,11 @@ class EventCommitter(CommitSink):
 def recompute_all_counters(session: Session, session_id: int) -> dict[str, int]:
     """Every counter derived purely from the event log (FS-1101 source of truth).
 
-    Keyed by column name and covering all five types, so a category added to
-    `COUNTER_COLUMN` is reconciled on restart without a second edit here. Recovery that
-    restored only loaded/removed would leave a session's people count at whatever
-    survived the crash while its sack count was rebuilt — one row half-derived and half-
-    remembered, with nothing to show which half.
+    Keyed by column name and driven off `COUNTER_COLUMN`, so a counter added there is
+    reconciled on restart without a second edit here — the loaded/removed pair is the
+    whole of it today. Recovery rebuilds each counter from its own events rather than
+    trusting whatever survived the crash, so a restored row cannot be half-derived and
+    half-remembered.
     """
     events = session.execute(
         select(CountEvent.type).where(CountEvent.session_id == session_id)
@@ -778,10 +762,10 @@ def restore_counters_from_events(session: Session, session_id: int) -> tuple[int
     """Overwrite stored counters with event-derived truth; returns the loaded/removed pair.
 
     `last_count_at` is rebuilt in the same statement, for the reason the docstring above
-    gives about the category counters: a row half-derived from the event log and half
-    remembered from before the crash is a row nobody can tell which half of. A restored
-    session whose totals came from its events but whose "last counted at" survived the
-    crash would name a moment its own event log does not contain.
+    gives: a row half-derived from the event log and half remembered from before the crash
+    is a row nobody can tell which half of. A restored session whose totals came from its
+    events but whose "last counted at" survived the crash would name a moment its own event
+    log does not contain.
     """
     totals = recompute_all_counters(session, session_id)
     last_ts = session.execute(

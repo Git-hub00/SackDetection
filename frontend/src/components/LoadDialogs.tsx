@@ -9,18 +9,13 @@
 
 import { useState, type ReactNode } from 'react'
 import type { SessionDetail, SessionSummary } from '../api/client'
-import { watching, type CategoryKey } from '../categories'
 import { countedByCameras, dur, hhmm, loadCount, loadRef, minutesSince, nfmt } from '../format'
 import { CountIntegrity } from './Caveats'
 import { Btn, KV, Modal, Note } from './ui'
-import { NOTHING_TICKED, WhatToCount } from './WhatToCount'
 
 export function StartLoadDialog({
   pointName,
   cameraName,
-  /** What the camera is set to count. The load starts from that and can differ for this
-   *  load only. */
-  cameraCategories,
   busy,
   error,
   onClose,
@@ -28,14 +23,11 @@ export function StartLoadDialog({
 }: {
   pointName: string
   cameraName: string
-  cameraCategories: string[] | null
   busy: boolean
   error: string | null
   onClose: () => void
-  onStart: (categories: CategoryKey[]) => void
+  onStart: () => void
 }) {
-  const [chosen, setChosen] = useState<CategoryKey[]>(() => watching(cameraCategories))
-
   return (
     <Modal
       title="Start a load"
@@ -43,7 +35,7 @@ export function StartLoadDialog({
       footer={
         <>
           <Btn onClick={onClose}>Cancel</Btn>
-          <Btn variant="primary" disabled={chosen.length === 0 || busy} onClick={() => onStart(chosen)}>
+          <Btn variant="primary" disabled={busy} onClick={onStart}>
             {busy ? 'Starting…' : 'Start counting'}
           </Btn>
         </>
@@ -54,21 +46,6 @@ export function StartLoadDialog({
         <br />
         The load will be filed under this loading point and the time it starts.
       </Note>
-      <div style={{ marginTop: 'var(--s3)' }}>
-        <span className="field-label">What to count for this load</span>
-        <div style={{ marginTop: 'var(--s2)' }}>
-          <WhatToCount
-            chosen={chosen}
-            onToggle={(key, next) =>
-              setChosen((was) => (next ? [...was, key] : was.filter((k) => k !== key)))
-            }
-          />
-        </div>
-        <p className="sub" style={{ margin: 'var(--s2) 0 0' }}>
-          Starts from what this camera is set to. Change it here for this load only.
-        </p>
-      </div>
-      {chosen.length === 0 && <Note>{NOTHING_TICKED}</Note>}
       {error && <Note>{error}</Note>}
     </Modal>
   )

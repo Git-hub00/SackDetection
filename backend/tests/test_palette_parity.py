@@ -1,26 +1,13 @@
-"""SAC-60 · FS-1306 — the overlay's colours and the dashboard's are the same.
+"""SAC-60 · FS-1306 — the dashboard palette clears its accessibility floor.
 
-`overlay.py` burns boxes into the video; `tailwind.config.js` colours the figure that
-counts those boxes. If the two drift, an operator sees a cyan box on the video and a
-differently-cyan number beside it and has to work out which belongs to which. That is
-the entire reason both files pin literal hex values instead of picking pleasant ones.
+`tailwind.config.js` pins literal hex values for the dashboard's palette rather than
+picking pleasant ones, so the contrast of each against the page background is a property
+a test can check rather than a description in a comment.
 
-## What this test is, and what it is not
-
-It reads the two **declarations** and asserts they match. It cannot assert that a
-rendered pixel equals a rendered pixel — that would need a browser and a frame grab, and
-neither would survive in CI. So this is deliberately the weaker claim, stated as such:
-*the two files agree about the number.*
-
-That is still worth having, because the failure it catches is the realistic one. Nobody
-changes a colour by editing a rendered pixel; they change it by editing one of these two
-files and not the other. The recolour to the white palette (SAC-60) made that materially
-more likely by adding `personDeep`/`vehicleDeep`/`animalDeep` right beside the pinned
-values — six similar names where there were three.
-
-The contrast assertions below are a different kind of claim: those are computed from the
-declared values against the declared background, so they test a property rather than a
-description of one.
+The contrast assertions below are computed from the declared values against the declared
+background, so they test a property rather than a description of one — anything used as
+small text on white must clear AA (4.5:1), and anything that cannot is used as a fill, a
+border or a dot beside a word instead.
 """
 
 from __future__ import annotations
@@ -30,16 +17,7 @@ from pathlib import Path
 
 import pytest
 
-from app.vision.overlay import HEX_ANIMAL, HEX_HUMAN, HEX_VEHICLE
-
 TAILWIND = Path(__file__).resolve().parents[2] / "frontend" / "tailwind.config.js"
-
-#: Overlay constant → the Tailwind token that must hold the same value.
-PAIRS = {
-    "person": HEX_HUMAN,
-    "vehicleTint": HEX_VEHICLE,
-    "animalTint": HEX_ANIMAL,
-}
 
 
 def _tokens() -> dict[str, str]:
@@ -77,15 +55,6 @@ def test_the_tokens_were_actually_found() -> None:
     assert len(tokens) >= 15, f"only parsed {len(tokens)} colours — the regex has gone stale"
     for required in ("surface", "ink", "ok", "person", "personDeep"):
         assert required in tokens, f"{required} missing — the regex has gone stale"
-
-
-@pytest.mark.parametrize(("token", "overlay_hex"), sorted(PAIRS.items()))
-def test_the_dashboard_and_the_overlay_agree(token: str, overlay_hex: str) -> None:
-    tokens = _tokens()
-    assert tokens[token] == overlay_hex.lower(), (
-        f"tailwind `{token}` is {tokens[token]} but overlay.py draws {overlay_hex}. "
-        "A box and the figure counting it must be the same colour."
-    )
 
 
 class TestContrastOnTheNewBackground:

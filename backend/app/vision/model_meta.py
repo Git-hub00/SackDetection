@@ -167,18 +167,13 @@ def build_detector(weights: Path, *, min_confidence: float | None = None) -> Any
 
 
 def build_counting_detector(settings, factory=None, *, model=None):  # noqa: ANN001, ANN201
-    """The detector both workers run: the mill model, plus the context model if set.
+    """The detector both workers run: the mill model that counts sacks and vehicles.
 
     One function because the live worker and the upload worker each had their own
-    `_detector` doing the same three steps — and the whole point of the sidecar is that
-    a file decodes identically wherever it is opened. A second place to wrap the
-    detector is a second place for them to drift, and the symptom of that drift is an
-    upload and its own live camera disagreeing about the same footage.
-
-    The context model is additive and cannot affect counting: the trackers consume only
-    `sack` and `vehicle`, so `human`, `animal` and `road_vehicle` are drawn and nothing
-    more (SAC-40). A failure to load it is logged and ignored — losing the extra boxes
-    is a cosmetic regression, while refusing to start the worker would stop the count.
+    `_detector` doing the same steps — and the whole point of the sidecar is that a file
+    decodes identically wherever it is opened. A second place to wrap the detector is a
+    second place for them to drift, and the symptom of that drift is an upload and its own
+    live camera disagreeing about the same footage.
 
     `model` (SAC-61) overrides the sack detector for ONE camera. Passing None means "use
     `model.active`", which is what every camera without its own model does. The override
@@ -192,7 +187,7 @@ def build_counting_detector(settings, factory=None, *, model=None):  # noqa: ANN
     count about the same footage — which is the one thing the upload feature exists to
     settle.
     """
-    from app.vision.detect import CompositeDetector, YoloEDetector, build_context_detector
+    from app.vision.detect import YoloEDetector
     from app.vision.model_resolve import resolve_model_path
 
     # An empty string is treated as "not set" alongside None: a column edited to blank
@@ -237,21 +232,10 @@ def build_counting_detector(settings, factory=None, *, model=None):  # noqa: ANN
     primary = build_detector(resolve_model_path(chosen, factory))
     if chosen != settings.model.active:
         log.info("counting_model_overridden", model=chosen, default=settings.model.active)
-    context = None
-    configured = getattr(settings.model, "context", "") or ""
-    if configured:
-        try:
-            context = build_context_detector(
-                str(resolve_model_path(configured, None)),
-                min_confidence=settings.model.context_confidence,
-            )
-        except Exception as exc:  # noqa: BLE001 - context is decoration, counting is not
-            log.warning("context_model_unavailable", path=configured, error=str(exc))
-    built = CompositeDetector(primary, context)
     # True only when V2 was configured, attempted, and failed — so a worker can report that
     # it is running the fallback. A deliberate per-camera V1 override is not a "fallback".
-    built.fallback_active = bool(v2cfg is not None and not override)
-    return built
+    primary.fallback_active = bool(v2cfg is not None and not override)
+    return primary
 
 
 def _repo_path(configured: str) -> str:

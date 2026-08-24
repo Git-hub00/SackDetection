@@ -26,10 +26,8 @@ before this: the operator traced the truck bed (`PUT /api/cameras/1/calibration`
 stored and echoed back), started the next load, and it counted **0** and told them *"the
 truck bed has not been marked out for this camera"* — the one sentence that was no longer
 true, and the exact instruction they had just followed. The running worker was still on
-the no-bed calibration and had no way to learn otherwise. That is the shape FS-1205
-already ruled out for the category selection, in its own words: a worker that is
-"silently wrong until restart" is not recoverable, and nothing was going to restart this
-one.
+the no-bed calibration and had no way to learn otherwise: a worker that is "silently wrong
+until restart" is not recoverable, and nothing was going to restart this one.
 
 The fix is at this layer rather than in the pipeline on purpose. A live pipeline captures
 its calibration deliberately — `LoadCoverage` reads `bed_traced` once so that a bed
@@ -39,10 +37,9 @@ for a reason. Replacing the process does not: a restart mid-load is already a su
 path (`run` re-adopts the open session and re-seeds the durable counters), so the new
 worker picks the load straight back up with the new shapes.
 
-Only the fields the worker captures at start are compared. `detect_categories` is
-deliberately **not** among them — FS-1205 has the worker re-reading that through a
-watcher every few seconds, and restarting a process for something already live would
-drop the live view and the FSM's tracks to change nothing.
+Only the fields the worker captures at start are compared, and the signature is kept
+deliberately narrow: a field the worker re-reads on its own, or one that cannot change a
+count, is left out so a restart is never spent to change nothing.
 """
 
 from __future__ import annotations
@@ -79,9 +76,6 @@ TERMINATE_GRACE_S = 5.0
 #: What a worker fixes at startup, as a comparable value. Everything in it is read once
 #: by `camera_worker.run`/`build_pipeline` and never again, so a change to any of it is a
 #: worker running against a row that no longer exists.
-#:
-#: `detect_categories` is absent on purpose (see the module docstring): FS-1205 makes that
-#: one live already.
 WorkerSignature = tuple[object, ...]
 
 

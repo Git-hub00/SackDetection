@@ -183,9 +183,6 @@ def dashboard_today(db: Session = DbSession, settings: Settings = AppSettings) -
         sacks_today=sum(resolved[int(row.id)].count for row in today_loads),
         loads_finished=sum(1 for row in today_loads if row.status == FINISHED_STATUS),
         loads_running=_open_loads_now(db, area_id=None),
-        # SAC-41. Distinct individuals seen, summed across today's loads and never added to
-        # the sack total — a person is not a unit of cargo.
-        people_today=sum(int(row.human_count) for row in today_loads),
         busiest_area=_busiest(db, today_loads),
         week=_week(days, loads, resolved),
     )

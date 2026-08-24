@@ -8,7 +8,7 @@ spend the same CPU repeatedly to produce identical bytes.
 ## What is in it, and why it is not only the video
 
     session-000042/
-      session.json      the row: counts, timings, categories, vehicle, status
+      session.json      the row: counts, timings, vehicle, status
       events.csv        every count event, in order — the record the counts derive from
       README.txt        what the reader is holding, in plain words
       video/…           whatever video the session has
@@ -19,10 +19,10 @@ settled by putting those two side by side. DR-103 already requires the count to 
 reconstructable from the event log, so shipping the log with the footage costs a few
 kilobytes and makes the archive self-contained.
 
-`session.json` carries the caveats too — the bring-up flag, whether any window went
-unverified, which categories were being counted. An archive that presented a number
-without the reasons it might be wrong would be the same failure this project exists to
-avoid, moved into a file that outlives the dashboard.
+`session.json` carries the caveats too — the bring-up flag and whether any window went
+unverified. An archive that presented a number without the reasons it might be wrong would
+be the same failure this project exists to avoid, moved into a file that outlives the
+dashboard.
 
 ## Compression, measured rather than assumed
 
@@ -95,17 +95,13 @@ session.json   the session record: counts, start, end, duration, and the caveats
                and `counts.count_from` says which rule produced it: a hand
                correction, the highest of several cameras, or the session's own
                total. `counts.per_camera` lists what each camera counted.
-events.csv     every count event, oldest first — including the HUMAN, VEHICLE and
-               ANIMAL rows, one per individual, which `counts.human_seen`,
-               `counts.vehicle_seen` and `counts.animal_seen` report. Filter on
-               the `type` column.
+events.csv     every count event, oldest first — the LOAD and REMOVE rows the
+               counts derive from. Filter on the `type` column.
                `counts.net` is the LOAD rows minus the REMOVE rows and can be
-               recomputed from them. It is NOT every row in this file added up:
-               a load where somebody walked past has presence rows here too, and
-               counting those in would overstate the sacks. On a load watched by
-               two cameras the LOAD-minus-REMOVE total is both cameras' events
-               and is therefore higher than the load's count, which is
-               deliberate — `counts.per_camera` is where that is broken down.
+               recomputed from them. On a load watched by two cameras the
+               LOAD-minus-REMOVE total is both cameras' events and is therefore
+               higher than the load's count, which is deliberate —
+               `counts.per_camera` is where that is broken down.
 video/         the session's video, if any was recorded.
 
 The counts and the video come from the same frames: a box drawn in the wrong place
@@ -345,9 +341,6 @@ def _manifest(
             "removed": row.removed_count,
             "net": row.net_count,
             "corrected": row.corrected_count,
-            "human_seen": row.human_count,
-            "vehicle_seen": row.vehicle_count,
-            "animal_seen": row.animal_count,
             "events_in_log": len(events),
             # Each contributing camera's own tally, and what they agree and disagree about.
             # Empty and null respectively for a load with no per-camera evidence, which is
@@ -384,11 +377,9 @@ def _manifest(
         # must not present a count more confidently than the dashboard did.
         "caveats": {
             "preexisting_sacks": row.preexisting_sacks,
-            "detect_categories": row.detect_categories,
             "notes": row.notes,
             "counts_are_derived_from": "events.csv",
             "sack_counts_are_loading_events": True,
-            "presence_counts_are_distinct_individuals_seen": True,
         },
         # `present` distinguishes "in this zip" from "the database has a row for it".
         # A file that has been deleted off the media volume is listed as absent rather

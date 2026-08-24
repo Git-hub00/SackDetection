@@ -56,18 +56,14 @@ from app.schemas.api import (
     CameraOut,
     CameraPatch,
     CameraProbeOut,
-    DetectionCategoriesIn,
-    DetectionCategoriesOut,
     DetectorOut,
     HealthOut,
     ModelVersionOut,
     RecordingIn,
     StorageOut,
 )
-from app.services.detection_settings import SELECTION_TTL_S, read_selection, write_selection
 from app.services.recovery import WAITING_KEY, WORKER_FAULT_KEY
 from app.services.retention import storage_verdict
-from app.vision.categories import ALL_CATEGORIES, narrow, to_payload
 from app.vision.geometry import polygon_area
 from app.vision.model_catalog import UnknownDetector, available_detectors, resolve_choice
 from app.vision.sources import Resolution, redacted
@@ -75,46 +71,6 @@ from app.vision.sources import Resolution, redacted
 log = structlog.get_logger("system-api")
 
 router = APIRouter(prefix="/api", tags=["system"])
-
-
-def _categories_out(selected: frozenset[str]) -> DetectionCategoriesOut:
-    """One builder, so GET and PUT cannot describe the same state differently.
-
-    They had every reason to diverge: PUT knows what it just wrote and GET reads the row
-    back, and a PUT that echoed its own input while GET reported the stored value would
-    make a rejected category look accepted until the next reload.
-    """
-    return DetectionCategoriesOut(
-        available=list(ALL_CATEGORIES),
-        selected=[c for c in ALL_CATEGORIES if c in selected],
-        apply_delay_s=SELECTION_TTL_S,
-        manual_sessions_required="sack" not in selected,
-    )
-
-
-@router.get("/detection-categories", response_model=DetectionCategoriesOut)
-def get_detection_categories(db: Session = DbSession) -> DetectionCategoriesOut:
-    """Which of sack / human / vehicle / animal are being detected and counted.
-
-    FS-1205's middle layer: the camera's standing default, read without a session.
-    """
-    return _categories_out(read_selection(db))
-
-
-@router.put("/detection-categories", response_model=DetectionCategoriesOut)
-def put_detection_categories(
-    body: DetectionCategoriesIn, db: Session = DbSession
-) -> DetectionCategoriesOut:
-    """Set the selection.
-
-    An unknown name is dropped rather than rejected with a 422, and the response says
-    what was actually stored — so a client sending a category this build does not have
-    sees it missing from `selected` instead of losing the whole request. Storing an empty
-    selection is allowed: "detect nothing" is a legitimate instruction, and refusing it
-    would be the system overruling the operator.
-    """
-    stored = write_selection(db, narrow(body.selected))
-    return _categories_out(stored)
 
 
 #: A loading zone smaller than this cannot contain a sack, so a camera calibrated
@@ -411,12 +367,6 @@ def create_camera(
         status="OK",
         probe=probe,
         below_floor=bool(probe.get("below_floor")),
-        # SAC-42. Omitted stays NULL, which resolves to "count everything" and follows the
-        # global setting; a copied-in list would freeze this camera against a decision that
-        # has since moved on.
-        detect_categories=(
-            None if body.detect_categories is None else to_payload(narrow(body.detect_categories))
-        ),
     )
     db.add(row)
     if body.is_primary:
@@ -490,16 +440,6 @@ def update_camera(
                 .where(Camera.area_id == row.area_id, Camera.id != row.id)
                 .values(is_primary=False)
             )
-    if body.detect_categories is not None:
-        # SAC-42. Stored in the same shape `system_state` and `sessions` use, through the
-        # same `to_payload`, so one reader handles all three. An unknown name is dropped by
-        # `narrow` rather than 422'd, and the response says what was stored — so a client
-        # sending a category this build lacks sees it missing instead of losing the request.
-        #
-        # An OPEN load's own choice still wins over this while it runs (see
-        # `resolve_selection`): changing a camera mid-load must not silently change what the
-        # load in progress is counting.
-        row.detect_categories = to_payload(narrow(body.detect_categories))
     if body.detect_model is not None:
         # SAC-61 · FS-1402. Validated against the CATALOGUE, not against the filesystem, and the
         # difference is the whole point: `Path.is_file()` would accept the COCO context

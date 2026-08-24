@@ -45,7 +45,6 @@ const RUNNING = detail({
   loaded_count: 128,
   removed_count: 1,
   net_count: 127,
-  detect_categories: ['sack', 'human'],
 })
 
 const sessionsRoute =
@@ -99,10 +98,10 @@ describe('a camera tile says which of four things is happening', () => {
     expect(view.container.querySelector('.cam-count')).toHaveTextContent('127')
   })
 
-  it('says a second view does not count, and names what it does look for', () => {
+  it('says a second view does not count', () => {
     mount(
       <CameraTile
-        camera={camera({ counts_sacks: false, detect_categories: ['human', 'vehicle'] })}
+        camera={camera({ counts_sacks: false })}
         pointName="Main gate"
         load={load({ status: 'ACTIVE' })}
         onOpen={() => {}}
@@ -112,35 +111,8 @@ describe('a camera tile says which of four things is happening', () => {
     expect(
       screen.getByText(/a second view of the same place — it does not count/),
     ).toBeInTheDocument()
-    expect(screen.getByText('Looks for: People, Trucks')).toBeInTheDocument()
     // A camera that does not count must not display a count.
     expect(screen.queryByText('412')).toBeNull()
-  })
-
-  it('treats a camera nobody has configured as counting everything', () => {
-    mount(
-      <CameraTile
-        camera={camera({ detect_categories: null })}
-        pointName="Main gate"
-        load={undefined}
-        onOpen={() => {}}
-      />,
-    )
-    // null is "nobody has said", which is different from [] — an operator having chosen to
-    // count nothing. The two must not read the same.
-    expect(screen.getByText('Counts: Sacks, People, Trucks, Animals')).toBeInTheDocument()
-  })
-
-  it('says plainly when nothing is ticked', () => {
-    mount(
-      <CameraTile
-        camera={camera({ detect_categories: [] })}
-        pointName="Main gate"
-        load={undefined}
-        onOpen={() => {}}
-      />,
-    )
-    expect(screen.getByText('Counts: nothing ticked')).toBeInTheDocument()
   })
 })
 
@@ -626,13 +598,11 @@ describe('adding a camera says what it is waiting for, and then what went wrong'
 })
 
 describe('one camera, with nothing being loaded', () => {
-  it('offers the ticks and a start button, and explains the alternative', async () => {
+  it('offers a start button, and explains the alternative', async () => {
     api = fakeApi({ '/api/sessions': sessionsRoute([]) })
     mount(<CameraDetail />, { route: '/cameras/1', path: '/cameras/:id' })
     expect(await screen.findByRole('button', { name: /Start a load and count/ })).toBeEnabled()
     expect(screen.getByText(/a load starts on its own when a truck pulls in/)).toBeInTheDocument()
-    expect(screen.getByRole('checkbox', { name: 'Sacks' })).toBeChecked()
-    expect(screen.getByRole('checkbox', { name: 'Animals' })).not.toBeChecked()
   })
 
   it('will not start a load on a camera that is not sending, and says which it is', async () => {
@@ -646,55 +616,6 @@ describe('one camera, with nothing being loaded', () => {
     expect(
       screen.getByText('This camera is not connected, so a load cannot be started on it.'),
     ).toBeInTheDocument()
-  })
-
-  it('will not start a load that counts nothing', async () => {
-    api = fakeApi({
-      '/api/cameras': [camera({ detect_categories: [] })],
-      '/api/sessions': sessionsRoute([]),
-    })
-    mount(<CameraDetail />, { route: '/cameras/1', path: '/cameras/:id' })
-    expect(await screen.findByRole('button', { name: /Start a load and count/ })).toBeDisabled()
-    expect(
-      screen.getByText('Nothing ticked — a load has to count at least one thing.'),
-    ).toBeInTheDocument()
-  })
-
-  it('saves a tick to this camera and then shows what the server stored', async () => {
-    let stored: string[] | null = ['sack', 'human', 'vehicle']
-    api = fakeApi({
-      '/api/cameras': () => [camera({ detect_categories: stored })],
-      '/api/sessions': sessionsRoute([]),
-      'PUT /api/cameras/1': (body) => {
-        stored = (body as { detect_categories: string[] }).detect_categories
-        return camera({ detect_categories: stored })
-      },
-    })
-    mount(<CameraDetail />, { route: '/cameras/1', path: '/cameras/:id' })
-    await userEvent.click(await screen.findByRole('checkbox', { name: 'Animals' }))
-
-    // The box is ticked because the stored row now says so, not because it was clicked.
-    await waitFor(() => expect(screen.getByRole('checkbox', { name: 'Animals' })).toBeChecked())
-    expect(stored).toEqual(['sack', 'human', 'vehicle', 'animal'])
-    expect(screen.getByRole('status')).toHaveTextContent(
-      'Animals will be counted on Main gate — loading side',
-    )
-  })
-
-  it('puts the tick back and says so when the camera refuses the change', async () => {
-    api = fakeApi({
-      '/api/cameras': [camera({ detect_categories: ['sack'] })],
-      '/api/sessions': sessionsRoute([]),
-      'PUT /api/cameras/1': new Refuse(409, 'a load is open on this camera'),
-    })
-    mount(<CameraDetail />, { route: '/cameras/1', path: '/cameras/:id' })
-    await userEvent.click(await screen.findByRole('checkbox', { name: 'People' }))
-    // Unticked again, because the stored value never changed — and the reason is on screen
-    // in the words the server used.
-    await waitFor(() =>
-      expect(screen.getByText('a load is open on this camera')).toBeInTheDocument(),
-    )
-    expect(screen.getByRole('checkbox', { name: 'People' })).not.toBeChecked()
   })
 
   it('shows today at this loading point, and says so when there is no average yet', async () => {
@@ -753,8 +674,6 @@ describe('one camera, with a load being counted', () => {
         '3 apart. Using the higher: a camera misses a sack, it does not invent one.',
       ),
     ).toBeInTheDocument()
-    // What was being counted on THIS load, from the load's own row.
-    expect(within(card).getByText('Sacks, People')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: /Finish this load/ })).toBeInTheDocument()
   })
 
