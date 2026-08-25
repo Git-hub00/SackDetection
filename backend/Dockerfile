@@ -1,8 +1,9 @@
 FROM python:3.11-slim
 
-# ffmpeg/ffprobe: RTSP + file decode, clip cutting, upload validation (TDD §2)
+# ffmpeg/ffprobe: RTSP + file decode, clip cutting, upload validation (TDD §2).
+# git: pip needs it to install the CLIP text-prompt encoder from its git URL below.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ffmpeg \
+    && apt-get install -y --no-install-recommends ffmpeg git \
     && rm -rf /var/lib/apt/lists/*
 
 # Non-root service user (threat model surface 7)
@@ -42,6 +43,22 @@ RUN pip install --no-cache-dir --index-url "${TORCH_INDEX_URL}" \
 # CUDA. The V2 weights themselves are NOT baked in — they are bind-mounted from the host's
 # ./models (see docker-compose), populated by ops/get-yoloe.sh, exactly as the .onnx detectors.
 RUN pip install --no-cache-dir ".[onnx,v2]"
+
+# The CLIP text-prompt encoder, WITHOUT which V2 never runs (SAC-111). YOLOE turns a prompt
+# ("sack") into a vector with a CLIP text model, and Ultralytics imports `clip` lazily. When it
+# is missing, Ultralytics tries to `pip install git+https://github.com/ultralytics/CLIP.git` AT
+# RUNTIME — which needs git AND network, neither of which a deployed/air-gapped worker has, so
+# `set_classes` raises `ModuleNotFoundError: No module named 'clip'`, `build_counting_detector`
+# catches it, and every worker silently falls back to the V1 ONNX detector (health then reports
+# `model_fallback_active: true`). The `[v2]` extra above installs only ultralytics, so clip was
+# never present. Installing it HERE, at build time, is the fix: V2 loads with no network at
+# runtime. Pinned to a commit for a reproducible image, exactly the fork Ultralytics itself
+# requests. (Only the `clip` PACKAGE was missing — the MobileCLIP torchscript weight
+# `mobileclip2_b.ts` is a separate file fetched by ops/get-yoloe.sh and symlinked by
+# ensure_text_encoder_local; this checkpoint's text model needs the `clip` module to tokenise,
+# not the separate `mobileclip` package.)
+RUN pip install --no-cache-dir \
+    "git+https://github.com/ultralytics/CLIP.git@68dce32140994dfcb645a1320c4ebdc034fc19fd"
 
 # A writable spot for Ultralytics' runtime scratch (its config + the MobileCLIP text encoder
 # symlink the V2 detector places so set_classes never reaches the network). The models bind
