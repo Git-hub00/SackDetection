@@ -673,13 +673,12 @@ class LiveReporter:
         """Publish the counting model this worker ACTUALLY loaded (SAC-103).
 
         Written once at startup, right after the detector is built, to the same Redis
-        the heartbeat uses — so `/api/health` can tell "V2 running" from "V2 failed, V1
-        fallback active", which the DB's configured model cannot. `publish_loaded_model`
+        the heartbeat uses — so `/api/health` reports which counting model this worker loaded
+        and whether it is a degraded fallback, which the DB's configured model cannot.
+        `publish_loaded_model`
         swallows its own failures, so a Redis hiccup here never stops the count.
         """
-        publish_loaded_model(
-            self._redis, detector.model_version_name, detector.fallback_active
-        )
+        publish_loaded_model(self._redis, detector.model_version_name, detector.fallback_active)
 
     def on_frame(self, observation, frame_image) -> None:  # noqa: ANN001
         """Publish the annotated frame, the observation, and the heartbeat.
@@ -1025,7 +1024,7 @@ class LiveView:
     """SAC-112. A smooth live view whose picture is decoupled from the slow analysis.
 
     The worker used to write the browser's frame key (``frames:{id}``) once per ANALYSED
-    frame. On a CPU-only host V2 analyses at ~0.1 fps, so the picture froze between analyses
+    frame. On a CPU-only host analysis can run at ~0.1 fps, so the picture froze between analyses
     and a browser refresh jumped to a much later frame. This publishes at ``mjpeg_fps`` from
     the RAW frames the SAC-44 drainer already decodes at camera rate, redrawing the MOST
     RECENT analysis's overlay (boxes, zones, the +1 flash) onto each one — so the boxes trail
@@ -1849,16 +1848,16 @@ def run(camera_id: int) -> None:  # pragma: no cover - the loop is a process ent
         # card, and the health it is written to belongs to the pipeline.
         reporter.watch(pipeline.health)
         # SAC-103: report which counting model actually loaded in THIS process, so the
-        # operator can tell V2 running from V2-failed-V1-fallback on /api/health. Right
-        # after the detector is built (inside build_pipeline) and guarded — never blocks
-        # the count.
+        # operator sees the running model (and whether it is a degraded fallback) on
+        # /api/health. Right after the detector is built (inside build_pipeline) and
+        # guarded — never blocks the count.
         #
         # A camera running a per-camera SAC-61 override is deliberately NOT the deployment
         # default (the general model stays the default so a camera-tuned model runs only
         # where it was tuned), so it must not overwrite the single global model:loaded key
         # that /api/health reads as "the loaded counting model" — otherwise one overridden
-        # camera would make health report V1 while every default camera runs V2. The
-        # default workers publish it; an override worker stays silent and leaves the key to
+        # camera would make health report the override instead of the deployment default.
+        # The default workers publish it; an override worker stays silent and leaves the key to
         # them (health falls back to the configured name if only overrides exist).
         if not (camera.detect_model or "").strip():
             reporter.report_loaded_model(pipeline.detector)
@@ -1993,7 +1992,7 @@ def run(camera_id: int) -> None:  # pragma: no cover - the loop is a process ent
 
         # SAC-112. Smooth live view. Publishes the browser's frame at mjpeg_fps from the raw
         # frames the drainer decodes at camera rate, redrawing the latest analysis's overlay
-        # onto each, so the picture moves at camera rate while V2 analyses slowly underneath.
+        # onto each, so the picture moves at camera rate while analysis runs slowly underneath.
         # Display-only — it never touches counting. Gated by config (an off switch that needs
         # no code change) and only wired when the source exposes the camera-rate raw-frame hook:
         # the live RtspSource does, a FileSource does not. Uploads are doubly safe — they run on

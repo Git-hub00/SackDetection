@@ -1,8 +1,9 @@
 """The worker-status helpers — liveness and the SAC-103 loaded-model channel.
 
 `publish_loaded_model`/`loaded_model` are the worker→API channel `/api/health` reads to
-tell "V2 running" from "V2 failed, V1 fallback active". These pin the contract that both
-ends agree on, and the guarantee that a broken Redis reports *unknown*, never a healthy V2.
+report which counting model actually loaded and whether it is a degraded fallback. These
+pin the contract that both ends agree on, and the guarantee that a broken Redis reports
+*unknown*, never a healthy model.
 """
 
 from __future__ import annotations
@@ -34,16 +35,18 @@ class BrokenRedis:
 
 
 def test_roundtrip_reports_the_name_and_the_fallback_flag() -> None:
+    # Two distinct real model names, both flag values, so the round-trip proves the NAME
+    # and the flag travel independently — not that one fixed pair happens to survive.
     client = DictRedis()
-    publish_loaded_model(client, "yoloe-26m-seg-v2", False)
-    assert loaded_model(client) == ("yoloe-26m-seg-v2", False)
-    publish_loaded_model(client, "sack-detector-cuval-v1", True)
-    assert loaded_model(client) == ("sack-detector-cuval-v1", True)
+    publish_loaded_model(client, "sack-detector-cuval-v1", False)
+    assert loaded_model(client) == ("sack-detector-cuval-v1", False)
+    publish_loaded_model(client, "sack-detector-north-out-v1", True)
+    assert loaded_model(client) == ("sack-detector-north-out-v1", True)
 
 
 def test_the_key_is_the_shared_one_both_ends_use() -> None:
     client = DictRedis()
-    publish_loaded_model(client, "yoloe-26m-seg-v2", False)
+    publish_loaded_model(client, "sack-detector-cuval-v1", False)
     assert LOADED_MODEL_KEY in client.store
 
 
@@ -53,7 +56,7 @@ def test_nothing_published_reads_as_none() -> None:
 
 def test_a_publish_failure_never_raises() -> None:
     # The whole point: a status write must not stop the count it reports on.
-    publish_loaded_model(BrokenRedis(), "yoloe-26m-seg-v2", False)
+    publish_loaded_model(BrokenRedis(), "sack-detector-cuval-v1", False)
 
 
 def test_an_unreachable_redis_reads_as_unknown_not_healthy() -> None:
@@ -71,6 +74,6 @@ def test_a_malformed_value_reads_as_unknown() -> None:
 def test_bytes_from_a_real_client_decode() -> None:
     # make_redis uses decode_responses=False, so get() returns bytes; json.loads handles it.
     client = DictRedis()
-    publish_loaded_model(client, "yoloe-26m-seg-v2", False)
+    publish_loaded_model(client, "sack-detector-cuval-v1", False)
     client.store[LOADED_MODEL_KEY] = client.store[LOADED_MODEL_KEY].encode()
-    assert loaded_model(client) == ("yoloe-26m-seg-v2", False)
+    assert loaded_model(client) == ("sack-detector-cuval-v1", False)

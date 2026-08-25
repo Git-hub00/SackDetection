@@ -76,9 +76,11 @@ def check(client, service: str, instance: str | int | None = None) -> Liveness:
 
 
 #: Where a worker records the counting model it ACTUALLY loaded (SAC-103), so
-#: `/api/health` can tell "V2 running" from "V2 failed, V1 fallback active" — a distinction
-#: the DB's *configured* model cannot make, because the fallback is decided inside the
-#: worker process at load time and never written back to the registry. Written by every
+#: `/api/health` reports which counting model is running and whether it is a degraded
+#: fallback — a fact the DB's *configured* model cannot give, because the loaded model is
+#: decided inside the worker process at load time and never written back to the registry.
+#: (With a single counting model nothing is degraded, so the flag is always False today.)
+#: Written by every
 #: worker that builds a detector (camera + upload), read by the health endpoint. A single
 #: global key rather than a per-worker one: the answer is a fact about this deployment's
 #: default counting model, and the `workers` map already reports which processes are alive.
@@ -114,7 +116,7 @@ def loaded_model(client) -> tuple[str, bool] | None:
     None is the fresh-stack answer — no worker has published yet — and is deliberately
     distinct from a reported name: the caller falls back to the configured model for None,
     not to a fabricated default. Never raises; an unreachable or malformed value reads as
-    None (unknown), never as a healthy V2.
+    None (unknown), never as a healthy model.
     """
     try:
         raw = client.get(LOADED_MODEL_KEY)

@@ -214,7 +214,7 @@ stream_out:
   jpeg_quality: 70
   # SAC-112: stream the live view smoothly — publish raw camera frames at mjpeg_fps with
   # the most recent analysis's boxes drawn on, rather than only writing a frame when a slow
-  # analysis finishes. On a CPU host where V2 analyses at ~0.1 fps this is the difference
+  # analysis finishes. On a CPU host where analysis runs at ~0.1 fps this is the difference
   # between a picture that moves and one that freezes and jumps on refresh. Display-only:
   # it does not change what is counted. Set false to restore the old analysed-frame-only path.
   smooth_live: true
@@ -235,58 +235,6 @@ model:
   # decision that hides the warning without validating anything. The real verdict
   # stays visible on Settings and in GET /api/system/settings either way.
   banner: true
-  # FS-201. The V2 PRIMARY detector: Ultralytics YOLOE open-vocabulary segmentation, one
-  # model for both sack and vehicle. It replaces the trained-ONNX + COCO-context pair on
-  # the default path; `active` above is now ONLY the automatic startup fallback, used when
-  # this detector cannot be built. There is deliberately no operator switch between the two.
-  #
-  # `weights` is queried with `prompts` — several natural-language aliases per physical
-  # object, because open-vocabulary recall is uneven and "grain sack" fires where "sack"
-  # alone misses. Every alias is normalized to `sack`/`vehicle` in code and the app never
-  # sees the raw prompt. `text_encoder` (MobileCLIP) is linked into the ultralytics lookup
-  # path at startup so the prompt encoding never touches the network.
-  #
-  # `dedup_iou` is the one number that separates one physical object reported under several
-  # aliases (collapsed to a single detection, highest confidence kept) from two objects
-  # genuinely touching (kept as two). Measured on this site's footage the aliases on one
-  # sack overlap almost completely while neighbouring sacks overlap little, so 0.6 sits
-  # between them.
-  v2:
-    # SAC-114: the OWNER has turned V2 OFF so the project counts with V1 (sack-detector-cuval-v1),
-    # exactly as before V2 existed. V1 was trained on this site's sacks and counts them correctly
-    # with the whole-screen zone, whereas V2 (YOLOE) detects them far worse on this footage
-    # (measured: 0/20 vs 6/20 over the count line — see solution-notes/SAC-113 & SAC-114). This is
-    # a DEPLOY choice, not a UI switch. Set this back to true to make V2 the primary again; every
-    # V2 setting below stays intact and is used only when enabled. When false, /api/health reports
-    # sack-detector-cuval-v1 with model_fallback_active: false (a deliberate choice, not a failure).
-    enabled: false
-    # SAC-113: the V2 primary is now the LIGHTER YOLOE-26m (34.9M params vs 26x's 85.4M),
-    # ~2.4x smaller and ~2.5x faster on CPU. The heavier 26x is deliberately KEPT on disk
-    # (still fetched by ops/get-yoloe.sh) so reverting is a one-line change — point this back
-    # at models/yoloe-26x-seg.pt. HONEST NOTE, measured on the owner's low-res sackvid.mp4
-    # through the real detector: 26m detects the small sack far LESS than 26x (median sack
-    # conf 0.0 vs 0.599; over the 0.65 count line 0/20 vs 6/20 frames). This is the lighter
-    # model the owner asked for, NOT a detection improvement — see solution-notes/SAC-113.md.
-    # The text encoder is unchanged (26m uses the same MobileCLIP; verified with set_classes).
-    weights: models/yoloe-26m-seg.pt
-    text_encoder: models/mobileclip2_b.ts
-    prompts: [sack, grain sack, rice sack, truck, lorry, car, vehicle]
-    dedup_iou: 0.6
-    # The size (long side, px) the frame is resized to before the model looks at it. A sack
-    # is small in low-resolution footage, and at 640 the model resolves it too faintly to
-    # clear the commit-confidence gate — so it is detected (a box is drawn) but never counted.
-    # Measured on real low-res mill footage (478x850 phone video, sack ~70 px): raising this
-    # to 1280 lifted the sack's median confidence 0.48 -> 0.67 (across the commit line),
-    # took countable frames from 1/23 to 13/25, kept the sack tracked in 85% of frames vs
-    # 54%, and surfaced a second sack that 640 missed entirely, with NO new false positives
-    # in the idle stretch. It is a recall/accuracy fix, not a change to the counting rules.
-    #
-    # Cost is speed: ~4.7x slower per frame on CPU (free on the GPU deployment). For an
-    # uploaded video this only lengthens processing; for a LIVE camera on CPU it lowers the
-    # analysed frame rate (the SAC-45 banner covers that case). Where live-CPU speed matters
-    # more than recall, lower this to 960 (about 2x cost, a middle ground) or back to 640.
-    # 1280 is the measured sweet spot: 1536 was both slower AND less accurate here.
-    imgsz: 1280
 
 # SAC-59. Session archives in MinIO. Credentials come from the environment
 # (MINIO_ACCESS_KEY / MINIO_SECRET_KEY) and never from this file, which is committed

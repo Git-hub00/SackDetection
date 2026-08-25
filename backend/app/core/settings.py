@@ -192,56 +192,13 @@ class StreamOutCfg(_Section):
     jpeg_quality: int = Field(ge=1, le=100)
     #: SAC-112. Publish the live view at ``mjpeg_fps`` from RAW camera frames with the
     #: most recent analysis's boxes drawn on, instead of writing the browser's frame only
-    #: when a (slow) analysis finishes. On a CPU-only host V2 analyses at ~0.1 fps, so the
+    #: when a (slow) analysis finishes. On a CPU-only host analysis can run at ~0.1 fps, so the
     #: old path left the picture frozen between analyses and made a browser refresh jump to
     #: a much later frame; this decouples the DISPLAY rate from the analysis rate. It is
     #: display-only — it never touches the detector, the FSM or the counters, so the count
     #: is identical either way. Set false to restore the exact pre-SAC-112 behaviour
     #: (publish only the analysed frame, at the analysis rate).
     smooth_live: bool = True
-
-
-class ModelV2Cfg(_Section):
-    """The V2 primary detector — Ultralytics YOLOE open-vocabulary seg (FS-201).
-
-    V2 is simply the primary; there is deliberately NO operator-facing "run V1 or V2"
-    switch. `model.active` above stays the V1 ONNX and is used only as the automatic
-    startup fallback when this detector cannot be built (`build_counting_detector`). So
-    these keys tune the primary, they do not select it.
-
-    SAC-114: `enabled` is a DEPLOY-config toggle (never a UI/operator switch). Set it false in
-    config.yaml to run V1 as the primary counting model, exactly as before V2 existed.
-    """
-
-    #: SAC-114. False makes `build_counting_detector` SKIP V2 and run V1 as the primary counting
-    #: model — a deliberate deploy choice, so the resulting V1 is NOT flagged as a fallback
-    #: (`model_fallback_active: false`). Default true keeps V2 primary. Config only, never a UI
-    #: switch: the owner disables V2 here, not an operator in the dashboard.
-    enabled: bool = True
-    #: The YOLOE segmentation weights. Relative paths resolve from the repo root. SAC-113:
-    #: the lighter 26m is the primary; 26x stays on disk as a one-line-config revert.
-    weights: str = "models/yoloe-26m-seg.pt"
-    #: MobileCLIP text encoder for the open-vocabulary prompts. It is linked into the
-    #: ultralytics lookup path at build time so `set_classes` never reaches the network.
-    text_encoder: str = "models/mobileclip2_b.ts"
-    #: Natural-language prompts, several aliases per physical object. Each must normalize
-    #: to `sack` or `vehicle` (PROMPT_TO_CLASS in detect.py) or the build fails loudly.
-    prompts: list[str] = Field(
-        default_factory=lambda: [
-            "sack",
-            "grain sack",
-            "rice sack",
-            "truck",
-            "lorry",
-            "car",
-            "vehicle",
-        ]
-    )
-    #: The single number that separates "one object reported under several aliases"
-    #: (collapsed to one) from "two objects touching" (kept as two). See
-    #: `dedup_same_object`.
-    dedup_iou: float = Field(default=0.6, ge=0.0, le=1.0)
-    imgsz: int = Field(default=640, gt=0)
 
 
 class ModelCfg(_Section):
@@ -266,10 +223,6 @@ class ModelCfg(_Section):
     #: starting the app is itself a write and there is no such thing as an empty
     #: registry to test against.
     autoregister: bool = True
-    #: FS-201. The V2 primary detector (YOLOE). Present with defaults even when the config
-    #: file omits the section, so an existing deployment picks up V2 without a config edit;
-    #: V1 (`active`) remains the automatic fallback. NOT a model selector.
-    v2: ModelV2Cfg = Field(default_factory=ModelV2Cfg)
 
 
 class ObjectStoreCfg(_Section):

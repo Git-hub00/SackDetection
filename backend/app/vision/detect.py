@@ -12,8 +12,7 @@ sessions (FR-203, OQ-19) — a bad model is always attributable.
 from __future__ import annotations
 
 import abc
-from dataclasses import dataclass, field
-from pathlib import Path
+from dataclasses import dataclass
 from typing import Any, Literal
 
 import numpy as np
@@ -41,63 +40,27 @@ COUNTING_CLASSES: frozenset[str] = frozenset({"sack", "vehicle"})
 DEFAULT_CLASS_MAP: dict[int, ClassName] = {1: "sack", 2: "vehicle"}
 
 
-#: YOLOE V2 open-vocabulary prompts, and the ONE place a prompt is turned into a class the
-#: rest of the app understands (FS-201). The detector is queried with several natural-language
-#: aliases per physical object because open-vocabulary recall is uneven — "grain sack" fires on
-#: frames "sack" alone misses — but the pipeline downstream knows only `sack` and `vehicle`, so
-#: every alias is collapsed here and nothing past this module ever sees "lorry" or "rice sack".
-#: A prompt with no entry is a configuration error surfaced loudly at detector build time
-#: (`YoloEDetector.__init__` raises), because a prompt the app cannot map is a class that would
-#: silently never be counted.
-YOLOE_DEFAULT_PROMPTS: tuple[str, ...] = (
-    "sack",
-    "grain sack",
-    "rice sack",
-    "truck",
-    "lorry",
-    "car",
-    "vehicle",
-)
-PROMPT_TO_CLASS: dict[str, ClassName] = {
-    "sack": "sack",
-    "grain sack": "sack",
-    "rice sack": "sack",
-    "truck": "vehicle",
-    "lorry": "vehicle",
-    "car": "vehicle",
-    "vehicle": "vehicle",
-}
-
-
 @dataclass(frozen=True)
 class Detection:
-    """One candidate object in one frame, pixel coordinates (x1,y1,x2,y2).
-
-    ``mask`` is an OPTIONAL per-detection segmentation mask (a 2D numpy array at the
-    model's mask resolution) carried only by the segmenting V2 detector; every other
-    detector leaves it ``None`` and nothing downstream reads it. It is excluded from
-    equality and the hash (``compare=False``) so the contract every existing caller
-    depends on — a `Detection` compares and hashes on its box, confidence and class —
-    is unchanged, and a numpy array (unhashable, ambiguous under ``==``) can be attached
-    without breaking a single frozen-dataclass use elsewhere.
-    """
+    """One candidate object in one frame, pixel coordinates (x1,y1,x2,y2)."""
 
     bbox: tuple[float, float, float, float]
     confidence: float
     class_name: ClassName
-    mask: Any | None = field(default=None, compare=False, repr=False)
 
 
 class Detector(abc.ABC):
     """Frame in, candidates out. No state that survives a frame."""
 
     model_version_name: str = "unspecified"
-    #: Whether this detector is the V1 fallback that was activated because the V2 primary
-    #: (SAC-101) failed to build. A real class attribute — not a value monkey-patched on
-    #: after construction — so `report_loaded_model` can read it off *any* detector (a bare
+    #: Whether the workers are running a DEGRADED fallback rather than the configured
+    #: counting model. A real class attribute — not a value monkey-patched on after
+    #: construction — so `report_loaded_model` can read it off *any* detector (a bare
     #: `ScriptedDetector` in the offline path included) without an AttributeError, and so the
     #: default is the honest one: a detector nobody marked as a fallback is not a fallback.
-    #: `build_counting_detector` overrides it to True only when V2 was tried and fell back.
+    #: `build_counting_detector` builds the single counting model directly and leaves this
+    #: False; the flag — and the `/api/health` field it feeds — is kept as the place a future
+    #: degraded-model path would surface to an operator, but nothing sets it True today.
     fallback_active: bool = False
 
     @abc.abstractmethod
@@ -499,182 +462,3 @@ def counting_classes_of(detector: object) -> frozenset[str] | None:
     if class_map is None:
         return None
     return frozenset(str(name) for name in class_map.values()) & COUNTING_CLASSES
-
-
-def mask_iou(a: np.ndarray, b: np.ndarray) -> float:
-    """IoU of two boolean segmentation masks of the same shape. 0.0 if either is empty."""
-    ba = a.astype(bool)
-    bb = b.astype(bool)
-    union = int(np.logical_or(ba, bb).sum())
-    if union == 0:
-        return 0.0
-    inter = int(np.logical_and(ba, bb).sum())
-    return inter / union
-
-
-def dedup_same_object(detections: list[Detection], iou_threshold: float) -> list[Detection]:
-    """Collapse several boxes that are the SAME physical object into one (FS-201).
-
-    The V2 detector is prompted with several aliases per object ("sack", "grain sack",
-    "rice sack"), so one physical sack can be reported up to three times — same box, same
-    normalized class, different alias. Left alone that is a threefold overcount of a real
-    load, which is the exact failure this system refuses.
-
-    The rule is per class and greedy from the most confident box down: a lower-confidence
-    box that overlaps an already-kept box of the SAME class by more than ``iou_threshold``
-    is that same object seen again and is dropped; anything below the threshold is a
-    different object and is kept.
-
-    Overlap is the box IoU — UNLESS both boxes carry a segmentation mask of the same shape,
-    in which case the MASK IoU decides instead. The mask is the more precise signal and it
-    is exactly what tells two touching sacks apart: their axis-aligned boxes can overlap
-    heavily while their actual pixels barely do, so box IoU alone would merge two real sacks
-    into an undercount. The alias case is unaffected — three aliases on ONE sack produce
-    near-identical masks and still collapse.
-
-    The threshold is the caller's (it lives in config, `model.v2.dedup_iou`), because it is
-    the single number that decides "one object seen twice" versus "two objects touching":
-    three aliases on one sack overlap almost completely, while two genuinely adjacent sacks
-    overlap only a little, and the shipped value sits between the two so a real neighbouring
-    sack survives.
-    """
-    from app.vision.geometry import iou as box_iou
-
-    kept: list[Detection] = []
-    for candidate in sorted(detections, key=lambda d: -d.confidence):
-        duplicate = False
-        for other in kept:
-            if other.class_name != candidate.class_name:
-                continue
-            if (
-                candidate.mask is not None
-                and other.mask is not None
-                and candidate.mask.shape == other.mask.shape
-            ):
-                # The mask is decisive when present: two boxes are the same physical object
-                # only when their pixels overlap, not merely their bounding rectangles.
-                overlap = mask_iou(candidate.mask, other.mask)
-            else:
-                overlap = box_iou(candidate.bbox, other.bbox)
-            if overlap > iou_threshold:
-                duplicate = True
-                break
-        if not duplicate:
-            kept.append(candidate)
-    return kept
-
-
-def ensure_text_encoder_local(text_encoder_path: str | Path) -> Path:
-    """Put the MobileCLIP text encoder where ultralytics finds it WITHOUT a download.
-
-    `YOLOE.get_text_pe` builds the text embeddings through
-    `attempt_download_asset("mobileclip2_b.ts")`, which — before reaching for the network —
-    checks the process CWD and then `SETTINGS['weights_dir']`. In this deployment the
-    download is blocked by the proxy, so the file has to already be at one of those two
-    places or `set_classes` fails. The weight ships in `models/`, so this links it into both
-    lookup locations. Idempotent: an existing correct entry is left untouched, and a link
-    that cannot be made (e.g. a read-only mount) is copied instead, and a copy that also
-    fails is logged rather than raised — the next lookup location may still succeed.
-    """
-    import shutil
-
-    from ultralytics.utils import SETTINGS
-
-    src = Path(text_encoder_path)
-    if not src.is_file():
-        raise FileNotFoundError(f"YOLOE text encoder not found: {src}")
-    src = src.resolve()
-
-    weights_dir = Path(SETTINGS["weights_dir"])
-    if not weights_dir.is_absolute():
-        weights_dir = Path.cwd() / weights_dir
-    for target in (Path.cwd() / src.name, weights_dir / src.name):
-        try:
-            if target.exists() and target.resolve() == src:
-                continue
-            target.parent.mkdir(parents=True, exist_ok=True)
-            if not target.exists():
-                try:
-                    target.symlink_to(src)
-                except OSError:
-                    shutil.copy2(src, target)
-        except OSError as exc:  # a read-only location must not sink the whole load
-            log.warning("yoloe_text_encoder_link_failed", target=str(target), error=str(exc))
-    return src
-
-
-class YoloEDetector(Detector):
-    """Ultralytics YOLOE open-vocabulary segmenter — the V2 PRIMARY detector (FS-201).
-
-    One model finds both sacks and vehicles from natural-language prompts, replacing the
-    trained-ONNX + COCO-context pair on the default path. Ultralytics is imported lazily in
-    `__init__`, exactly as onnxruntime is in the ONNX detectors, so importing this module
-    costs nothing until a worker actually builds a V2 detector.
-
-    The prompts carry several aliases per object; `detect` normalizes each hit to `sack` or
-    `vehicle` through `PROMPT_TO_CLASS`, then `dedup_same_object` collapses the aliases that
-    landed on one physical object. Boxes come back in PIXEL space, and the segmentation mask
-    rides along on each `Detection` for the dedup's mask-IoU tie-break.
-    """
-
-    def __init__(
-        self,
-        weights: str | Path,
-        *,
-        text_encoder: str | Path,
-        prompts: list[str] | tuple[str, ...] = YOLOE_DEFAULT_PROMPTS,
-        dedup_iou: float = 0.6,
-        imgsz: int = 640,
-        model_version_name: str = "yoloe-26m-seg-v2",  # SAC-113: lighter 26m is the primary
-    ) -> None:
-        from ultralytics import YOLOE  # lazy, like onnxruntime in the ONNX detectors
-
-        self.model_version_name = model_version_name
-        self.imgsz = imgsz
-        self.dedup_iou = dedup_iou
-        self._prompts = list(prompts)
-        # Map each prompt index to its normalized class up front, so a prompt the app cannot
-        # place fails HERE (loud, at build time, where the V1 fallback catches it) rather than
-        # silently producing detections that never reach a counter.
-        try:
-            self._class_of: list[ClassName] = [PROMPT_TO_CLASS[p] for p in self._prompts]
-        except KeyError as exc:
-            raise ValueError(
-                f"YOLOE prompt {exc.args[0]!r} has no entry in PROMPT_TO_CLASS; every prompt "
-                "must normalize to a known class or its detections could never be counted"
-            ) from exc
-
-        # Make MobileCLIP resolvable locally BEFORE set_classes reaches for it.
-        ensure_text_encoder_local(text_encoder)
-        self._model = YOLOE(str(weights))
-        self._model.set_classes(self._prompts, self._model.get_text_pe(self._prompts))
-
-    def detect(self, image: np.ndarray) -> list[Detection]:
-        results = self._model.predict(image, imgsz=self.imgsz, verbose=False)
-        result = results[0]
-        boxes = result.boxes
-        if boxes is None or len(boxes) == 0:
-            return []
-        xyxy = boxes.xyxy.cpu().numpy()
-        confs = boxes.conf.cpu().numpy()
-        class_idx = boxes.cls.cpu().numpy().astype(int)
-        masks = result.masks.data.cpu().numpy() if result.masks is not None else None
-
-        out: list[Detection] = []
-        for i in range(len(boxes)):
-            idx = int(class_idx[i])
-            if not (0 <= idx < len(self._class_of)):
-                continue  # an index outside the prompt set has no class to name
-            x1, y1, x2, y2 = (float(v) for v in xyxy[i])
-            if x2 <= x1 or y2 <= y1:
-                continue
-            mask = masks[i] if masks is not None and i < len(masks) else None
-            out.append(
-                Detection(
-                    bbox=(x1, y1, x2, y2),
-                    confidence=float(confs[i]),
-                    class_name=self._class_of[idx],
-                    mask=mask,
-                )
-            )
-        return dedup_same_object(out, self.dedup_iou)

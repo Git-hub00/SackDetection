@@ -187,73 +187,19 @@ def build_counting_detector(settings, factory=None, *, model=None):  # noqa: ANN
     count about the same footage — which is the one thing the upload feature exists to
     settle.
     """
-    from app.vision.detect import YoloEDetector
     from app.vision.model_resolve import resolve_model_path
 
     # An empty string is treated as "not set" alongside None: a column edited to blank
     # in a form must not resolve to a path of "".
     override = (model or "").strip()
 
-    # ── V2 primary (FS-201) ────────────────────────────────────────────────────────────
-    #
-    # YOLOE is tried FIRST, and only on the default path: a per-camera `model` override is an
-    # explicit request for a specific V1 counting model (SAC-61) and is honoured as before,
-    # not silently replaced by V2. The decision is made ONCE here, per process — there is no
-    # frame-by-frame flapping between V2 and V1. On ANY failure to build V2 (missing weights,
-    # unreadable checkpoint, an ultralytics/torch import error, a set_classes/MobileCLIP
-    # failure) it is logged loudly and V1 takes over below. When V2 loads, it alone provides
-    # sack+vehicle: the COCO context model is NOT run beside it — that model exists for the
-    # human/animal context V2 is not being asked to add.
-    v2cfg = getattr(settings.model, "v2", None)
-    # SAC-114: `enabled` (default true) is a deploy toggle to run V1 as the primary counting
-    # model, as before V2 existed. A disabled V2 is skipped here, so the V1 chosen below is a
-    # deliberate choice, NOT a fallback (see `fallback_active` at the end).
-    v2_enabled = v2cfg is not None and getattr(v2cfg, "enabled", True)
-    if v2_enabled and not override:
-        try:
-            detector = YoloEDetector(
-                _repo_path(v2cfg.weights),
-                text_encoder=_repo_path(v2cfg.text_encoder),
-                prompts=list(v2cfg.prompts),
-                dedup_iou=v2cfg.dedup_iou,
-                imgsz=v2cfg.imgsz,
-            )
-            detector.fallback_active = False
-            log.info("counting_model_v2_active", model=detector.model_version_name)
-            return detector
-        except Exception as exc:  # noqa: BLE001 - a V2 failure must not stop the count
-            log.error(
-                "yoloe_v2_init_failed",
-                error=str(exc),
-                message=(
-                    f"YOLOE V2 initialization failed. Reason: {exc}. "
-                    "Activating V1 sack-detector-cuval-v1 fallback."
-                ),
-            )
-    elif v2cfg is not None and not v2_enabled and not override:
-        # SAC-114: V2 present but turned off in config — say so, so an operator can tell "the
-        # owner chose V1" apart from "V2 tried and failed" (which logs yoloe_v2_init_failed).
-        log.info("counting_model_v2_disabled_by_config", running=settings.model.active)
-
-    # ── V1 (the automatic fallback, and the per-camera override path) ───────────────────
+    # SAC-115: the V2 (YOLOE) primary was removed entirely. This builds V1 — `model.active`,
+    # the trained sack-detector ONNX — directly, honouring the SAC-61 per-camera override. There
+    # is no longer a V2 to fall back from, so `fallback_active` is always False; the attribute is
+    # kept only so the health/heartbeat contract that reports it is unchanged.
     chosen = override or settings.model.active
     primary = build_detector(resolve_model_path(chosen, factory))
     if chosen != settings.model.active:
         log.info("counting_model_overridden", model=chosen, default=settings.model.active)
-    # True only when V2 was configured, ENABLED, attempted, and failed — so a worker can report
-    # that it is running the fallback. A deliberate per-camera V1 override (SAC-61) or a
-    # config-disabled V2 (SAC-114) is a CHOICE, not a "fallback".
-    primary.fallback_active = bool(v2_enabled and not override)
+    primary.fallback_active = False
     return primary
-
-
-def _repo_path(configured: str) -> str:
-    """Resolve a V2 asset path against the repo root when it is relative.
-
-    The V2 weights and text encoder are written in config as `models/...`, which is relative
-    to the repository, not to whatever directory a worker happens to run from.
-    """
-    from app.vision.model_resolve import REPO_ROOT
-
-    path = Path(configured)
-    return str(path if path.is_absolute() else REPO_ROOT / path)

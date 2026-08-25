@@ -1064,8 +1064,9 @@ def health(db: Session = DbSession, settings: Settings = AppSettings) -> HealthO
         db_ok = False
     model = active_model(db)
     # SAC-103. The model the WORKER actually loaded, which is the honest answer to "what
-    # is counting" — the registry records what was configured, but V2's fallback to V1 is
-    # decided inside the worker process and never written back. When no worker has reported
+    # is counting" — the registry records what was configured, but which model actually
+    # loaded (and whether it is a degraded fallback) is decided inside the worker process and
+    # never written back. When no worker has reported
     # (a fresh stack, or Redis down) fall back to the configured name so this still answers.
     loaded = _loaded_model(settings)
     if loaded is not None:

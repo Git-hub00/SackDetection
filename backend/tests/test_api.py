@@ -1349,23 +1349,24 @@ class TestSystem:
 
         self._redis().delete(LOADED_MODEL_KEY)
 
-    def test_health_reports_v2_when_the_worker_loaded_v2(self, client: Any) -> None:
-        """The normal case: V2 built successfully, so health names it, fallback False."""
+    def test_health_reports_the_model_the_worker_loaded(self, client: Any) -> None:
+        """The normal case: the counting model built successfully, so health names it,
+        fallback False. `sack-detector-cuval-v1` is the trained model the workers run."""
         from app.core.heartbeat import publish_loaded_model
 
         self._clear_loaded_model()
         try:
-            publish_loaded_model(self._redis(), "yoloe-26m-seg-v2", False)
+            publish_loaded_model(self._redis(), "sack-detector-cuval-v1", False)
             body = client.get("/api/health").json()
-            assert body["model_version_name"] == "yoloe-26m-seg-v2"
+            assert body["model_version_name"] == "sack-detector-cuval-v1"
             assert body["model_fallback_active"] is False
         finally:
             self._clear_loaded_model()
 
-    def test_health_reports_the_v1_fallback_when_the_worker_fell_back(
-        self, client: Any
-    ) -> None:
-        """V2 failed to build, the worker is running V1 — the one case the flag exists for."""
+    def test_health_surfaces_a_degraded_fallback_a_worker_reported(self, client: Any) -> None:
+        """If a worker ever reports a DEGRADED fallback (`model_fallback_active=True`), health
+        surfaces it — the one bit an operator can read nowhere else. With a single counting
+        model nothing publishes True today, but the endpoint must faithfully echo the channel."""
         from app.core.heartbeat import publish_loaded_model
 
         self._clear_loaded_model()

@@ -214,8 +214,8 @@ def build_pipeline_factory(settings: Settings, factory):  # noqa: ANN201
         upload_override = _upload_model(factory, camera_id)
         detector = _detector(settings, factory, model=upload_override)
         # SAC-103: report the counting model this worker ACTUALLY loaded to the same
-        # Redis the workers publish liveness on, so /api/health can tell "V2 running"
-        # from "V2 failed, V1 fallback active". Guarded end-to-end — reporting the model
+        # Redis the workers publish liveness on, so /api/health reports the running model
+        # and whether it is a degraded fallback. Guarded end-to-end — reporting the model
         # must never fail an upload (make_redis can raise; publish_loaded_model cannot).
         #
         # Only the DEFAULT detector writes the single global model:loaded key: an upload

@@ -570,14 +570,14 @@ class HealthOut(Model):
     workers: dict[str, bool] = Field(default_factory=dict)
     gpu: dict | None = None
     #: The model that ACTUALLY loaded in the workers, not the one configured in the
-    #: registry (SAC-103). Normally "yoloe-26m-seg-v2" (SAC-113); the V1 name when V2 failed to
-    #: build and the workers fell back. Falls back to the configured name only when no
-    #: worker has reported yet — a fresh stack still answers rather than crashing.
+    #: registry (SAC-103). Normally "sack-detector-cuval-v1", the trained counting model.
+    #: Falls back to the configured name only when no worker has reported yet — a fresh
+    #: stack still answers rather than crashing.
     model_version_name: str | None = None
-    #: True when V2 was configured, attempted, and failed, so the workers are running the
-    #: V1 fallback (SAC-103). The one bit that lets an operator tell "V2 running" from
-    #: "V2 failed, V1 fallback active" — there is no model-selection control anywhere else
-    #: to reveal it. False on a normal V2 run and while no worker has reported.
+    #: True when the workers are running a DEGRADED fallback rather than the configured
+    #: counting model (SAC-103). With a single counting model it is always False; the field
+    #: is kept as the place a future degraded-model path would surface to an operator — there
+    #: is no model-selection control anywhere else — and it is False while no worker has reported.
     model_fallback_active: bool = False
     bring_up_model: bool = True
 
