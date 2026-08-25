@@ -470,11 +470,16 @@ class _Drainer:
     frames were skipped to get it is reported rather than absorbed.
     """
 
-    def __init__(self, capture: Any, *, clock: Clock, spawn: Any = None) -> None:
+    def __init__(
+        self, capture: Any, *, clock: Clock, spawn: Any = None, on_raw_frame: Any = None
+    ) -> None:
         import threading
 
         self._capture = capture
         self._clock = clock
+        #: SAC-112. Called with every raw frame decoded, at CAMERA rate, for the smooth
+        #: live view. Best-effort and display-only (see `_run`); None disables it.
+        self._on_raw_frame = on_raw_frame
         self._cv = threading.Condition()
         self._latest: tuple[np.ndarray, float] | None = None
         self._stop = threading.Event()
@@ -505,6 +510,15 @@ class _Drainer:
             except Exception as exc:  # a decoder can raise as well as return False
                 log.warning("rtsp_read_raised", error=str(exc))
                 ok, image = False, None
+            if ok and image is not None and self._on_raw_frame is not None:
+                # SAC-112: hand the camera-rate raw frame to the smooth live view. OUTSIDE
+                # the condition lock and swallowing every error on purpose — the drainer's
+                # one job is to keep the analyser supplied with fresh frames, and a display
+                # hiccup must never slow or stop it. Nothing here touches counting.
+                try:
+                    self._on_raw_frame(image)
+                except Exception as exc:  # noqa: BLE001 - best-effort display path
+                    log.warning("live_view_raw_hook_failed", error=str(exc))
             ts = self._clock.now_ts()
             with self._cv:
                 if not ok:
@@ -611,6 +625,10 @@ class RtspSource(_CaptureBase):
         #: the one state that exists precisely WHEN THERE ARE NO FRAMES, so nothing driven
         #: by a frame can ever report it — which is why SAC-47 left it unsurfaced.
         self.on_waiting = on_waiting
+        #: SAC-112. Set post-construction by the worker (like `on_waiting`) to the smooth
+        #: live view's raw-frame sink; the drainer then calls it at camera rate. None = off,
+        #: which is the exact pre-SAC-112 behaviour. Display-only, never touches counting.
+        self.on_raw_frame: Any = None
         #: How the drainer's thread is started; a test substitutes a runner it drives.
         self._spawn = spawn
         if sleep is None:
@@ -791,7 +809,12 @@ class RtspSource(_CaptureBase):
             log.warning("stream_waiting_report_failed", camera=_mask(self.url), error=str(exc))
 
     def _read_until_failure(self) -> Iterator[Frame]:
-        drainer = _Drainer(self._capture, clock=self.clock, spawn=self._spawn)
+        drainer = _Drainer(
+            self._capture,
+            clock=self.clock,
+            spawn=self._spawn,
+            on_raw_frame=self.on_raw_frame,
+        )
         drainer.start()
         try:
             yield from self._consume(drainer)

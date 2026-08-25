@@ -413,6 +413,12 @@ class CameraPipeline:
     #: this session" and not "sacks on this truck" (FS-306).
     on_preexisting: Callable[[list[int]], None] | None = None
     on_frame: Callable[[FrameObservation, object], None] | None = None
+    #: SAC-112. Called with the frame's `OverlayInput` — the boxes/zones/counts/flashes the
+    #: overlay is drawn FROM, not the pre-rendered image — so the smooth live view can redraw
+    #: the SAME overlay onto the raw camera frames it publishes between (slow) analyses. It is
+    #: display-only: it carries no decision and touches no counter, and a failure in it is
+    #: absorbed exactly like `on_frame` (see `_safe_call`). None leaves the old path untouched.
+    on_overlay: Callable[[object], None] | None = None
     #: (code, message, wall_ts) for every SYSTEM condition the loop detects.
     on_alert: Callable[[str, str, float], None] | None = None
     #: (code, track_id, detail, wall_ts) for every FS-601 counting uncertainty the FSM
@@ -843,27 +849,32 @@ class CameraPipeline:
 
         self._counters = (loaded, removed)
 
-        if self.on_frame is not None:
-            annotated = render(
-                OverlayInput(
-                    frame=frame.image,
-                    ts=frame.video_ts,  # same base as the flash timestamps
-                    sacks=sacks,
-                    vehicles=vehicles,
-                    track_states=self.fsm.states(),
-                    zones=self._drawable_zones(zones),
-                    net=loaded - removed,
-                    loaded=loaded,
-                    removed=removed,
-                    flashes=[f for f in flashes if frame.video_ts - f.ts <= self._flash_window_s],
-                    banners=self.health.banners() if self.health else [],
-                    vehicle_labels={v.track_id: self.vehicle_label for v in vehicles},
-                    session_status=self.session_status,
-                    commits_enabled=self.sink.commits_events,
-                ),
-                self.overlay_style,
+        if self.on_frame is not None or self.on_overlay is not None:
+            overlay_input = OverlayInput(
+                frame=frame.image,
+                ts=frame.video_ts,  # same base as the flash timestamps
+                sacks=sacks,
+                vehicles=vehicles,
+                track_states=self.fsm.states(),
+                zones=self._drawable_zones(zones),
+                net=loaded - removed,
+                loaded=loaded,
+                removed=removed,
+                flashes=[f for f in flashes if frame.video_ts - f.ts <= self._flash_window_s],
+                banners=self.health.banners() if self.health else [],
+                vehicle_labels={v.track_id: self.vehicle_label for v in vehicles},
+                session_status=self.session_status,
+                commits_enabled=self.sink.commits_events,
             )
-            self._safe_call(self.on_frame, observation, annotated, result=result)
+            if self.on_frame is not None:
+                annotated = render(overlay_input, self.overlay_style)
+                self._safe_call(self.on_frame, observation, annotated, result=result)
+            # SAC-112. Hand the overlay INGREDIENTS (not the pre-rendered image) to the
+            # smooth live view, which redraws them onto the raw camera frames it publishes
+            # between analyses. Best-effort and display-only — a live-view failure must not
+            # touch the count or stop the loop, exactly like `on_frame` above.
+            if self.on_overlay is not None:
+                self._safe_call(self.on_overlay, overlay_input, result=result)
         # Bounded to the flash window: trimming only the render left the list
         # growing for the life of the worker.
         del flashes[: max(0, len(flashes) - self._max_flashes)]

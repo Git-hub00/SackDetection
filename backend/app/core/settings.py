@@ -190,6 +190,15 @@ class StorageCfg(_Section):
 class StreamOutCfg(_Section):
     mjpeg_fps: int = Field(gt=0, le=30)
     jpeg_quality: int = Field(ge=1, le=100)
+    #: SAC-112. Publish the live view at ``mjpeg_fps`` from RAW camera frames with the
+    #: most recent analysis's boxes drawn on, instead of writing the browser's frame only
+    #: when a (slow) analysis finishes. On a CPU-only host V2 analyses at ~0.1 fps, so the
+    #: old path left the picture frozen between analyses and made a browser refresh jump to
+    #: a much later frame; this decouples the DISPLAY rate from the analysis rate. It is
+    #: display-only — it never touches the detector, the FSM or the counters, so the count
+    #: is identical either way. Set false to restore the exact pre-SAC-112 behaviour
+    #: (publish only the analysed frame, at the analysis rate).
+    smooth_live: bool = True
 
 
 class ModelV2Cfg(_Section):

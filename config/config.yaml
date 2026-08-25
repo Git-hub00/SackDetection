@@ -212,6 +212,12 @@ storage:
 stream_out:
   mjpeg_fps: 10
   jpeg_quality: 70
+  # SAC-112: stream the live view smoothly — publish raw camera frames at mjpeg_fps with
+  # the most recent analysis's boxes drawn on, rather than only writing a frame when a slow
+  # analysis finishes. On a CPU host where V2 analyses at ~0.1 fps this is the difference
+  # between a picture that moves and one that freezes and jumps on refresh. Display-only:
+  # it does not change what is counted. Set false to restore the old analysed-frame-only path.
+  smooth_live: true
 
 model:
   # An explicit path, not `auto`, and the reason matters. `auto` picks the

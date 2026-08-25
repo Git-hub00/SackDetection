@@ -653,6 +653,10 @@ class LiveReporter:
         #: The pipeline's CameraHealth, so the low-rate warning is burned into the
         #: video the operator is actually watching rather than only sent to a card.
         self._health = health
+        #: SAC-112. When the smooth live view is active it OWNS the browser's frame key and
+        #: writes it at mjpeg_fps; `on_frame` then stops publishing the analysed frame so the
+        #: two do not fight over one key. Flipped by `take_over_frame_publishing`.
+        self._suppress_frame_publish = False
 
     def watch(self, health) -> None:  # noqa: ANN001
         """Attach the pipeline's CameraHealth, once there is a pipeline to take it from.
@@ -687,7 +691,12 @@ class LiveReporter:
         if self._status != "OK":
             self.set_status("OK")
         self.observe_rate(observation.ts)
-        self._publish_frame(frame_image)
+        if not self._suppress_frame_publish:
+            # SAC-112: when the smooth live view is active it publishes the frame key at
+            # mjpeg_fps from raw frames instead, so leaving this on would have the two
+            # writers of one key fight and undo the smoothing. Everything else here — the
+            # observation, the heartbeat, the rate/banner — still runs unchanged.
+            self._publish_frame(frame_image)
         self._publish_observation(observation)
         now = time.time()
         if now - self._last_beat >= BEAT_INTERVAL_S:
@@ -702,6 +711,16 @@ class LiveReporter:
         if not ok:
             return
         self._safe(lambda: self._redis.set(frames_key(self._camera_id), buffer.tobytes(), ex=10))
+
+    def take_over_frame_publishing(self):  # noqa: ANN201
+        """SAC-112. Hand the browser's frame key to the smooth live view.
+
+        Stops `on_frame` from publishing the analysed frame (the live view now writes the key
+        at mjpeg_fps from raw frames), and returns the publish function it should use — so the
+        JPEG encoding and the key name and TTL stay defined in exactly one place.
+        """
+        self._suppress_frame_publish = True
+        return self._publish_frame
 
     def _publish_observation(self, observation) -> None:  # noqa: ANN001
         if self._area_id is None:
@@ -1000,6 +1019,114 @@ class LiveReporter:
             call()
         except Exception as exc:  # noqa: BLE001 - publishing is best-effort
             log.debug("publish_failed", error=str(exc))
+
+
+class LiveView:
+    """SAC-112. A smooth live view whose picture is decoupled from the slow analysis.
+
+    The worker used to write the browser's frame key (``frames:{id}``) once per ANALYSED
+    frame. On a CPU-only host V2 analyses at ~0.1 fps, so the picture froze between analyses
+    and a browser refresh jumped to a much later frame. This publishes at ``mjpeg_fps`` from
+    the RAW frames the SAC-44 drainer already decodes at camera rate, redrawing the MOST
+    RECENT analysis's overlay (boxes, zones, the +1 flash) onto each one — so the boxes trail
+    the video by an analysis instead of the video trailing the boxes.
+
+    **Display-only, and deliberately so.** It reads the latest raw frame and the latest
+    overlay ingredients and writes JPEGs; it never touches the detector, the tracker, the FSM
+    or a counter, so a bug here can only ever produce a wrong-LOOKING live view, never a wrong
+    count. Every step is best-effort — a failure is logged and dropped, never raised. (`render`
+    draws onto a copy of the frame, so composing the overlay cannot mutate the shared raw frame
+    the analyser is about to read.)
+
+    Three threads meet here: the drainer feeds ``submit_raw`` at camera rate, the pipeline feeds
+    ``update_overlay`` at the analysis rate, and this object's own tick thread publishes at
+    ``mjpeg_fps``. The two one-slot buffers are guarded by a lock; the render and JPEG encode run
+    in the tick thread OUTSIDE the lock, so neither producer is ever blocked on them.
+    """
+
+    def __init__(
+        self,
+        *,
+        publish,  # noqa: ANN001 - (image) -> None; writes the frame key
+        overlay_style,  # noqa: ANN001
+        mjpeg_fps: int,
+        clock=None,  # noqa: ANN001 - () -> float monotonic seconds; injectable for tests
+        spawn=None,  # noqa: ANN001 - (target) -> thread-like; injectable for tests
+    ) -> None:
+        import threading
+
+        self._publish = publish
+        self._style = overlay_style
+        self._interval = 1.0 / max(1, mjpeg_fps)
+        self._clock = clock or time.monotonic
+        self._lock = threading.Lock()
+        self._raw = None
+        self._overlay = None
+        self._stop = threading.Event()
+        self._thread = None
+        if spawn is None:
+
+            def spawn(target):  # noqa: ANN001, ANN202
+                thread = threading.Thread(target=target, name="live-view", daemon=True)
+                thread.start()
+                return thread
+
+        self._spawn = spawn
+
+    def submit_raw(self, image) -> None:  # noqa: ANN001
+        """Newest raw camera frame — called from the drainer thread at camera rate."""
+        with self._lock:
+            self._raw = image
+
+    def update_overlay(self, overlay_input) -> None:  # noqa: ANN001
+        """Newest overlay ingredients — called from the pipeline at the analysis rate."""
+        with self._lock:
+            self._overlay = overlay_input
+
+    def start(self) -> None:
+        self._thread = self._spawn(self._run)
+
+    def stop(self) -> None:
+        self._stop.set()
+        thread = self._thread
+        join = getattr(thread, "join", None)
+        if callable(join):
+            join(timeout=2.0)
+
+    def _run(self) -> None:
+        # Fixed cadence, and `wait` rather than `sleep` so a stop is noticed at once. A slow
+        # publish just makes the next tick a little late; it never queues a backlog.
+        while not self._stop.is_set():
+            self.publish_tick()
+            self._stop.wait(self._interval)
+
+    def publish_tick(self) -> bool:
+        """Compose and publish one frame; return whether anything was published.
+
+        Split out from ``_run`` so a test can drive exactly one tick with no thread and no real
+        clock. Best-effort: any failure is logged and swallowed.
+        """
+        with self._lock:
+            raw = self._raw
+            overlay = self._overlay
+        if raw is None:
+            return False  # nothing decoded yet — the relay's own idle TTL covers this
+        try:
+            if overlay is not None:
+                from dataclasses import replace
+
+                from app.vision.overlay import render
+
+                image = render(replace(overlay, frame=raw, ts=self._clock()), self._style)
+            else:
+                # Frames are arriving but no analysis has landed yet: show the raw picture
+                # rather than hold a black screen until the first (slow) detection returns.
+                image = raw
+            self._publish(image)
+            return True
+        except Exception as exc:  # noqa: BLE001 - the live view is best-effort, never fatal
+            log.warning("live_view_publish_failed", error=str(exc))
+            return False
 
 
 #: `media_assets.kind` for a live full-session recording. ANNOTATED and NOT FULL_VIDEO,
@@ -1690,6 +1817,9 @@ def run(camera_id: int) -> None:  # pragma: no cover - the loop is a process ent
     #: before the reporter exists can only log — there is no database connection yet —
     #: which is why the reporter is built as early as it can be rather than last.
     reporter: LiveReporter | None = None
+    #: SAC-112. The smooth live view, if enabled. Named here so the `finally` can stop its
+    #: publish thread on any exit path, exactly as `reporter`/`images` are.
+    live_view: LiveView | None = None
     images: VehicleImageCapture | None = None
     #: FS-902 recorder, built below for EVERY camera now (owner override of BRD OQ-14 — record
     #: always, see `build_recorder`). In the shutdown-state block for the same reason `images`
@@ -1861,6 +1991,24 @@ def run(camera_id: int) -> None:  # pragma: no cover - the loop is a process ent
         if hasattr(source, "on_waiting"):
             source.on_waiting = reporter.set_waiting
 
+        # SAC-112. Smooth live view. Publishes the browser's frame at mjpeg_fps from the raw
+        # frames the drainer decodes at camera rate, redrawing the latest analysis's overlay
+        # onto each, so the picture moves at camera rate while V2 analyses slowly underneath.
+        # Display-only — it never touches counting. Gated by config (an off switch that needs
+        # no code change) and only wired when the source exposes the camera-rate raw-frame hook:
+        # the live RtspSource does, a FileSource does not. Uploads are doubly safe — they run on
+        # a separate worker that never reaches this wiring at all, and their output is a
+        # downloaded file rather than this live relay.
+        if settings.stream_out.smooth_live and hasattr(source, "on_raw_frame"):
+            live_view = LiveView(
+                publish=reporter.take_over_frame_publishing(),
+                overlay_style=pipeline.overlay_style,
+                mjpeg_fps=settings.stream_out.mjpeg_fps,
+            )
+            pipeline.on_overlay = live_view.update_overlay
+            source.on_raw_frame = live_view.submit_raw
+            live_view.start()
+
         log.info("camera_worker_started", camera_id=camera_id, primary=camera.is_primary)
         # Startup is over, so whatever stopped the last attempt is no longer the truth.
         # Cleared HERE rather than at the top of `run()`: clearing on entry would blank the
@@ -1912,6 +2060,15 @@ def run(camera_id: int) -> None:  # pragma: no cover - the loop is a process ent
             )
         raise
     finally:
+        # SAC-112. Stop the live view's publish thread first, and best-effort: it is a
+        # daemon so the process can exit without it, but a clean stop matters when failover
+        # reuses this function to demote a worker rather than kill the process. Its own
+        # errors must not cost the shutdown steps below.
+        if live_view is not None:
+            try:
+                live_view.stop()
+            except Exception as exc:  # noqa: BLE001 - a display thread is not a lost shutdown
+                log.warning("live_view_stop_failed", camera_id=camera_id, error=str(exc))
         # A worker stopping mid-session still holds the best frames it saw. Writing
         # them is better than discarding them: a session that ends because the process
         # died is exactly the one somebody will want a picture of.
