@@ -250,7 +250,21 @@ model:
     text_encoder: models/mobileclip2_b.ts
     prompts: [sack, grain sack, rice sack, truck, lorry, car, vehicle]
     dedup_iou: 0.6
-    imgsz: 640
+    # The size (long side, px) the frame is resized to before the model looks at it. A sack
+    # is small in low-resolution footage, and at 640 the model resolves it too faintly to
+    # clear the commit-confidence gate — so it is detected (a box is drawn) but never counted.
+    # Measured on real low-res mill footage (478x850 phone video, sack ~70 px): raising this
+    # to 1280 lifted the sack's median confidence 0.48 -> 0.67 (across the commit line),
+    # took countable frames from 1/23 to 13/25, kept the sack tracked in 85% of frames vs
+    # 54%, and surfaced a second sack that 640 missed entirely, with NO new false positives
+    # in the idle stretch. It is a recall/accuracy fix, not a change to the counting rules.
+    #
+    # Cost is speed: ~4.7x slower per frame on CPU (free on the GPU deployment). For an
+    # uploaded video this only lengthens processing; for a LIVE camera on CPU it lowers the
+    # analysed frame rate (the SAC-45 banner covers that case). Where live-CPU speed matters
+    # more than recall, lower this to 960 (about 2x cost, a middle ground) or back to 640.
+    # 1280 is the measured sweet spot: 1536 was both slower AND less accurate here.
+    imgsz: 1280
 
 # SAC-59. Session archives in MinIO. Credentials come from the environment
 # (MINIO_ACCESS_KEY / MINIO_SECRET_KEY) and never from this file, which is committed
