@@ -625,7 +625,7 @@ class YoloEDetector(Detector):
         prompts: list[str] | tuple[str, ...] = YOLOE_DEFAULT_PROMPTS,
         dedup_iou: float = 0.6,
         imgsz: int = 640,
-        model_version_name: str = "yoloe-26x-seg-v2",
+        model_version_name: str = "yoloe-26m-seg-v2",  # SAC-113: lighter 26m is the primary
     ) -> None:
         from ultralytics import YOLOE  # lazy, like onnxruntime in the ONNX detectors
 

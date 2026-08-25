@@ -126,6 +126,7 @@ ops/bin/
 # they are NOT committed. They are fetched at image-build / setup time by
 # ops/get-yoloe.sh from the official Ultralytics release assets. A fresh clone has
 # neither file; `docker compose build` (or ops/get-yoloe.sh) puts them in models/.
+models/yoloe-26m-seg.pt
 models/yoloe-26x-seg.pt
 models/mobileclip2_b.ts
 

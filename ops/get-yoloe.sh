@@ -2,8 +2,10 @@
 # Fetch the YOLOE V2 weights and its MobileCLIP text encoder into models/.
 #
 # WHY THIS SCRIPT EXISTS
-#   The V2 detector (SAC-101) is `models/yoloe-26x-seg.pt` (164 MB) and it needs a text
-#   encoder `models/mobileclip2_b.ts` (243 MB) to turn prompts like "sack" into vectors.
+#   The V2 primary is `models/yoloe-26m-seg.pt` (68 MB, SAC-113); the former primary
+#   `models/yoloe-26x-seg.pt` (164 MB) is kept so a revert is a one-line config change. Both
+#   need a text encoder `models/mobileclip2_b.ts` (243 MB) to turn prompts like "sack" into
+#   vectors.
 #   Both are far over GitHub's 100 MB per-file limit, so — unlike the .onnx detectors,
 #   which ARE committed — these two are NOT in git (see .gitignore). A fresh clone has
 #   neither; this script downloads them from the official Ultralytics release assets so a
@@ -34,6 +36,10 @@ MODELS_DIR="${MODELS_DIR:-$(cd "$(dirname "$0")/.." && pwd)/models}"
 
 # name | minimum bytes we will accept as "not a stub / error page"
 FILES=(
+  # SAC-113: 26m is the ACTIVE V2 primary (config/config.yaml points here). 26x is KEPT so
+  # a revert is a one-line config change, not a re-download. 26m is ~68 MB, so its accept
+  # floor is lower than 26x's 100 MB.
+  "yoloe-26m-seg.pt|50000000"
   "yoloe-26x-seg.pt|100000000"
   "mobileclip2_b.ts|100000000"
 )
@@ -84,4 +90,4 @@ for entry in "${FILES[@]}"; do
 done
 
 echo "YOLOE V2 weights are in $MODELS_DIR:"
-ls -lh "$MODELS_DIR/yoloe-26x-seg.pt" "$MODELS_DIR/mobileclip2_b.ts"
+ls -lh "$MODELS_DIR/yoloe-26m-seg.pt" "$MODELS_DIR/yoloe-26x-seg.pt" "$MODELS_DIR/mobileclip2_b.ts"

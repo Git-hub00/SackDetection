@@ -1355,9 +1355,9 @@ class TestSystem:
 
         self._clear_loaded_model()
         try:
-            publish_loaded_model(self._redis(), "yoloe-26x-seg-v2", False)
+            publish_loaded_model(self._redis(), "yoloe-26m-seg-v2", False)
             body = client.get("/api/health").json()
-            assert body["model_version_name"] == "yoloe-26x-seg-v2"
+            assert body["model_version_name"] == "yoloe-26m-seg-v2"
             assert body["model_fallback_active"] is False
         finally:
             self._clear_loaded_model()

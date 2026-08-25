@@ -570,7 +570,7 @@ class HealthOut(Model):
     workers: dict[str, bool] = Field(default_factory=dict)
     gpu: dict | None = None
     #: The model that ACTUALLY loaded in the workers, not the one configured in the
-    #: registry (SAC-103). Normally "yoloe-26x-seg-v2"; the V1 name when V2 failed to
+    #: registry (SAC-103). Normally "yoloe-26m-seg-v2" (SAC-113); the V1 name when V2 failed to
     #: build and the workers fell back. Falls back to the configured name only when no
     #: worker has reported yet — a fresh stack still answers rather than crashing.
     model_version_name: str | None = None

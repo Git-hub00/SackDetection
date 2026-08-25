@@ -252,7 +252,15 @@ model:
   # sack overlap almost completely while neighbouring sacks overlap little, so 0.6 sits
   # between them.
   v2:
-    weights: models/yoloe-26x-seg.pt
+    # SAC-113: the V2 primary is now the LIGHTER YOLOE-26m (34.9M params vs 26x's 85.4M),
+    # ~2.4x smaller and ~2.5x faster on CPU. The heavier 26x is deliberately KEPT on disk
+    # (still fetched by ops/get-yoloe.sh) so reverting is a one-line change — point this back
+    # at models/yoloe-26x-seg.pt. HONEST NOTE, measured on the owner's low-res sackvid.mp4
+    # through the real detector: 26m detects the small sack far LESS than 26x (median sack
+    # conf 0.0 vs 0.599; over the 0.65 count line 0/20 vs 6/20 frames). This is the lighter
+    # model the owner asked for, NOT a detection improvement — see solution-notes/SAC-113.md.
+    # The text encoder is unchanged (26m uses the same MobileCLIP; verified with set_classes).
+    weights: models/yoloe-26m-seg.pt
     text_encoder: models/mobileclip2_b.ts
     prompts: [sack, grain sack, rice sack, truck, lorry, car, vehicle]
     dedup_iou: 0.6

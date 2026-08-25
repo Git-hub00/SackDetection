@@ -210,8 +210,9 @@ class ModelV2Cfg(_Section):
     these keys tune the primary, they do not select it.
     """
 
-    #: The YOLOE segmentation weights. Relative paths resolve from the repo root.
-    weights: str = "models/yoloe-26x-seg.pt"
+    #: The YOLOE segmentation weights. Relative paths resolve from the repo root. SAC-113:
+    #: the lighter 26m is the primary; 26x stays on disk as a one-line-config revert.
+    weights: str = "models/yoloe-26m-seg.pt"
     #: MobileCLIP text encoder for the open-vocabulary prompts. It is linked into the
     #: ultralytics lookup path at build time so `set_classes` never reaches the network.
     text_encoder: str = "models/mobileclip2_b.ts"

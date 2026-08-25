@@ -178,13 +178,13 @@ def _v2_settings(
 
 class TestV2PrimaryWithV1Fallback:
     def test_the_normal_path_returns_the_v2_detector(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """V2 is primary. Stubbed so the wiring is tested without loading the 164 MB model —
+        """V2 is primary. Stubbed so the wiring is tested without loading the 68 MB model —
         the real load and inference are exercised end-to-end during manual verification."""
         import app.vision.detect as detect_mod
 
         class _StubYoloE:
             def __init__(self, weights: Any, **kwargs: Any) -> None:
-                self.model_version_name = "yoloe-26x-seg-v2"
+                self.model_version_name = "yoloe-26m-seg-v2"
                 self.weights = weights
                 self.kwargs = kwargs
 
@@ -193,10 +193,23 @@ class TestV2PrimaryWithV1Fallback:
 
         monkeypatch.setattr(detect_mod, "YoloEDetector", _StubYoloE)
         built = build_counting_detector(
-            _v2_settings(weights="models/yoloe-26x-seg.pt", text_encoder="models/mobileclip2_b.ts")
+            _v2_settings(weights="models/yoloe-26m-seg.pt", text_encoder="models/mobileclip2_b.ts")
         )
-        assert built.model_version_name == "yoloe-26x-seg-v2"
+        assert built.model_version_name == "yoloe-26m-seg-v2"
         assert built.fallback_active is False
+
+    def test_the_real_v2_default_version_name_is_26m(self) -> None:
+        """Guard the REAL default, not the stub above (SAC-113): the shipped YoloEDetector must
+        name itself `yoloe-26m-seg-v2`, because `build_counting_detector` passes no name and the
+        health endpoint + logs report whatever this default is. Inspects the signature default so
+        it runs in CI without loading the 68 MB checkpoint — closing the gap where the name was
+        only ever guarded by a stub or a manual run."""
+        import inspect
+
+        from app.vision.detect import YoloEDetector
+
+        default = inspect.signature(YoloEDetector.__init__).parameters["model_version_name"].default
+        assert default == "yoloe-26m-seg-v2"
 
     def test_a_v2_build_failure_activates_the_v1_fallback(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -249,7 +262,7 @@ class TestV2PrimaryWithV1Fallback:
         must land on V1 too, not crash the worker."""
         built = build_counting_detector(
             _v2_settings(
-                weights="models/yoloe-26x-seg.pt",
+                weights="models/yoloe-26m-seg.pt",
                 text_encoder=str(tmp_path / "no-such-encoder.ts"),
             )
         )
@@ -260,7 +273,7 @@ class TestV2PrimaryWithV1Fallback:
         """A per-camera model override (SAC-61) is an explicit V1 choice, so V2 is skipped and
         the result is not flagged as a fallback."""
         built = build_counting_detector(
-            _v2_settings(weights="models/yoloe-26x-seg.pt", text_encoder="models/mobileclip2_b.ts"),
+            _v2_settings(weights="models/yoloe-26m-seg.pt", text_encoder="models/mobileclip2_b.ts"),
             model=CUVAL,
         )
         assert built.model_version_name == "sack-detector-cuval-v1"

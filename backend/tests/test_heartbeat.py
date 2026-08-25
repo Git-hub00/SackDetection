@@ -35,15 +35,15 @@ class BrokenRedis:
 
 def test_roundtrip_reports_the_name_and_the_fallback_flag() -> None:
     client = DictRedis()
-    publish_loaded_model(client, "yoloe-26x-seg-v2", False)
-    assert loaded_model(client) == ("yoloe-26x-seg-v2", False)
+    publish_loaded_model(client, "yoloe-26m-seg-v2", False)
+    assert loaded_model(client) == ("yoloe-26m-seg-v2", False)
     publish_loaded_model(client, "sack-detector-cuval-v1", True)
     assert loaded_model(client) == ("sack-detector-cuval-v1", True)
 
 
 def test_the_key_is_the_shared_one_both_ends_use() -> None:
     client = DictRedis()
-    publish_loaded_model(client, "yoloe-26x-seg-v2", False)
+    publish_loaded_model(client, "yoloe-26m-seg-v2", False)
     assert LOADED_MODEL_KEY in client.store
 
 
@@ -53,7 +53,7 @@ def test_nothing_published_reads_as_none() -> None:
 
 def test_a_publish_failure_never_raises() -> None:
     # The whole point: a status write must not stop the count it reports on.
-    publish_loaded_model(BrokenRedis(), "yoloe-26x-seg-v2", False)
+    publish_loaded_model(BrokenRedis(), "yoloe-26m-seg-v2", False)
 
 
 def test_an_unreachable_redis_reads_as_unknown_not_healthy() -> None:
@@ -71,6 +71,6 @@ def test_a_malformed_value_reads_as_unknown() -> None:
 def test_bytes_from_a_real_client_decode() -> None:
     # make_redis uses decode_responses=False, so get() returns bytes; json.loads handles it.
     client = DictRedis()
-    publish_loaded_model(client, "yoloe-26x-seg-v2", False)
+    publish_loaded_model(client, "yoloe-26m-seg-v2", False)
     client.store[LOADED_MODEL_KEY] = client.store[LOADED_MODEL_KEY].encode()
-    assert loaded_model(client) == ("yoloe-26x-seg-v2", False)
+    assert loaded_model(client) == ("yoloe-26m-seg-v2", False)
