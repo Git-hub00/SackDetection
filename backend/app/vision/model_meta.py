@@ -205,7 +205,11 @@ def build_counting_detector(settings, factory=None, *, model=None):  # noqa: ANN
     # sack+vehicle: the COCO context model is NOT run beside it — that model exists for the
     # human/animal context V2 is not being asked to add.
     v2cfg = getattr(settings.model, "v2", None)
-    if v2cfg is not None and not override:
+    # SAC-114: `enabled` (default true) is a deploy toggle to run V1 as the primary counting
+    # model, as before V2 existed. A disabled V2 is skipped here, so the V1 chosen below is a
+    # deliberate choice, NOT a fallback (see `fallback_active` at the end).
+    v2_enabled = v2cfg is not None and getattr(v2cfg, "enabled", True)
+    if v2_enabled and not override:
         try:
             detector = YoloEDetector(
                 _repo_path(v2cfg.weights),
@@ -226,15 +230,20 @@ def build_counting_detector(settings, factory=None, *, model=None):  # noqa: ANN
                     "Activating V1 sack-detector-cuval-v1 fallback."
                 ),
             )
+    elif v2cfg is not None and not v2_enabled and not override:
+        # SAC-114: V2 present but turned off in config — say so, so an operator can tell "the
+        # owner chose V1" apart from "V2 tried and failed" (which logs yoloe_v2_init_failed).
+        log.info("counting_model_v2_disabled_by_config", running=settings.model.active)
 
     # ── V1 (the automatic fallback, and the per-camera override path) ───────────────────
     chosen = override or settings.model.active
     primary = build_detector(resolve_model_path(chosen, factory))
     if chosen != settings.model.active:
         log.info("counting_model_overridden", model=chosen, default=settings.model.active)
-    # True only when V2 was configured, attempted, and failed — so a worker can report that
-    # it is running the fallback. A deliberate per-camera V1 override is not a "fallback".
-    primary.fallback_active = bool(v2cfg is not None and not override)
+    # True only when V2 was configured, ENABLED, attempted, and failed — so a worker can report
+    # that it is running the fallback. A deliberate per-camera V1 override (SAC-61) or a
+    # config-disabled V2 (SAC-114) is a CHOICE, not a "fallback".
+    primary.fallback_active = bool(v2_enabled and not override)
     return primary
 
 

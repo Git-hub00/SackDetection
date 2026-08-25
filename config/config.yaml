@@ -252,6 +252,14 @@ model:
   # sack overlap almost completely while neighbouring sacks overlap little, so 0.6 sits
   # between them.
   v2:
+    # SAC-114: the OWNER has turned V2 OFF so the project counts with V1 (sack-detector-cuval-v1),
+    # exactly as before V2 existed. V1 was trained on this site's sacks and counts them correctly
+    # with the whole-screen zone, whereas V2 (YOLOE) detects them far worse on this footage
+    # (measured: 0/20 vs 6/20 over the count line — see solution-notes/SAC-113 & SAC-114). This is
+    # a DEPLOY choice, not a UI switch. Set this back to true to make V2 the primary again; every
+    # V2 setting below stays intact and is used only when enabled. When false, /api/health reports
+    # sack-detector-cuval-v1 with model_fallback_active: false (a deliberate choice, not a failure).
+    enabled: false
     # SAC-113: the V2 primary is now the LIGHTER YOLOE-26m (34.9M params vs 26x's 85.4M),
     # ~2.4x smaller and ~2.5x faster on CPU. The heavier 26x is deliberately KEPT on disk
     # (still fetched by ops/get-yoloe.sh) so reverting is a one-line change — point this back

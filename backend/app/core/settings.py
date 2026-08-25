@@ -208,8 +208,16 @@ class ModelV2Cfg(_Section):
     switch. `model.active` above stays the V1 ONNX and is used only as the automatic
     startup fallback when this detector cannot be built (`build_counting_detector`). So
     these keys tune the primary, they do not select it.
+
+    SAC-114: `enabled` is a DEPLOY-config toggle (never a UI/operator switch). Set it false in
+    config.yaml to run V1 as the primary counting model, exactly as before V2 existed.
     """
 
+    #: SAC-114. False makes `build_counting_detector` SKIP V2 and run V1 as the primary counting
+    #: model — a deliberate deploy choice, so the resulting V1 is NOT flagged as a fallback
+    #: (`model_fallback_active: false`). Default true keeps V2 primary. Config only, never a UI
+    #: switch: the owner disables V2 here, not an operator in the dashboard.
+    enabled: bool = True
     #: The YOLOE segmentation weights. Relative paths resolve from the repo root. SAC-113:
     #: the lighter 26m is the primary; 26x stays on disk as a one-line-config revert.
     weights: str = "models/yoloe-26m-seg.pt"

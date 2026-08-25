@@ -159,6 +159,7 @@ def _v2_settings(
     text_encoder: str,
     active: str = CUVAL,
     context: str = "",
+    enabled: bool = True,
 ) -> Any:
     return SimpleNamespace(
         model=SimpleNamespace(
@@ -166,6 +167,7 @@ def _v2_settings(
             context=context,
             context_confidence=0.40,
             v2=SimpleNamespace(
+                enabled=enabled,
                 weights=weights,
                 text_encoder=text_encoder,
                 prompts=["sack", "grain sack", "rice sack", "truck", "lorry", "car", "vehicle"],
@@ -210,6 +212,69 @@ class TestV2PrimaryWithV1Fallback:
 
         default = inspect.signature(YoloEDetector.__init__).parameters["model_version_name"].default
         assert default == "yoloe-26m-seg-v2"
+
+    def test_disabling_v2_in_config_runs_v1_as_a_choice_not_a_fallback(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """SAC-114: `model.v2.enabled=false` runs V1 as the primary counting model — as before V2
+        existed. Because it is a DELIBERATE deploy choice the result is NOT flagged as a fallback
+        (`fallback_active=False` → /api/health reports `sack-detector-cuval-v1`,
+        `model_fallback_active: false`), and V2 is not even ATTEMPTED — it logs
+        `counting_model_v2_disabled_by_config`, never `yoloe_v2_init_failed`. The log is captured off
+        the module logger directly (structlog's `cache_logger_on_first_use` defeats
+        `capture_logs`)."""
+        import app.vision.model_meta as model_meta
+
+        events: list[str] = []
+        real_log = model_meta.log
+
+        class _Recorder:
+            def info(self, event: str, **kw: Any) -> None:
+                events.append(event)
+
+            def error(self, event: str, **kw: Any) -> None:
+                events.append(event)
+
+            def __getattr__(self, name: str) -> Any:
+                return getattr(real_log, name)
+
+        monkeypatch.setattr(model_meta, "log", _Recorder())
+        built = build_counting_detector(
+            _v2_settings(
+                weights="models/yoloe-26m-seg.pt",
+                text_encoder="models/mobileclip2_b.ts",
+                enabled=False,
+            )
+        )
+        assert built.model_version_name == "sack-detector-cuval-v1"
+        assert built.fallback_active is False
+        assert "counting_model_v2_disabled_by_config" in events
+        assert "yoloe_v2_init_failed" not in events  # V2 was not attempted, so it did not fail
+
+    def test_a_v2_config_without_the_enabled_key_still_runs_v2(self, tmp_path: Path) -> None:
+        """SAC-114 back-compat: an older config whose v2 section predates the `enabled` key must
+        still run V2 — the runtime reads it with `getattr(v2cfg, "enabled", True)`. Pointing that
+        V2 at a bad checkpoint proves it was ATTEMPTED (it falls back with `fallback_active=True`),
+        rather than being silently skipped as if disabled."""
+        bad = tmp_path / "broken.pt"
+        bad.write_bytes(b"not a real torch checkpoint")
+        settings = SimpleNamespace(
+            model=SimpleNamespace(
+                active=CUVAL,
+                context="",
+                context_confidence=0.40,
+                v2=SimpleNamespace(  # deliberately NO `enabled` attribute — an old-shape config
+                    weights=str(bad),
+                    text_encoder="models/mobileclip2_b.ts",
+                    prompts=["sack"],
+                    dedup_iou=0.6,
+                    imgsz=640,
+                ),
+            )
+        )
+        built = build_counting_detector(settings)
+        assert built.model_version_name == "sack-detector-cuval-v1"
+        assert built.fallback_active is True  # V2 was attempted (getattr default True), then failed
 
     def test_a_v2_build_failure_activates_the_v1_fallback(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
