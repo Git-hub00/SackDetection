@@ -400,3 +400,101 @@ describe('what the shell never shows', () => {
     expect(within(rail).queryByRole('link', { name: /Alerts/ })).toBeNull()
   })
 })
+
+describe('the collapsible rail (SAC-116)', () => {
+  const rail = () => document.querySelector('.rail') as HTMLElement
+  const toggle = () => screen.getByRole('button', { name: /collapse menu|expand menu/i })
+
+  it('starts expanded, and collapsing narrows the rail', async () => {
+    api = fakeApi(base())
+    mount(<App />)
+
+    // Fail-before: the rail is open, and the control says so.
+    expect(rail().classList.contains('collapsed')).toBe(false)
+    expect(toggle()).toHaveAttribute('aria-expanded', 'true')
+
+    await userEvent.click(toggle())
+
+    // Pass-after: the <nav> AND the grid that sizes it both change. Asserting only the class
+    // on the nav would pass while the column kept its old width — which is the entire point
+    // of the feature, so both are checked.
+    expect(rail().classList.contains('collapsed')).toBe(true)
+    expect(document.querySelector('.body')).toHaveClass('rail-is-collapsed')
+    expect(toggle()).toHaveAttribute('aria-expanded', 'false')
+
+    // And it goes back.
+    await userEvent.click(toggle())
+    expect(rail().classList.contains('collapsed')).toBe(false)
+  })
+
+  it('collapsing loses no destination — every screen is still named and still navigates', async () => {
+    api = fakeApi(base({ '/api/cameras': [camera()] }))
+    mount(<App />)
+    await userEvent.click(toggle())
+
+    // The accessible name survives the label being hidden: this is what a screen-reader user
+    // and a hovering mouse have left once the text is not painted.
+    for (const label of ['Dashboard', 'Cameras', 'Loads', 'Settings']) {
+      // A leading-name match, because Cameras and Loads carry their count in the name too.
+      expect(within(rail()).getByRole('link', { name: new RegExp(`^${label}`) })).toBeInTheDocument()
+    }
+
+    // A rail that renders but navigates nowhere is the failure the rest of this file exists
+    // to catch; collapsing must not introduce it.
+    await userEvent.click(within(rail()).getByRole('link', { name: /^Cameras/ }))
+    await waitFor(() =>
+      expect(within(rail()).getByRole('link', { name: /^Cameras/ })).toHaveAttribute(
+        'aria-current',
+        'page',
+      ),
+    )
+  })
+
+  it('remembers the choice across a reload', async () => {
+    api = fakeApi(base())
+    const first = mount(<App />)
+    await userEvent.click(toggle())
+    expect(window.localStorage.getItem('rail-collapsed')).toBe('1')
+
+    // Remount from the stored value, which is what a browser reload does.
+    first.view.unmount()
+    api = fakeApi(base())
+    mount(<App />)
+    expect(rail().classList.contains('collapsed')).toBe(true)
+  })
+
+  it('a localStorage that throws costs the preference, not the shell', async () => {
+    // A private window, and a browser with site data blocked, THROW here rather than
+    // returning null — so an unguarded read takes the whole shell down on first paint.
+    vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
+      throw new Error('site data blocked')
+    })
+    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new Error('site data blocked')
+    })
+    api = fakeApi(base())
+    mount(<App />)
+
+    // It renders, expanded — the state every destination is visible in — and still toggles.
+    expect(rail().classList.contains('collapsed')).toBe(false)
+    await userEvent.click(toggle())
+    expect(rail().classList.contains('collapsed')).toBe(true)
+  })
+
+  it('a screen reader is told the count, not just the destination', async () => {
+    // `aria-label` OVERRIDES the element's contents in the accessible-name computation, so
+    // naming an item with the bare word silently drops the count a sighted user reads beside
+    // it — in the EXPANDED rail as much as the collapsed one. This is the regression that
+    // labelling for the collapsed state introduced, and it is why the count is in the name.
+    api = fakeApi(base({ '/api/cameras': [camera(), camera({ id: 2, name: 'Main gate' })] }))
+    mount(<App />)
+    await waitFor(() =>
+      expect(within(rail()).getByRole('link', { name: 'Cameras, 2' })).toBeInTheDocument(),
+    )
+    // Still true once collapsed — the name is what is left when the text is not painted.
+    await userEvent.click(toggle())
+    expect(within(rail()).getByRole('link', { name: 'Cameras, 2' })).toBeInTheDocument()
+    // An item with no count is named by its word alone, not "Dashboard, undefined".
+    expect(within(rail()).getByRole('link', { name: 'Dashboard' })).toBeInTheDocument()
+  })
+})

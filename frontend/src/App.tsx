@@ -14,7 +14,7 @@
  * on every screen, so no screen can forget them.
  */
 
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { NavLink, Route, Routes, useLocation } from 'react-router-dom'
 import { api } from './api/client'
 import { SiteName } from './components/SiteName'
@@ -32,22 +32,56 @@ import { useLive } from './ws/LiveContext'
  *  acts on, so they cost one request a minute rather than a poll per screen. */
 const RAIL_POLL_MS = 60_000
 
+/** Where the rail's collapsed choice is remembered. Per browser, not per account: it is a
+ *  screen-size preference — the operator on the 13" laptop wants the wide live view, the one
+ *  on the office monitor wants the labels — and it belongs to the machine, not the person. */
+const RAIL_COLLAPSED_KEY = 'rail-collapsed'
+
+/** Read the stored preference, defaulting to expanded.
+ *
+ *  Wrapped because `localStorage` THROWS rather than returning null in a private window and
+ *  wherever site data is blocked. An unreadable preference must leave the rail expanded — the
+ *  state every destination is visible in — rather than take the shell down with it. */
+function storedCollapsed(): boolean {
+  try {
+    return window.localStorage.getItem(RAIL_COLLAPSED_KEY) === '1'
+  } catch {
+    return false
+  }
+}
+
 function NavItem({
   to,
   icon,
   label,
   count,
   end = false,
+  collapsed = false,
 }: {
   to: string
   icon: string
   label: string
   count?: number | null
   end?: boolean
+  collapsed?: boolean
 }) {
   return (
-    <NavLink to={to} end={end} className="nav-item">
-      <span className="ico">{icon}</span> {label}
+    // `aria-label` carries the destination when the rail is collapsed and the label text is
+    // visually hidden. It must NAME THE COUNT TOO: aria-label overrides the element's
+    // contents in the accessible-name computation, so labelling with the bare word would
+    // silently drop the count a sighted user still reads beside it — in the expanded rail as
+    // well as the collapsed one. The visible text stays a substring of the name (WCAG 2.5.3).
+    //
+    // `title` only when collapsed: in the expanded rail it would pop a tooltip repeating the
+    // word already printed next to the cursor.
+    <NavLink
+      to={to}
+      end={end}
+      className="nav-item"
+      title={collapsed ? label : undefined}
+      aria-label={count !== null && count !== undefined ? `${label}, ${count}` : label}
+    >
+      <span className="ico">{icon}</span> <span className="nav-label">{label}</span>
       {/* No count is rendered rather than a 0 while it is unknown: an installation with no
           cameras and one whose camera list failed to load are different situations. */}
       {count !== null && count !== undefined && <span className="nav-count num">{count}</span>}
@@ -59,6 +93,19 @@ export function App() {
   const { resyncKey } = useLive()
   const location = useLocation()
   const main = useRef<HTMLElement>(null)
+
+  const [railCollapsed, setRailCollapsed] = useState(storedCollapsed)
+
+  // Persist on change rather than in the click handler, so the stored value follows the state
+  // that actually rendered. Guarded for the same reason the read is: a blocked localStorage
+  // must cost the preference, never the shell.
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(RAIL_COLLAPSED_KEY, railCollapsed ? '1' : '0')
+    } catch {
+      /* preference not persisted; the rail still works for this session */
+    }
+  }, [railCollapsed])
 
   const cameras = useFetch(() => api.cameras(), [resyncKey])
   const loads = useFetch(() => api.sessions({ type: 'LIVE', per_page: 1 }), [resyncKey])
@@ -86,17 +133,49 @@ export function App() {
           <SiteName />
         </div>
       </header>
-      <div className="body">
-        <nav className="rail">
+      <div className={railCollapsed ? 'body rail-is-collapsed' : 'body'}>
+        <nav id="rail-nav" className={railCollapsed ? 'rail collapsed' : 'rail'}>
+          {/* A real <button> with aria-expanded, not a styled div: the rail is navigation, and
+              the control that hides its labels has to be reachable by keyboard and announced
+              as a toggle rather than as decoration. */}
+          <button
+            type="button"
+            className="rail-toggle"
+            onClick={() => setRailCollapsed((v) => !v)}
+            aria-expanded={!railCollapsed}
+            aria-controls="rail-nav"
+            // Named explicitly rather than from the content: the visible word is "Collapse"
+            // in one state and hidden entirely in the other, so leaving the accessible name
+            // to the text would rename the control as a side effect of collapsing it.
+            aria-label={railCollapsed ? 'Expand menu' : 'Collapse menu'}
+            title={railCollapsed ? 'Expand menu' : 'Collapse menu'}
+          >
+            <span className="ico" aria-hidden="true">
+              {railCollapsed ? '»' : '«'}
+            </span>
+            <span className="nav-label">Collapse</span>
+          </button>
           <div className="nav-group">
             <div className="nav-heading">Counting</div>
-            <NavItem to="/" end icon="▤" label="Dashboard" />
-            <NavItem to="/cameras" icon="◉" label="Cameras" count={cameras.data?.length ?? null} />
-            <NavItem to="/loads" icon="▦" label="Loads" count={loads.data?.page.total ?? null} />
+            <NavItem to="/" end icon="▤" label="Dashboard" collapsed={railCollapsed} />
+            <NavItem
+              to="/cameras"
+              icon="◉"
+              label="Cameras"
+              count={cameras.data?.length ?? null}
+              collapsed={railCollapsed}
+            />
+            <NavItem
+              to="/loads"
+              icon="▦"
+              label="Loads"
+              count={loads.data?.page.total ?? null}
+              collapsed={railCollapsed}
+            />
           </div>
           <div className="nav-group">
             <div className="nav-heading">Setup</div>
-            <NavItem to="/settings" icon="⚙" label="Settings" />
+            <NavItem to="/settings" icon="⚙" label="Settings" collapsed={railCollapsed} />
           </div>
         </nav>
         <main className="main" ref={main}>

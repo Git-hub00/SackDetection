@@ -272,6 +272,12 @@ button,input,select{font-family:var(--font)}
 .pop-i .prev i{flex:1;align-self:stretch;border-radius:2px;display:block}
 .pop-i .tick{margin-left:auto;font-size:11px}
 .body{display:grid;grid-template-columns:206px 1fr;min-height:0}
+/* SAC-116. Collapsed rail: an icon-only strip, so the live view gets the width back on a
+   laptop. The width is the only thing that animates — animating `grid-template-columns`
+   alone keeps the main area's own layout untouched, so no screen reflows its content
+   mid-transition. */
+.body.rail-is-collapsed{grid-template-columns:56px 1fr}
+@media (prefers-reduced-motion:no-preference){.body{transition:grid-template-columns .16s ease}}
 .rail{border-right:1px solid var(--border);background:var(--surface);overflow-y:auto;padding:var(--s3) 0}
 .nav-group{margin-bottom:var(--s4);padding:0 var(--s3)}
 .nav-heading{font-size:9px;text-transform:uppercase;letter-spacing:.07em;color:var(--text-subtle);padding:var(--s1) var(--s2)}
@@ -289,6 +295,27 @@ button,input,select{font-family:var(--font)}
 .nav-item[aria-current="page"]{background:var(--accent-subtle);color:var(--accent);font-weight:var(--w-med)}
 .nav-item .ico{width:15px;text-align:center;font-size:13px}
 .nav-count{margin-left:auto;font-size:var(--xs);color:var(--text-subtle)}
+/* SAC-116 — the collapse control. Sits at the top of the rail and matches `.nav-item`'s
+   geometry so the icons form one column whether the rail is open or shut. */
+.rail-toggle{
+  display:flex;align-items:center;gap:var(--s2);width:calc(100% - var(--s3) * 2);
+  margin:0 var(--s3) var(--s2);padding:6px var(--s2);border:0;background:none;
+  border-radius:var(--r);color:var(--text-subtle);font-size:var(--sm);cursor:pointer;
+  text-align:left;line-height:normal;font-family:inherit
+}
+.rail-toggle:hover{background:var(--n100);color:var(--text)}
+.rail-toggle .ico{width:15px;text-align:center;font-size:13px}
+/* Hidden VISUALLY, not removed: every nav item carries an `aria-label` and a `title`, so the
+   destination is still announced and still shown on hover. `display:none` rather than a
+   clip-rect because the accessible name comes from the aria-label either way, and leaving
+   zero-width text in a flex row is what pushes the icons off-centre. */
+.rail.collapsed .nav-label,
+.rail.collapsed .nav-heading,
+.rail.collapsed .nav-count{display:none}
+.rail.collapsed .nav-group{padding:0 var(--s2)}
+.rail.collapsed .nav-item,
+.rail.collapsed .rail-toggle{justify-content:center;padding-left:0;padding-right:0}
+.rail.collapsed .rail-toggle{width:calc(100% - var(--s2) * 2);margin:0 var(--s2) var(--s2)}
 .main{overflow:auto;min-width:0;background:var(--raised)}
 
 /* ---------- page furniture ---------- */

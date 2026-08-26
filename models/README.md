@@ -213,6 +213,33 @@ training on this camera's own frames — `training/site_dataset.py` turns a site
 into assisted labels with one yes/no per carrying event, which is how `north-out-v1` was
 made. Until that runs, the number this camera produces is 6 where 8 is right.
 
+### A third-party model with 98.75 mAP that counts nothing here (26 August)
+
+The owner supplied the public Roboflow project `sack-detection/sackdetection` v1 — 10,003
+images, one class, YOLOv8n, and the trainer reports **mAP50 98.75, precision 94.30, recall
+96.15**. Those numbers are real. On this site's footage the model is **blind**.
+
+| | detections over the same 45 frames | median confidence | share at or above the 0.65 commit gate |
+|---|---|---|---|
+| `sack-detector-cuval-v1` (default) | 288 | 0.693 | 59% |
+| `sack-detector-roboflow-v1` | **1** | 0.343 | **0%** |
+
+Three explanations were ruled out before the model was, because each would have been a fault
+in this repository rather than in the model:
+
+* **Not the wiring.** The local ONNX agrees with Roboflow's own hosted API on the project's
+  own sample image — 0.835 here against 0.867 there. Layout, class map and loader are right.
+* **Not the preprocessing.** Roboflow trains with "stretch to 640×640" and this project
+  letterboxes. Both were run over the same frames: max class score 0.002 and 0.000.
+* **Not the threshold.** Roboflow's hosted API, asked at `confidence=10` on the same frame,
+  returned an empty prediction list.
+
+Its training images are ~1728×1080 with the sack large and well lit; this site's are 478×850
+phone video of a dim shed with the sack around 70 px across. That is FR-104's input-quality
+floor, and **no off-the-shelf model crosses it** — which is the same conclusion the 19 August
+hand tally reached from the other direction. The file is kept with its `.eval.json` so the
+measurement is on the record; it must not be made active.
+
 ### What each file has actually been measured at
 
 | File | Role | Labels | Precision | Recall | Clears NFR-204 (0.97)? |
