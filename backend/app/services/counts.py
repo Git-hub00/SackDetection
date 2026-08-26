@@ -8,9 +8,14 @@ A load has three possible sources for its figure and they are ranked, not merged
 
 1. **an operator correction** (`sessions.corrected_count`) — a person counted by hand
    and decided; nothing outranks that (FS-1001);
-2. **the highest per-camera tally** (`session_camera_counts.net_count`) — the
+2. **the reconciled count** (`sessions.reconciled_count`, SAC-117/FS-507) — the two
+   cameras' events grouped into one cluster per distinct physical sack and counted once
+   each (`services/reconcile.py`). Outranks the tally comparison below because it is a
+   reconciliation and that is a heuristic: see the note on the highest, which is now the
+   fallback for loads this could not be computed for rather than the rule;
+3. **the highest per-camera tally** (`session_camera_counts.net_count`) — the
    cross-check, when more than one camera watched the same bed;
-3. **the session's own counters** (`sessions.net_count`) — every load taken before
+4. **the session's own counters** (`sessions.net_count`) — every load taken before
    per-camera tallies existed, and every load watched by a single camera.
 
 Rule 3 is not a legacy nicety, it is the reason this resolves rather than reads. Every
@@ -18,13 +23,23 @@ load that finished before this build has NO rows in `session_camera_counts`, and
 absence means "no per-camera evidence" — never "this load counted nothing". A resolution
 that read the per-camera table alone would turn a year of history into zeros.
 
-**Why the HIGHEST and not an average or the primary's.** A camera undercounts when a
-sack passes behind a worker or leaves the frame early; a camera does not invent a sack
-that was never carried. So a disagreement between two tallies is nearly always a miss by
-the lower one, and the higher figure is closer to the truth. The lower one is always
-reported alongside with the gap named, because a gap that widens over days is how a mill
-learns a camera needs moving — averaging would destroy exactly that signal, and an
-average of a good camera and a half-blocked one is a number no camera saw.
+**Why the HIGHEST, and why it is no longer the top rule.** The argument for it was that
+a camera undercounts when a sack passes behind a worker but never invents a sack that was
+not carried — so the higher of two tallies is closer to the truth. The first half holds;
+the second needs precision to be exactly 1.0, which no real detector has. A camera DOES
+sometimes count a sack twice, and against that the highest-total rule crowns whichever
+camera erred upward. That is true of any counting model, not just the one this was written
+against (measured ~0.83 precision); a better model changes how often it bites, not whether
+the rule is sound. SAC-117 therefore puts the reconciled count above it: rank
+2 counts distinct sacks instead of comparing totals, and needs no assumption about which
+direction a camera errs.
+
+The highest remains rank 3, unchanged, as the fallback for every load the reconciliation
+could not be computed for — one camera, an upload, or any load that finished before
+SAC-117. For those the old argument is still the best available one. Either way the lower
+tally is always reported alongside with the gap named, because a gap that widens over days
+is how a mill learns a camera needs moving — averaging would destroy exactly that signal,
+and an average of a good camera and a half-blocked one is a number no camera saw.
 
 **Why `sessions.net_count` is not simply overwritten with the resolved figure.** It keeps
 its documented meaning: the count of LOAD minus REMOVE events on this session, which is
@@ -48,11 +63,12 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal
 
-from sqlalchemy import ColumnElement, delete, func, select
+from sqlalchemy import ColumnElement, delete, func, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
 from app.models import Camera, CountEvent, SessionCameraCount, SessionRow
+from app.services import reconcile as reconcile_mod
 
 #: Sack event type → the `session_camera_counts` column it increments.
 #:
@@ -139,7 +155,12 @@ class LoadCount:
     #: Which rule won. Carried because "412 from a correction" and "412 because both
     #: cameras said so" are different claims, and a caller that has to re-derive which
     #: one applied would be re-deriving the ranking this module exists to own.
-    source: Literal["correction", "cameras", "session"]
+    #:
+    #: ``reconciled`` is SAC-117's rank 2 — each distinct sack counted once across the
+    #: cameras. ``cameras`` is the older rank 3, the highest single tally. The two are kept
+    #: apart precisely because they can differ: one word for both would tell an operator a
+    #: number was reconciled when it was in fact the larger of two guesses.
+    source: Literal["correction", "reconciled", "cameras", "session"]
     #: Highest first. Empty for every load with no per-camera evidence.
     per_camera: tuple[PerCameraCount, ...]
     consolidated: Consolidation | None
@@ -150,6 +171,7 @@ def resolve_load_count(
     corrected_count: int | None,
     session_net: int,
     tallies: Sequence[CameraTally] = (),
+    reconciled_count: int | None = None,
 ) -> LoadCount:
     """The load's count, by the ranking at the top of this module.
 
@@ -159,6 +181,12 @@ def resolve_load_count(
 
     `tallies` may arrive in any order; the ordering of the result is decided here so no
     caller can present a different winner.
+
+    `reconciled_count` defaults to ``None`` so every existing caller keeps its present
+    behaviour exactly — a load with no reconciliation resolves by the same three rules it
+    always did. It ranks between the correction and the highest tally, and the per-camera
+    rows are still reported alongside it: the reconciliation decides the FIGURE, and the
+    tallies remain the evidence and still carry the disagreement an operator reads.
     """
     ranked = sorted(tallies, key=lambda tally: (-tally.net_count, tally.camera_id))
     per_camera: tuple[PerCameraCount, ...] = ()
@@ -179,13 +207,22 @@ def resolve_load_count(
             for tally in ranked
         )
         if len(ranked) >= 2:
-            consolidated = _consolidate(ranked, corrected=corrected_count)
+            consolidated = _consolidate(
+                ranked, corrected=corrected_count, reconciled=reconciled_count
+            )
 
     # The ranking, and the only place it is written down in Python.
     if corrected_count is not None:
         return LoadCount(
             count=int(corrected_count),
             source="correction",
+            per_camera=per_camera,
+            consolidated=consolidated,
+        )
+    if reconciled_count is not None:
+        return LoadCount(
+            count=int(reconciled_count),
+            source="reconciled",
             per_camera=per_camera,
             consolidated=consolidated,
         )
@@ -199,39 +236,67 @@ def resolve_load_count(
     return LoadCount(count=int(session_net), source="session", per_camera=(), consolidated=None)
 
 
-def _consolidate(ranked: Sequence[CameraTally], *, corrected: int | None = None) -> Consolidation:
+def _consolidate(
+    ranked: Sequence[CameraTally],
+    *,
+    corrected: int | None = None,
+    reconciled: int | None = None,
+) -> Consolidation:
     """The cross-check sentence, for two or more tallies sorted highest first.
 
-    `corrected` is passed in because the sentence has to know whether the figure it is
-    explaining is the one the load actually reports. `note` is documented as shown
-    verbatim on every surface, and the disagreement wording says the load "uses the
-    higher" camera figure — which stops being true the moment an operator corrects the
-    load: a compliant screen then printed "Using the higher: a camera misses a sack" next
-    to a count that came from neither camera.
+    **`corrected` and `reconciled` are both passed in, for one reason.** This `note` is
+    documented as shown verbatim on every surface, and its wording asserts WHICH RULE
+    produced the load's figure. That claim stops being true the moment a rule above the
+    tallies applies — so the sentence has to know about every such rule or it will describe
+    somebody else's number.
 
-    So when a correction is in force the camera facts are reported unchanged — the gap is
-    still the gap, and a widening one is still how a mill learns a camera needs moving —
-    and only the clause about which figure the load uses is replaced. Suppressing the whole
-    note instead would have hidden the disagreement, which is the thing the mill asked to
-    be able to see.
+    Each was learned the hard way and each cost a review round:
+
+    * A **correction** made "Using the higher: a camera misses a sack" appear next to a count
+      that came from neither camera.
+    * A **reconciliation** made "Both cameras counted 5 — they agree" appear beside a figure of
+      6. Both cameras really did count 5 and they really did agree; the load's count is
+      simply not either of those numbers, so a sentence asserting agreement reads as
+      confirmation of a figure nothing confirmed. That went out in the downloadable archive
+      — the artefact this code says "outlives the dashboard" — for two rounds.
+
+    In both cases the camera FACTS are reported unchanged: the gap is still the gap, and a
+    widening one is still how a mill learns a camera needs moving. Only the clause about
+    which figure the load uses is replaced. Suppressing the note would hide the disagreement,
+    which is the thing the mill asked to be able to see.
+
+    A correction outranks a reconciliation (FS-506 rank 1 over rank 2), so it is tested first.
     """
     highest, lowest = ranked[0].net_count, ranked[-1].net_count
     gap = highest - lowest
-    if gap == 0:
-        # "Both" only when there are exactly two of them. The prototype's wording, kept
-        # verbatim for that case because it is the case the mill has, and generalised
-        # rather than left to say "both" about three cameras.
-        who = "Both cameras" if len(ranked) == 2 else f"All {len(ranked)} cameras"
-        note = f"{who} counted {highest:,} — they agree."
-        if corrected is not None:
-            note = f"{note} This load's count is a correction entered by hand."
-    elif corrected is not None:
+    # "Both" only when there are exactly two of them. The prototype's wording, kept verbatim
+    # for that case because it is the case the mill has, and generalised rather than left to
+    # say "both" about three cameras.
+    who = "Both cameras" if len(ranked) == 2 else f"All {len(ranked)} cameras"
+    # The camera facts, worded exactly as they were before the reconciliation existed. The
+    # first attempt at this rewrote them too and broke the pin on the correction sentence —
+    # operator text that has been through review is not restructured as a side effect of
+    # adding a case to it.
+    facts = f"{who} counted {highest:,} — they agree." if gap == 0 else f"{gap:,} apart."
+    if corrected is not None:
         note = (
-            f"{gap:,} apart. This load's count is a correction entered by hand, so "
+            f"{facts} This load's count is a correction entered by hand."
+            if gap == 0
+            else f"{facts} This load's count is a correction entered by hand, so "
             "neither camera's figure is being used."
         )
+    elif reconciled is not None:
+        # The new case. `{gap} apart` and `they agree` are both still true of the CAMERAS,
+        # and the clause about which figure the load uses is the only thing replaced — the
+        # rule this note asserts has to be the rule that produced the figure.
+        note = (
+            f"{facts} This load's count is {reconciled:,} — the sacks matched across the "
+            "cameras and counted once each, which is neither camera's own total."
+        )
+    elif gap == 0:
+        note = facts
     else:
-        note = f"{gap:,} apart. Using the higher: a camera misses a sack, it does not invent one."
+        note = f"{facts} Using the higher: a camera misses a sack, it does not invent one."
     return Consolidation(count=highest, gap=gap, agree=gap == 0, note=note)
 
 
@@ -244,10 +309,17 @@ def final_count_sql() -> ColumnElement[int]:
     in hand calls `resolve_load_count` instead.
 
     `COALESCE` IS the ranking here — the scalar subquery is NULL exactly when a load has
-    no per-camera rows, which is the fallback case, so the three arguments are the three
+    no per-camera rows, which is the fallback case, so the four arguments are the four
     sources in order. A load that has per-camera rows and no correction resolves to the
     highest of them, which is the same arithmetic `resolve_load_count` performs and is
     pinned to it by test.
+
+    `reconciled_count` (SAC-117) is a plain nullable column and so needs no subquery: NULL
+    on every load that was never reconciled, which makes it fall through to the tally rule
+    at exactly the point the Python does. Storing that figure rather than deriving it here
+    is what keeps this expression a COALESCE at all — pairwise event matching is not
+    something a WHERE clause can do, and a history page that filtered on a different
+    number than the load pages it links to would be worse than no filter.
     """
     highest_per_camera = (
         select(func.max(SessionCameraCount.net_count))
@@ -255,7 +327,12 @@ def final_count_sql() -> ColumnElement[int]:
         .correlate(SessionRow)
         .scalar_subquery()
     )
-    return func.coalesce(SessionRow.corrected_count, highest_per_camera, SessionRow.net_count)
+    return func.coalesce(
+        SessionRow.corrected_count,
+        SessionRow.reconciled_count,
+        highest_per_camera,
+        SessionRow.net_count,
+    )
 
 
 def load_tallies(db: Session, session_ids: Iterable[int]) -> dict[int, list[CameraTally]]:
@@ -320,6 +397,10 @@ def resolve_loads(db: Session, rows: Sequence[SessionRow]) -> dict[int, LoadCoun
             corrected_count=row.corrected_count,
             session_net=int(row.net_count),
             tallies=tallies.get(int(row.id), []),
+            # SAC-117. Read off the row rather than recomputed per read: the figure was
+            # settled when the load finalised, and re-clustering a year of events on every
+            # history page would be the cost that made this a stored column.
+            reconciled_count=row.reconciled_count,
         )
         for row in rows
     }
@@ -417,3 +498,78 @@ def restore_camera_counts_from_events(db: Session, session_id: int) -> None:
                 last_count_at=last_ts,
             )
         )
+
+
+def reconcile_session(
+    db: Session,
+    session_id: int,
+    *,
+    window_s: float = reconcile_mod.DEFAULT_WINDOW_S,
+    min_singleton_confidence: float = reconcile_mod.DEFAULT_MIN_SINGLETON_CONFIDENCE,
+) -> reconcile_mod.Reconciliation | None:
+    """Reconcile one load's cameras into a distinct-sack count, and store it (SAC-117).
+
+    Reads the load's own `count_events` — the durable record recovery rebuilds from, not
+    the cached counters — groups them into one cluster per physical sack, and writes
+    `sessions.reconciled_count` / `sessions.reconciliation`. Returns what it stored, or
+    ``None`` when there was nothing to reconcile.
+
+    **A load with fewer than two cameras leaves both columns untouched, deliberately.**
+    Writing 0, or writing the single camera's figure, would both be claims: the first that
+    the load reconciled to nothing, the second that a cross-check happened. NULL is the
+    honest value and it is what makes the ranking in this module fall through to the
+    highest-tally rule for exactly the loads that rule is still right for.
+
+    Idempotent: it derives everything from the event rows, so running it again on an
+    unchanged load stores the same figure. That is what lets it be called on finalise and
+    also re-run later — after a catch-up replay lands late events, say — without the count
+    depending on how many times it ran.
+    """
+    rows = db.execute(
+        select(
+            CountEvent.camera_id,
+            CountEvent.type,
+            CountEvent.ts,
+            CountEvent.confidence,
+            CountEvent.extra,
+        )
+        # A NULL camera_id is an upload or offline replay: no camera owns it, so it cannot
+        # take part in a cross-camera reconciliation and is excluded rather than bucketed
+        # under a synthetic id that would corroborate itself.
+        .where(CountEvent.session_id == session_id, CountEvent.camera_id.is_not(None))
+        .where(CountEvent.type.in_(tuple(SACK_EVENT_COLUMN)))
+    ).all()
+
+    events: list[reconcile_mod.CrossingEvent] = []
+    for camera_id, event_type, ts, confidence, extra in rows:
+        crossing = (extra or {}).get("crossing") if isinstance(extra, dict) else None
+        position: tuple[float, float] | None = None
+        if isinstance(crossing, dict):
+            x, y = crossing.get("x"), crossing.get("y")
+            if isinstance(x, (int, float)) and isinstance(y, (int, float)):
+                position = (float(x), float(y))
+        events.append(
+            reconcile_mod.CrossingEvent(
+                camera_id=int(camera_id),
+                type=event_type,
+                # Epoch seconds off the stored system-clock timestamp (DR-104), which is
+                # the one time base every camera shares and therefore the only one two
+                # cameras can be compared on.
+                ts=ts.timestamp(),
+                confidence=float(confidence),
+                position=position,
+            )
+        )
+
+    result = reconcile_mod.reconcile(
+        events, window_s=window_s, min_singleton_confidence=min_singleton_confidence
+    )
+    if result is None:
+        return None
+    db.execute(
+        update(SessionRow)
+        .where(SessionRow.id == session_id)
+        .values(reconciled_count=result.net, reconciliation=result.as_json())
+    )
+    db.commit()
+    return result

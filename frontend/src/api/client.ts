@@ -247,11 +247,45 @@ export interface Consolidated {
   note: string
 }
 
+/**
+ * The load's count as DISTINCT sacks across its cameras (SAC-117).
+ *
+ * `null` for every load one camera watched, every upload, and every load that finished
+ * before the reconciliation existed — the same absence `consolidated` uses, and for the
+ * same reason: one camera cannot corroborate itself.
+ *
+ * When this is present it IS `final_count`, and `per_camera` becomes the evidence for it
+ * rather than the source of it.
+ */
+export interface Reconciled {
+  /** Distinct sacks — LOAD clusters minus REMOVE clusters. This is the load's figure. */
+  net: number
+  loaded: number
+  removed: number
+  /** Sacks two or more cameras saw. Counted once each, not once per camera. */
+  corroborated: number
+  /** Sacks one camera saw alone. Mostly-single-camera is a figure worth hand-checking. */
+  single_camera: number
+  /** Every crossing not counted, both reasons together — the margin on this figure. */
+  dropped: number
+  /** Single-camera LOAD crossings below the confidence bar. Probably never happened, so
+   *  the figure is right without them. */
+  dropped_unconfident: number
+  /** Single-camera REMOVE crossings nothing corroborated. These probably DID happen, so
+   *  the figure reads HIGH by this many — a different claim from the line above, which is
+   *  why the server counts them apart. */
+  dropped_uncorroborated_remove: number
+  camera_count: number
+  /** The server's sentence, shown verbatim so no two screens word it differently. */
+  note: string
+}
+
 export interface SessionDetail extends SessionSummary {
   /** Every camera that counted on this load, highest first. `[]` for every load taken
    *  before per-camera counting existed. */
   per_camera: PerCameraCount[]
   consolidated: Consolidated | null
+  reconciled: Reconciled | null
   notes: SessionNote[]
   events: CountEvent[]
   corrections: Correction[]

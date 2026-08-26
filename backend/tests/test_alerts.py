@@ -98,6 +98,10 @@ class TestCatalogue:
             "UNCERTAIN_EXIT",
             "UNCERTAIN_ASSIGNMENT",
             "UNCERTAIN_HANDOVER",
+            # SAC-88. Not an FS-601 counting uncertainty: it is a configuration change
+            # that silently takes a camera off the count, and it is here so the review
+            # queue renders it like every other moment an operator has to read.
+            "PRIMARY_CHANGED",
             "CAMERA_OFFLINE",
             "POOR_VIEW",
             "MISSING_VIDEO",

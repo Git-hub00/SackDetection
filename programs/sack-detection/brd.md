@@ -461,10 +461,26 @@ remains a separate decision from which cameras count.
 
 **FR-1802 · One figure, with the disagreement shown · Must · Req 19/08c.** A load shall show
 **one** count, and where its cameras disagree the losing tally and the size of the gap shall
-be shown beside it. Asked directly which figure wins, the product owner chose the higher one
-with both shown. Where fewer than two cameras counted, no cross-check shall be presented —
+be shown beside it. Where fewer than two cameras counted, no cross-check shall be presented —
 an agreement reported between one camera and itself is a corroboration that never happened,
 and it reads as confirmation.
+
+> **Amended 26 August 2026 — which figure wins.** Asked directly on 19 August, the product
+> owner chose **the higher of the two tallies** with both shown, and that is what versions
+> 1.4 of this document and of the FSD specify. On 26 August the same owner instructed
+> otherwise, in these words: *"Match each sack-crossing in camera A to the same physical
+> sack in camera B by time + position, then count each real sack once: seen by both → 1;
+> seen by only one → include it (after checking it's real, not a false box)."* That is a
+> **superseding decision, not a refinement** — the higher-tally rule and a sack-by-sack
+> match give different numbers for the same truck — and it is recorded here rather than
+> silently applied, because the earlier choice was the owner's own and a reader of this
+> document is entitled to see that it was changed and when.
+>
+> The reason it was changed is measurable and was put to the owner: "take the higher" is
+> only safe if a camera can miss a sack but never invent one, and the pilot detector
+> measures ~0.83 precision, so it can and does commit a crossing nothing carried. The
+> earlier rule therefore believed whichever camera over-counted. FS-507 specifies the
+> match. The higher-tally rule survives as the fallback where there is nothing to match.
 
 **FR-1803 · Two kinds of camera source · Must · Req 19/08c.** The system shall accept both an
 RTSP CCTV feed and an **Android phone running an IP Webcam server**, as camera *kinds* it

@@ -12,8 +12,10 @@ import { act, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { FIELD_WORDS, type CameraKind } from '../api/client'
+import { countedByCameras, putOnTakenOff } from '../format'
 import { CameraTile } from '../components/CameraTile'
 import { PerCameraPane } from '../components/PerCamera'
+import { PerCameraBuildUp, buildUps, soloEventIds } from '../components/PerCameraBuildUp'
 import { EXAMPLE_ADDRESS, probeBudgetS, probeWords } from '../components/SetupDialogs'
 import { CameraDetail } from '../pages/CameraDetail'
 import { Cameras } from '../pages/Cameras'
@@ -31,6 +33,7 @@ import {
   minutesAgo,
   mount,
   page,
+  reconciled,
   tally,
   Refuse,
   type FakeApi,
@@ -1297,5 +1300,321 @@ describe('keeping the camera list fresh does not become a request storm', () => 
     const BEAT_TTL_MS = 20_000
     expect(CAMERA_POLL_MS).toBeLessThan(BEAT_TTL_MS)
     expect(CAMERA_POLL_MS).toBeGreaterThan(CAMERA_REFETCH_THROTTLE_MS)
+  })
+})
+
+describe('the reconciled figure on the load page (SAC-117)', () => {
+  const rows = [
+    tally({ camera_id: 1, camera_name: 'Main gate — loading side', net_count: 40, is_highest: true }),
+    tally({ camera_id: 2, camera_name: 'Main gate — wide', net_count: 37, is_highest: false }),
+  ]
+  const con = {
+    count: 40,
+    gap: 3,
+    agree: false,
+    note: '3 apart. Using the higher: a camera misses a sack, it does not invent one.',
+  }
+  const rec = reconciled({
+    net: 42,
+    corroborated: 35,
+    single_camera: 7,
+    dropped_unconfident: 2,
+    note: '42 sacks put on, counted once each across 2 cameras. Both cameras saw 35; 7 were seen by one camera only. 2 crossings seen by one camera were too unconfident to count.',
+  })
+
+  /* These used to render `PerCameraChart`, and passed for weeks while that component was
+     imported by no page — so every sentence they asserted was reaching nobody. They now
+     drive `PerCameraBuildUp`, which `LoadDetail` actually renders. A test that proves a
+     string is produced does not prove anybody can read it, and the difference cost this
+     branch three review rounds. */
+
+  const T0 = new Date('2026-08-25T06:12:00Z').getTime()
+  const ts = (ms: number) => new Date(T0 + ms).toISOString()
+  const ev = (id: number, cam: number, ms: number) => ({
+    id,
+    camera_id: cam,
+    track_id: id,
+    vehicle_label: 'Truck',
+    type: 'LOAD' as const,
+    source: 'fsm',
+    ts: ts(ms),
+    confidence: 0.9,
+    evidence_asset_id: null,
+    video_ts: null,
+  })
+
+  const twoCameraLoad = (over: Record<string, unknown> = {}) =>
+    detail({
+      started_at: ts(0),
+      ended_at: ts(240_000),
+      per_camera: rows,
+      consolidated: con,
+      events: [ev(1, 1, 0), ev(2, 2, 200), ev(3, 1, 60_000)],
+      ...over,
+    })
+
+  it("shows the server's reconciled sentence on the panel the page renders", () => {
+    // The whole of F1 and F6 is in this sentence — the breakdown's arithmetic and the
+    // "taken off by one camera only" warning. Both were unreachable while it had no home.
+    render(<PerCameraBuildUp load={twoCameraLoad({ reconciled: rec })} />)
+    expect(screen.getByText(new RegExp(rec.note.slice(0, 30)))).toBeInTheDocument()
+  })
+
+  it('says nothing about a reconciliation on a load that has none', () => {
+    // A load one camera watched, an upload, anything before SAC-117: the panel must not
+    // invent a combined figure or a sentence about one.
+    render(<PerCameraBuildUp load={twoCameraLoad({ reconciled: null })} />)
+    expect(screen.queryByText(/counted once each/)).not.toBeInTheDocument()
+  })
+
+  it('still charts every camera beside the sentence, so the figure keeps its evidence', () => {
+    const { container } = render(<PerCameraBuildUp load={twoCameraLoad({ reconciled: rec })} />)
+    expect(container.querySelectorAll('.spark').length).toBeGreaterThan(0)
+    expect(screen.getByText('Main gate — loading side')).toBeInTheDocument()
+    expect(screen.getByText('Main gate — wide')).toBeInTheDocument()
+  })
+})
+
+describe('one reconciled load, one number on every row (SAC-117)', () => {
+  const rows = [
+    tally({ camera_id: 1, camera_name: 'Main gate — loading side', net_count: 40, is_highest: true }),
+    tally({ camera_id: 2, camera_name: 'Main gate — wide', net_count: 37, is_highest: false }),
+  ]
+  const con = {
+    count: 40,
+    gap: 3,
+    agree: false,
+    note: '3 apart. Using the higher: a camera misses a sack, it does not invent one.',
+  }
+  const rec = reconciled({
+    net: 42,
+    corroborated: 35,
+    single_camera: 7,
+    dropped_unconfident: 2,
+    note: '42 sacks put on, counted once each across 2 cameras. Both cameras saw 35; 7 were seen by one camera only.',
+  })
+
+  const T0b = new Date('2026-08-25T06:12:00Z').getTime()
+  const tsb = (ms: number) => new Date(T0b + ms).toISOString()
+  const evb = (id: number, cam: number, ms: number) => ({
+    id, camera_id: cam, track_id: id, vehicle_label: 'Truck', type: 'LOAD' as const,
+    source: 'fsm', ts: tsb(ms), confidence: 0.9, evidence_asset_id: null, video_ts: null,
+  })
+  const twoCameraLoad = (over: Record<string, unknown> = {}) =>
+    detail({
+      started_at: tsb(0),
+      ended_at: tsb(240_000),
+      per_camera: rows,
+      consolidated: con,
+      events: [evb(1, 1, 0), evb(2, 2, 200), evb(3, 1, 60_000)],
+      ...over,
+    })
+
+  it('reports the reconciled figure where the page used to report the higher camera', () => {
+    // The defect a review found: the headline showed 42 while "Counted" showed 40 and
+    // "put on / taken off" showed 40 / 0 — so 42 did not equal 40 minus 0 on one page.
+    const load = detail({ net_count: 77, corrected_net: null })
+    const reconciled = { ...load, per_camera: rows, consolidated: con, reconciled: rec }
+    expect(countedByCameras(reconciled)).toBe(42)
+    const pair = putOnTakenOff(reconciled)
+    expect(pair.loaded).toBe(42)
+    expect(pair.removed).toBe(0)
+    // and the sentence adds up: 42 = 42 - 0
+    expect((pair.loaded as number) - (pair.removed as number)).toBe(countedByCameras(reconciled))
+  })
+
+  it('still reports the higher camera for a load that was never reconciled', () => {
+    const load = detail({ net_count: 77 })
+    const unreconciled = { ...load, per_camera: rows, consolidated: con, reconciled: null }
+    expect(countedByCameras(unreconciled)).toBe(40)
+    expect(putOnTakenOff(unreconciled).loaded).toBe(rows[0].loaded_count)
+  })
+
+  it('keeps saying a correction is in force, over the reconciled figure too', () => {
+    // `_consolidate` gained a correction clause because a screen printed "Using the higher"
+    // beside a count that came from neither camera. Showing the reconciled sentence alone
+    // is the same defect with a new number in it.
+    render(
+      <PerCameraBuildUp load={twoCameraLoad({ reconciled: rec, corrected_net: 41 })} />,
+    )
+    expect(screen.getByText(/correction entered by hand/)).toBeInTheDocument()
+  })
+
+  it('does not mention a correction when none was made', () => {
+    render(
+      <PerCameraBuildUp load={twoCameraLoad({ reconciled: rec })} />,
+    )
+    expect(screen.queryByText(/correction entered by hand/)).not.toBeInTheDocument()
+  })
+})
+
+describe('how each camera counted, on a load two cameras watched (SAC-117)', () => {
+  const at = (ms: number) => new Date(new Date('2026-08-26T06:00:00Z').getTime() + ms).toISOString()
+  const ev = (id: number, cam: number, ms: number, type: 'LOAD' | 'REMOVE' = 'LOAD') => ({
+    id, camera_id: cam, track_id: id, vehicle_label: 'v', type, source: 'LIVE',
+    ts: at(ms), confidence: 0.9, evidence_asset_id: null, video_ts: null,
+  })
+  const cams = [
+    tally({ camera_id: 1, camera_name: 'Main gate — loading side', net_count: 4, is_highest: true }),
+    tally({ camera_id: 2, camera_name: 'Main gate — wide', net_count: 3, is_highest: false }),
+  ]
+
+  it('finds the crossings no other camera corroborated', () => {
+    // Three sacks both cameras saw within the window, and one camera 1 saw alone. Only the
+    // lone one is solo — the pairing is what the highlight means.
+    const events = [
+      ev(1, 1, 0), ev(2, 2, 200),
+      ev(3, 1, 60_000), ev(4, 2, 60_200),
+      ev(5, 1, 120_000), ev(6, 2, 120_150),
+      ev(7, 1, 180_000),
+    ]
+    const solo = soloEventIds(events)
+    expect([...solo]).toEqual([7])
+  })
+
+  it('does not pair two crossings from the SAME camera', () => {
+    // Two events 200ms apart on ONE camera corroborate nothing: the camera cannot confirm
+    // itself, and treating it as paired would hide a figure resting on one camera's word.
+    const solo = soloEventIds([ev(1, 1, 0), ev(2, 1, 200)])
+    expect(solo.size).toBe(2)
+  })
+
+  it('shades the bar holding a sack only one camera saw, and leaves the rest plain', () => {
+    const load = detail({
+      started_at: at(0),
+      ended_at: at(240_000),
+      per_camera: cams,
+      events: [
+        ev(1, 1, 0), ev(2, 2, 200),
+        ev(3, 1, 60_000), ev(4, 2, 60_200),
+        ev(5, 1, 120_000), ev(6, 2, 120_150),
+        ev(7, 1, 180_000),
+      ],
+    })
+    const rows = buildUps(load, cams)
+    const camOne = rows.find((r) => r.cameraId === 1)!
+    expect(camOne.solo).toBe(1)
+    expect(camOne.bars!.filter((b) => b.highlight).length).toBe(1)
+    // Camera 2 saw nothing alone, so nothing of its chart is shaded.
+    const camTwo = rows.find((r) => r.cameraId === 2)!
+    expect(camTwo.solo).toBe(0)
+    expect(camTwo.bars!.some((b) => b.highlight)).toBe(false)
+  })
+
+  it('names a camera that went offline mid-load and says so, instead of leaving it out', () => {
+    // An absent chart reads as "this camera was not on the load". "It was on the load and
+    // went offline" is a different claim, and the one that means sacks may be missing.
+    const load = detail({
+      started_at: at(0),
+      ended_at: at(120_000),
+      per_camera: cams,
+      events: [ev(1, 1, 0), ev(3, 1, 60_000)],
+      alerts: [
+        {
+          id: 9, session_id: 1, camera_id: 2, code: 'CAMERA_OFFLINE', severity: 'red',
+          message: 'Camera Offline', started_at: at(0), ended_at: null,
+          evidence_asset_id: null, reviewed_at: null, extra: null,
+        } as never,
+      ],
+    })
+    const rows = buildUps(load, cams)
+    const silent = rows.find((r) => r.cameraId === 2)!
+    expect(silent.bars).toBeNull()
+    expect(silent.reason).toContain('offline during this load')
+    expect(silent.reason).toContain('sacks may have passed unseen')
+  })
+
+  it('says a silent camera counted nothing when the load records no reason', () => {
+    const load = detail({
+      started_at: at(0), ended_at: at(60_000), per_camera: cams, events: [ev(1, 1, 0)],
+    })
+    const silent = buildUps(load, cams).find((r) => r.cameraId === 2)!
+    expect(silent.reason).toBe('counted nothing on this load')
+  })
+
+  it('renders nothing at all when one camera watched the load', () => {
+    // One camera is not a comparison, and the load's own build-up chart above already says
+    // everything there is to say about it.
+    const load = detail({ per_camera: [cams[0]], events: [ev(1, 1, 0)] })
+    const { container } = render(<PerCameraBuildUp load={load} />)
+    expect(container).toBeEmptyDOMElement()
+  })
+
+  it('prints the fault BESIDE a chart when the camera counted and then dropped off', () => {
+    // The case a missing chart does not cover, and the one most likely to lose sacks: this
+    // camera counted for the first minute of a four-minute load and then went offline. Its
+    // chart is bars followed by a flat tail — which is exactly what a quiet spell on the
+    // truck looks like — so the alert has to be printed against it, not only in place of a
+    // chart it does have.
+    const load = detail({
+      started_at: at(0),
+      ended_at: at(240_000),
+      per_camera: cams,
+      events: [
+        ev(1, 1, 0), ev(2, 2, 200),
+        ev(3, 1, 60_000), ev(4, 2, 60_200),
+        ev(5, 1, 120_000),
+        ev(7, 1, 180_000),
+      ],
+      alerts: [
+        {
+          id: 9, session_id: 1, camera_id: 2, code: 'CAMERA_OFFLINE', severity: 'red',
+          message: 'Camera Offline', started_at: at(70_000), ended_at: null,
+          evidence_asset_id: null, reviewed_at: null, extra: null,
+        } as never,
+      ],
+    })
+    const dropped = buildUps(load, cams).find((r) => r.cameraId === 2)!
+    // It HAS a chart — and it still carries the reason.
+    expect(dropped.bars).not.toBeNull()
+    expect(dropped.fault).toContain('offline during this load')
+    expect(dropped.reason).toBeNull()
+
+    render(<PerCameraBuildUp load={load} />)
+    expect(screen.getByText(/offline during this load/)).toBeInTheDocument()
+  })
+
+  it('does not print the fault twice when the camera has no chart either', () => {
+    // With no chart the reason already stands in the chart's place, so repeating it under
+    // the name would say the same sentence twice about the same camera.
+    const load = detail({
+      started_at: at(0),
+      ended_at: at(120_000),
+      per_camera: cams,
+      events: [ev(1, 1, 0), ev(3, 1, 60_000)],
+      alerts: [
+        {
+          id: 9, session_id: 1, camera_id: 2, code: 'CAMERA_OFFLINE', severity: 'red',
+          message: 'Camera Offline', started_at: at(0), ended_at: null,
+          evidence_asset_id: null, reviewed_at: null, extra: null,
+        } as never,
+      ],
+    })
+    render(<PerCameraBuildUp load={load} />)
+    expect(screen.getAllByText(/offline during this load/)).toHaveLength(1)
+  })
+
+  it("leaves a working camera's row free of any fault line", () => {
+    const load = detail({
+      started_at: at(0), ended_at: at(120_000), per_camera: cams,
+      events: [ev(1, 1, 0), ev(2, 2, 200), ev(3, 1, 60_000), ev(4, 2, 60_200)],
+    })
+    const rows = buildUps(load, cams)
+    expect(rows.every((r) => r.fault === null)).toBe(true)
+    const { container } = render(<PerCameraBuildUp load={load} />)
+    expect(container.querySelectorAll('.sub--fault')).toHaveLength(0)
+  })
+
+  it('draws a chart per camera and names each one', () => {
+    const load = detail({
+      started_at: at(0), ended_at: at(180_000), per_camera: cams,
+      consolidated: { count: 4, gap: 1, agree: false, note: '1 apart.' },
+      events: [ev(1, 1, 0), ev(2, 2, 200), ev(3, 1, 60_000), ev(4, 2, 60_200), ev(5, 1, 120_000)],
+    })
+    const { container } = render(<PerCameraBuildUp load={load} />)
+    expect(container.querySelectorAll('.spark')).toHaveLength(2)
+    expect(screen.getByText('Main gate — loading side')).toBeInTheDocument()
+    expect(screen.getByText('Main gate — wide')).toBeInTheDocument()
+    expect(screen.getByText(/only this camera saw/)).toBeInTheDocument()
   })
 })

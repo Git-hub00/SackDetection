@@ -189,6 +189,22 @@ class SessionRow(Base):
     )
     # Latest correction for display; the original AI counts above never change (BR-23).
     corrected_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # SAC-117 / FS-507. Distinct sacks, when two or more cameras watched this bed: their
+    # `count_events` grouped into one cluster per physical sack and counted once each
+    # (`services/reconcile.py`). `net_count` above stays the sum of every camera's events
+    # — the FS-1101 invariant recovery rebuilds from — which with two cameras is not the
+    # number of sacks on the truck. This is that number.
+    #
+    # **NULL means not reconciled, and that is a distinct claim from zero.** Every load
+    # taken before SAC-117, every load one camera watched (no cross-check exists), and
+    # every upload leaves it NULL, and both renderings of the ranking in `services.counts`
+    # fall through to the highest-tally rule on NULL. Defaulting it to 0 would restate
+    # every single-camera load in the database as a load that reconciled to nothing.
+    reconciled_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    #: The breakdown behind `reconciled_count` — `reconcile.Reconciliation.as_json()`.
+    #: Persisted rather than recomputed so the load page, the dashboard card and the count
+    #: sheet quote one reconciliation, not three re-derivations of it.
+    reconciliation: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     model_version_id: Mapped[int | None] = mapped_column(
         ForeignKey("model_versions.id"), nullable=True
     )

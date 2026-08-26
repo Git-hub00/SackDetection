@@ -98,6 +98,12 @@ CATALOGUE: dict[str, AlertSpec] = {
     # review queue and marks the session; it does not sit on the banner strip.
     "MISSING_VIDEO": AlertSpec("red", "Unverified / Missing Video"),
     "SYSTEM": AlertSpec("red", "System error — counts may be affected"),
+    # SAC-88. The main camera for a bay changed, so a camera that was counting may have
+    # stopped. NOT lasting, and for the same reason MISSING_VIDEO is not: it is a moment
+    # that has already happened by the time the row is written, so it belongs in the FS-604
+    # review queue where somebody reads it once — not on the banner strip, where it would
+    # sit unclearable and push the conditions that ARE still happening off the screen.
+    "PRIMARY_CHANGED": AlertSpec("orange", "Main counting camera changed"),
 }
 
 

@@ -21,7 +21,7 @@ captured) and `_stale_workers` (which captured rows have since moved).
 from __future__ import annotations
 
 from app.models import Camera
-from app.vision.camera_supervisor import _stale_workers, _worker_signature
+from app.vision.camera_supervisor import _camera_signatures, _stale_workers, _worker_signature
 
 #: A bed the operator traced over part of the picture — the shape whose arrival is the
 #: whole point of this rescan.
@@ -184,3 +184,68 @@ class TestWhichWorkersTheRescanReplaces:
         started = {1: _worker_signature(_with_bed(None)), 2: unchanged}
         now = {1: _worker_signature(_with_bed(BED)), 2: unchanged}
         assert _stale_workers(now, started) == [1]
+
+
+class TestAddingACameraRepinsTheOnesAlreadyRunning:
+    """F8, round 2. SAC-87's fix had ZERO coverage on this half — reverting the camera count
+    out of the signature broke nothing.
+
+    Threads are divided among the cameras sharing the host, so the divisor changes for EVERY
+    camera the moment one is added. Without the count in each signature, the existing workers
+    keep the split they were started with: add a third camera to two and you get two workers
+    still taking half the machine each plus a third taking a third, which oversubscribes the
+    box — the exact failure SAC-87 exists to remove, reintroduced by the fix's own blind spot.
+    """
+
+    @staticmethod
+    def _fleet(factory, n):  # noqa: ANN001, ANN205
+        from app.models import Camera as CameraRow
+        from app.models import LoadingArea
+
+        with factory() as db:
+            db.query(CameraRow).delete()
+            if db.get(LoadingArea, 1) is None:
+                db.add(LoadingArea(id=1, name="Main gate"))
+                db.flush()
+            for i in range(1, n + 1):
+                db.add(
+                    CameraRow(
+                        id=i,
+                        name=f"Bay {i}",
+                        area_id=1,
+                        stream_url=f"rtsp://192.0.2.{i}:8554/cam",
+                        kind="RTSP",
+                        is_primary=(i == 1),
+                        counts_sacks=True,
+                    )
+                )
+            db.commit()
+
+    def test_every_existing_signature_changes_when_a_camera_is_added(self, api_engine) -> None:  # noqa: ANN001
+        from app.core.db import make_session_factory
+
+        factory = make_session_factory(api_engine)
+        self._fleet(factory, 5)
+        before = _camera_signatures(factory)
+        self._fleet(factory, 6)
+        after = _camera_signatures(factory)
+        shared = set(before) & set(after)
+        assert len(shared) == 5
+        assert all(before[cid] != after[cid] for cid in shared), (
+            "the cameras already running kept their old thread split"
+        )
+        # And the rescan therefore replaces all five, not just the new one.
+        assert sorted(_stale_workers(after, before)) == sorted(shared)
+
+    def test_a_fleet_that_did_not_change_size_leaves_its_workers_alone(self, api_engine) -> None:  # noqa: ANN001
+        """The other half: the count must not restart workers on every rescan. A signature
+        that changed each pass would put the fleet in a permanent restart loop, and a restart
+        mid-load is SAC-95."""
+        from app.core.db import make_session_factory
+
+        factory = make_session_factory(api_engine)
+        self._fleet(factory, 3)
+        first = _camera_signatures(factory)
+        second = _camera_signatures(factory)
+        assert first == second
+        assert _stale_workers(second, first) == []

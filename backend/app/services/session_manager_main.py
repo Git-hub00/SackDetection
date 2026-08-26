@@ -67,7 +67,16 @@ def main() -> None:  # pragma: no cover - the loop is a process entry point
         params=SessionParams.from_config(settings.sessions),
         # One store for every area: it is one database, and FS-401 requires that
         # two areas allocating a label in the same instant cannot collide.
-        store_factory=lambda _area_id: SqlSessionStore(factory),
+        # SAC-117: the reconciliation's two tunables reach the store HERE, and nowhere
+        # else constructs one in production. Without this the config keys were documented,
+        # validated and dead — the module defaults were always used, so lowering
+        # `conf_commit` would have moved the FSM's commit gate and left the
+        # reconciliation's singleton bar behind, dropping counts the FSM had committed.
+        store_factory=lambda _area_id: SqlSessionStore(
+            factory,
+            reconcile_window_s=settings.pipeline.reconcile_window_s,
+            reconcile_min_confidence=settings.pipeline.conf_commit,
+        ),
         publisher=client,
     )
 

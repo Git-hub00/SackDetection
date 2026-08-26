@@ -785,6 +785,117 @@ class TestCameras:
         ]
         assert primaries == [second_id]
 
+    def test_demoting_the_main_camera_says_so_instead_of_only_doing_it(self, client: Any) -> None:
+        """SAC-88. The demotion used to be a bare UPDATE — no alert, no note, no log.
+
+        A demoted camera stops taking FS-901 arrival stills, stops raising counting
+        uncertainties, and (unless `counts_sacks` is ticked) stops counting at all, because
+        the worker picks a real commit sink or a shadow one off this flag. Doing that
+        silently is the shape this project exists to refuse.
+        """
+        area_id, first, _ = make_session(client.factory)
+        with client.factory() as db:
+            second = Camera(
+                name="the new one",
+                area_id=area_id,
+                stream_url="rtsp://fixture/2",
+                is_primary=False,
+                status="OK",
+            )
+            db.add(second)
+            db.commit()
+            second_id = second.id
+            first_name = db.get(Camera, first).name
+        assert client.put(f"/api/cameras/{second_id}", json={"is_primary": True}).status_code == 200
+        with client.factory() as db:
+            # Scoped to THIS camera: the class shares a database, so a global count would
+            # be measuring the other tests in the file rather than this demotion.
+            raised = (
+                db.execute(
+                    sa.select(Alert)
+                    .where(Alert.code == "PRIMARY_CHANGED", Alert.camera_id == first)
+                    .order_by(Alert.id)
+                )
+                .scalars()
+                .all()
+            )
+            assert len(raised) == 1, "one demotion, one row"
+            row = raised[0]
+            # Against the DEMOTED camera, because that is the one whose behaviour changed.
+            assert row.camera_id == first
+            # Both names, so an operator does not have to work out which camera took over.
+            assert first_name in row.message
+            assert "the new one" in row.message
+            # And the CONSEQUENCE, not just the fact: this camera stops counting.
+            assert "stop counting sacks" in row.message
+            assert row.extra["lost_counting"] is True
+            # A moment, not a condition: it is over by the time it is written, so it goes
+            # to the review queue rather than pinning a banner nobody can clear.
+            assert row.ended_at is not None
+
+    def test_the_first_camera_in_an_empty_bay_announces_nothing(self, client: Any) -> None:
+        """Commissioning a site adds several cameras. Only an ACTUAL demotion is an event:
+        a bay that had no main camera lost nothing, and a row per camera added would fill
+        the review queue on the one day somebody is reading it."""
+        area = client.post("/api/areas", json={"name": "empty bay"})
+        area_id = area.json()["id"]
+        with client.factory() as db:
+            only = Camera(
+                name="the only one",
+                area_id=area_id,
+                stream_url="rtsp://fixture/solo",
+                is_primary=False,
+                status="OK",
+            )
+            db.add(only)
+            db.commit()
+            only_id = only.id
+        assert client.put(f"/api/cameras/{only_id}", json={"is_primary": True}).status_code == 200
+        with client.factory() as db:
+            rows = (
+                db.execute(
+                    sa.select(Alert).where(
+                        Alert.code == "PRIMARY_CHANGED", Alert.camera_id == only_id
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            assert rows == []
+
+    def test_a_camera_that_keeps_counting_is_told_what_it_actually_lost(self, client: Any) -> None:
+        """The sentence is built from `counts_sacks`, not fixed. A demoted camera with
+        "counts sacks" ticked keeps counting and only loses the arrival photos — telling
+        that operator it had stopped counting would be a false alarm, and telling the other
+        one it had not would be the silent zero."""
+        area_id, first, _ = make_session(client.factory)
+        with client.factory() as db:
+            db.get(Camera, first).counts_sacks = True
+            second = Camera(
+                name="replacement",
+                area_id=area_id,
+                stream_url="rtsp://fixture/3",
+                is_primary=False,
+                status="OK",
+            )
+            db.add(second)
+            db.commit()
+            second_id = second.id
+        assert client.put(f"/api/cameras/{second_id}", json={"is_primary": True}).status_code == 200
+        with client.factory() as db:
+            row = (
+                db.execute(
+                    sa.select(Alert).where(
+                        Alert.code == "PRIMARY_CHANGED", Alert.camera_id == first
+                    )
+                )
+                .scalars()
+                .one()
+            )
+            assert "keeps counting sacks" in row.message
+            assert "stop taking arrival photos" in row.message
+            assert row.extra["lost_counting"] is False
+
 
 class TestAlerts:
     def test_the_active_filter_is_independent_of_review_state(self, client: Any) -> None:

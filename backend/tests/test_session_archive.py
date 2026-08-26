@@ -196,6 +196,13 @@ class TestWhatIsInTheZip:
             "removed": 1,
             "net": 2,
             "corrected": None,
+            # SAC-117 · FS-507. `None` on a load with no reconciliation — which is every
+            # single-camera load, every upload, and every load before this ticket. The
+            # manifest reported `count_from: "reconciled"` for two review rounds while
+            # carrying nothing that said what was reconciled, so the evidence now travels
+            # with the figure. This pin is exact on purpose: it is what makes a silent
+            # change to the artefact that outlives the dashboard fail a test.
+            "reconciled": None,
             "events_in_log": 4,
             "per_camera": [],
             "consolidated": None,

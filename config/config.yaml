@@ -18,6 +18,34 @@ pipeline:
   # escalating it to reconnect_max_s is what made "I turned the camera on and it
   # didn't show online" true. This is the delay an operator actually experiences.
   idle_poll_s: 3.0
+  # SAC-117: how far apart in seconds two cameras may stamp the SAME physical sack when
+  # their events are reconciled into one count.
+  #
+  # Sized on the CAMERAS' skew, NOT on the spacing of the sacks. That distinction is the
+  # whole correctness of the matching, and the reasoning that used to sit here got it
+  # backwards: "sacks pass every 2-5 s, so 1.5 s sits between wide enough to pair one sack
+  # and narrow enough not to merge two". Measured, 1.5 s took six sacks carried a second
+  # apart and reported THREE, "both cameras agreed on every one" — two different sacks
+  # paired as one because the window reached the next sack.
+  #
+  # Both directions of error are large and neither is safe. Too wide undercounts by up to
+  # half. Too narrow overcounts by up to DOUBLE, in a hard cliff the moment the cameras'
+  # skew passes this value: 40 sacks both cameras saw read as 80 at 0.6 s skew. So the
+  # window is not the only defence — the reconciliation declines to report a figure at all
+  # when the cameras corroborated less than half of what they saw. Widening this key past
+  # the real skew is therefore safer than leaving it under it, but neither is free.
+  #
+  # 0.5 s is two frames at pipeline.min_analysis_fps (4.0), the rate below which SAC-45
+  # already says counting is unreliable. Raise it on a site whose hosts or streams are
+  # further out of step, and read services/reconcile.py's header before you do.
+  reconcile_window_s: 0.5
+  # SAC-87: threads each camera's detector may use. 0 = derive it — cores divided by the
+  # cameras sharing this host, which is the value that measured fastest. Left to itself
+  # ONNX Runtime sizes its pool from the CORE COUNT, so every worker asks for the whole
+  # machine and N workers oversubscribe it N-fold: on 4 vCPU with two cameras that cost
+  # 4.46 fps aggregate against 6.70 when each was pinned to two. A positive number here
+  # overrides the derivation for a host that shares its cores with something else.
+  inference_threads_per_camera: 0
   # SAC-45: below this ANALYSED rate the camera carries a warning. Not the rate the
   # camera sends — the rate this machine manages to run the detector at. On a CPU-only
   # host a 15 fps phone was analysed at ~2 fps; the tracker loses a dropping sack

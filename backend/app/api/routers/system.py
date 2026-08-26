@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import shutil
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Protocol
@@ -62,6 +63,8 @@ from app.schemas.api import (
     RecordingIn,
     StorageOut,
 )
+from app.services.alerts import CATALOGUE
+from app.services.events import OPEN_SESSION_STATUSES
 from app.services.recovery import WAITING_KEY, WORKER_FAULT_KEY
 from app.services.retention import storage_verdict
 from app.vision.geometry import polygon_area
@@ -330,6 +333,83 @@ def list_cameras(db: Session = DbSession, settings: Settings = AppSettings) -> l
     return out
 
 
+def _announce_demotions(
+    db: Session,
+    *,
+    area_id: int,
+    promoted: Camera,
+    demoted_ids: Sequence[int],
+) -> None:
+    """Say that a bay's main camera changed, instead of only doing it (SAC-88).
+
+    The three places that set `is_primary` wrote the demotion as a bare UPDATE: no alert,
+    no note, no log line, nothing on any screen. A demoted camera stops taking FS-901
+    arrival stills, stops raising counting uncertainties, and — unless "counts sacks" is
+    ticked on it — stops counting altogether, because the worker chooses a real commit sink
+    or a shadow one from this flag. So a routine-looking edit could take a camera off the
+    count silently, which is this project's defining failure shape.
+
+    Worse, `is_primary` is part of the supervisor's worker signature, so flipping it
+    RESTARTS the other camera's worker within the rescan interval — and a restart mid-load
+    is SAC-95. The two tickets are one incident; this makes the trigger visible.
+
+    Raised once per ACTUAL demotion, not once per camera added. Adding the first camera to
+    a bay demotes nothing and says nothing, so commissioning a site does not fill the
+    review queue — the row appears only when a camera that WAS the main one stopped being
+    it. An operator learns of the change from the review queue: the camera payload does not
+    carry the demoted ids, and this used to return them for a caller that never existed.
+    """
+    if not demoted_ids:
+        return
+    now = datetime.now(UTC)
+    rows = db.execute(select(Camera).where(Camera.id.in_(list(demoted_ids)))).scalars().all()
+    open_session_id = db.execute(
+        select(SessionRow.id)
+        .where(SessionRow.area_id == area_id, SessionRow.status.in_(OPEN_SESSION_STATUSES))
+        .order_by(SessionRow.id.desc())
+        .limit(1)
+    ).scalar_one_or_none()
+    spec = CATALOGUE["PRIMARY_CHANGED"]
+    for demoted in rows:
+        # The consequence, not just the fact. "No longer the main camera" is jargon; what
+        # an operator needs to know is whether this camera has stopped counting, and that
+        # depends on `counts_sacks`, so the sentence is built from it rather than fixed.
+        loses_counting = not bool(demoted.counts_sacks)
+        consequence = (
+            "It will stop counting sacks and stop taking arrival photos."
+            if loses_counting
+            else "It keeps counting sacks, but will stop taking arrival photos."
+        )
+        db.add(
+            Alert(
+                session_id=open_session_id,
+                camera_id=demoted.id,
+                code="PRIMARY_CHANGED",
+                severity=spec.severity,
+                message=(
+                    f"{demoted.name} is no longer the main camera for this bay — "
+                    f"{promoted.name} is. {consequence}"
+                ),
+                started_at=now,
+                # A moment, so it closes as it opens: the change has already happened.
+                ended_at=now,
+                extra={
+                    "demoted_camera_id": int(demoted.id),
+                    "promoted_camera_id": int(promoted.id),
+                    "lost_counting": loses_counting,
+                },
+            )
+        )
+        log.info(
+            "primary_camera_changed",
+            area_id=area_id,
+            demoted_camera_id=int(demoted.id),
+            promoted_camera_id=int(promoted.id),
+            lost_counting=loses_counting,
+            session_id=open_session_id,
+        )
+
+
 @router.post("/cameras", response_model=CameraOut, status_code=201)
 def create_camera(
     body: CameraIn, db: Session = DbSession, settings: Settings = AppSettings
@@ -371,10 +451,22 @@ def create_camera(
     db.add(row)
     if body.is_primary:
         db.flush()
-        db.execute(
-            update(Camera)
-            .where(Camera.area_id == body.area_id, Camera.id != row.id)
-            .values(is_primary=False)
+        # RETURNING, so the demotion is knowable rather than merely done (SAC-88). Still
+        # one statement inside the same transaction: an interleaved reader must never see
+        # two primaries for a bay, because both would commit and double every sack.
+        _announce_demotions(
+            db,
+            area_id=body.area_id,
+            promoted=row,
+            demoted_ids=list(
+                db.execute(
+                    update(Camera)
+                    .where(Camera.area_id == body.area_id, Camera.id != row.id)
+                    .where(Camera.is_primary.is_(True))
+                    .values(is_primary=False)
+                    .returning(Camera.id)
+                ).scalars()
+            ),
         )
     db.commit()
     db.refresh(row)
@@ -435,11 +527,18 @@ def update_camera(
         row.is_primary = body.is_primary
         if body.is_primary:
             # FS-501 is a data invariant: two primaries double-count every sack.
-            db.execute(
-                update(Camera)
-                .where(Camera.area_id == row.area_id, Camera.id != row.id)
-                .values(is_primary=False)
+            # `.is_(True)` narrows the UPDATE to rows it actually changes, so RETURNING
+            # names the cameras that really lost the flag rather than every sibling.
+            demoted_here = list(
+                db.execute(
+                    update(Camera)
+                    .where(Camera.area_id == row.area_id, Camera.id != row.id)
+                    .where(Camera.is_primary.is_(True))
+                    .values(is_primary=False)
+                    .returning(Camera.id)
+                ).scalars()
             )
+            _announce_demotions(db, area_id=row.area_id, promoted=row, demoted_ids=demoted_here)
     if body.detect_model is not None:
         # SAC-61 · FS-1402. Validated against the CATALOGUE, not against the filesystem, and the
         # difference is the whole point: `Path.is_file()` would accept the COCO context
@@ -556,6 +655,31 @@ def delete_camera(camera_id: int, db: Session = DbSession) -> Response:
         ).scalar_one_or_none()
         if heir is not None:
             heir.is_primary = True
+            # SAC-88, the third site. Not a demotion — the previous main camera is being
+            # deleted, so there is no row left to name — but it IS a bay's main camera
+            # changing, and which camera inherited it is not something an operator can
+            # infer from having pressed delete. Recorded against the heir, whose behaviour
+            # is what actually changes: it starts taking arrival stills and, if "counts
+            # sacks" was not ticked on it, starts counting.
+            now = datetime.now(UTC)
+            spec = CATALOGUE["PRIMARY_CHANGED"]
+            db.add(
+                Alert(
+                    session_id=None,
+                    camera_id=heir.id,
+                    code="PRIMARY_CHANGED",
+                    severity=spec.severity,
+                    message=(
+                        f"{heir.name} is now the main camera for this bay, because the "
+                        f"previous main camera was removed. It will count sacks and take "
+                        f"arrival photos."
+                    ),
+                    started_at=now,
+                    ended_at=now,
+                    extra={"promoted_camera_id": int(heir.id), "reason": "primary_deleted"},
+                )
+            )
+            log.info("primary_camera_inherited", area_id=area_id, promoted_camera_id=int(heir.id))
     db.commit()
     return Response(status_code=204)
 

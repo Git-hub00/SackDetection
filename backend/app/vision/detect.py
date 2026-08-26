@@ -176,6 +176,36 @@ def postprocess_rfdetr(
     return out
 
 
+def _session_options(intra_op_threads: int) -> Any:
+    """ONNX Runtime session options that stop N camera workers thrashing (SAC-87).
+
+    Left to itself the CPU provider sizes its thread pool from the machine's CORE COUNT,
+    so every camera worker asks for the whole box and N workers oversubscribe it N-fold.
+    The cost is not the arithmetic of sharing, it is the contention: measured on 4 vCPU
+    with two cameras, unpinned gave 2.20 and 2.26 fps (4.46 aggregate) and two threads
+    each gave 3.43 and 3.27 (6.70 aggregate) — half again as much work out of one box.
+
+    ``0`` returns ``None`` and the library decides, which is deliberately the default: on a
+    ONE-camera host pinning COSTS throughput (6.82 fps unpinned against 3.39 at two
+    threads), so the pool is only ever narrowed by a caller that knows how many cameras
+    are sharing the machine.
+
+    One thread per camera is NOT the answer, and the measurement is why: at one thread each
+    the same two cameras managed 2.05 and 1.93 fps — worse than unpinned. The useful value
+    is cores divided by cameras, not one.
+    """
+    if intra_op_threads <= 0:
+        return None
+    import onnxruntime as ort  # imported here so CI stays runtime-free
+
+    options = ort.SessionOptions()
+    options.intra_op_num_threads = int(intra_op_threads)
+    # One inter-op thread: this graph is a single sequential chain, so a pool for running
+    # independent branches in parallel has nothing to run and only adds contention.
+    options.inter_op_num_threads = 1
+    return options
+
+
 class OnnxRfDetrDetector(Detector):
     """RF-DETR via ONNX Runtime (CPU) / TensorRT EP (deployment GPU).
 
@@ -195,6 +225,7 @@ class OnnxRfDetrDetector(Detector):
         providers: list[str] | None = None,
         boxes_output: str = "dets",
         logits_output: str = "labels",
+        intra_op_threads: int = 0,
     ) -> None:
         self.engine_path = engine_path
         self.model_version_name = model_version_name
@@ -203,6 +234,9 @@ class OnnxRfDetrDetector(Detector):
         self.class_map = class_map or dict(DEFAULT_CLASS_MAP)
         self._session = session
         self._providers = providers or ["CPUExecutionProvider"]
+        #: SAC-87. Threads this session may use, or 0 to let the library choose. Set by
+        #: whoever knows how many camera workers share the host.
+        self.intra_op_threads = int(intra_op_threads or 0)
         self.boxes_output = boxes_output
         self.logits_output = logits_output
 
@@ -210,7 +244,11 @@ class OnnxRfDetrDetector(Detector):
         if self._session is None:
             import onnxruntime as ort  # imported here so CI stays runtime-free
 
-            self._session = ort.InferenceSession(self.engine_path, providers=self._providers)
+            self._session = ort.InferenceSession(
+                self.engine_path,
+                sess_options=_session_options(self.intra_op_threads),
+                providers=self._providers,
+            )
         return self._session
 
     def detect(self, image: np.ndarray) -> list[Detection]:
@@ -263,6 +301,7 @@ class YoloOnnxDetector(Detector):
         providers: list[str] | None = None,
         has_objectness: bool = False,
         max_aspect: float = 0.0,
+        intra_op_threads: int = 0,
     ) -> None:
         self.engine_path = engine_path
         self.model_version_name = model_version_name
@@ -273,6 +312,9 @@ class YoloOnnxDetector(Detector):
         self.class_map = class_map or {0: "sack", 1: "vehicle"}
         self._session = session
         self._providers = providers or ["CPUExecutionProvider"]
+        #: SAC-87. Threads this session may use, or 0 to let the library choose. Set by
+        #: whoever knows how many camera workers share the host.
+        self.intra_op_threads = int(intra_op_threads or 0)
         #: YOLOv5 exports carry an objectness column; YOLO11 exports do not. Stated,
         #: never guessed — see `postprocess_yolo`.
         self.has_objectness = has_objectness
@@ -282,7 +324,11 @@ class YoloOnnxDetector(Detector):
         if self._session is None:
             import onnxruntime as ort  # imported here so CI stays runtime-free
 
-            self._session = ort.InferenceSession(self.engine_path, providers=self._providers)
+            self._session = ort.InferenceSession(
+                self.engine_path,
+                sess_options=_session_options(self.intra_op_threads),
+                providers=self._providers,
+            )
         return self._session
 
     def detect(self, image: np.ndarray) -> list[Detection]:

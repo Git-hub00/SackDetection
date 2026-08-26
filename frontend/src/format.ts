@@ -110,9 +110,39 @@ export function loadCount(load: SessionSummary | SessionDetail): number {
  * made AGAINST, so it must be what the cameras produced rather than what somebody has already
  * changed it to.
  */
+/**
+ * WHICH RULE produced this load's figure — the client's mirror of the server's
+ * `resolve_load_count().source`.
+ *
+ * Exists because four review rounds found the same defect on six different screens: a
+ * surface that shows the right NUMBER and then describes it by the wrong RULE. "Using the
+ * higher: a camera misses a sack" printed under a reconciled figure neither camera reported;
+ * "the higher of two cameras that agree" in the correction dialog over a figure that was
+ * 6 when both cameras said 5. The number was fixed each time and the sentence was left.
+ *
+ * A screen that wants to explain the figure must ask THIS, not infer the rule from whichever
+ * field it happens to be reading. One enumeration test asserts every such surface agrees with
+ * it, so the seventh instance fails a test instead of reaching a mill.
+ */
+export type CountRule = 'correction' | 'reconciled' | 'cameras' | 'session'
+
+export function countRule(load: SessionSummary | SessionDetail): CountRule {
+  const detail = load as SessionDetail
+  if (load.corrected_net !== null && load.corrected_net !== undefined) return 'correction'
+  if (detail.reconciled) return 'reconciled'
+  if (detail.consolidated) return 'cameras'
+  return 'session'
+}
+
 export function countedByCameras(load: SessionSummary | SessionDetail): number {
-  const consolidated = (load as SessionDetail).consolidated
-  return consolidated ? consolidated.count : load.net_count
+  // SAC-117. The reconciled figure first, because it is what `final_count` is and what the
+  // headline shows. Reading the highest tally here while the headline read the
+  // reconciliation put two different numbers on one page — 42 in the headline beside 40
+  // against "Counted" — and a page that disagrees with itself about a count is worse than a
+  // page with the wrong number on it, because neither figure can be trusted afterwards.
+  const detail = load as SessionDetail
+  if (detail.reconciled) return detail.reconciled.net
+  return detail.consolidated ? detail.consolidated.count : load.net_count
 }
 
 /**
@@ -137,6 +167,14 @@ export function putOnTakenOff(load: SessionSummary | SessionDetail): {
   /** The camera the pair belongs to, or null when it is the session's own. */
   camera: string | null
 } {
+  // SAC-117. On a reconciled load the pair comes from the reconciliation, not from a
+  // camera: `loaded` and `removed` there are DISTINCT sacks on and off, so the sentence
+  // "N put on, M taken off" adds up to the count printed above it. Taking the winning
+  // camera's own pair instead produced "40 put on, 0 taken off" under a headline of 42,
+  // and this function exists precisely to stop a pair that does not reconcile with the
+  // figure it sits beside.
+  const reconciled = (load as SessionDetail).reconciled
+  if (reconciled) return { loaded: reconciled.loaded, removed: reconciled.removed, camera: null }
   const highest = countingCamera(load)
   if (highest && highest.loaded_count !== undefined && highest.removed_count !== undefined)
     return { loaded: highest.loaded_count, removed: highest.removed_count, camera: highest.camera_name }

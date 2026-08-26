@@ -63,13 +63,14 @@ export function LoadTable({
           <tr>
             <th>Load</th>
             <th>Loading point</th>
-            <th>When</th>
-            <th>How long</th>
+            <th>Day</th>
+            <th>Duration</th>
             <th className="r">Sacks</th>
             {/* No People column: the multi-category count (people/vehicles/animals) has been
-                removed from the product — the UI counts sacks only. The trailing unlabelled
-                column carries the Finished/Counting pill. */}
-            <th />
+                removed from the product — the UI counts sacks only.
+                The last column was unlabelled while carrying the Finished/Counting pill,
+                so the one value on the row an operator scans for had no name at the top. */}
+            <th>Status</th>
           </tr>
         </thead>
         <tbody>

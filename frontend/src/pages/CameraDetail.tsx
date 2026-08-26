@@ -353,6 +353,14 @@ export function CameraDetail() {
                           </b>
                         </div>
                       ))}
+                    {/* `consolidated.note` and NOT the reconciled sentence, because this
+                        load is RUNNING and a running load has no reconciliation: the figure
+                        is written only when `finalized_at` is set, and DEPARTING sets
+                        `ended_at` alone. A `load.reconciled` branch here would be
+                        unreachable — it was, and reverting it broke no test — and an
+                        unreachable branch reads as a case that has been handled. The
+                        comparison an operator sees on a running load is the tallies and
+                        their gap, which is what this sentence is. */}
                     <p className="sub" style={{ margin: 'var(--s2) 0 0' }}>
                       {load.consolidated.note}
                     </p>

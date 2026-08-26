@@ -57,11 +57,39 @@ describe('the rail', () => {
     // Four: Dashboard, Cameras, Loads, Settings. There is no dedicated Alerts screen — active
     // conditions surface on FS-602's banner strip on the live view, not a rail tab.
     expect(items?.length).toBe(4)
-    expect(items.some((t) => t?.startsWith('▤ Dashboard'))).toBe(true)
+    // The DESTINATION, not the drawing beside it. These used to assert the glyph — `▤` for
+    // Dashboard, `⚙` for Settings — which pinned exactly the thing that was wrong: `▤` and
+    // `▦` (Loads) are two block characters that render nearly identically at 13px, so the
+    // rail's two most-used entries looked the same and the test called that correct. The
+    // icons are drawings now; each is asserted for its own shape below.
+    expect(items.some((t) => t === 'Dashboard')).toBe(true)
     expect(items.some((t) => t?.includes('Alerts'))).toBe(false)
-    expect(items.some((t) => t?.startsWith('⚙ Settings'))).toBe(true)
+    expect(items.some((t) => t === 'Settings')).toBe(true)
     // Two counts: cameras and loads. Dashboard and Settings carry none.
     await waitFor(() => expect(rail.querySelectorAll('.nav-count')).toHaveLength(2))
+  })
+
+  it('gives every destination its own drawing, and no two the same', async () => {
+    // The defect: two of these were block-fill glyphs that a reader could not tell apart,
+    // and Cameras was a plain circle. A drawing per destination is only an improvement if
+    // the drawings actually DIFFER, so that is what is asserted rather than their presence.
+    api = fakeApi(base())
+    mount(<App />)
+    const rail = document.querySelector('.rail') as HTMLElement
+    const drawings = [...rail.querySelectorAll('.nav-item .ico svg')].map((n) => n.innerHTML)
+    expect(drawings).toHaveLength(4)
+    expect(new Set(drawings).size).toBe(4)
+  })
+
+  it('lets the rail toggle speak for itself, with no word beside the arrow', async () => {
+    // The owner's note: the arrow says "collapse"; printing the word next to it says it
+    // twice. The action still has to be named for anybody who cannot see the arrow, and
+    // that is what the accessible name is for.
+    api = fakeApi(base())
+    mount(<App />)
+    const toggle = screen.getByRole('button', { name: 'Collapse menu' })
+    expect(toggle.textContent?.trim()).toBe('')
+    expect(toggle.querySelector('svg')).toBeTruthy()
   })
 
   it('counts the cameras and the loads beside their names', async () => {

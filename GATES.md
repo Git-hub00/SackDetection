@@ -208,6 +208,42 @@ Each verdict row links the package the human saw, quotes the human's reply
 verbatim, and lists any conditions attached to the approval. Conditions become
 tracked work items before the next gate.
 
+## G1 impact · The load's count is no longer the higher camera's (2026-08-26, SAC-117)
+
+**What changed in the design baseline.** FS-506's ranking — the one rule every surface uses
+to answer "what is this load's count" — gained a rank above the per-camera tallies. The
+load's figure is now the number of *distinct sacks* its cameras between them saw, matched
+crossing by crossing (**FS-507**, new). "The highest per-camera tally" drops from rank 2 to
+rank 3 and applies where there is nothing to match.
+
+**Why this is a baseline change and not a fix.** The higher-of-two rule was the product
+owner's own answer, given on 19 August when asked directly, and it is written into FR-1802.
+It is superseded by a later instruction from the same owner on 26 August, quoted verbatim in
+the FR-1802 amendment in the BRD. The two rules give different numbers for the same truck,
+so this is recorded here rather than absorbed as a refinement.
+
+**The measurement behind it.** "Take the higher" is safe only if a camera can miss a sack but
+never invent one. The pilot detector measures ~0.83 precision on this site's own footage, so
+it does commit crossings nothing carried — and under those conditions the highest-total rule
+believes whichever camera over-counted, more strongly the more wrong it is.
+
+**What does NOT change.** `sessions.net_count` keeps its FS-1101 meaning and remains the
+invariant restart recovery rebuilds from. `reconciled_count` is a separate nullable column;
+`NULL` means *not reconciled* and both renderings of the ranking fall through it to rank 3,
+so no figure already in the database is restated. Single-camera loads and uploads are
+untouched, front end included.
+
+**Not tied to the running model.** The 0.5 s window, the 0.65 singleton floor and the
+LOAD/REMOVE asymmetry are properties of two pipelines watching one bed, not of a model's
+weights. The owner has said the detector is not permanent; replacing it changes the figures
+FS-507 reconciles and none of the rules by which it reconciles them.
+
+**Review gate.** Round 1 returned DO-NOT-MERGE with five blockers and four majors, all
+folded (the worst was mine: a DB read guarded by `except Exception` with an unguarded
+`tracker.seed_next_id` on the next line, which would have killed the camera worker). Round 2
+was commissioned on the folded tree. The UI was shown to the owner as whole screens and
+confirmed: *"the frontend is ok proceed"*.
+
 ## Post-release: first real mill footage (15 August 2026)
 
 A 148 s clip from the site's own camera was run through the shipped product for the

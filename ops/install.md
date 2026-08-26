@@ -157,6 +157,41 @@ Primary commits nothing.
    with no workers is the most misleading thing this dashboard could show, which is why
    the health payload is the thing to read rather than the dots.
 
+## 3a-ter. Before you put a SECOND camera on one bed (SAC-117, SAC-118)
+
+Two cameras watching one truck have their crossings matched to each other and each sack
+counted once, instead of the load taking the higher of the two totals (FS-507). That matching
+has an **operational precondition, and it is not optional.**
+
+**Both cameras must be analysing at or above `pipeline.min_analysis_fps` (4.0).** The matcher
+pairs two cameras' events within `pipeline.reconcile_window_s` (0.5 s), which is two frames at
+4.0 fps. Below that floor a camera's frames are further apart than the window, so the same
+sack lands outside it and gets counted twice.
+
+Measured on this product, 40 sacks both cameras saw, 300 trials per rate:
+
+| both cameras analysing at | loads overcounted | worst |
+|---|---:|---:|
+| 4.0 fps — the required floor | 0 % | — |
+| 3.4 fps — measured on 4 vCPU, two cameras | 0 % | — |
+| **1.8 fps** | **19 %** | **+20 %** |
+| 1.8 and 4.0 mixed | 30 % | +7 % |
+
+`config/config.yaml` documents ~1.8 fps for a CPU-only host. **So a CPU-only host is not a
+supported home for a second counting camera on the same bed**, and one camera there is the
+correct configuration until the host has a GPU or fewer cameras.
+
+Two things to check before enabling the second camera:
+
+1. **Clocks.** `chronyc tracking` on the analysis host — the matcher trusts one system clock
+   (FR-704). A *constant* offset larger than the window doubles the count and nothing
+   currently detects it (**SAC-118**, open).
+2. **Rate.** Watch for the orange `BELOW_FLOOR` banner on either camera after a few minutes of
+   real loading. It fires on the rate, not on the pairing, so it is the only warning you get
+   and it is upstream of the count.
+
+Neither check applies to a single-camera bed, and nothing about a single-camera count changes.
+
 ## 3a-bis. Teaching the model this site's sacks (SAC-22)
 
 The shipped detector learned generated scenes. It will find bag-shaped objects in the

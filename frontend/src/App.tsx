@@ -15,6 +15,7 @@
  */
 
 import { useEffect, useRef, useState } from 'react'
+import { NavIcon, type NavIconName } from './components/NavIcon'
 import { NavLink, Route, Routes, useLocation } from 'react-router-dom'
 import { api } from './api/client'
 import { SiteName } from './components/SiteName'
@@ -59,7 +60,7 @@ function NavItem({
   collapsed = false,
 }: {
   to: string
-  icon: string
+  icon: NavIconName
   label: string
   count?: number | null
   end?: boolean
@@ -81,7 +82,10 @@ function NavItem({
       title={collapsed ? label : undefined}
       aria-label={count !== null && count !== undefined ? `${label}, ${count}` : label}
     >
-      <span className="ico">{icon}</span> <span className="nav-label">{label}</span>
+      <span className="ico">
+        <NavIcon name={icon} />
+      </span>{' '}
+      <span className="nav-label">{label}</span>
       {/* No count is rendered rather than a 0 while it is unknown: an installation with no
           cameras and one whose camera list failed to load are different situations. */}
       {count !== null && count !== undefined && <span className="nav-count num">{count}</span>}
@@ -150,24 +154,26 @@ export function App() {
             aria-label={railCollapsed ? 'Expand menu' : 'Collapse menu'}
             title={railCollapsed ? 'Expand menu' : 'Collapse menu'}
           >
-            <span className="ico" aria-hidden="true">
-              {railCollapsed ? '»' : '«'}
+            {/* The arrow alone. The visible word "Collapse" beside it was repeating what
+                the arrow says, and it is not needed for a screen reader either: the
+                `aria-label` above names the action in both states. */}
+            <span className="ico">
+              <NavIcon name="chevron" open={!railCollapsed} />
             </span>
-            <span className="nav-label">Collapse</span>
           </button>
           <div className="nav-group">
             <div className="nav-heading">Counting</div>
-            <NavItem to="/" end icon="▤" label="Dashboard" collapsed={railCollapsed} />
+            <NavItem to="/" end icon="dashboard" label="Dashboard" collapsed={railCollapsed} />
             <NavItem
               to="/cameras"
-              icon="◉"
+              icon="cameras"
               label="Cameras"
               count={cameras.data?.length ?? null}
               collapsed={railCollapsed}
             />
             <NavItem
               to="/loads"
-              icon="▦"
+              icon="loads"
               label="Loads"
               count={loads.data?.page.total ?? null}
               collapsed={railCollapsed}
@@ -175,7 +181,7 @@ export function App() {
           </div>
           <div className="nav-group">
             <div className="nav-heading">Setup</div>
-            <NavItem to="/settings" icon="⚙" label="Settings" collapsed={railCollapsed} />
+            <NavItem to="/settings" icon="settings" label="Settings" collapsed={railCollapsed} />
           </div>
         </nav>
         <main className="main" ref={main}>

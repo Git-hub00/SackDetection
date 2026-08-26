@@ -212,16 +212,69 @@ Secondary cameras that do not count still run full detection and tracking for di
 | Rank | Source | When it applies |
 |---|---|---|
 | 1 | The operator's correction | A person counted by hand and decided (FS-1001). Nothing outranks it. |
-| 2 | The **highest** per-camera tally | Two or more cameras watched this load. |
-| 3 | The load's own counters | No per-camera evidence: every load taken before 1.4, and every load watched by one camera that predates the flag. |
+| 2 | The **reconciled** figure | Two or more cameras' crossings were matched sack by sack (FS-507). |
+| 3 | The **highest** per-camera tally | Two or more cameras watched this load and the reconciliation did not run. |
+| 4 | The load's own counters | No per-camera evidence: every load taken before 1.4, and every load watched by one camera that predates the flag. |
 
-**Why the highest and not an average or the Primary's.** A camera undercounts when a sack passes behind a worker or leaves the frame early; a camera does not invent a sack that nobody carried. So a disagreement between two tallies is nearly always a miss by the lower one, and the higher figure is closer to the truth. **The lower one is always reported beside it with the gap named** — a gap that widens over days is how a mill learns a camera needs moving, and averaging would destroy exactly that signal while producing a number no camera saw.
+**Rank 2 was rank 2's whole content until 1.5.** The highest-tally rule assumed a camera can only *miss* a sack and never count one twice. That assumption is what made "take the higher" safe, and it does not hold on this site: the detector in the pilot measures ~0.83 precision, so a camera can and does commit a crossing nothing carried. Under those conditions the highest-total rule crowns whichever camera double-counted, and it does so silently — the more wrong a camera is in the over direction, the more likely it is to be believed. FS-507 replaces the assumption with the matching it was standing in for.
+
+**The highest tally is kept as rank 3, not deleted.** It applies to every load finished before FS-507 existed, to any load whose reconciliation could not be computed, and to a load whose cameras produced tallies with no per-sack rows to match. In those cases there is no matching to do and the old rule is still the best available reading — which is why rank 3's `NULL` reconciliation is load-bearing rather than a migration default.
+
+**Why the highest and not an average or the Primary's, where rank 3 still applies.** A camera undercounts when a sack passes behind a worker or leaves the frame early; averaging two tallies produces a number no camera saw and destroys the gap signal. **The lower one is always reported beside it with the gap named** — a gap that widens over days is how a mill learns a camera needs moving.
 
 **Rank 3 is not a legacy nicety.** Every load that finished before this specification has no per-camera rows at all, and that absence means *no per-camera evidence* — never *this load counted nothing*. A resolution that read the per-camera tallies alone would turn a year of history into zeros.
 
 **A cross-check is only reported when there is one.** With fewer than two tallies the comparison is absent rather than rendered as agreement: a panel reading "1 camera, 0 apart, they agree" claims a corroboration that never happened, which is worse than saying nothing because it reads as confirmation. Where two or more cameras hold the same highest tally, **all of them** are marked as the load's figure — crowning one would report a one-sided comparison that did not happen.
 
 The rule has two renderings — one for callers holding the rows, one as a database expression for the history filter, which must evaluate "final count" across every load in the database and return one page — and they are pinned to each other by test rather than trusted to stay in step. Nothing else may re-derive the ordering.
+
+**FS-507 · The reconciled count — one truck, several cameras, each sack counted once (FR-702, FR-1802, BR-33, DR-104).** Where two or more cameras committed crossings on one load, the load's figure shall be the number of **distinct physical sacks** those cameras between them saw, not the larger of their two totals.
+
+**How a sack is matched across cameras.** Every committed crossing on the load is grouped into clusters, at most one crossing per camera per cluster; one cluster is one physical sack.
+
+- **Time is the matcher.** All modules stamp events with the synchronized system clock and camera-reported time is never used for ordering (FS-504, DR-104), so two cameras seeing one sack cross produce two stamps separated by the difference between the two pipelines and nothing else. The window is `pipeline.reconcile_window_s`, default **0.5 s** — sized on that difference, and deliberately *not* on the spacing between sacks: at four sacks a minute per worker with several workers on a bed, a window sized to be generous about skew starts merging different sacks, and a merge is an undercount that looks like a confident agreement.
+- **Position is a deterministic tie-break, and nothing more.** Two uncalibrated cameras do not share a coordinate frame — the same sack is at a different x and y in each view — so a distance between two cameras' boxes is not a distance in the world. It is used only to decide *which* of two candidate crossings inside the window pairs with which, so the same input always produces the same clustering. It is never a gate.
+- **Every member is anchored to the cluster's SEED, never chained.** Anchoring to the last member admitted would let a busy run single-link: A pairs with B, B with C, C with D, and a chain of crossings spanning far more than the window collapses into one sack.
+
+**What is counted, once the clusters exist.**
+
+- A cluster **two or more cameras** contributed to is one sack. That is the corroborated case and the reason a second camera is installed.
+- A cluster **one camera** contributed to is *also* one sack, provided that crossing's confidence is at least `pipeline.conf_commit` (**0.65**, the FSM's own commit gate — the same key, deliberately not a second one). A camera can see a sack its neighbour missed — a sack passing behind a worker is invisible to one view and plain in the other — so dropping every uncorroborated crossing would systematically undercount the very cases a second camera was bought to catch. The floor is what keeps a false box from becoming a sack.
+- **A lone REMOVE is not counted.** Where the LOAD side keeps an uncorroborated crossing, the REMOVE side requires corroboration, and the asymmetry is intentional: an uncounted LOAD leaves the figure one short, while an uncounted REMOVE *subtracts* a sack from the total on one camera's word. The two errors are not the same size, and the second is the one that makes a truck look emptier than it is.
+- **Every dropped crossing is reported, never silently discarded.** The stored breakdown carries the number, and the load's page states it, because "42 sacks" and "42 sacks, and 3 crossings we could not stand behind" are different claims about the same truck.
+
+> **The confidence floor cannot currently reject anything, and this is stated rather than
+> implied.** Every camera-attributed `count_events` row is written by the FSM, which already
+> refuses to commit below `pipeline.conf_commit` — and this floor IS `conf_commit`. So an
+> uncorroborated LOAD always clears it, `dropped_unconfident` is structurally zero in
+> production, and the sentence "the floor is what keeps a false box from becoming a sack" is
+> true of the FSM's gate rather than of anything this rule adds. It is specified and kept
+> because it is the right bar for the question and because it becomes live the moment either
+> value is tuned independently or a source other than the FSM writes a camera-attributed
+> crossing — but a reader must not take it for a second, tighter check that is running today.
+> The owner's requirement ("after checking it's real, not a false box") is met by the FSM
+> gate, one layer down, and not twice.
+
+**Where it is computed and what is stored.** At load finalisation, and again on demand from `count_events`. The figure and its breakdown are stored on the load (`sessions.reconciled_count`, `sessions.reconciliation`) rather than derived on read, because FS-706's history filter must evaluate a load's final count inside a `WHERE` clause across every load in the database, and pairwise event matching is not expressible there — the alternative was a history page whose numbers disagreed with the load pages it links to.
+
+**`NULL` means "not reconciled", and that is a distinct state from zero.** It is the truth for every load taken before this specification, every load one camera watched (one camera cannot corroborate itself), and every upload. Both renderings of FS-506's ranking fall through `NULL` to rank 3, so no historical figure changes.
+
+**`sessions.net_count` is untouched** and keeps its FS-1101 meaning — this session's LOAD minus REMOVE events, which with two cameras committing is the sum of both and is not the number of sacks on the truck. That is precisely why the reconciled figure is a separate column rather than an overwrite: the event sum is the invariant restart recovery rebuilds from, and a recovery that rebuilt a reconciled figure by summing events would silently double the load.
+
+**What the operator is shown (FR-1802).** The reconciled figure is the load's headline. Beneath it, each camera's own build-up is charted separately over one shared time span, and the crossings **no other camera corroborated are marked** — that is the part of the figure resting on a single camera's word, and the only part worth opening the footage for. A camera the load's own alerts complain about is named with the reason whether or not it has a chart to draw: a camera that counted for two minutes and then dropped off produces bars and then a flat tail, which is indistinguishable from a quiet spell on the truck. The reason comes from the load's own alert records and never from the camera's present status — a camera offline this morning says nothing about a load that finished last Tuesday.
+
+**A known, measured, untreated risk: constant camera skew (SAC-118).** Past the window nothing
+pairs, so every crossing counts separately and the figure is exactly double — measured, 40
+sacks read as 80 at 0.6 s skew. Because this figure is rank 2 and the highest tally is rank 3,
+a site whose cameras are further out of step than the window gets a figure **worse than the
+rule this supersedes**. A per-load guard for it was written and withdrawn: declining when the
+cameras corroborated less than half of what they saw fires whenever per-camera recall is below
+2/3, and this project's measured sack recall is 0.676 — so it declined ~38% of ordinary loads
+and roughly doubled the error on those. The skew is a property of the installation, not of a
+load; the fix is to measure the lag per camera pair and raise a named fault, and it is
+specified in SAC-118 rather than approximated here.
+
+**Nothing here depends on which detector is running.** The window, the floor and the asymmetry are properties of two pipelines watching one bed, not of a model's weights; the pilot's measured precision is the *reason* the highest-tally rule failed, not an input to the matching. Replacing the detector changes the figures FS-507 reconciles and not one rule by which it reconciles them.
 
 ---
 

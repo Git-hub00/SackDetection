@@ -1,13 +1,13 @@
-# Release notes — v1.9-pilot
+# Release notes — v1.10-pilot
 
 | Field | Value |
 |---|---|
-| Version | `1.9-pilot` (supersedes `1.8-pilot`) |
-| Date | 21 August 2026 |
+| Version | `1.10-pilot` (supersedes `1.9-pilot`) |
+| Date | 26 August 2026 |
 | Branch | `main`. Everything in this document is merged; the default-branch click that this row used to be waiting on was made on 20 August (SAC-27). **This row and the two above it were stale for three releases** — the header said `1.5-pilot` while the sections below it had reached `1.7-pilot`, and the branch row described a merge that had already happened. Corrected here rather than quietly, because the version number at the top of a change record is the first thing a G6 reviewer reads. |
 | Running at | `http://20.219.133.103/cameras` — Azure VM `SackDetection`, `Standard_D16as_v5` |
 | Intended use | **Pilot installation in bring-up mode.** Not a replacement for manual tally counting. |
-| Gates | G0 and G3 approved. **G1 approved at 1.0 only — re-approval outstanding at 1.1, 1.2, 1.3 and 1.4.** G5 conditional pass (`docs/security-verdict.md`) and still AWAITING HUMAN. G6 is this document and is also AWAITING HUMAN, so **G7 cannot be reached**. |
+| Gates | G0 and G3 approved. **G1 approved at 1.0 only — re-approval outstanding at 1.1, 1.2, 1.3, 1.4 and now 1.10, which changes FS-506's ranking (see the G1 impact record in `GATES.md`).** G5 conditional pass (`docs/security-verdict.md`) and still AWAITING HUMAN. G6 is this document and is also AWAITING HUMAN, so **G7 cannot be reached**. |
 
 **Version history.** `1.0-pilot` was the first build; `1.0.1-pilot` (15–16 August) was the
 first contact with real mill footage; `1.1-pilot` (17–18 August) adds the four object
@@ -25,9 +25,67 @@ camera source, loads started by hand, the day's figures, and a rebuilt dashboard
 the product rather than reading it; `1.7-pilot` (20 August) gives a count of zero four
 explanations instead of silence, and ships the first camera runbook; `1.8-pilot` (21 August)
 ships the counting rules — one of them **deleted rather than tuned** — and **lowers the
-accuracy figure it reports**, because the higher one was produced by the deleted rule. Every
-section below is cumulative — the earlier findings are kept, not overwritten, because a
+accuracy figure it reports**, because the higher one was produced by the deleted rule;
+`1.10-pilot` (26 August) stops taking the higher of two cameras' totals and counts each
+physical sack once instead, matching the crossings camera to camera — **which supersedes a
+figure-choice the product owner made himself on 19 August**, at his own later instruction.
+Every section below is cumulative — the earlier findings are kept, not overwritten, because a
 release note that deletes last week's fault list reads as a product that never had one.
+
+---
+
+## Two cameras on one truck now count each sack once, not the higher of two totals (SAC-117)
+
+**What was wrong.** With two cameras over one bed each camera keeps its own tally, and the
+load's figure was **the higher of them**. That rule is only safe if a camera can miss a sack
+but never invent one. The pilot detector measures ~0.83 precision on this site's own footage,
+so it does commit crossings nothing carried — and the highest-total rule therefore believed
+whichever camera over-counted, the more so the more wrong it was.
+
+**What it does now (FS-507).** Every crossing both cameras committed on the load is matched
+sack by sack — by time, within 0.5 s, because both pipelines stamp one synchronised clock and
+that window is the difference between two pipelines rather than the spacing of the sacks. A
+sack **both cameras saw counts once.** A sack **only one camera saw is still counted**, if
+that crossing clears the FSM's own 0.65 commit confidence: a sack passing behind a worker is
+invisible to one view and plain in the other, and dropping those would undercount exactly the
+cases a second camera was installed to catch. **Crossings that do not clear the floor are
+reported, not silently dropped** — "42 sacks" and "42 sacks, and 3 we could not stand behind"
+are different claims about the same truck.
+
+A lone **REMOVE** is the one exception: it requires corroboration. An uncounted LOAD leaves
+the figure one short; an uncounted REMOVE *subtracts* a sack on one camera's word, and the two
+errors are not the same size.
+
+**On a load's page.** The reconciled figure is the headline. Each camera's build-up is charted
+separately over one shared time span, and **the crossings no other camera corroborated are
+marked** — that is the part of the total resting on one camera's word, and the only part worth
+opening the footage for. A camera the load's own alerts complain about is named with the
+reason whether or not it has a chart: a camera that counted for two minutes and then dropped
+off draws bars and then a flat tail, which is indistinguishable from a quiet spell on the
+truck. Single-camera loads are unchanged.
+
+**Nothing already recorded is restated.** `reconciled_count` is a new nullable column; `NULL`
+means *not reconciled*, which is the truth for every load before this build, every
+single-camera load and every upload, and the ranking falls through it to the old rule.
+`sessions.net_count` keeps its FS-1101 meaning and is still what restart recovery rebuilds.
+
+**Three camera faults fixed alongside it.**
+
+- **SAC-95 — a worker restart mid-load was halving the count.** The tracker restarted track
+  ids at 1, and the dedup constraint on (session, camera, track, type) then swallowed every
+  new sack as a duplicate of an old one. Track ids are now seeded past the highest already
+  stored. Reproduced first: 8 crossings counted 4 before, 8 after.
+- **SAC-87 — every camera worker asked ONNX Runtime for the whole machine.** The default
+  thread count is the core count, so N workers oversubscribed N-fold. Pinned per worker by
+  live camera count. Measured on 4 cores: two cameras went from 4.46 fps aggregate to 6.70.
+  **Still short of the 4.0 fps per-camera counting floor at 3.35 each** — stated rather than
+  claimed as solved.
+- **SAC-88 — adding a second camera silently demoted the first from primary.** It now says
+  so, as an orange alert.
+
+**Not tied to the running detector.** The window, the floor and the asymmetry are properties
+of two pipelines watching one bed, not of a model's weights. The owner has said the detector
+is not permanent; swapping it changes the figures this reconciles and none of the rules.
 
 ---
 

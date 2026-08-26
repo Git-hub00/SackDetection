@@ -79,6 +79,23 @@ class _GreedyIouTracker:
         self._slots.clear()
         self.lost_track_ids.clear()
 
+    def seed_next_id(self, floor: int) -> None:
+        """Never reissue an id a previous PROCESS already committed against (SAC-95).
+
+        `reset` above keeps the counter rising, so ids never collide within one worker's
+        life. A restarted worker builds a new tracker and the counter goes back to 1 — and
+        `count_events` is unique on (session, camera, track_id, type), so the first sack
+        after a restart collided with the first sack before it and was suppressed as a
+        duplicate. Measured: eight physical sacks, four stored.
+
+        Raising the floor to just past what is already stored for this load makes the id
+        space monotonic across restarts, in exactly the scope the constraint uses.
+
+        `max`, never assignment: a stale or racing read must not be able to LOWER the
+        counter onto ids this tracker has already handed out and may still have live.
+        """
+        self._next_id = max(self._next_id, int(floor) + 1)
+
     def update(self, detections: list[Detection], ts: float) -> list[TrackedObject]:
         # Expire FIRST. Associating before expiry would let a stale slot be
         # matched and its last_seen_ts refreshed, so the gap would measure 0 and
@@ -234,6 +251,16 @@ class TrackerBundle:
         """
         for tracker in (self.sacks, self.vehicles):
             tracker.reset()
+
+    def seed_next_id(self, floor: int) -> None:
+        """Raise BOTH trackers' id floors past what this load already stored (SAC-95).
+
+        Vehicles as well as sacks, and not for symmetry: in the vehicle-derived counting
+        mode a truck's zone key is ``f"vehicle-{track_id}"``, so a vehicle tracker that
+        restarts at 1 makes a *different* truck answer to a previous truck's key.
+        """
+        for tracker in (self.sacks, self.vehicles):
+            tracker.seed_next_id(floor)
 
     def update(
         self, detections: list[Detection], ts: float

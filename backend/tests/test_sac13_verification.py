@@ -610,10 +610,16 @@ class TestFix2EveryCatalogueCodeHasAProducer:
     own `on_uncertainty` closure is not reached by this pass at all — it is built inside
     `build_pipeline`, behind a real detector. That is listed as unverified in the write-up."""
 
-    def test_the_catalogue_is_the_ten_the_fsd_names(self) -> None:
+    def test_the_catalogue_is_the_eleven_the_fsd_names_plus_sac88(self) -> None:
         """CONSTANT. Guards the fixture. If the catalogue shrank, every parity test below
-        would pass over fewer codes and a missing one would vanish with it."""
-        assert len(CATALOGUE) == 10, sorted(CATALOGUE)
+        would pass over fewer codes and a missing one would vanish with it.
+
+        Ten are the FS-601 codes. The eleventh is SAC-88's `PRIMARY_CHANGED`, which is not
+        a counting uncertainty at all — it is a configuration change that can take a
+        camera off the count — and it lives in the same catalogue so the review queue
+        renders it the same way. Raising this number is a deliberate act; this test
+        failing is how an accidental one gets noticed."""
+        assert len(CATALOGUE) == 11, sorted(CATALOGUE)
 
     def test_the_producer_scan_reads_calls_and_not_prose(self) -> None:
         """SCANNER. Both directions, on synthetic source.

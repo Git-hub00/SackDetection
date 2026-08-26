@@ -122,10 +122,26 @@ def _band(value: object) -> tuple[float, float] | None:
 
 
 def _camera_signatures(factory) -> dict[int, WorkerSignature]:  # noqa: ANN001
-    """Every camera with the signature its worker should be running against."""
+    """Every camera with the signature its worker should be running against.
+
+    The signature carries HOW MANY cameras there are, not only this camera's own row, and
+    that is SAC-87. A worker sizes its inference thread pool from the number of cameras
+    sharing the host, read once when it builds its detector. Left out of the signature,
+    adding a second camera left the first one still holding the whole machine while the new
+    one started narrowed — asymmetric contention, and none of the measured gain (4.46 fps
+    aggregate against 6.70) until every worker happened to restart for some other reason.
+
+    The cost is that adding or removing a camera anywhere restarts every camera worker.
+    That is acceptable now and would not have been before SAC-95: a restart mid-load used
+    to reset the tracker's ids into the dedup constraint and lose the rest of that load's
+    count. It no longer does. Adding a camera to a bay already restarted that bay's other
+    worker anyway, through `is_primary`.
+    """
     with factory() as db:
         rows = db.execute(select(Camera).order_by(Camera.id)).scalars().all()
-        return {int(row.id): _worker_signature(row) for row in rows}
+        # One number for every camera, so the whole fleet agrees about the split.
+        count = len(rows)
+        return {int(row.id): (*_worker_signature(row), count) for row in rows}
 
 
 def _stale_workers(

@@ -1,10 +1,17 @@
 /**
  * What the cameras on one truck each counted.
  *
- * The load's figure is the HIGHEST of them. A camera undercounts when a sack passes behind
- * a worker or leaves the frame early; a camera does not invent a sack that was never
- * carried. So a disagreement is nearly always one camera having missed something, and the
- * higher figure is the one closer to the truth.
+ * **Once a load is reconciled (SAC-117) no single camera's count is the load's figure.**
+ * The figure is the number of DISTINCT sacks: the cameras' crossings grouped so a sack
+ * both saw counts once. So when `reconciled` is present these rows are the EVIDENCE and
+ * the reconciliation is the answer, and the per-row "this one is the figure" claim is
+ * dropped — leaving it would tell an operator the larger of two guesses had been chosen
+ * when it had not.
+ *
+ * Until then — a load still running, an upload, anything counted before SAC-117 — the
+ * figure IS the highest of them, on the older argument: a camera undercounts when a sack
+ * passes behind a worker, and the higher figure is the closer one. That wording stays for
+ * exactly those loads and is shown only for them.
  *
  * The lower one is shown anyway, with the gap named, because a widening gap is how a mill
  * learns a camera needs moving. And when only one camera counted, these render NOTHING —
@@ -18,7 +25,6 @@
 
 import type { Consolidated, PerCameraCount } from '../api/client'
 import { nfmt } from '../format'
-import { Card, CardBody, CardHead, Pill } from './ui'
 
 const byCount = (rows: PerCameraCount[]): PerCameraCount[] =>
   [...rows].sort((a, b) => b.net_count - a.net_count)
@@ -47,48 +53,14 @@ export function PerCameraPane({
   )
 }
 
-/** The same facts inside a card, for the load's own page. */
-export function PerCameraCard({
-  per_camera,
-  consolidated,
-}: {
-  per_camera: PerCameraCount[]
-  consolidated: Consolidated | null
-}) {
-  if (!consolidated || per_camera.length < 2) return null
-  const rows = byCount(per_camera)
-  const highest = rows.find((row) => row.is_highest)?.net_count ?? rows[0].net_count
-  return (
-    <Card>
-      <CardHead
-        title={`Counted by ${rows.length} cameras`}
-        right={
-          <Pill tone={consolidated.agree ? 'live' : 'idle'}>
-            {consolidated.agree ? 'they agree' : `${nfmt(consolidated.gap)} apart`}
-          </Pill>
-        }
-      />
-      <CardBody>
-        {rows.map((row) => (
-          <div className="row row--tight" key={row.camera_id}>
-            <div className="row-grow">
-              <b>{row.camera_name}</b>
-              <div className="sub">
-                {row.is_highest
-                  ? "the higher count — this is the load's figure"
-                  : `lower by ${nfmt(highest - row.net_count)}`}
-              </div>
-            </div>
-            <b
-              className="num strong-num"
-              style={row.is_highest ? { color: 'var(--success)' } : undefined}
-            >
-              {nfmt(row.net_count)}
-            </b>
-          </div>
-        ))}
-        <p className="sub">{consolidated.note}</p>
-      </CardBody>
-    </Card>
-  )
-}
+/*
+ * `PerCameraChart` used to live here — a bar chart of the reconciled figure beside each
+ * camera's total, plus the server's reconciled sentence underneath it.
+ *
+ * Deleted, not kept: the owner asked for per-camera build-up graphs in its place
+ * ("dont show graph like that"), `LoadDetail` renders `PerCameraBuildUp` instead, and no
+ * page has imported this component since. It kept passing its own tests the whole time,
+ * which is how a component reaches production reachable by nothing at all — and it took
+ * the reconciled note with it, so the breakdown behind every multi-camera figure was
+ * unreachable. That sentence now renders in `PerCameraBuildUp`, where the page can see it.
+ */

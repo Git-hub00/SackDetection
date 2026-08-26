@@ -465,6 +465,47 @@ class ConsolidatedOut(Model):
     note: str
 
 
+class ReconciledOut(Model):
+    """The load's count as DISTINCT sacks across its cameras (SAC-117 · FS-507).
+
+    Present only when two or more cameras produced events, and `null` otherwise for the
+    same reason `consolidated` is: one camera cannot corroborate itself, and a panel
+    reporting "every sack confirmed" over a single stream would claim a cross-check that
+    never happened.
+
+    When present this IS the load's `final_count` (unless an operator has corrected it),
+    and `per_camera` below becomes the evidence for it rather than the source of it. The
+    two are served together on purpose: the figure is what an operator records, and the
+    split between corroborated and single-camera sacks is how they judge whether to trust
+    it without watching the video back.
+    """
+
+    #: Distinct sacks, LOAD clusters minus REMOVE clusters.
+    net: int
+    loaded: int
+    removed: int
+    #: Sacks two or more cameras saw. Counted once each, not once per camera.
+    corroborated: int
+    #: Sacks exactly one camera saw and that were confident enough to keep. A load where
+    #: this is most of the total is a load whose figure deserves a hand count.
+    single_camera: int
+    #: Every crossing not counted, both reasons together — the margin on this figure.
+    dropped: int
+    #: Single-camera LOAD crossings below the confidence bar. These probably never
+    #: happened, so the figure is right without them.
+    dropped_unconfident: int = 0
+    #: Single-camera REMOVE crossings with nothing to corroborate them. These probably DID
+    #: happen — one camera saw a sack come off where the other could not — so the figure
+    #: reads HIGH by this many. Counted apart from the unconfident ones because rolled
+    #: together they are indistinguishable, and a truck emptied out of one camera's view
+    #: then reads as "10 put on, 0 taken off" with the reason invisible.
+    dropped_uncorroborated_remove: int = 0
+    camera_count: int
+    #: The server's sentence, shown verbatim so no two screens word one reconciliation
+    #: differently.
+    note: str
+
+
 class SessionDetail(SessionSummary):
     """The FS-705 payload. `notes` is what tells a reader why a count is odd."""
 
@@ -473,6 +514,9 @@ class SessionDetail(SessionSummary):
     #: evidence, and is why `final_count` falls back to `net_count` rather than to zero.
     per_camera: list[PerCameraOut] = Field(default_factory=list)
     consolidated: ConsolidatedOut | None = None
+    #: SAC-117 · FS-507. The reconciled figure and its breakdown, or `null` for every load
+    #: one camera watched, every upload, and every load that finished before SAC-117.
+    reconciled: ReconciledOut | None = None
     notes: list[dict] = Field(default_factory=list)
     events: list[CountEventOut] = Field(default_factory=list)
     corrections: list[CorrectionOut] = Field(default_factory=list)

@@ -29,6 +29,8 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.timebase import utc_from_ts
 from app.models import Alert, Camera, Gap, SessionRow
+from app.services import counts
+from app.services import reconcile as reconcile_mod
 from app.services.alerts import CATALOGUE
 from app.services.model_stamp import active_model_id
 from app.services.sessions import (
@@ -75,8 +77,20 @@ class AreaBootstrap:
 class SqlSessionStore:
     """Implements the ``SessionStore`` protocol against the TDD §5 schema."""
 
-    def __init__(self, session_factory: sessionmaker[Session]) -> None:
+    def __init__(
+        self,
+        session_factory: sessionmaker[Session],
+        *,
+        reconcile_window_s: float = reconcile_mod.DEFAULT_WINDOW_S,
+        reconcile_min_confidence: float = reconcile_mod.DEFAULT_MIN_SINGLETON_CONFIDENCE,
+    ) -> None:
         self._factory = session_factory
+        # SAC-117. Defaulted from the reconcile module rather than required, so every
+        # existing construction site — and every test that builds a store with one
+        # argument — keeps working unchanged. The worker passes the configured values
+        # (`pipeline.reconcile_window_s`, `pipeline.conf_commit`).
+        self._reconcile_window_s = reconcile_window_s
+        self._reconcile_min_confidence = reconcile_min_confidence
 
     # ---------------------------------------------------------------- FS-401
 
@@ -134,6 +148,15 @@ class SqlSessionStore:
             # would make a live session render as finished in History.
             values["ended_at"] = None
             values["finalized_at"] = None
+            # SAC-117. The reconciled figure is cleared with them, and for the same reason:
+            # it was computed when the event log had stopped growing, and a reopened load's
+            # log starts growing again. Left in place it OUTRANKS the per-camera tallies, so
+            # a load that reopened at 3 and went on to have both cameras count 7 kept
+            # reporting 3 — on the live card, in the loads list and through the history
+            # filter — for the whole of its second life. NULL puts it back on the rule that
+            # is right for a load still running, and finalising it again recomputes.
+            values["reconciled_count"] = None
+            values["reconciliation"] = None
         else:
             if ended_at is not None:
                 values["ended_at"] = ended_at
@@ -142,6 +165,34 @@ class SqlSessionStore:
         with self._factory() as session:
             session.execute(update(SessionRow).where(SessionRow.id == session_id).values(**values))
             session.commit()
+        if values.get("finalized_at") is not None:
+            self._reconcile_cameras(session_id)
+
+    def _reconcile_cameras(self, session_id: int) -> None:
+        """Store the load's distinct-sack count now that no more events can arrive (SAC-117).
+
+        Finalisation is the moment the event log for a load stops growing, so it is the
+        moment the reconciliation is complete rather than provisional. `reconcile_session`
+        is idempotent and derives everything from `count_events`, so a later catch-up
+        replay that lands events can simply re-run it.
+
+        **A failure here must not un-finalise the load.** The status write above is already
+        committed, and the reconciled figure is a ranked source with a documented NULL
+        fallback: if this raises, `resolve_load_count` and `final_count_sql` both fall
+        through to the highest-tally rule and the load still reports a number. So the error
+        is logged and swallowed rather than propagated into the caller's finalise path,
+        where it would leave a truck's load stuck open over a count refinement.
+        """
+        try:
+            with self._factory() as session:
+                counts.reconcile_session(
+                    session,
+                    session_id,
+                    window_s=self._reconcile_window_s,
+                    min_singleton_confidence=self._reconcile_min_confidence,
+                )
+        except Exception:  # noqa: BLE001 — see the docstring: never break finalisation
+            log.warning("reconcile_failed", session_id=session_id, exc_info=True)
 
     def append_note(self, session_id: int, note: SessionNote) -> None:
         # literal(..., Text) then CAST: binding the string with a JSONB type

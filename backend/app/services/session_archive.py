@@ -185,6 +185,12 @@ def build_session_zip(
         corrected_count=row.corrected_count,
         session_net=int(row.net_count),
         tallies=load_tallies(db, [session_id]).get(session_id, []),
+        # SAC-117. The archive IS the evidence behind a disputed count, and this call
+        # omitting the reconciled figure recreated exactly the fault the comment above
+        # describes: a downloadable artefact reporting the highest camera's tally while
+        # the page it was downloaded from reported the reconciled one. Every caller of
+        # this function must pass the same four inputs or the ranking is not one rule.
+        reconciled_count=row.reconciled_count,
     )
 
     root = Path(media_root)
@@ -341,6 +347,14 @@ def _manifest(
             "removed": row.removed_count,
             "net": row.net_count,
             "corrected": row.corrected_count,
+            # SAC-117 · FS-507. The reconciliation, whole, when there is one — the figure and
+            # the breakdown behind it. Absent from this manifest for two review rounds while
+            # `count` above it already reported the reconciled figure: a reader could see
+            # `count_from: "reconciled"` and find nothing in the file that said what was
+            # reconciled, how many sacks more than one camera saw, or how many crossings were
+            # not counted. This artefact outlives the dashboard, so the evidence for its
+            # headline has to travel with it.
+            "reconciled": row.reconciliation if isinstance(row.reconciliation, dict) else None,
             "events_in_log": len(events),
             # Each contributing camera's own tally, and what they agree and disagree about.
             # Empty and null respectively for a load with no per-camera evidence, which is

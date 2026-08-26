@@ -293,7 +293,7 @@ button,input,select{font-family:var(--font)}
 }
 .nav-item:hover{background:var(--n100);color:var(--text)}
 .nav-item[aria-current="page"]{background:var(--accent-subtle);color:var(--accent);font-weight:var(--w-med)}
-.nav-item .ico{width:15px;text-align:center;font-size:13px}
+.nav-item .ico{width:15px;height:15px;display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto}
 .nav-count{margin-left:auto;font-size:var(--xs);color:var(--text-subtle)}
 /* SAC-116 — the collapse control. Sits at the top of the rail and matches `.nav-item`'s
    geometry so the icons form one column whether the rail is open or shut. */
@@ -304,7 +304,7 @@ button,input,select{font-family:var(--font)}
   text-align:left;line-height:normal;font-family:inherit
 }
 .rail-toggle:hover{background:var(--n100);color:var(--text)}
-.rail-toggle .ico{width:15px;text-align:center;font-size:13px}
+.rail-toggle .ico{width:15px;height:15px;display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto}
 /* Hidden VISUALLY, not removed: every nav item carries an `aria-label` and a `title`, so the
    destination is still announced and still shown on hover. `display:none` rather than a
    clip-rect because the accessible name comes from the aria-label either way, and leaving
@@ -500,6 +500,12 @@ table.tbl tbody tr:last-child td{border-bottom:0}
 td.r,th.r{text-align:right}
 .strong-num{font-weight:var(--w-semi)}
 .sub{font-size:var(--xs);color:var(--text-subtle)}
+/* A sub-line that reports a FAULT rather than a detail. Same size and place as `.sub`, the
+   caution colour instead of the subtle one: "offline during this load" sitting in the grey
+   used for "4 sacks only this camera saw" reads as another statistic, and it is not one.
+   `--caution` rather than a new hex: it is the token the orange banner already uses for the
+   same severity, and it is defined on both grounds. */
+.sub--fault{color:var(--caution)}
 .linklike{color:var(--accent);font-weight:var(--w-med)}
 
 /* ---------- misc ---------- */
@@ -524,6 +530,8 @@ td.r,th.r{text-align:right}
 .spark .bar.hi i{background:var(--accent)}
 /* Few bars, wide card: bound the chart, not the bar, or the row ends in a ragged gap. */
 .spark--few{max-width:460px}
+/* Names under the bars, one per bar, in the same order and the same widths — so a label
+   lines up with the bar it belongs to without a mouse. */
 .crumb{display:flex;align-items:center;gap:var(--s2);font-size:var(--sm);color:var(--text-muted)}
 .crumb button{border:0;background:none;color:var(--accent);cursor:pointer;font-size:var(--sm);font-weight:var(--w-med);padding:0}
 .toast{

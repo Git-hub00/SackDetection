@@ -16,7 +16,7 @@ import { api, mediaUrl, type SessionDetail } from '../api/client'
 import { BarChart } from '../components/BarChart'
 import { CountIntegrity, CountNotes, FlaggedCountNotes, LoadCaveats } from '../components/Caveats'
 import { CorrectCountDialog } from '../components/LoadDialogs'
-import { PerCameraCard } from '../components/PerCamera'
+import { PerCameraBuildUp } from '../components/PerCameraBuildUp'
 import { useToast } from '../components/Toast'
 import { Btn, Card, CardBody, CardHead, Empty, KV, Pill } from '../components/ui'
 import {
@@ -335,14 +335,33 @@ export function LoadDetail() {
                   {minutes === null ? 'not recorded' : dur(minutes)}
                 </span>
               </div>
-              <div className="stat">
-                <span className="stat-label">Sacks a minute</span>
-                {/* Needs both figures. Dividing by a duration that was never recorded would
-                    print a rate nobody measured. */}
-                <span className="stat-value num" style={{ fontSize: 'var(--lg)' }}>
-                  {minutes === null ? 'not known' : (count / minutes).toFixed(1)}
-                </span>
-              </div>
+              {/* Hidden on a load more than one camera watched. A rate is a count divided
+                  by a duration, and on a cross-checked load the count is reconciled across
+                  cameras while the duration belongs to the load — so the quotient describes
+                  neither camera and is not a pace anybody could observe at the bay. Each
+                  camera's own figure is listed below instead, which is the comparison an
+                  operator actually wants from two cameras. */}
+              {detail.per_camera.length > 1 ? null : (
+                <div className="stat">
+                  <span className="stat-label">Sacks a minute</span>
+                  {/* Needs both figures. Dividing by a duration that was never recorded would
+                      print a rate nobody measured. */}
+                  <span className="stat-value num" style={{ fontSize: 'var(--lg)' }}>
+                    {minutes === null ? 'not known' : (count / minutes).toFixed(1)}
+                  </span>
+                </div>
+              )}
+              {/* Every camera that counted, by name, beside the load's own figure. Two
+                  cameras 3 apart is the fact an operator reads this screen for, and it was
+                  only available inside a card further down. */}
+              {detail.per_camera.map((row) => (
+                <div className="stat" key={row.camera_id}>
+                  <span className="stat-label">{row.camera_name}</span>
+                  <span className="stat-value num" style={{ fontSize: 'var(--lg)' }}>
+                    {nfmt(row.net_count)}
+                  </span>
+                </div>
+              ))}
               <div className="stat">
                 <span className="stat-label">Started</span>
                 <span className="stat-value" style={{ fontSize: 'var(--lg)' }}>
@@ -478,7 +497,10 @@ export function LoadDetail() {
         </Card>
       </div>
 
-      <PerCameraCard per_camera={detail.per_camera} consolidated={detail.consolidated} />
+      {/* One build-up graph per camera, in the shape the single-camera load already uses,
+          with the sacks only one camera saw highlighted. Renders nothing below two
+          cameras — there the load's own chart above is exactly right. */}
+      <PerCameraBuildUp load={detail} />
 
       {correcting && (
         <CorrectCountDialog

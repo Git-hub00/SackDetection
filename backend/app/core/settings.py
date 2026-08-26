@@ -55,6 +55,16 @@ class PipelineCfg(_Section):
     reconnect_start_s: float = Field(gt=0)
     reconnect_max_s: float = Field(gt=0)
     idle_poll_s: float = Field(gt=0)
+    #: SAC-117. The cross-camera reconciliation's time window, in seconds. The confidence
+    #: a single-camera crossing must clear to be kept is NOT a second key: it is
+    #: `conf_commit` above, because a crossing that would have counted had one camera been
+    #: alone is not made less real by a second camera missing it, and a separate stricter
+    #: number would mean a site loses counts by adding a camera.
+    reconcile_window_s: float = Field(gt=0)
+    #: SAC-87. Threads per camera detector; 0 derives it from cores ÷ active cameras.
+    #: `ge=0` rather than `gt=0` because 0 is a real setting here — "let the library
+    #: choose" is the right answer on a one-camera host, where pinning costs throughput.
+    inference_threads_per_camera: int = Field(ge=0, le=64)
     min_analysis_fps: float = Field(ge=0)
     #: SAC-77. Widest a single sack box may be, as a fraction of the width of a bed the
     #: operator TRACED (FS-103), before a +1 on it is DECLINED at commit time. 0 disables

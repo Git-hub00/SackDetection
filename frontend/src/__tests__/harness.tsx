@@ -26,6 +26,7 @@ import type {
   LiveHandlers,
   LiveMessage,
   PerCameraCount,
+  Reconciled,
   SessionDetail,
   SessionSummary,
 } from '../api/client'
@@ -234,6 +235,27 @@ export const tally = (over: Partial<PerCameraCount> & { net_count: number }): Pe
   ...over,
 })
 
+/**
+ * A reconciliation, with every field the server sends defaulted.
+ *
+ * Defaulted rather than spelled out at each use so that adding a field the server sends is
+ * one edit here instead of one per fixture. Defaults describe a load where every sack was
+ * corroborated and nothing was dropped, so a test that cares about the single-camera share
+ * or the dropped margin has to say so — a fixture cannot fall into those states by omission.
+ */
+export const reconciled = (over: Partial<Reconciled> & { net: number }): Reconciled => ({
+  loaded: over.net + (over.removed ?? 0),
+  removed: 0,
+  corroborated: over.net,
+  single_camera: 0,
+  dropped: (over.dropped_unconfident ?? 0) + (over.dropped_uncorroborated_remove ?? 0),
+  dropped_unconfident: 0,
+  dropped_uncorroborated_remove: 0,
+  camera_count: 2,
+  note: `${over.net} sacks put on, counted once each across 2 cameras.`,
+  ...over,
+})
+
 export const load = (over: Partial<SessionSummary> = {}): SessionSummary => {
   const row: SessionSummary = {
     id: 1042,
@@ -270,6 +292,10 @@ export const detail = (over: Partial<SessionDetail> = {}): SessionDetail => {
     ...load(over as Partial<SessionSummary>),
     per_camera: [],
     consolidated: null,
+    // `null` by default for the same reason `consolidated` is: an unreconciled load is the
+    // ordinary case (one camera, an upload, anything before SAC-117), and a fixture that
+    // defaulted to a reconciliation would put a cross-camera figure on every test's load.
+    reconciled: null,
     notes: [],
     events: [],
     corrections: [],
@@ -282,7 +308,13 @@ export const detail = (over: Partial<SessionDetail> = {}): SessionDetail => {
   }
   return {
     ...row,
-    final_count: row.corrected_net ?? row.consolidated?.count ?? row.net_count,
+    // The SERVER's ranking, in the same order: a correction, else the reconciled figure
+    // (SAC-117), else the highest per-camera tally, else the session's own net. A fixture
+    // that skips a rank hands every test a `final_count` the real API would never send —
+    // here it meant a reconciled load's page rendered 40 in the headline beside "42 put on,
+    // 0 taken off", which is a contradiction the product does not actually produce.
+    final_count:
+      row.corrected_net ?? row.reconciled?.net ?? row.consolidated?.count ?? row.net_count,
   }
 }
 

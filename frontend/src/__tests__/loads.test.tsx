@@ -21,6 +21,7 @@ import {
   load,
   mount,
   page,
+  reconciled,
   tally,
   Refuse,
   type FakeApi,
@@ -52,6 +53,35 @@ afterEach(() => {
   window.localStorage.clear()
 })
 
+describe('the harness answers final_count the way the server does', () => {
+  // F8. The harness's `final_count` is the SERVER's ranking restated in a fixture, and it
+  // was unpinned: reverting it to three ranks broke no test, while the bug it fixed — a
+  // reconciled load rendering 40 in the headline beside "42 put on" — was found by eye.
+  // A fixture that silently disagrees with the API teaches every test above it the wrong
+  // shape, so the ranking itself is asserted here.
+  it('prefers a correction, then the reconciliation, then the highest tally, then the net', () => {
+    const cameras = [tally({ camera_id: 1, camera_name: 'A', net_count: 40, is_highest: true })]
+    const con = { count: 40, gap: 3, agree: false, note: '3 apart.' }
+    const rec = reconciled({ net: 42 })
+
+    expect(detail({ net_count: 77 }).final_count).toBe(77)
+    expect(detail({ net_count: 77, per_camera: cameras, consolidated: con }).final_count).toBe(40)
+    expect(
+      detail({ net_count: 77, per_camera: cameras, consolidated: con, reconciled: rec })
+        .final_count,
+    ).toBe(42)
+    expect(
+      detail({
+        net_count: 77,
+        per_camera: cameras,
+        consolidated: con,
+        reconciled: rec,
+        corrected_net: 41,
+      }).final_count,
+    ).toBe(41)
+  })
+})
+
 describe('the loads table', () => {
   /**
    * The columns, asserted as a list, so a change to them is a decision and not a drift.
@@ -69,8 +99,11 @@ describe('the loads table', () => {
     const headers = [...document.querySelectorAll('table.tbl thead th')].map((th) =>
       (th.textContent || '').trim(),
     )
-    // Six, not seven: the trailing unlabelled column carries the Finished/Counting pill.
-    expect(headers).toEqual(['Load', 'Loading point', 'When', 'How long', 'Sacks', ''])
+    // Every column is named, the last one included: it carries the Finished/Counting pill,
+    // which is the value an operator scans the table FOR, and it used to sit under a blank
+    // heading. "Day" and "Duration" rather than "When" and "How long" — the shorter words
+    // are what the people using this call them.
+    expect(headers).toEqual(['Load', 'Loading point', 'Day', 'Duration', 'Sacks', 'Status'])
     // The body must match the head, or the pill lands under the wrong heading.
     const cells = document.querySelectorAll('table.tbl tbody tr:first-child td')
     expect(cells).toHaveLength(headers.length)
@@ -330,10 +363,27 @@ describe("one load's page", () => {
   })
 
   it('marks the highest camera as the load’s figure and names the gap', async () => {
+    // Events on BOTH cameras: without them each camera's build-up chart is correctly
+    // withheld (there is nothing to draw) and this test would be measuring the empty state.
+    const base = new Date('2026-08-26T06:12:00Z').getTime()
+    const evs = [
+      ...Array.from({ length: 6 }, (_, i) => ({
+        id: 100 + i, camera_id: 1, track_id: i, vehicle_label: 'v', type: 'LOAD' as const,
+        source: 'LIVE', ts: new Date(base + i * 60_000).toISOString(), confidence: 0.9,
+        evidence_asset_id: null, video_ts: null,
+      })),
+      // Five of camera 1's six matched within the window; the sixth is camera 1's alone.
+      ...Array.from({ length: 5 }, (_, i) => ({
+        id: 200 + i, camera_id: 2, track_id: i, vehicle_label: 'v', type: 'LOAD' as const,
+        source: 'LIVE', ts: new Date(base + i * 60_000 + 200).toISOString(), confidence: 0.9,
+        evidence_asset_id: null, video_ts: null,
+      })),
+    ]
     api = fakeApi({
       '/api/sessions/1042': detail({
         ...single,
         net_count: 404,
+        events: evs,
         per_camera: [
           tally({ camera_id: 1, camera_name: 'Main gate — loading side', net_count: 409, is_highest: true }),
           tally({ camera_id: 2, camera_name: 'Main gate — wide', net_count: 404, is_highest: false }),
@@ -347,15 +397,45 @@ describe("one load's page", () => {
       }),
     })
     const { view } = mount(<LoadDetail />, { route: '/loads/1042', path: '/loads/:id' })
-    await screen.findByText('Counted by 2 cameras')
+    await screen.findByText('How each camera counted')
     // The load's figure is the higher of the two, and the screen says which one that is.
     expect(view.container.querySelector('.stat-value')).toHaveTextContent('409')
-    const highest = screen.getByText('Main gate — loading side').closest('.row') as HTMLElement
-    expect(within(highest).getByText("the higher count — this is the load's figure")).toBeInTheDocument()
-    expect(within(highest).getByText('409')).toBeInTheDocument()
-    const lower = screen.getByText('Main gate — wide').closest('.row') as HTMLElement
-    expect(within(lower).getByText('lower by 5')).toBeInTheDocument()
+    // Each camera's own count now sits beside the load's figure at the top of the screen,
+    // rather than only inside a card further down.
+    const stats = [...view.container.querySelectorAll('.stat')].map((n) => n.textContent || '')
+    expect(stats.some((t) => t.includes('Main gate — loading side') && t.includes('409'))).toBe(true)
+    expect(stats.some((t) => t.includes('Main gate — wide') && t.includes('404'))).toBe(true)
+    // Each camera gets its own build-up chart, so the two read against each other over one
+    // time span rather than as two totals side by side.
+    expect(view.container.querySelectorAll('.spark').length).toBeGreaterThanOrEqual(2)
     expect(screen.getByText('5 apart')).toBeInTheDocument()
+  })
+
+  it('does not print a sacks-a-minute rate for a load two cameras watched', async () => {
+    // A rate is a count over a duration. On a cross-checked load the count is reconciled
+    // across cameras while the duration belongs to the load, so the quotient describes
+    // neither camera and is not a pace anybody could observe at the bay.
+    api = fakeApi({
+      '/api/sessions/1042': detail({
+        ...single,
+        net_count: 404,
+        per_camera: [
+          tally({ camera_id: 1, camera_name: 'Main gate — loading side', net_count: 409, is_highest: true }),
+          tally({ camera_id: 2, camera_name: 'Main gate — wide', net_count: 404, is_highest: false }),
+        ],
+        consolidated: { count: 409, gap: 5, agree: false, note: '5 apart.' },
+      }),
+    })
+    mount(<LoadDetail />, { route: '/loads/1042', path: '/loads/:id' })
+    await screen.findByText('How each camera counted')
+    expect(screen.queryByText('Sacks a minute')).not.toBeInTheDocument()
+  })
+
+  it('still prints the rate for a load one camera watched', async () => {
+    // The rate is meaningful there, and removing it everywhere would have been a loss.
+    api = fakeApi({ '/api/sessions/1042': detail({ ...single, net_count: 404 }) })
+    mount(<LoadDetail />, { route: '/loads/1042', path: '/loads/:id' })
+    await screen.findByText('Sacks a minute')
   })
 
   it('leads with the figure the server resolved, whatever the session net says', async () => {

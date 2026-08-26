@@ -9,7 +9,16 @@
 
 import { useState, type ReactNode } from 'react'
 import type { SessionDetail, SessionSummary } from '../api/client'
-import { countedByCameras, dur, hhmm, loadCount, loadRef, minutesSince, nfmt } from '../format'
+import {
+  countedByCameras,
+  countRule,
+  dur,
+  hhmm,
+  loadCount,
+  loadRef,
+  minutesSince,
+  nfmt,
+} from '../format'
 import { CountIntegrity } from './Caveats'
 import { Btn, KV, Modal, Note } from './ui'
 
@@ -139,6 +148,9 @@ export function CorrectCountDialog({
   const [reason, setReason] = useState(CORRECTION_REASONS[0])
   const [note, setNote] = useState('')
   const consolidated = (load as SessionDetail).consolidated ?? null
+  const reconciled = (load as SessionDetail).reconciled ?? null
+  // The rule, not a guess from whichever field is populated — see `countRule`.
+  const rule = countRule(load)
 
   const submit = () => {
     const to = Number(value)
@@ -174,10 +186,22 @@ export function CorrectCountDialog({
             'What was counted',
             <span key="counted">
               <span className="num strong-num">{nfmt(counted)}</span>
-              {/* Where two cameras counted, say so here too: the figure being corrected is
-                  the higher of them, and an operator checking it against a slip should see
-                  which number they are looking at. */}
-              {consolidated && (
+              {/* Where more than one camera counted, say WHICH RULE produced the figure the
+                  operator is about to type over — an operator checking it against a slip has
+                  to know what number they are looking at.
+
+                  Asked of `countRule`, not inferred from `consolidated`. This line used to
+                  say "the higher of two cameras that agree" unconditionally, and once the
+                  load's figure became the reconciled one it was describing a count neither
+                  camera reported — 6 printed as "the higher" of two cameras that both said
+                  5, on the one screen where a disputed count gets changed. */}
+              {rule === 'reconciled' && reconciled && (
+                <div className="sub">
+                  {nfmt(reconciled.corroborated + reconciled.single_camera)} sacks matched
+                  across {reconciled.camera_count} cameras, counted once each
+                </div>
+              )}
+              {rule === 'cameras' && consolidated && (
                 <div className="sub">
                   the higher of {consolidated.agree ? 'two cameras that agree' : `${nfmt(consolidated.count)} and ${nfmt(consolidated.count - consolidated.gap)}`}
                 </div>

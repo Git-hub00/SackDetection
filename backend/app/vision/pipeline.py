@@ -1392,5 +1392,36 @@ class CameraPipeline:
             ts=utc_from_ts(frame.ts),
             confidence=event.confidence,
             source=self.source_tag,  # type: ignore[arg-type]
-            extra={"video_ts": event.ts, "vehicle_key": event.vehicle_key},
+            extra=_draft_extra(event, frame),
         )
+
+
+def _draft_extra(event: FsmEvent, frame: Frame) -> dict:
+    """The stored event's ``extra`` — media time, truck key, and where it crossed.
+
+    The crossing position is normalised to 0-1 against THIS frame's decoded size, and
+    that normalisation happens here because this is the only place that has both the
+    FSM's chosen box (pixels) and the image it was measured in. A stream that
+    re-negotiates its resolution mid-load would otherwise leave two events on one
+    camera measured against different denominators.
+
+    Recorded so two cameras watching one truck can be reconciled sack-by-sack rather
+    than by comparing their totals. It is deliberately NOT presented as a
+    cross-camera coordinate: two cameras at different angles do not share a frame,
+    so a consumer may use this to tell crossings apart WITHIN a camera and must not
+    read equality across cameras as the same sack. Absent when the event carries no
+    box, and absent rather than zero — a position of (0, 0) is a corner of the
+    picture, which is a claim, and no claim is the honest value.
+    """
+    extra: dict = {"video_ts": event.ts, "vehicle_key": event.vehicle_key}
+    if event.bbox is None:
+        return extra
+    frame_h, frame_w = frame.image.shape[0], frame.image.shape[1]
+    if frame_w <= 0 or frame_h <= 0:
+        return extra
+    x1, y1, x2, y2 = event.bbox
+    extra["crossing"] = {
+        "x": ((x1 + x2) / 2.0) / frame_w,
+        "y": ((y1 + y2) / 2.0) / frame_h,
+    }
+    return extra

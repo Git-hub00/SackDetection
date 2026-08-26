@@ -196,6 +196,58 @@ def _durable_counters(factory, session_id: int) -> tuple[int, int]:  # noqa: ANN
     return (int(row.loaded_count), int(row.removed_count)) if row else (0, 0)
 
 
+def _seed_track_ids(pipeline, factory, session_id: int, camera_id: int) -> None:  # noqa: ANN001
+    """Raise this load's track-id floor, and never let doing so stop a camera (SAC-95).
+
+    The read below is already defensive, and that was not enough: the CALL was not. A
+    `pipeline.tracker.seed_next_id(...)` written inline is a three-link attribute chain on
+    the session-adoption path and on every assignment change, and an object without a
+    `tracker` — a stub, a future pipeline that composes differently — turned a count
+    refinement into "This camera has stopped counting until that is fixed". Guarding the
+    query while leaving the call bare protected the cheap half.
+
+    So the whole operation is one function with one guard. A camera that cannot raise its
+    id floor still counts; the worst case is the pre-SAC-95 collision, which is a lost
+    count and not a dead camera.
+    """
+    try:
+        pipeline.tracker.seed_next_id(_max_stored_track_id(factory, session_id, camera_id))
+    except Exception as exc:  # noqa: BLE001 - see the docstring: never stop a camera
+        log.warning(
+            "track_id_seed_failed", session_id=session_id, camera_id=camera_id, error=str(exc)
+        )
+
+
+def _max_stored_track_id(factory, session_id: int, camera_id: int) -> int:  # noqa: ANN001
+    """The highest track id this camera already stored on this load (SAC-95).
+
+    Scoped to (session, camera) because that is the scope of the dedup constraint the
+    collision happens in — `uq_count_events_dedup` is unique on
+    (session_id, camera_id, track_id, type), so ids only need to be unique within a load
+    on a camera, and a floor taken across every camera would inflate ids for no reason.
+
+    Defensive in the same way `_durable_counters` is: a failed read returns 0, which means
+    the tracker keeps its own counter and the worst case is the pre-SAC-95 behaviour. A
+    read that raises must never stop a camera from counting.
+    """
+    from sqlalchemy import func, select
+
+    from app.models import CountEvent
+
+    try:
+        with factory() as db:
+            highest = db.execute(
+                select(func.max(CountEvent.track_id)).where(
+                    CountEvent.session_id == session_id,
+                    CountEvent.camera_id == camera_id,
+                )
+            ).scalar()
+    except Exception as exc:  # noqa: BLE001 - a seed failure must not stop counting
+        log.warning("max_track_id_read_failed", session_id=session_id, error=str(exc))
+        return 0
+    return int(highest or 0)
+
+
 def _adopt_preexisting(pipeline, factory, observation, session_id: int) -> None:  # noqa: ANN001
     """FS-404 at the moment a session opens: sacks already on the bed count for zero.
 
@@ -231,6 +283,36 @@ def _adopt_preexisting(pipeline, factory, observation, session_id: int) -> None:
         log.warning("preexisting_flag_failed", session_id=session_id, error=str(exc))
 
 
+def _live_camera_count(factory) -> int:  # noqa: ANN001
+    """How many cameras are configured on this host, for SAC-87's thread split.
+
+    Every configured camera gets its own worker process (`camera_supervisor`), so the
+    row count IS the number of processes that will contend for the CPU. Counted rather
+    than configured because an operator adding a second camera should not also have to
+    know to retune a thread pool.
+
+    Read ONCE, when this worker builds its detector — which is only enough because the
+    count is part of the supervisor's worker signature, so adding or removing a camera
+    restarts every worker and each one re-reads it. Without that this number would stay
+    whatever it was the moment this process started, and the second camera on a host would
+    be narrowed while the first still held the whole machine.
+
+    Defensive like the other startup reads: a failure returns 1, which resolves to the
+    unpinned behaviour this shipped with. A detector that cannot be built because a count
+    query failed would be a camera that never counts, over a performance detail.
+    """
+    from sqlalchemy import func, select
+
+    from app.models import Camera
+
+    try:
+        with factory() as db:
+            return max(1, int(db.execute(select(func.count()).select_from(Camera)).scalar() or 1))
+    except Exception as exc:  # noqa: BLE001 - a tuning read must not stop a camera
+        log.warning("camera_count_read_failed", error=str(exc))
+        return 1
+
+
 def _detector(settings: Settings, factory=None, *, model: str | None = None):  # noqa: ANN001, ANN202
     """The active detector, with `model.active: auto` actually resolved.
 
@@ -247,7 +329,17 @@ def _detector(settings: Settings, factory=None, *, model: str | None = None):  #
     """
     from app.vision.model_meta import build_counting_detector
 
-    return build_counting_detector(settings, factory, model=model)
+    return build_counting_detector(
+        settings,
+        factory,
+        model=model,
+        # SAC-87. One process per camera contends for one CPU, and ONNX Runtime sizes its
+        # pool from the core count — so without this each of N workers asks for the whole
+        # machine. Measured on 4 vCPU with two cameras: 4.46 fps aggregate unpinned
+        # against 6.70 pinned. `factory` is None in tests that build a bare detector, and
+        # 1 there is the unpinned default.
+        camera_count=_live_camera_count(factory) if factory is not None else 1,
+    )
 
 
 class SessionGatedSink(CommitSink):
@@ -1654,6 +1746,14 @@ class FrameHandler:
             self.coverage.follow(assigned, self._result)
             if assigned != NO_SESSION and assigned != previous:
                 _adopt_preexisting(self._pipeline, self._factory, observation, assigned)
+                # SAC-95, the second seeding point. The block in `run` seeds the load this
+                # worker adopted at STARTUP; this one seeds every load it is handed after.
+                # A worker that has been up through two loads still numbers from wherever
+                # its counter reached, and the load it is now given may already carry
+                # events written by a different process — a worker that crashed and was
+                # replaced on this camera, or a catch-up replay. Seeding only at startup
+                # would leave exactly that case colliding.
+                _seed_track_ids(self._pipeline, self._factory, assigned, self._camera_id)
             if self._images is not None and assigned != previous:
                 # The transition IS the trigger. A session that closes writes its
                 # stills now, because the frames they are cut from are in memory and
@@ -1912,6 +2012,12 @@ def run(camera_id: int) -> None:  # pragma: no cover - the loop is a process ent
             # __post_init__, so assigning it here changed nothing and the overlay kept
             # drawing NET 0. See CameraPipeline.seed_counters.
             pipeline.seed_counters(*_durable_counters(factory, opening))
+            # SAC-95. A restarted worker's tracker starts numbering at 1 again, and
+            # `count_events` is unique on (session, camera, track_id, type) — so without
+            # this the first sack after a restart is suppressed as a duplicate of the first
+            # sack before it, and the rest of the load with it. Measured: eight physical
+            # sacks, four stored. Seeded past what is already durable for this load.
+            _seed_track_ids(pipeline, factory, opening, camera_id)
             log.info(
                 "adopted_open_session",
                 camera_id=camera_id,

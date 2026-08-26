@@ -39,23 +39,30 @@ numbers are right about different trees, so this one names its commit.
 
 `backend/tests/test_packaging.py` asserts the **bundle** row of this table against a
 really-built bundle, so that row cannot drift quietly. The others are measured here and
-dated; figures are to a tenth of a MiB, which is the precision that survives an edit to
-this document.
+dated; figures are to a tenth of a MiB.
+
+> **That precision does not in fact survive an edit to this document, and this line used to
+> claim it did.** The bundle ships `docs/`, so editing any document in it moves the total —
+> the SAC-117 round moved it 203.2 → 203.7 → 203.8 through doc edits alone, breaking
+> `test_the_doc_names_the_real_sizes_and_they_are_still_true` twice. The test is right to
+> pin it and the number is right to be exact; what was wrong was the claim that a tenth of a
+> MiB is coarse enough to ignore. Expect to update this table whenever you edit a shipped
+> document, and treat the test failure as the reminder rather than as a fault.
 
 The bundle row counts **everything in the bundle**, `MANIFEST.txt` included. The script's
-own run prints `189 files, 203.2 MB` a line earlier, which is the same bundle measured
+own run prints `195 files, 203.8 MB` a line earlier, which is the same bundle measured
 without the manifest — see §3.1 for why that count is always one short of the total.
 
-This paragraph used to say the script printed `203.1 MB`, and explained the difference
-between that and the table's `203.2 MB`. There is no such difference: the manifest is a few
-kilobytes, which does not move a figure rounded to a tenth of a megabyte, and both lines
-print `203.2`. A reader who saw `203.2` twice was being told to expect something else. The
-**file count** differs by one, for the reason §3.1 gives, and that is the whole of it.
+This paragraph used to say the script printed a smaller figure than the table, and explained
+the difference. There is no such difference: the manifest is a few kilobytes, which does not
+move a figure rounded to a tenth of a megabyte, so both lines print the same size. A reader
+who saw one number twice was being told to expect something else. The **file count** differs
+by one, for the reason §3.1 gives, and that is the whole of it.
 
 | | files | size |
 |---|---:|---:|
 | The git checkout | 9,123 | 551.8 MB |
-| **The bundle** | **190** | **203.2 MB** |
+| **The bundle** | **196** | **203.8 MB** |
 | — as `.tar.gz` | 1 | 169.2 MB |
 | Left out | 8,935 | 348.6 MB |
 | — of which `training/` | 8,818 | 346.4 MB |
@@ -267,10 +274,18 @@ reason the digest is. A literal was printed in this document twice and was wrong
 so it is not a number worth remembering, and pinning it would only produce a third wrong
 one. What is worth remembering is the count.
 
-**189, not 190.** The bundle holds 190 files; `MANIFEST.txt` lists 189 of them, because it
-cannot contain its own digest. That is the one number in the bundle that is deliberately
-one less than the other, and it is spelled out here so nobody spends ten minutes looking
-for the missing file.
+**One less than the file count.** The bundle holds 196 files; `MANIFEST.txt` lists 195 of
+them, because it cannot contain its own digest. That is the one number in the bundle that is
+deliberately one less than the other, and it is spelled out here so nobody spends ten minutes
+looking for the missing file.
+
+> **Recounted 26 August 2026.** These were 190 and 189 and had been stale for four builds —
+> the table above is asserted against a real bundle by `test_packaging.py`, so the drift was
+> failing that test rather than passing unnoticed. SAC-117 added three more shipped files
+> (the migration, `services/reconcile.py`, `components/NavIcon.tsx`), which would have
+> widened the same failure; the count is corrected here rather than inherited. The
+> **historical** table in §9 keeps its 190/189 figures, because that is a record of what one
+> comparison run measured on the day it ran and not a claim about today's bundle.
 
 The `TOTAL` digest is taken over the *lines*, not over a concatenation of the files. That
 way renaming a file without changing it still moves the total, which a content-only digest

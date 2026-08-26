@@ -143,7 +143,32 @@ def load_meta(weights: Path) -> ModelMeta:
     return meta
 
 
-def build_detector(weights: Path, *, min_confidence: float | None = None) -> Any:
+def resolve_inference_threads(configured: int, camera_count: int, cores: int | None = None) -> int:
+    """Threads one camera's detector should use (SAC-87).
+
+    A positive `configured` wins — an operator whose host shares its cores with something
+    else knows something this cannot derive. Otherwise: cores divided by the cameras
+    sharing the machine, which is the division the measurement found fastest, floored at
+    1 so a host with more cameras than cores still gets a whole thread each.
+
+    **One camera returns 0, meaning "let the library choose", and that is the point.** A
+    single worker using the whole box measured 6.82 fps against 3.39 pinned to two, so
+    deriving a narrow pool for a one-camera site would halve the only configuration that
+    currently clears the counting floor.
+    """
+    if configured > 0:
+        return int(configured)
+    if camera_count <= 1:
+        return 0
+    import os
+
+    available = cores if cores is not None else (os.cpu_count() or 1)
+    return max(1, available // camera_count)
+
+
+def build_detector(
+    weights: Path, *, min_confidence: float | None = None, intra_op_threads: int = 0
+) -> Any:
     """The one place a detector is constructed from a resolved path.
 
     Both workers call this, so live and upload cannot end up decoding the same file
@@ -163,10 +188,12 @@ def build_detector(weights: Path, *, min_confidence: float | None = None) -> Any
     }
     if confidence is not None:
         kwargs["min_confidence"] = confidence
+    if intra_op_threads > 0:
+        kwargs["intra_op_threads"] = intra_op_threads
     return YoloOnnxDetector(str(weights), **kwargs)
 
 
-def build_counting_detector(settings, factory=None, *, model=None):  # noqa: ANN001, ANN201
+def build_counting_detector(settings, factory=None, *, model=None, camera_count=1):  # noqa: ANN001, ANN201
     """The detector both workers run: the mill model that counts sacks and vehicles.
 
     One function because the live worker and the upload worker each had their own
@@ -198,7 +225,22 @@ def build_counting_detector(settings, factory=None, *, model=None):  # noqa: ANN
     # is no longer a V2 to fall back from, so `fallback_active` is always False; the attribute is
     # kept only so the health/heartbeat contract that reports it is unchanged.
     chosen = override or settings.model.active
-    primary = build_detector(resolve_model_path(chosen, factory))
+    # SAC-87. How many cameras share this host decides how wide a thread pool this
+    # detector may take. Defaulted to 1 so every existing caller — and the upload worker,
+    # which is preempted while any camera is live and therefore does have the box to
+    # itself — keeps the unpinned behaviour that measured fastest for a lone worker.
+    # `getattr` twice, and not for tidiness. This module takes a settings-LIKE object:
+    # several callers (and every test that only cares about model resolution) pass a
+    # narrower namespace carrying just `model`. Reaching straight through
+    # `settings.pipeline.inference_threads_per_camera` made a THREAD-POOL SIZE a hard
+    # requirement of building a detector at all, and an AttributeError there stops a
+    # camera over a tuning detail. Absent means "derive it", which is the shipped default.
+    pipeline_cfg = getattr(settings, "pipeline", None)
+    configured = int(getattr(pipeline_cfg, "inference_threads_per_camera", 0) or 0)
+    threads = resolve_inference_threads(configured, int(camera_count))
+    primary = build_detector(resolve_model_path(chosen, factory), intra_op_threads=threads)
+    if threads > 0:
+        log.info("inference_threads_pinned", threads=threads, camera_count=int(camera_count))
     if chosen != settings.model.active:
         log.info("counting_model_overridden", model=chosen, default=settings.model.active)
     primary.fallback_active = False

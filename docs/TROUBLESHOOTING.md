@@ -782,6 +782,21 @@ count.
    loading normally — the two rows of the table above that say *counted, and durable*.
    Filed as **[SAC-95](https://sharpmindlabs.atlassian.net/browse/SAC-95)**.
 
+   > **FIXED, 26 August 2026 (SAC-95).** The measurement above is what the code did until
+   > this date and is left standing, because it is the evidence the fix was aimed at. A
+   > restarted worker now seeds its tracker's id floor past the highest track id already
+   > stored for that load and camera, so the ids no longer collide with the deduplication
+   > key and the post-restart sacks commit. Re-measured against the real committer: eight
+   > physical sacks over one load with a restart in the middle now give `loaded_count` of
+   > **8**, and all four post-restart commits return `committed`.
+   >
+   > **What this changes about the advice below:** step 3's *"do not restart the workers for
+   > this row"* was written against a restart that silently halved the count. That cost is
+   > gone. A restart still throws away the video continuity and the in-memory state of every
+   > load in progress, and it still restarts every camera at every loading point, so
+   > finishing the shadowed load and starting a new one remains the gentler move — but it is
+   > now a preference, not a rule protecting a count.
+
 3. **Prefer this instead: finish the shadowed load and start a new one.** Measured: with
    Redis back, a worker that was running through the outage picks up the new load's
    assignment on its own — its subscription re-establishes itself within a few polls of Redis

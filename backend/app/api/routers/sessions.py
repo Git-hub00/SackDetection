@@ -48,6 +48,7 @@ from app.schemas.api import (
     MediaOut,
     Page,
     PerCameraOut,
+    ReconciledOut,
     SessionArchiveOut,
     SessionDetail,
     SessionPage,
@@ -59,6 +60,7 @@ from app.services.counts import (
     SACK_EVENT_COLUMN,
     LoadCount,
     final_count_sql,
+    reconcile_session,
     resolve_loads,
 )
 
@@ -72,6 +74,20 @@ from app.services.recovery import NOT_VERIFIED
 from app.services.session_archive import ArchiveError, archive_key, archive_session
 
 log = structlog.get_logger("sessions-api")
+
+
+def _reconcile_factory():  # noqa: ANN202 - sessionmaker generic is noisy here
+    """A session factory for work that must not share the request's transaction.
+
+    Deliberately the SAME factory `get_db` uses (`deps._session_factory`, cached), so this
+    runs against whatever database the request is running against — including a test that
+    points the app at a temporary one. A factory built here from `load_settings()` would
+    read the deployed URL and quietly reconcile the wrong database under test.
+    """
+    from app.api.deps import _session_factory
+
+    return _session_factory()
+
 
 router = APIRouter(prefix="/api/sessions", tags=["sessions"])
 
@@ -473,6 +489,30 @@ def _session_detail(db: Session, row: SessionRow) -> SessionDetail:
         if resolved.consolidated is not None
         else None
     )
+    # SAC-117 · FS-507. The reconciled breakdown, straight off the stored document the
+    # reconciliation wrote. Served beside `per_camera` because with a reconciliation in
+    # force those rows are the EVIDENCE for the figure rather than the source of it, and a
+    # screen showing them without it would still be explaining the old rule.
+    #
+    # **Narrowed to the declared fields, not validated whole.** `ReconciledOut` inherits
+    # `extra="forbid"`, and this is a JSONB column written by builds of different ages: a
+    # document carrying a key this build no longer declares raised an UNCAUGHT
+    # `ValidationError` and took the whole load page down with a 500. That happened for real
+    # — two fields were tried and withdrawn during SAC-117's review, and every database that
+    # had run the intermediate build then served 500 on any reconciled load. The events list
+    # twenty lines below already defends against exactly this, for exactly this reason.
+    #
+    # Dropping unknown keys rather than allowing them: a key this build cannot name is a
+    # key it cannot render, so carrying it into the response would put a field on the wire
+    # that nothing reads and the client's type does not declare.
+    reconciliation = row.reconciliation if isinstance(row.reconciliation, dict) else None
+    detail.reconciled = (
+        ReconciledOut.model_validate(
+            {k: v for k, v in reconciliation.items() if k in ReconciledOut.model_fields}
+        )
+        if reconciliation is not None
+        else None
+    )
     total, unreviewed = _alert_counts(db, [session_id]).get(session_id, (0, 0))
     detail.alert_count, detail.unreviewed_alert_count = total, unreviewed
     # Through the same function the list endpoint calls, not a second derivation here. A
@@ -666,6 +706,40 @@ def end_session(
         {"kind": "MANUAL_END", "message": "ended from the dashboard", "at": now.isoformat()},
     ]
     db.commit()
+    # SAC-117. The other path to this state — auto-departure through
+    # `SqlSessionStore.set_status` — reconciles the cameras here, and this one did not. A
+    # load an operator ended with the Finish button therefore reported the highest camera's
+    # tally FOREVER while the identical load left to depart on its own reported the
+    # reconciled figure. Two paths to one state with different answers is the shape this
+    # route's own docstring warns about.
+    #
+    # Swallowed for the same reason it is swallowed there: the status is already committed
+    # and the reconciled figure is a ranked source with a documented NULL fallback, so a
+    # failure here leaves a load that still reports a number rather than a truck stuck
+    # open over a count refinement.
+    #
+    # **On its OWN session, not the request's.** Swallowing an exception does not undo the
+    # transaction it aborted: a DB error inside `reconcile_session` leaves the caller's
+    # transaction in a failed state, and the `db.refresh(row)` below then raises
+    # `InFailedSqlTransaction` — a 500 out of the Finish button, after the load has already
+    # been committed as COMPLETED. The operator would see a failure, press Finish again and
+    # get "409 session is already COMPLETED", with no way forward from the screen. Guarding
+    # the call and leaving it on the request's own session is not a guard at all; it just
+    # moves where the request dies. `SqlSessionStore._reconcile_cameras` opens its own
+    # session for exactly this reason and this copy of the call has to as well.
+    try:
+        with _reconcile_factory()() as own:
+            reconcile_session(
+                own,
+                int(row.id),
+                window_s=settings.pipeline.reconcile_window_s,
+                min_singleton_confidence=settings.pipeline.conf_commit,
+            )
+    except Exception:  # noqa: BLE001 - never fail the finish over a refinement
+        log.warning("reconcile_failed", session_id=int(row.id), exc_info=True)
+    # After the reconciliation, and on this request's session: the columns were written by
+    # another connection, so the row in this identity map is stale by exactly the figure
+    # the response is supposed to carry.
     db.refresh(row)
     # Announced AFTER the commit: a worker told to stop before the row is durable could
     # be told to resume by the next assignment and land counts in a session this call

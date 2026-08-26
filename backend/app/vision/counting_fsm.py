@@ -98,6 +98,16 @@ class FsmEvent:
     vehicle_key: str
     ts: float
     confidence: float
+    #: The box that crossed, in THIS frame's pixels, at the moment the count was decided.
+    #:
+    #: Carried so `pipeline._draft` — the only place that knows the frame size — can
+    #: normalise it into the stored event, where cross-camera reconciliation needs a
+    #: position it can compare. Pixels here and 0-1 there on purpose: the FSM is handed
+    #: no frame size, and a normalisation done without one would be a guess.
+    #:
+    #: ``None`` for a hand-built event in a test that does not exercise position, and for
+    #: any future caller that decides a count without a box behind it.
+    bbox: BBox | None = None
 
 
 @dataclass(frozen=True)
@@ -1029,6 +1039,7 @@ class CountingFsm:
                     vehicle_key=vehicle_key,
                     ts=frame.ts,
                     confidence=obs.confidence,
+                    bbox=obs.bbox,
                 )
             )
             if tie_break_used:
@@ -1163,6 +1174,7 @@ class CountingFsm:
                     vehicle_key=vehicle_key,
                     ts=frame.ts,
                     confidence=obs.confidence,
+                    bbox=obs.bbox,
                 )
             )
         else:
