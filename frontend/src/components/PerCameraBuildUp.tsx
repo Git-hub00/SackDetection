@@ -196,6 +196,11 @@ export function PerCameraBuildUp({ load }: { load: SessionDetail }) {
   if (cameras.length < 2) return null
   const rows = buildUps(load, [...cameras].sort((a, b) => b.net_count - a.net_count))
   const anySolo = rows.some((row) => row.solo > 0)
+  // Were any sacks seen by more than one camera — i.e. is there a "rest" that was corroborated?
+  // On a load where a second camera was attached but counted nothing, every counted sack is
+  // solo and there is no agreement to speak of; claiming "the part both cameras agree on" then
+  // describes an empty set. This says whether that clause has a referent at all.
+  const anyAgreed = rows.some((row) => row.bars !== null && row.total - row.solo > 0)
   return (
     <Card>
       <CardHead
@@ -264,9 +269,10 @@ export function PerCameraBuildUp({ load }: { load: SessionDetail }) {
         ))}
         {anySolo && (
           <p className="sub">
-            Highlighted bars are sacks only one camera saw. The rest were seen by more than
-            one, and are the part of this count {cameras.length === 2 ? 'both cameras' : 'more than one camera'}{' '}
-            agree on.
+            Highlighted bars are sacks only one camera saw.{' '}
+            {anyAgreed
+              ? `The rest were seen by more than one, and are the part of this count ${cameras.length === 2 ? 'both cameras' : 'more than one camera'} agree on.`
+              : 'On this load that is every counted sack — no crossing was corroborated by another camera.'}
           </p>
         )}
       </CardBody>

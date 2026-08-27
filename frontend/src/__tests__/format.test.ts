@@ -26,9 +26,9 @@ import {
 } from '../format'
 import { initialsOf } from '../site/SiteProvider'
 import { versusUsual } from '../components/TodayHere'
-import { countingCams, liveCam, mainCam, pointName, runningAt } from '../yard'
-import type { SessionSummary } from '../api/client'
-import { area, at, camera, detail, load } from './harness'
+import { attachedTallies, countingCams, liveCam, mainCam, pointName, runningAt } from '../yard'
+import type { SessionDetail, SessionSummary } from '../api/client'
+import { area, at, camera, detail, load, tally } from './harness'
 
 /**
  * `final_count` is what the server resolves, and every fixture in this suite derives it — which
@@ -227,6 +227,48 @@ describe('the mill and its cameras', () => {
     const open = [load({ id: 1043, area_id: 2, status: 'ACTIVE' })]
     expect(runningAt(open, 2)?.id).toBe(1043)
     expect(runningAt(open, 1)).toBeUndefined()
+  })
+
+  it('lists every counting camera on a load, the ones that counted nothing at zero', () => {
+    // The real camera counted 6; the phone (id 2, same point, also counting) counted nothing,
+    // so the server left it out of `per_camera`. It belongs on the finished load, at zero.
+    const detail = {
+      area_id: 1,
+      per_camera: [tally({ camera_id: 1, camera_name: 'Main gate — loading side', net_count: 6 })],
+    } as SessionDetail
+    const rows = attachedTallies(detail, cams)
+    expect(rows.map((r) => [r.camera_id, r.net_count])).toEqual([
+      [1, 6], // the one that counted, first and untouched
+      [2, 0], // the counting phone that saw nothing — restored, at zero
+    ])
+    // camera 3 does not count sacks here, and camera 4 is at a different point: neither is
+    // "attached to this load", so neither is invented onto it.
+    expect(rows.map((r) => r.camera_id)).not.toContain(3)
+    expect(rows.map((r) => r.camera_id)).not.toContain(4)
+  })
+
+  it('keeps a camera that counted even if it no longer counts here, and never invents on an upload', () => {
+    // A camera that committed a count but has since had "counts sacks" turned off must not be
+    // dropped — the count it made is real. And an upload (no loading point) gets no cameras
+    // invented onto it.
+    const withRetired = {
+      area_id: 1,
+      per_camera: [tally({ camera_id: 3, camera_name: 'Main gate — gate', net_count: 4 })],
+    } as SessionDetail
+    expect(attachedTallies(withRetired, cams).map((r) => r.camera_id)).toEqual([3, 1, 2])
+
+    const upload = { area_id: null, per_camera: [] } as unknown as SessionDetail
+    expect(attachedTallies(upload, cams)).toEqual([])
+  })
+
+  it('invents nothing onto a load that has no per-camera evidence at all', () => {
+    // An empty `per_camera` on a real load is not "the cameras were silent" — it is a load
+    // counted before per-camera tallies existed (or a catch-up replay with no camera on its
+    // events), whose figure comes from the session total. Injecting the area's cameras at 0
+    // there would print "counted nothing" against every camera beside a real count — a
+    // confident zero standing in for the unknown. It is left exactly as the server sent it.
+    const unattributed = { area_id: 1, per_camera: [] } as unknown as SessionDetail
+    expect(attachedTallies(unattributed, cams)).toEqual([])
   })
 })
 

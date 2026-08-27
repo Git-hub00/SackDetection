@@ -37,7 +37,7 @@ import {
 } from '../format'
 import { useFetch } from '../hooks/useFetch'
 import { useLive } from '../ws/LiveContext'
-import { countingCams, isOpen, pointName } from '../yard'
+import { attachedTallies, countingCams, isOpen, pointName } from '../yard'
 
 /** Which stored files are a watchable clip of this load. An archive in the object store is
  *  not one of them — it is a zip, served by a different endpoint. */
@@ -224,6 +224,11 @@ export function LoadDetail() {
     )
 
   const point = pointName(allAreas, detail.area_id)
+  // Every camera attached to this load, not only the ones that committed a count: a counting
+  // camera at this point that saw nothing is restored at zero rather than dropped, so the load
+  // shows the pair an operator set up rather than only the half that scored. Display only — the
+  // headline count, the winning camera and the reconciliation are the server's, untouched.
+  const attached = attachedTallies(detail, allCameras)
   const minutes = loadMinutes(detail)
   const ended = detail.ended_at
     ? hhmm(detail.ended_at)
@@ -341,6 +346,11 @@ export function LoadDetail() {
                   neither camera and is not a pace anybody could observe at the bay. Each
                   camera's own figure is listed below instead, which is the comparison an
                   operator actually wants from two cameras. */}
+              {/* Keyed on the cameras that actually COUNTED, not on `attached`. The rate is a
+                  property of the load's count: on a load only one camera counted it is that
+                  camera's real pace and worth showing, even when a second camera is attached at
+                  zero. It is hidden only on a genuinely cross-checked load, where the reconciled
+                  count over the load's duration describes neither camera. */}
               {detail.per_camera.length > 1 ? null : (
                 <div className="stat">
                   <span className="stat-label">Sacks a minute</span>
@@ -351,10 +361,11 @@ export function LoadDetail() {
                   </span>
                 </div>
               )}
-              {/* Every camera that counted, by name, beside the load's own figure. Two
-                  cameras 3 apart is the fact an operator reads this screen for, and it was
+              {/* Every camera attached to the load, by name, beside its own figure — a
+                  counting camera that saw nothing shows a plain 0 rather than being left off.
+                  Two cameras 3 apart is the fact an operator reads this screen for, and it was
                   only available inside a card further down. */}
-              {detail.per_camera.map((row) => (
+              {attached.map((row) => (
                 <div className="stat" key={row.camera_id}>
                   <span className="stat-label">{row.camera_name}</span>
                   <span className="stat-value num" style={{ fontSize: 'var(--lg)' }}>
@@ -486,9 +497,9 @@ export function LoadDetail() {
                 // camera counting at this point now. Named rather than left off: "which
                 // camera was this?" is the first question a disputed figure raises.
                 [
-                  detail.per_camera.length > 1 ? 'Cameras' : 'Camera',
-                  detail.per_camera.length
-                    ? detail.per_camera.map((row) => row.camera_name).join(', ')
+                  attached.length > 1 ? 'Cameras' : 'Camera',
+                  attached.length
+                    ? attached.map((row) => row.camera_name).join(', ')
                     : (countingCams(allCameras, detail.area_id ?? -1)[0]?.name ?? '—'),
                 ],
               ]}
@@ -498,9 +509,11 @@ export function LoadDetail() {
       </div>
 
       {/* One build-up graph per camera, in the shape the single-camera load already uses,
-          with the sacks only one camera saw highlighted. Renders nothing below two
-          cameras — there the load's own chart above is exactly right. */}
-      <PerCameraBuildUp load={detail} />
+          with the sacks only one camera saw highlighted. Fed the ATTACHED cameras, so a
+          counting camera that saw nothing is drawn and named ("counted nothing on this load")
+          rather than left off. Renders nothing below two cameras — there the load's own chart
+          above is exactly right. */}
+      <PerCameraBuildUp load={{ ...detail, per_camera: attached }} />
 
       {correcting && (
         <CorrectCountDialog

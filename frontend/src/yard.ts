@@ -10,7 +10,7 @@
  * single camera, and the functions below return lists where the answer is a list.
  */
 
-import type { Camera, CameraKind, SessionSummary } from './api/client'
+import type { Camera, CameraKind, PerCameraCount, SessionDetail, SessionSummary } from './api/client'
 import { isConnected } from './components/CameraPicture'
 
 export const pointName = (areas: { id: number; name: string }[], id: number | null): string =>
@@ -25,6 +25,57 @@ export const camerasAt = (cameras: Camera[], areaId: number): Camera[] =>
  */
 export const countingCams = (cameras: Camera[], areaId: number): Camera[] =>
   camerasAt(cameras, areaId).filter((camera) => camera.counts_sacks)
+
+/**
+ * Every camera a finished load should list, its own count beside it — including a counting
+ * camera that recorded NOTHING.
+ *
+ * The server's `per_camera` carries only cameras that committed at least one sack, because a
+ * per-camera tally row is written on a count and never on a camera's mere presence. So a
+ * camera that watched the load but counted zero — an angle the sacks never crossed, a phone
+ * that could not make them out — left no row and vanished from the finished load, which read
+ * as "that camera was not on this load" when it was. This restores it: the load's own tallies
+ * first, exactly as the server resolved them, then every OTHER counting camera at this loading
+ * point, each shown at zero.
+ *
+ * Display only. The zeros are appended after the resolution, never fed into it, so the
+ * headline count, which camera is highest, and the reconciliation are the server's untouched —
+ * a camera that counted nothing cannot be the highest of anything and changes no total.
+ *
+ * **Only when at least one camera DID count.** An empty `per_camera` is not "some cameras were
+ * silent" — it is a load with no per-camera evidence at all: every load taken before per-camera
+ * counting existed (`PerCameraCount` is `[]` for those), and a catch-up replay whose events
+ * carry no `camera_id`. Its headline comes from the session's own total, and no camera can be
+ * said to have watched it. Injecting zeros there would print "counted nothing on this load"
+ * against every camera beside a real non-zero count — a confident zero standing in for the
+ * unknown, which is this project's defining failure. So an unattributed load is left exactly as
+ * the server sent it.
+ *
+ * "At this loading point" is the camera's CURRENT area (`counts_sacks` there today), the only
+ * membership the client holds; a camera moved between areas since the load is judged by where
+ * it is now. A real contributor is kept whether or not it still counts here, so turning a
+ * camera off after a load never drops the count it already made.
+ */
+export const attachedTallies = (
+  detail: SessionDetail,
+  cameras: Camera[],
+): PerCameraCount[] => {
+  const counted = detail.per_camera
+  if (detail.area_id === null || counted.length === 0) return counted
+  const alreadyListed = new Set(counted.map((tally) => tally.camera_id))
+  const silent: PerCameraCount[] = countingCams(cameras, detail.area_id)
+    .filter((camera) => !alreadyListed.has(camera.id))
+    .map((camera) => ({
+      camera_id: camera.id,
+      camera_name: camera.name,
+      net_count: 0,
+      loaded_count: 0,
+      removed_count: 0,
+      is_highest: false,
+      last_count_at: null,
+    }))
+  return [...counted, ...silent]
+}
 
 /** Whose picture stands for this loading point: a counting camera, else any camera. */
 export const mainCam = (cameras: Camera[], areaId: number): Camera | undefined =>

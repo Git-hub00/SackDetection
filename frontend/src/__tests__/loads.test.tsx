@@ -15,6 +15,7 @@ import { Loads } from '../pages/Loads'
 import {
   area,
   at,
+  camera,
   detail,
   fakeApi,
   Hang,
@@ -409,6 +410,11 @@ describe("one load's page", () => {
     // time span rather than as two totals side by side.
     expect(view.container.querySelectorAll('.spark').length).toBeGreaterThanOrEqual(2)
     expect(screen.getByText('5 apart')).toBeInTheDocument()
+    // Five of the six crossings were corroborated, so there IS an agreed part, and the
+    // footer names it — pinning the positive branch of the "agree on" wording, so a
+    // regression that always printed the "nothing was corroborated" clause would be caught.
+    expect(view.container.textContent).toContain('both cameras agree on')
+    expect(view.container.textContent).not.toContain('no crossing was corroborated by another camera')
   })
 
   it('does not print a sacks-a-minute rate for a load two cameras watched', async () => {
@@ -635,6 +641,115 @@ describe("one load's page", () => {
  * winning camera real removals so "this camera's removed" is distinguishable from both the
  * session figure and a hardcoded 0.
  */
+describe('a load lists every camera attached to it, even one that counted nothing', () => {
+  // The real camera counted 6; the phone (id 2) was set to count at the same point but saw
+  // nothing, so the server left it out of `per_camera`. Both belong on the finished load.
+  const attachedCams = [
+    camera({ id: 1, area_id: 1, name: 'Main gate — loading side', counts_sacks: true }),
+    camera({ id: 2, area_id: 1, name: 'Mobile — phone', counts_sacks: true, is_primary: false }),
+  ]
+  const loadOfSix = detail({
+    area_id: 1,
+    net_count: 6,
+    loaded_count: 6,
+    removed_count: 0,
+    events: [1, 2, 3, 4, 5, 6].map((i) => event(i, at(`06:1${i}`))),
+    per_camera: [
+      tally({
+        camera_id: 1,
+        camera_name: 'Main gate — loading side',
+        net_count: 6,
+        loaded_count: 6,
+        is_highest: true,
+      }),
+    ],
+  })
+
+  it('shows the phone that saw nothing at zero, without changing the count', async () => {
+    api = fakeApi({ '/api/sessions/1042': loadOfSix, '/api/cameras': attachedCams })
+    const { view } = mount(<LoadDetail />, { route: '/loads/1042', path: '/loads/:id' })
+    await screen.findByText('Sacks loaded on this truck')
+
+    // The headline is still 6 — a camera that counted nothing adds nothing.
+    expect(view.container.querySelector('.stat-value')).toHaveTextContent('6')
+
+    const stats = [...view.container.querySelectorAll('.stat')].map((n) => n.textContent || '')
+    expect(stats.some((t) => t.includes('Main gate — loading side') && t.includes('6'))).toBe(true)
+    // The phone is listed, at 0, rather than dropped off the load it was on.
+    expect(stats.some((t) => t.includes('Mobile — phone') && t.includes('0'))).toBe(true)
+
+    // Two cameras now, so the per-camera build-up renders and names why the phone is empty,
+    // rather than reading as "the phone was not on this load".
+    expect(await screen.findByText('How each camera counted')).toBeInTheDocument()
+    expect(screen.getByText('counted nothing on this load')).toBeInTheDocument()
+
+    // And the Details row names both cameras, not just the one that scored.
+    expect(screen.getByText('Cameras').nextElementSibling?.textContent).toContain('Mobile — phone')
+
+    // Only ONE camera actually counted, so this is not a cross-checked load: the sacks-a-minute
+    // rate — a real pace of that camera's count — stays shown. It is hidden only when two
+    // cameras counted and the figure is reconciled across them.
+    expect(screen.getByText('Sacks a minute')).toBeInTheDocument()
+
+    // The panel does not claim agreement it does not have: with the phone at zero, every sack
+    // was seen by one camera, so the footer says exactly that instead of "…both cameras agree
+    // on" a set that is empty.
+    expect(screen.getByText(/no crossing was corroborated by another camera/)).toBeInTheDocument()
+    expect(view.container.textContent).not.toContain('both cameras agree on')
+  })
+
+  it('invents no camera onto a load that has no per-camera evidence at all', async () => {
+    // A load counted before per-camera tallies existed comes back with `per_camera: []` and a
+    // real headline. Its cameras are unknown, not zero — so NONE is injected, and the page must
+    // not print "counted nothing" against a camera beside a count of 412.
+    api = fakeApi({
+      '/api/sessions/1042': detail({
+        area_id: 1,
+        net_count: 412,
+        loaded_count: 412,
+        per_camera: [],
+        events: [1, 2, 3].map((i) => event(i, at(`06:1${i}`))),
+      }),
+      '/api/cameras': attachedCams,
+    })
+    const { view } = mount(<LoadDetail />, { route: '/loads/1042', path: '/loads/:id' })
+    await screen.findByText('Sacks loaded on this truck')
+    expect(view.container.querySelector('.stat-value')).toHaveTextContent('412')
+    // No camera is named at 0, and the per-camera panel does not appear.
+    expect(view.container.textContent).not.toContain('Mobile — phone')
+    expect(view.container.textContent).not.toContain('counted nothing on this load')
+    expect(screen.queryByText('How each camera counted')).not.toBeInTheDocument()
+  })
+
+  it('does not invent a phone onto a load at a DIFFERENT point', async () => {
+    // The phone is at point 1; this load is at point 2. It must not appear on it.
+    api = fakeApi({
+      '/api/sessions/1042': detail({
+        ...loadOfSix,
+        area_id: 2,
+        per_camera: [tally({ camera_id: 9, camera_name: 'Rear yard', net_count: 6, is_highest: true })],
+      }),
+      '/api/cameras': attachedCams,
+    })
+    const { view } = mount(<LoadDetail />, { route: '/loads/1042', path: '/loads/:id' })
+    await screen.findByText('Sacks loaded on this truck')
+    expect(view.container.textContent).not.toContain('Mobile — phone')
+  })
+
+  it('leaves a load nobody watched with two cameras alone — one camera stays one camera', async () => {
+    // Only camera 1 is at this point; a single-camera load must still read as single-camera,
+    // so the sacks-a-minute rate the single view carries is not hidden by a phantom second row.
+    api = fakeApi({
+      '/api/sessions/1042': loadOfSix,
+      '/api/cameras': [attachedCams[0]],
+    })
+    mount(<LoadDetail />, { route: '/loads/1042', path: '/loads/:id' })
+    await screen.findByText('Sacks loaded on this truck')
+    expect(screen.getByText('Sacks a minute')).toBeInTheDocument()
+    expect(screen.queryByText('How each camera counted')).not.toBeInTheDocument()
+  })
+})
+
 describe('put on and taken off, on a load two cameras counted', () => {
   /** Camera A saw 42 on and 2 off (net 40); camera B saw 37 on, 0 off. Session: 79 on, 2 off. */
   const twoCameras = (over: Partial<SessionDetail> = {}) =>
