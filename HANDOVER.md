@@ -1,8 +1,8 @@
 # HANDOVER — AI-Based Sack Detection
 
-> **Last updated: 2026-08-27 14:02 IST** · maintained by the Claude agent currently working this repo.
-> **Status 14:02 IST:** SAC-80 and SAC-122 merged, work complete, tree clean. The 15-min auto-refresh is now **stopped** — this file updates only when the project actually changes.
-> This file is refreshed **whenever the project changes** and pushed to `main`.
+> **Last updated: 2026-08-27 17:00 IST** · maintained by the Claude agent currently working this repo.
+> **Status 17:00 IST — NEW WORK IN FLIGHT:** owner asked for a finished load to list EVERY camera attached to its area, even one that counted 0 (display-only; totals unchanged). Building on branch `claude/project-flow-review-sp8opa` (restarted from `main`). TDD → screenshot for owner approval → independent review → merge. SAC-80 + SAC-122 already merged.
+> This file is refreshed on each milestone of the in-flight work and pushed to `main`.
 > If you are a **new Claude account picking this up because the previous session ran out of tokens**,
 > this is your entry point. Read it top to bottom, then read the sources it names, then continue
 > from the section **"WHERE TO RESUME"**.
