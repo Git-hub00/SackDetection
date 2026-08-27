@@ -1,7 +1,7 @@
 # HANDOVER — AI-Based Sack Detection
 
-> **Last updated: 2026-08-27 17:35 IST** · maintained by the Claude agent currently working this repo.
-> **Status 17:35 IST — IN REVIEW:** the "list every attached camera (even 0-count)" feature is built on branch `claude/project-flow-review-sp8opa` (commit `04afea2`), **PR #49** open against `main`. Frontend-only, display-only (4 files under `frontend/src`). Frontend 419 passed, tsc clean; verified by a real Chromium screenshot shared with the owner. Independent adversarial review is RUNNING; merge waits on it AND owner screenshot confirmation. SAC-80 + SAC-122 already merged.
+> **Last updated: 2026-08-27 18:12 IST** · maintained by the Claude agent currently working this repo.
+> **Status 18:12 IST — MERGED, no dev task in flight:** the "list every attached camera (even 0-count)" feature is **DONE** — **SAC-123**, squash-merged to `main` as **`c718379`** (PR #49), Jira **Done**. Frontend-only, display-only. Two independent adversarial review rounds (round 2: MERGE); the one round-2 note (unpinned footer branch) closed by a mutation-proven test in `cad2fb5`. Local gates green: **421** frontend tests, `tsc` clean. Owner approved both load-screen screenshots (CCTV 6 / phone 0, and CCTV 40 / phone 37 reconciled to 40) before merge. SAC-80, SAC-117, SAC-122 also merged. **No development task is currently in flight** — awaiting the owner's next request. The 15-min HANDOVER heartbeat is stopped (this is the completion update; refresh again only when new work starts or state changes).
 > This file is refreshed on each milestone of the in-flight work and pushed to `main`.
 > If you are a **new Claude account picking this up because the previous session ran out of tokens**,
 > this is your entry point. Read it top to bottom, then read the sources it names, then continue
@@ -137,6 +137,21 @@ SAC-117, training pipeline, etc.) is also done and merged — see Jira and `GATE
 
 ## 6. WHAT WAS JUST FINISHED (no dev task is currently in flight)
 
+**Ticket: SAC-123 — MERGED to `main` as `c718379`** (PR #49, squash), **Done** in Jira. *"A finished
+load lists every camera attached to it, even one that counted 0."* The owner ran a real CCTV + a
+mobile phone in one loading area; the CCTV counted 6, the phone counted 0, and the finished load
+showed only the CCTV — because a per-camera tally row is written on a count, never on presence, so a
+0-count camera left no row and vanished. Fix is **frontend-only, display-only**: `attachedTallies`
+(`frontend/src/yard.ts`) appends the area's other counting cameras at 0 *after* the server's
+resolution, so the headline, the highest-camera pick, and the reconciliation are untouched (the count
+cannot change). Guard: an **empty `per_camera` is left as-is** — a pre-per-camera or catch-up-replay
+load, where injecting zeros would print "counted nothing" beside a real figure (a confident zero for
+the unknown, this project's defining failure). Two review rounds (round 1 caught exactly that empty-
+`per_camera` zero-injection + the rate keyed on the wrong set + a vacuous "cameras agree" footer, all
+fixed in `91ea060`; round 2 MERGE, its one note closed in `cad2fb5`). Gates: **421** frontend tests,
+`tsc` clean; verified by two real Chromium renders approved by the owner. Files: `yard.ts`,
+`pages/LoadDetail.tsx`, `components/PerCameraBuildUp.tsx` + two test files.
+
 **Ticket: SAC-122 — MERGED to `main` as `ca725cc`** (PR #48, squash), **Done** in Jira. It was the
 nine follow-up findings from round 9 of the SAC-80 review — all gate-strength or record-accuracy,
 **no product code changed** (application files were comment/docstring-only, proven by AST equality).
@@ -173,10 +188,10 @@ they ask nothing new, the open items are the optional follow-ups in §10 and SAC
 
 ## 7. WHERE TO RESUME  ← START HERE after reading the sources
 
-**SAC-122 is merged; there is no dev task mid-flight.** So resuming means:
-1. **Confirm the state**: `git fetch origin main` — the tip should be `ca725cc` or later. Read the
-   newest Jira comments on SAC-122/SAC-121 and the top of `GATES.md` in case the owner or a later
-   session moved things after this file was written.
+**SAC-123 is merged; there is no dev task mid-flight.** So resuming means:
+1. **Confirm the state**: `git fetch origin main` — the tip should be `c718379` (SAC-123) or later.
+   Read the newest Jira comments on SAC-123/SAC-121 and the top of `GATES.md` in case the owner or a
+   later session moved things after this file was written.
 2. **Wait for / take the owner's next request.** Whatever they ask, follow the workflow below.
 3. If they ask for a **new feature or fix**: branch off `main`
    (`git checkout -B claude/project-flow-review-sp8opa origin/main`), do TDD, keep changes scoped,
@@ -262,12 +277,15 @@ worth flagging to the owner, not something to "fix" blindly.)
 
 ## 10. Pending checklist (keep this current)
 
+- [x] SAC-123 / PR #49 — merged to `main` as `c718379`; Jira **Done**. Load lists every attached
+      camera, a 0-count one at 0 (display-only). Owner approved the screenshots before merge.
 - [x] SAC-122 / PR #48 — merged to `main` as `ca725cc`; Jira **Done**; Confluence 170721281 updated.
 - [ ] SAC-121 — remains open, unfixed, by design (do only if the owner asks; §9).
 - [ ] (Optional follow-ups surfaced by review) pin `mypy` in `pyproject` so its red count is stable;
       ticket the "GitHub Actions produces no signal" infra failure for the owner.
 - [ ] No active dev task — awaiting the owner's next request.
-- [ ] Keep THIS file updated every ~15 min and on every state change; push to `main`.
+- [x] HANDOVER heartbeat **stopped** at feature completion (this update). Refresh again only when new
+      work starts or state changes; push to `main`.
 
 ---
 
