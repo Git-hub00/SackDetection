@@ -1,6 +1,6 @@
 # HANDOVER — AI-Based Sack Detection
 
-> **Last updated: 2026-08-27 12:40 IST** · maintained by the Claude agent currently working this repo.
+> **Last updated: 2026-08-27 13:00 IST** · maintained by the Claude agent currently working this repo.
 > This file is refreshed continuously (≈ every 15 min and on every state change) and pushed to `main`.
 > If you are a **new Claude account picking this up because the previous session ran out of tokens**,
 > this is your entry point. Read it top to bottom, then read the sources it names, then continue
@@ -141,10 +141,12 @@ comments/docstrings). **PR #48**, branch `claude/project-flow-review-sp8opa`, ba
 - `13543e4` — round-2 review fixes (compute the page's render scope instead of hand-listing it; mypy
   count was measured with the wrong binary; etc.).
 
-**Review status:** independent review **round 3 is running** as of the last update. Rounds 1 and 2
-both returned DO-NOT-MERGE with **no product defect** — only gate holes and record errors, each
-fixed. The pattern: the stutter gate kept having new escapes; it is now structural (import-closure
-scope + whole-token function-word discriminator) rather than a growing list of special cases.
+**Review status:** independent review **round 3 is running** as of this update; its verdict is not
+yet in. The full backend suite on `13543e4` is clean (2,941 passed; the 10 pre-existing failures
+only, verified by name against `f54c440`). Rounds 1 and 2 both returned DO-NOT-MERGE with **no
+product defect** — only gate holes and record errors, each fixed. The pattern: the stutter gate kept
+having new escapes; it is now structural (import-closure scope + whole-token function-word
+discriminator) rather than a growing list of special cases.
 
 **The ten SAC-122 findings and their state (all fixed unless noted):**
 1. Two more stutter-gate escapes (`;`, non-`.` terminators) — closed; then 3 more found by review
