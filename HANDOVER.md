@@ -1,7 +1,7 @@
 # HANDOVER — AI-Based Sack Detection
 
-> **Last updated: 2026-08-27 17:00 IST** · maintained by the Claude agent currently working this repo.
-> **Status 17:00 IST — NEW WORK IN FLIGHT:** owner asked for a finished load to list EVERY camera attached to its area, even one that counted 0 (display-only; totals unchanged). Building on branch `claude/project-flow-review-sp8opa` (restarted from `main`). TDD → screenshot for owner approval → independent review → merge. SAC-80 + SAC-122 already merged.
+> **Last updated: 2026-08-27 17:35 IST** · maintained by the Claude agent currently working this repo.
+> **Status 17:35 IST — IN REVIEW:** the "list every attached camera (even 0-count)" feature is built on branch `claude/project-flow-review-sp8opa` (commit `04afea2`), **PR #49** open against `main`. Frontend-only, display-only (4 files under `frontend/src`). Frontend 419 passed, tsc clean; verified by a real Chromium screenshot shared with the owner. Independent adversarial review is RUNNING; merge waits on it AND owner screenshot confirmation. SAC-80 + SAC-122 already merged.
 > This file is refreshed on each milestone of the in-flight work and pushed to `main`.
 > If you are a **new Claude account picking this up because the previous session ran out of tokens**,
 > this is your entry point. Read it top to bottom, then read the sources it names, then continue
