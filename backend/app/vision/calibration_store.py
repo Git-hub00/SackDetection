@@ -152,8 +152,26 @@ def bed_covers_the_watched_area(
       corners enclose no area: a self-intersecting "bowtie" has zero polygon area and a box
       covering most of the frame, and the camera counts against that box.
 
-    **Both callers pass NORMALISED polygons** — the write path from the request body, the
-    pipeline path from `Calibration.drawn_loading_zone` / `drawn_fixed_bed_zone`.
+    **There are THREE call sites, and the unit contract holds at two of them.** This sentence
+    said "both callers pass normalised polygons" for a round, which was a count as well as a
+    claim, and both halves were wrong:
+
+        `set_calibration`, from the request body                       normalised
+        `bed_covers_watched_share`, via `drawn_*`                      normalised
+        `bed_covers_watched_share`, via `loading_zone` / `fixed_bed_zone`   PIXELS
+
+    The third is the one the sentence is least true about, and it is the reason the
+    sites are spelled out rather than counted. A `Calibration` assembled by hand carries only
+    the pixel fields, so the fallback hands PIXELS to a function documented as taking
+    fractions — and by the paragraph below, pixels can give a DIFFERENT answer for the same
+    shape. It is not a defect an operator can reach: every `Calibration` the product builds is
+    built by `from_normalised`, which always assigns `drawn_loading_zone` a list — either via
+    `calibration_from_stored` (the pipeline path) or by `set_calibration` calling it directly
+    (the write path). Both fill the drawn fields, so `if self.drawn_loading_zone is not None`
+    is always true in production and the fallback is reached only by a hand-built
+    `Calibration`, which in practice means a test
+    double. It is written down because a reader who counts the call sites and finds two would
+    conclude the unit contract holds everywhere, and it does not.
 
     This paragraph used to say the pipeline passed PIXELS, and that a ratio of two areas being
     scale-free meant both gave the same answer for the same shapes. The ratio is scale-free. The

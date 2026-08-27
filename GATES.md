@@ -208,6 +208,123 @@ Each verdict row links the package the human saw, quotes the human's reply
 verbatim, and lists any conditions attached to the approval. Conditions become
 tracked work items before the next gate.
 
+## Nine review rounds, one merge, and two gates nobody had been running (2026-08-27, SAC-80 / SAC-122)
+
+**What shipped.** `568453a` — per-camera bed tracing on the live frame, two or more cameras in
+one loading area each with their own bed and history, and a coverage figure under the picture
+that says what share of the watched part the counting box covers. PR #47, squash-merged after
+round 9 returned MERGE with **zero product defects**.
+
+**Nine rounds, and why that is not nine failures of the feature.** No round found a defect in
+per-camera calibration, in running two cameras, or in counting. Rounds 3–7 each found the same
+defect wearing a different shape: a surface printing a correct number and describing it by a
+rule the code does not use. `programs/sack-detection/reviews/SAC-80-decision-memo.md` is the
+`GATES.md` §"the per-change gate" memo — required at three rounds without convergence, written
+at eight, which is itself the rule not having been applied by anybody — and it states the
+falsifiable condition it would have been parked on. Round 9 did not meet it.
+
+### The gate table, with the two rows that were never in one
+
+Every previous entry's Suite row on this project reads *"ruff, ruff format, mypy … clean"*.
+**On this branch and on `main` both are red.** `ruff format` has been red for at least the last
+eight merges (table below); `mypy` under the CI toolchain is red at this commit and at
+`f54c440`, and older dated entries in this ledger recorded `python3 -m mypy app` *clean*, so it
+went red more recently — I measured only these two commits under mypy 2.3.0 and do not claim
+the longer history. Either way, nine gate reports across SAC-80 said "gates green" without
+either appearing in them at all — which is exactly how round 8's failure happened, a coverage
+gate reported as passing by an author who had not run it.
+
+**`mypy`'s red count depends on which `mypy` runs, and that itself is the finding.** `pyproject`
+pins `mypy>=1.10` with no upper bound, so `pip install -e ./backend[dev]` — what CI does —
+resolves the latest, today **mypy 2.3.0**, and `python3 -m mypy app` under it reports:
+
+| where | error | at `568453a` and at `f54c440` (unchanged) |
+|---|---|---|
+| `services/reconcile.py:265` | unused `type: ignore` | present in both |
+| `services/sessions.py:556` | `float | None` used as a `-` operand — **the one real latent bug** | present in both |
+| `api/routers/system.py` | `str | None` assigned to a `str` | `:1270` here, `:1199` on `f54c440` — the line moved |
+
+**Three errors in three files, identical on this branch and on `f54c440` by message, one line
+shifted by unrelated code above it.** The branch does not touch any of the three.
+
+An earlier draft of this row said "8 errors in 6 files" and itemised five unused-ignore
+comments and a missing `types-PyYAML` stub. That number came from a stray **mypy 1.19.1** on
+this machine's `PATH` (a `~/.local` install), not from the toolchain CI installs: 1.19.1 flags
+four more `type: ignore`s as unused and does not honour the `ignore_missing_imports = true` in
+`[tool.mypy]` for the `yaml` import, so it reports 8/6. **A gate whose red count changes with
+an unpinned tool version is the sharper version of the lesson this row exists for** — "name the
+number" is not enough; the number is meaningless without the tool version beside it. The
+CI-authoritative figure is **3 errors, mypy 2.3.0, unchanged by the branch**. Pinning `mypy`
+in `pyproject` so the count is stable is a follow-up worth its own ticket.
+
+`ruff format --check`, by contrast, is stable across versions here. Measured at the last eight
+first-parent commits on `main`:
+
+| commit | `ruff format --check` |
+|---|---|
+| `568453a` **(this merge)** | **4** files |
+| `f54c440` (baseline) | 5 files |
+| `ce4f324` | 5 |
+| `bd52367` | 5 |
+| `bb0d08a` | 8 |
+| `b880e6d` | 8 |
+| `64e89a6` | 8 |
+| `2b04c91` | 7 |
+
+SAC-80 **fixes one** `ruff format` file (`services/counting_region.py`, which it touched) and
+breaks none; none of the remaining four is a file it touched. **All of it is recorded, not
+fixed** — fixing belongs in a change that is about it, and the point is that a red gate must be
+named with a number and a tool version rather than omitted.
+
+| Gate | At `568453a` |
+|---|---|
+| Counting-engine branch coverage | **100.00%** — the gate this branch turned red (93.88%) in round 8 by adding 137 lines to `vision/geometry.py` and testing them from a suite the gate does not read. Fixed by adding unit tests to `tests/test_geometry.py`, **not** by widening the gate's file list, which its own comment forbids |
+| Backend suite | **2,939 passed / 10 failed** — the same ten that fail on `f54c440`, by name, nothing excluded (5 packaging, 4 troubleshooting, 1 overlay) |
+| Frontend suite | **414 passed** |
+| `tsc --noEmit` | clean (`npm run lint` on this repo IS `tsc --noEmit`; there is no ESLint) |
+| `ruff check` | clean |
+| `ruff format --check` | **4 files** — see the table above |
+| `mypy app` | **3 errors in 3 files** under mypy 2.3.0, the version CI installs — identical on `f54c440`, unchanged by the branch. See the version note above: an older 1.19 on `PATH` reports 8/6 |
+| No-regression proof | byte-identical to `f54c440`: 12 fixed images through the real ONNX detector (10 boxes) and 20 real `CameraPipeline` runs (19 events), payload non-emptiness asserted before comparison |
+
+### GitHub Actions produces no signal on this repository
+
+All five jobs fail ~3 s after creation with `runner_id: 0`, no steps recorded, and logs
+returning 404. **The last 30 runs on `main` fail identically, including `f54c440`'s own run**,
+so this predates the branch and is not caused by it. All five stages were therefore run
+locally, and the figures above come from those runs. This is pre-existing infrastructure and is
+not fixed here; it is stated because a green-looking checks list on this repository means
+nothing and a reader would reasonably assume otherwise.
+
+### SAC-122 — what round 9 raised, and what was done with it
+
+Round 9's nine findings were all gate-strength or record accuracy; the reviewer recommended
+taking them as follow-up rather than a tenth round. They are filed as **SAC-122** and fixed in
+the follow-up change to this entry's branch. The two that matter:
+
+* **The stutter gate kept having escapes, across two review rounds, and the fix changed shape
+  because of it.** The author closed two rule-level ones (`;` discarded as code; a sentence
+  ending in `!`, `?` or nothing); round 1 found three more (hyphenated prose dropped; a bolded
+  `<b>` splitting a live sentence below the JSX floor; only `CameraDetail.tsx` read while the
+  page renders siblings); round 2 found three again (a component — `LoadDialogs` — that
+  round 1's own file-list STILL missed; the tracer side keeping the punctuation escape the
+  card side had lost; a Tailwind gradient admitted because function words were counted as regex
+  fragments). Two structural changes ended the pattern rather than adding another rule: the
+  scope is now the **import closure** of the page — a component renders only if imported, so
+  there is no file-list left to miss — and function words are counted as **whole tokens**, so
+  `from-blue-500` is not the word `from`. The running count of escapes is deliberately not
+  quoted; it was wrong in two documents at once when it was, and its one home is the itemised
+  list in `_card_notes`, the gate itself.
+* **Three of `_segments_meet`'s four collinear clauses were pinned by no test.** Deleting any
+  one of three left the entire backend suite green: every touching case in the suite was a T
+  whose stem was passed as the same argument, so one clause caught all of them. Now four
+  arrangements, each asserted to be caught by exactly one clause, each verified by deleting
+  that clause and watching the test go red.
+
+**SAC-121 stays open and deliberately unfixed** — the provisional counting region is the whole
+frame while the shipped load note calls it "a wide strip of the picture". Operator-facing
+wording, pinned in three places, and it belongs where the wording can be argued on its own.
+
 ## G1 impact · The load's count is no longer the higher camera's (2026-08-26, SAC-117)
 
 **What changed in the design baseline.** FS-506's ranking — the one rule every surface uses

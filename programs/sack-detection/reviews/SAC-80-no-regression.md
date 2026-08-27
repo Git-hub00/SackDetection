@@ -85,11 +85,11 @@ the diff on the counting path:
 
 | file | what changed | reached by the counting path? |
 |---|---|---|
-| `vision/geometry.py` | **+137 lines, 0 removed** — `polygon_meets_itself` and its two helpers, `AREA_THAT_IS_NO_AREA`, `_TOUCHING` | **yes, the module is** — and nothing on that path changed. See the note under this table |
+| `vision/geometry.py` | **+137 lines, 0 removed** — `polygon_meets_itself` and its four helpers (`_without_repeated_corners`, `_turn`, `_on_segment`, `_segments_meet` — `f54c440` has none of them), `AREA_THAT_IS_NO_AREA`, `_TOUCHING` | **yes, the module is** — and nothing on that path changed. See the note under this table |
 | `vision/pipeline.py` | **+55 lines, 0 removed** — `bed_covers_watched_share`, two `drawn_*` fields, and `from_normalised` filling them | no — nothing in `_process` or `_derive_zones` reads any of them |
 | `vision/calibration_store.py` | one added measurement (the watched polygon clipped to the bed's box) and a moved constant; `calibration_from_stored` untouched | no |
 | `services/counting_region.py` | two further note kinds and their cases — `f54c440` has five, this branch has seven | no — this module runs *after* a load, on counters |
-| `services/uploads.py`, `vision/camera_worker.py` | one added field on the report the note is built from | no |
+| `services/uploads.py`, `vision/camera_worker.py` | **two** added fields on the report the note is built from — `bed_covers_watched` and, from round 5, `watched_traced`. +12 and +16 lines, nothing removed | no |
 | `api/routers/system.py` | **+72, -1** — two entirely new 422 refusals on `PUT /api/cameras/{id}/calibration` (a shape that meets itself; a bed box covering ≥95% of the watched part), plus the shared constant | no — a write path |
 | frontend | display only | no |
 

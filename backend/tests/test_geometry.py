@@ -408,3 +408,60 @@ def test_two_segments_meet_when_they_touch_as_well_as_when_they_cross() -> None:
     assert _on_segment((0.0, 0.0), (1.0, 0.0), (2.0, 0.0)) is False
     assert _on_segment((0.0, 0.0), (0.0, 1.0), (0.0, 0.5)) is True
     assert _on_segment((0.0, 0.0), (0.0, 1.0), (0.0, 2.0)) is False
+
+
+def test_each_of_the_four_collinear_clauses_is_the_only_one_that_catches_its_shape() -> None:
+    """`_segments_meet`'s collinear branch is four `or`ed clauses, and three were dead weight.
+
+    The branch reads::
+
+        (d1 == 0 and _on_segment(b1, b2, a1))   # a's FIRST end lies on b
+        or (d2 == 0 and _on_segment(b1, b2, a2))   # a's SECOND end lies on b
+        or (d3 == 0 and _on_segment(a1, a2, b1))   # b's FIRST end lies on a
+        or (d4 == 0 and _on_segment(a1, a2, b2))   # b's SECOND end lies on a
+
+    Every touching case the suite had was a T whose STEM was passed as `b` — so `d3` caught all
+    of them, and deleting any of the other three clauses left the whole backend suite green.
+    A correct-but-unpinned clause is a clause a later edit can break silently, which is the
+    entire reason this test exists.
+
+    The four cases below are the same T-shape written four ways: bar and stem swapped, and the
+    stem's two ends swapped. Each is caught by exactly ONE clause, asserted by computing all
+    four clauses here rather than by trusting the arrangement.
+    """
+    from app.vision.geometry import Point, _on_segment, _segments_meet, _turn
+
+    def which_clauses_fire(a1: Point, a2: Point, b1: Point, b2: Point) -> list[int]:
+        d1, d2 = _turn(b1, b2, a1), _turn(b1, b2, a2)
+        d3, d4 = _turn(a1, a2, b1), _turn(a1, a2, b2)
+        fired = [
+            d1 == 0 and _on_segment(b1, b2, a1),
+            d2 == 0 and _on_segment(b1, b2, a2),
+            d3 == 0 and _on_segment(a1, a2, b1),
+            d4 == 0 and _on_segment(a1, a2, b2),
+        ]
+        return [n for n, hit in enumerate(fired, start=1) if hit]
+
+    bar_low, bar_high = (0.0, 0.0), (10.0, 0.0)
+    foot, tip = (5.0, 0.0), (5.0, 5.0)
+
+    cases = {
+        1: (foot, tip, bar_low, bar_high),  # stem is `a`, its FIRST end on the bar
+        2: (tip, foot, bar_low, bar_high),  # stem is `a`, its SECOND end on the bar
+        3: (bar_low, bar_high, foot, tip),  # stem is `b`, its FIRST end on the bar
+        4: (bar_low, bar_high, tip, foot),  # stem is `b`, its SECOND end on the bar
+    }
+    for clause, segments in cases.items():
+        assert which_clauses_fire(*segments) == [clause], (
+            f"case {clause} no longer isolates its clause — it fires "
+            f"{which_clauses_fire(*segments)}, so deleting clause {clause} would not fail here"
+        )
+        assert _segments_meet(*segments) is True, clause
+
+    # And the same four arrangements pulled apart: the stem lifted clear of the bar. Without
+    # these, a clause rewritten to `return True` unconditionally would pass everything above.
+    clear = (5.0, 1.0)
+    for clause, (a1, a2, b1, b2) in cases.items():
+        lifted = tuple(clear if point == foot else point for point in (a1, a2, b1, b2))
+        assert which_clauses_fire(*lifted) == [], clause  # type: ignore[arg-type]
+        assert _segments_meet(*lifted) is False, clause  # type: ignore[arg-type]

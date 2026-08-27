@@ -28,10 +28,18 @@ evidence, not assertion, so here it is.
 
 ## The case for continuing rather than parking
 
-**Severity is falling, monotonically.** Rounds 3–7 each found a defect an operator could hit
-on a real camera. Round 8 found one gate I failed to run — real, and mine — and seven items
-that are prose, test scope, or a stale figure in a comment. Nothing in round 8 changes what
-the product does for an operator.
+**Severity is falling — but not monotonically, and the first version of this paragraph
+overstated it.** Rounds 3–7 each found a defect an operator could hit on a real camera. Round 8
+found one gate I failed to run — real, and mine — and seven further items.
+
+It said those seven were "prose, test scope, or a stale figure in a comment" and that "nothing
+in round 8 changes what the product does for an operator". **That is not true of one of them.**
+One was a figure in a rendered `<Note>` on the Cameras page, wrong by up to 40x, which an
+operator reads. Correcting it changed a surface, not a comment. So round 8 sits below rounds
+3–7 and above round 2, and the fall is real without being clean.
+
+The conclusion below does not rest on the word *monotonically*; it rests on no round since 3
+having found a defect in the feature itself, which is separately measured and still holds.
 
 **The feature under review has never been the thing failing.** Per-camera calibration, two or
 more cameras in one bay, and counting unchanged: no round has found a defect in any of the
@@ -43,8 +51,10 @@ including this one.
 recurrences are the honest counter-argument to continuing, so they are listed:
 
 * the card/tracer stutter was introduced and corrected in rounds 1, 2, 4 and 7 — it is now
-  `TestTheCardAndTheTracerDoNotSayTheSameWords`, and seven distinct ways of evading that gate
-  have each been closed by mutation rather than by inspection;
+  `TestTheCardAndTheTracerDoNotSayTheSameWords`, and every way found of evading that gate has
+  been closed by mutation rather than by inspection. The count is not restated here — it has
+  been wrong in two documents at once for exactly that reason — and lives in one place, the
+  itemised list in `_card_notes`, which is the gate itself;
 * a wrong figure quoted in prose recurred five times (0.079, 0.856, 5.6e-17, "8,963", a byte
   count stale on arrival) — the check now includes the file it lives in, and one figure is
   computed rather than written so it cannot be typed wrongly;
@@ -70,10 +80,22 @@ and the work split into smaller changes that can each be reviewed to convergence
 
 ## What is left open on purpose
 
-* **SAC-121** — the provisional counting region is the whole frame while 25 lines across 7
-  files call it "a wide strip". Deliberately a separate ticket: the sentence is operator-facing
-  and pinned in three places, and rewording a shipped message belongs where the wording can be
-  considered on its own.
+* **SAC-121** — the provisional counting region is the whole frame while the wording around it
+  still calls it something smaller. Deliberately a separate ticket: the sentence is
+  operator-facing and pinned in three places, and rewording a shipped message belongs where the
+  wording can be considered on its own.
+
+  *This bullet said "25 lines across 7 files call it 'a wide strip'", which attached SAC-121's
+  figure to the wrong phrase.* 25 lines across 7 files is what **SAC-121** measures, over six
+  phrasings — `wide strip`, `a strip of the picture`, `the strip,`, `frame-band`, `frame band`,
+  `narrowed to the bed band`. That figure lives in SAC-121 and is not restated here, because
+  **the count of the literal phrase `a wide strip` cannot be stated in prose without going
+  stale.** The first correction wrote "8 lines across 6 files"; the same commit then added the
+  phrase to `GATES.md`, making it 9 across 7 the moment it was published — the second draft
+  said "9 across 7", counted the memo's own quotation, and was falsified the same way. A figure
+  every document that discusses it changes is not a figure to carry in a document about it. The
+  authoritative measurement is SAC-121's own; the point here is only that the region is the
+  whole frame and the shipped note calls it something narrower.
 * **The pre-existing ten backend failures** (5 packaging, 4 troubleshooting, 1 overlay) fail
   identically on `f54c440` and are untouched by this branch.
 * **`ruff format --check`** flags 4 files at this branch's tip against 5 at `f54c440` — this

@@ -727,7 +727,7 @@ Three things about the card are worth knowing before you use it:
     rectangle is as wide as the corners are spread and as tall as they climb, and totals ARE
     taken inside it.** How big it gets depends entirely on the line: a bed drawn
     `(0.1,0.35) → (0.9,0.85)` gives 1536x540 px on a 1920x1080 frame — two fifths of it — while
-    `(0,0.5) → (1,0.51)` gives 1920x11, and `(0,0.05) → (1,0.95)` gives nine tenths of the
+    `(0,0.5) → (1,0.51)` gives 1920x10.8 px, and `(0,0.05) → (1,0.95)` gives nine tenths of the
     frame. The rule is the area, not the rectangle, which is why a sloping line is caught too:
     for two rounds it was not, and such a bed showed a green *bed traced* pill on a shape the
     server refuses.

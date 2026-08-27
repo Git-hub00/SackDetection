@@ -1235,57 +1235,137 @@ class TestTheCardAndTheTracerDoNotSayTheSameWords:
         words = re.findall(r"[a-z]+", text.lower())
         return {" ".join(words[i : i + size]) for i in range(len(words) - size + 1)}
 
-    @classmethod
-    def _card_notes(cls) -> list[str]:
-        """Every run of operator-facing prose on the camera page — wherever it is written.
+    #: The camera page's root component. Everything it transitively renders is in scope; the
+    #: set is COMPUTED, not listed — see `_page_sources`.
+    #:
+    #: A hand-written list was the whole approach for three rounds and was an outside every
+    #: time: round 1 of the SAC-122 review found `CameraBanners` missing, and round 2 found
+    #: `LoadDialogs` missing from the list that round 1 produced. A list a reviewer can find a
+    #: hole in is the same defect as the `<Note>`-only extraction it replaced. So the scope is
+    #: now the import closure of this file, which has no outside a React page can reach: a
+    #: component renders only if it is imported, so following the imports reaches every
+    #: component the operator sees. `BedTracer.tsx` is excluded — it is the OTHER side of the
+    #: comparison, and reading it here would make the two sides collide trivially.
+    PAGE_ROOT = ("pages", "CameraDetail.tsx")
+    EXCLUDE_FROM_PAGE = frozenset({"BedTracer.tsx"})
 
-        **Not "the text inside `<Note>` tags", which is what this was for two rounds.** That
-        extraction had an outside, and every escape found since has simply been a way of
-        standing in it:
+    #: Inline formatting tags, removed so that emphasis inside a sentence does not split it.
+    #:
+    #: This closed the escape round 1 of the SAC-122 review found, and that escape was already
+    #: LIVE rather than hypothetical: `CameraDetail.tsx` ships
+    #: `A green <b>+1</b> marks each sack as it is counted.`, and with the tags left in, the
+    #: sentence arrives as three JSX text runs of 8, 2 and 31 characters — none of them a
+    #: sentence, all of them under the floor, the whole sentence invisible. Bolding the middle
+    #: of any sentence was therefore a way to hide it.
+    INLINE_TAG = re.compile(r"</?(?:b|i|em|strong|code|small|u|sub|sup)\s*>", re.I)
 
-            `<Note>{"…"}</Note>`     a double-quoted literal — `LITERAL` matched three forms
-                                     and the extraction produced nothing for the fourth
-            `<Note tone="alarm">`    a single prop — the tag regex required no attributes
-            `const S = '…'` + `{S}`  the sentence declared one line away and referenced
-            `<p className="sub">`    the sentence in a sibling element on the same card
-
-        Each of them rendered a tracer sentence verbatim an inch above the tracer with all 414
-        frontend tests green, because a note the extractor cannot see is also not in the count
-        that is supposed to catch a missing note. The tracer side reached the same conclusion
-        one commit earlier and its comment states it: reading the file entire is the only
-        version with no outside to escape to. This is that, for the page.
-
-        Two sources, because prose reaches a React page two ways: as a string literal (any
-        quote style) and as JSX text between tags. Comments are stripped first — they quote
-        these sentences on purpose. Runs holding `=`, `;`, `{` or `}` are code that happened to
-        sit between a `>` and a `<`; eight words plus sentence punctuation is what separates a
-        sentence from a label.
+    #: Ordinary English function words — the thing that actually separates a sentence from a
+    #: list of utility classes.
+    #:
+    #: **This replaced a rule that was a REGRESSION, caught by review before it merged.** The
+    #: rule before it required eight "plain" words matching `[A-Za-z][a-z']*[punct]*`, on the
+    #: reasoning that a Tailwind class string is hyphenated and numbered while a sentence is
+    #: not. Two things were wrong with that. Prose is hyphenated too —
+    #: `Retrace it around the truck-bed, not the frame-band.` has six plain words out of nine
+    #: and was DROPPED, while the n-gram comparison below splits on `[a-z]+` and so still sees
+    #: the shared run. And it let through what it was written to exclude:
+    #: `relative flex hidden block truncate italic underline uppercase sticky visible` is ten
+    #: plain words. The rule before THAT — eight words plus one of `.`, `:` or an em dash —
+    #: excluded both, and was replaced because a sentence can end in `!`, `?` or nothing.
+    #:
+    #: Function words are the discriminator that holds in every direction: English prose is
+    #: held together by them and a list of class names contains none — but only when they are
+    #: counted as WHOLE space-separated tokens. Round 2 of the review found that counting them
+    #: as regex fragments let a Tailwind gradient through: `from-blue-500 … to-pink-500` yields
+    #: the fragments `from` and `to`, two function words, and passed. `_prose` therefore counts
+    #: a function word only where the whole token is one — `from-blue-500` is not the token
+    #: `from` — so the gradient scores zero while `it around the truck-bed` still scores three.
+    FUNCTION_WORDS = frozenset(
         """
-        src = (
-            Path(__file__).resolve().parents[2] / "frontend" / "src" / "pages" / "CameraDetail.tsx"
-        ).read_text()
-        body = re.sub(r"/\*.*?\*/", " ", src, flags=re.S)
-        body = re.sub(r"//[^\n]*", " ", body)
+        a an the this that these those it its is are was were be been being has have had
+        and or but not no nor of to for with without on in into at from by as so if when
+        while until after before because rather than then there their them they you your
+        we our will would can cannot could should must may might do does did done
+        any every each both either neither some most more less least only also still
+        about above below over under again once here what which who whose why how
+        """.split()
+    )
 
-        def prose(text: str) -> str | None:
-            if re.search(r"[=;{}]", text):
-                return None
-            text = re.sub(r"\s+", " ", text).strip()
-            if len(re.findall(r"[a-z]{2,}", text)) >= 8 and re.search(r"[.:\u2014]", text):
-                return text
-            return None
+    #: An `import … from '<relative>'` specifier. Only relative specifiers are followed —
+    #: a bare `'react'` is a package, not a file in this tree.
+    IMPORT_FROM = re.compile(r"""import[^;]*?from\s+['"](\.[^'"]+)['"]""", re.S)
 
-        out = []
+    @classmethod
+    def _frontend_root(cls) -> Path:
+        return Path(__file__).resolve().parents[2] / "frontend" / "src"
+
+    @classmethod
+    def _resolve_import(cls, importer: Path, spec: str) -> Path | None:
+        base = (importer.parent / spec).resolve()
+        for ext in (".tsx", ".ts"):
+            if base.with_suffix(ext).exists():
+                return base.with_suffix(ext)
+            if (base / f"index{ext}").exists():
+                return base / f"index{ext}"
+        return None
+
+    @classmethod
+    def _page_sources(cls) -> list[Path]:
+        """Every component/page file the camera page transitively renders, `BedTracer` aside.
+
+        The import closure of `CameraDetail.tsx`, restricted to `components/` and `pages/`
+        because those are where operator prose lives — an imported hook or api client renders
+        nothing. This is the scope that has no outside: adding a component to the page means
+        importing it, which puts it here. The two holes review found — `CameraBanners`,
+        `LoadDialogs` — are both in the closure and neither had to be named.
+        """
+        root = cls._frontend_root()
+        seen: set[Path] = set()
+        stack = [(root / cls.PAGE_ROOT[0] / cls.PAGE_ROOT[1]).resolve()]
+        while stack:
+            current = stack.pop()
+            if current in seen or not current.exists():
+                continue
+            seen.add(current)
+            for spec in cls.IMPORT_FROM.findall(current.read_text()):
+                resolved = cls._resolve_import(current, spec)
+                if resolved is not None:
+                    stack.append(resolved)
+        return sorted(
+            path
+            for path in seen
+            if ("/components/" in str(path) or "/pages/" in str(path))
+            and path.name not in cls.EXCLUDE_FROM_PAGE
+        )
+
+    @classmethod
+    def _stripped(cls, src: str) -> str:
+        """Comments out, inline formatting tags out. Both sides of the gate use this."""
+        body = re.sub(r"/\*.*?\*/", " ", src, flags=re.S)  # block comments quote the sentences
+        body = re.sub(r"//[^\n]*", " ", body)  # and so do line comments, on purpose
+        return cls.INLINE_TAG.sub("", body)
+
+    @classmethod
+    def _merged_literals(cls, body: str) -> list[str]:
+        """Quoted literals, with ADJACENT ones joined the way the bundler will join them.
+
+        The tracer side has done this since round 2, because its sentences are written as
+        fragments across several lines and matching each fragment separately swept up the code
+        between them. The card side did NOT, for four rounds, and round 1 of the SAC-122 review
+        found that gap: a tracer sentence written as `'…' + '…' + '…'` on the page arrived as
+        three five-word fragments, each below every floor, and the gate stayed green. One
+        helper now, used by both, so the two sides cannot drift apart again.
+        """
+        merged: list[list[object]] = []
         for match in cls.LITERAL.finditer(body):
-            literal = next(group for group in match.groups() if group is not None)
-            found = prose(re.sub(r"\$\{[^}]*\}", " ", literal))
-            if found:
-                out.append(found)
-        for match in re.finditer(r">([^<>{}]{40,})<", body):
-            found = prose(match.group(1))
-            if found:
-                out.append(found)
-        return out
+            text = next(group for group in match.groups() if group is not None)
+            gap = body[int(merged[-1][1]) : match.start()] if merged else None
+            if gap is not None and re.fullmatch(r"[\s+]*", gap):
+                merged[-1][1] = match.end()
+                merged[-1][2] = str(merged[-1][2]) + text
+            else:
+                merged.append([match.start(), match.end(), text])
+        return [str(text) for _, _, text in merged]
 
     #: A quoted literal in any of TypeScript's three forms, tolerating escapes.
     #:
@@ -1297,80 +1377,223 @@ class TestTheCardAndTheTracerDoNotSayTheSameWords:
     LITERAL = re.compile(r"'((?:[^'\\]|\\.)*)'" r'|"((?:[^"\\]|\\.)*)"' r"|`((?:[^`\\]|\\.)*)`")
 
     @classmethod
+    def _card_notes(cls) -> list[str]:
+        """Every run of operator-facing prose on the camera page — wherever it is written.
+
+        **Not "the text inside `<Note>` tags", which is what this was for two rounds.** That
+        extraction had an outside, and every escape found since has simply been a way of
+        standing in it. Thirteen have been found and closed, each by mutation — writing the
+        escaping sentence, watching the gate stay green, then tightening until it goes red.
+        The list is here rather than in prose elsewhere so that the count has one home:
+
+             1  `<Note>'…'</Note>`         a single-quoted literal
+             2  `<Note>{"…"}</Note>`      a double-quoted one — `LITERAL` matched three forms
+                                          and produced nothing for the fourth
+             3  `<Note>{`…`}</Note>`      a template literal
+             4  `<Note tone="alarm">`     a single prop — the tag regex required no attributes
+             5  a sentence outside the source slice this extractor used to read
+             6  `const S = '…'` + `{S}`   declared one line away and referenced
+             7  `<p className="sub">`     a sibling element on the same card, not a `<Note>`
+             8  plain inline text between two tags
+             9  `…bed; two edges cross.`  a semicolon, discarded as if it were code
+            10  `…nothing fits between`   ending in `!`, `?` or nothing at all
+            11  `'Trace …' + 'the part '` adjacent fragments, each below every floor
+            12  `A green <b>+1</b> marks` emphasis splitting one sentence into three runs
+            13  a sentence in `CameraBanners`, a sibling the page renders — the list of files
+                read did not include it
+            14  a sentence in `LoadDialogs`, a sibling the round-1 fix STILL did not list —
+                which is why the list is now computed rather than written
+            15  `from-blue-500 … to-pink-500` a Tailwind gradient, admitted when function words
+                were counted as regex fragments rather than whole tokens
+
+        Nine through fifteen were found by independent review after the author had called the
+        gate closed — twice. Eleven through fourteen were live holes rather than constructions:
+        number twelve is a sentence this page ships today, and fourteen is the escape that ended
+        the hand-written list.
+
+        Two sources per file, because prose reaches a React page two ways: as a string literal
+        (any quote style, adjacent ones joined) and as JSX text between tags. Comments are
+        stripped first — they quote these sentences on purpose — and so are inline formatting
+        tags, so `<b>` cannot break a sentence into pieces below the floor.
+
+        What separates a sentence from a label is `FUNCTION_WORDS`, counted as whole tokens.
+        Every rule before it — punctuation, then hyphens, then fragment-counted function words
+        — was an escape in its own right; that constant's own comment carries the history.
+        """
+        out = []
+        for source in cls._page_sources():
+            out.extend(cls._prose_in(source.read_text()))
+        return out
+
+    @classmethod
+    def _prose_in(cls, src: str) -> list[str]:
+        """Both ways prose reaches a React file: string literals, and JSX text between tags."""
+        body = cls._stripped(src)
+        found = []
+        for literal in cls._merged_literals(body):
+            got = cls._prose(re.sub(r"\$\{[^}]*\}", " ", literal))
+            if got:
+                found.append(got)
+        # Floor of twelve characters, not forty. Forty was itself an escape: three runs of
+        # 8, 2 and 31 characters is what `A green <b>+1</b> marks each sack as it is counted.`
+        # used to arrive as. With the tags stripped the sentence rejoins, and the floor now
+        # only skips punctuation between tags — the word count does the work.
+        for match in re.finditer(r">([^<>{}]{12,})<", body):
+            got = cls._prose(match.group(1))
+            if got:
+                found.append(got)
+        return found
+
+    @classmethod
+    def _prose(cls, text: str) -> str | None:
+        """A run of operator-facing prose, or None if this is code or a label.
+
+        Three tests, and each one is here because something got past its absence:
+
+        * no `=`, `{` or `}` — code that happened to sit between a `>` and a `<`. `;` used to
+          be in this set and was removed: a semicolon is ordinary English, and a sentence
+          carrying one was thrown away as if it were a statement.
+        * eight lowercase words, so a two-word label is not a sentence.
+        * two distinct `FUNCTION_WORDS`, as WHOLE tokens, so a list of utility classes is not a
+          sentence either. This replaced a punctuation test, then a hyphen test, then a
+          fragment-counted version of itself — all three were escapes, see `FUNCTION_WORDS`.
+        """
+        return cls._prose_with_floor(text, 8)
+
+    @classmethod
+    def _prose_with_floor(cls, text: str, min_words: int) -> str | None:
+        """The shared prose test, at a caller-chosen word floor. Both surfaces use it.
+
+        Splitting this out is finding B of round 2: the tracer side had its OWN test — five
+        words plus one of `.`, `:`, em dash — and so still had the punctuation escape the card
+        side had just lost. A `?`-ending or unpunctuated tracer sentence dropped out of the
+        comparison, and a card sentence echoing it went uncaught. One test now, one floor
+        argument, so the two surfaces cannot disagree about what a sentence is.
+        """
+        if re.search(r"[={}]", text):
+            return None
+        text = re.sub(r"\s+", " ", text).strip()
+        if len(re.findall(r"[a-z]{2,}", text.lower())) < min_words:
+            return None
+        # Function words as WHOLE tokens, not regex fragments — see FUNCTION_WORDS. A className
+        # fragment like `from-blue-500` is not the token `from`, so it does not count.
+        tokens = [word.strip(".,:;!?—()'\"").lower() for word in text.split()]
+        if len({token for token in tokens if token in cls.FUNCTION_WORDS}) < 2:
+            return None
+        return text
+
+    @classmethod
     def _tracer_sentences(cls) -> list[str]:
         """Every operator-facing sentence `tracingProblem` can return.
 
+        The WHOLE module, not a slice of it. The slice version read only what lay between
+        `tracingProblem` and `pathFor`, and a sentence declared as a `const` a line above
+        `tracingProblem` was simply invisible: the gate never compared it against anything, and
+        pinning the sentence COUNT did not help, because the escaped sentence was not in the
+        count either. A mutant doing exactly that survived.
+
         The sentences are written as adjacent literals joined by `+` across several lines, so
-        adjacent literals are CONCATENATED here the way the bundler will join them — an earlier
-        version of this extractor matched each fragment separately and swept up the code
-        between them, which turned the gate below into a comparison of source text and let
-        "so there is no one region it marks out" sit on both surfaces undetected.
+        `_merged_literals` joins them the way the bundler will — an earlier version matched
+        each fragment separately and swept up the code between them, which turned the gate
+        below into a comparison of source text and let "so there is no one region it marks out"
+        sit on both surfaces undetected. That helper is now shared with the card side, which
+        went four rounds without it and had the same hole as a result.
+
+        The floor is FIVE words here against eight on the card side, and deliberately: these
+        are the sentences that must not be borrowed, so the extraction of them is the more
+        generous of the two. The DISCRIMINATOR is the same as the card side's \u2014 function words,
+        not punctuation \u2014 after round 2 found the old punctuation test here was the card side's
+        escape 10 left open on this surface.
         """
-        src = (
-            Path(__file__).resolve().parents[2]
-            / "frontend"
-            / "src"
-            / "components"
-            / "BedTracer.tsx"
-        ).read_text()
-        # The WHOLE module, not a slice of it. The slice version read only what lay between
-        # `tracingProblem` and `pathFor`, and a sentence declared as a `const` a line above
-        # `tracingProblem` was simply invisible: the gate never compared it against anything,
-        # and pinning the sentence COUNT did not help, because the escaped sentence was not in
-        # the count either. A mutant doing exactly that survived. Reading the file entire is
-        # the only version with no outside to escape to — and it is also more honest about the
-        # gate's subject, which is every sentence this component shows an operator, not only
-        # its refusals.
-        body = re.sub(r"/\*.*?\*/", " ", src, flags=re.S)  # block comments quote the sentences
-        body = re.sub(r"//[^\n]*", " ", body)  # and so do line comments, on purpose
-        merged: list[list[object]] = []
-        for match in cls.LITERAL.finditer(body):
-            text = next(group for group in match.groups() if group is not None)
-            gap = body[int(merged[-1][1]) : match.start()] if merged else None
-            if gap is not None and re.fullmatch(r"[\s+]*", gap):
-                merged[-1][1] = match.end()
-                merged[-1][2] = str(merged[-1][2]) + text
-            else:
-                merged.append([match.start(), match.end(), text])
+        root = cls._frontend_root()
+        body = cls._stripped((root / "components" / "BedTracer.tsx").read_text())
         sentences = []
-        for _, _, raw in merged:
-            text = re.sub(r"\s+", " ", re.sub(r"\$\{[^}]*\}", " ", str(raw))).strip()
-            # Prose, not an identifier or a two-word label: five words and some punctuation.
-            if len(re.findall(r"[a-z]{2,}", text)) >= 5 and re.search(r"[.:\u2014]", text):
+        for raw in cls._merged_literals(body):
+            text = cls._prose_with_floor(re.sub(r"\$\{[^}]*\}", " ", raw), 5)
+            if text is not None:
                 sentences.append(text)
         return sentences
 
     def test_both_surfaces_were_actually_found(self) -> None:
         """Without this, a renamed component turns the test below into a test of nothing."""
+        sources = self._page_sources()
+        names = {path.name for path in sources}
+        # The import walk actually followed nested renders, not just `CameraDetail`'s own
+        # imports. `LoadDialogs` is reached only THROUGH `LoadActions` — it is the file round 2
+        # found missing from the hand-written list — so requiring it here is what proves the
+        # closure is transitive rather than one level deep. If this fails, the walk broke and
+        # every count below is measuring less than the page.
+        assert "CameraDetail.tsx" in names, names
+        assert "LoadActions.tsx" in names and "LoadDialogs.tsx" in names, sorted(names)
+        assert len(sources) >= 10, sorted(names)
+
         cards, tracer = self._card_notes(), self._tracer_sentences()
-        # EXACT counts, not floors. A floor passes while a sentence sits outside the source
-        # slice this extractor reads: declare one as a `const` above `tracingProblem` and it is
-        # invisible here, the gate never compares it against anything, and `>= 8` is still
-        # satisfied. Exact numbers make adding or moving a sentence fail loudly, which is the
-        # right trade for a gate whose whole job is to notice wording.
-        # Eight: the five tracing states plus three other notes on the page (not connected,
-        # and two about starting a load). They are in scope on purpose — any note on THIS page
-        # sits within an inch of the tracer, and the stutter this gate is for does not care
-        # which card a sentence was written into.
-        # Fourteen runs of prose on the page: the five tracing notes, the three other notes,
-        # and six shorter sentences elsewhere on it (the pill subtitles and the start/finish
-        # buttons' explanations). All of them are within an inch of the tracer and none of them
-        # may borrow its words, which is why the extraction no longer stops at `<Note>`.
-        assert len(cards) == 14, f"{len(cards)} prose runs, expected 14 — did one move or arrive?"
-        assert len(tracer) == 11, (
-            f"{len(tracer)} tracer sentences, expected 11 — the eight refusals plus the three "
-            "instructions. A new one is fine; update this number so the change is deliberate"
+        # EXACT counts, not floors — but now over a COMPUTED closure, which changes what the
+        # exact number is guarding. A floor used to be unsafe because a sentence could sit in a
+        # file the extractor did not read; the closure has no such outside, so the number's job
+        # is narrower: notice when a sentence is added to or moved within the rendered page.
+        # It is still exact because that is cheap and catches a silent drop. Per file, measured:
+        #
+        #   CameraDetail.tsx   15   5 toasts, 1 page subtitle, 5 tracing-state notes, and 4
+        #                           other notes (the "+1" legend, the finish-button note, the
+        #                           not-connected refusal, the auto-start note)
+        #   LoadDialogs.tsx     3   what starting and finishing a load will do
+        #   SetupDialogs.tsx    2   naming a camera; what removing one keeps
+        #   Caveats.tsx         1   sacks already on the truck when the load started
+        #   TodayHere.tsx       1   no earlier days to compare with
+        #
+        # Everything past `CameraDetail` is in scope because it RENDERS on this page, within an
+        # inch of the tracer, and a stutter does not care which file a sentence lives in.
+        assert len(cards) == 22, f"{len(cards)} prose runs, expected 22 — did one move or arrive?"
+        assert len(tracer) == 12, (
+            f"{len(tracer)} tracer sentences, expected 12. A new one is fine; update this number "
+            "so the change is deliberate"
         )
-        # Whole sentences on both sides, not fragments: the check below compares word runs, and
-        # a stray five-word fragment cannot carry a four-word run that means anything. The floor
-        # is the extractor's own — eight words of prose — so this asserts the property rather
-        # than restating the constant, and cannot drift away from it.
+        # Whole sentences, not fragments: they begin with a capital. The old version also
+        # required them to END in a full stop, and that was finding B of round 2 — the tracer's
+        # live image label "Live picture from …, to trace the truck bed on" ends in no
+        # punctuation, and asserting otherwise here would have re-imposed the exact filter the
+        # fix removed. So only the opening is checked.
         assert all(sentence[0].isupper() for sentence in tracer), tracer
-        assert all(sentence.rstrip().endswith(".") for sentence in tracer), tracer
         # One landmark from each surface, so a renamed component fails here rather than
         # silently reducing the gate to comparing two empty lists.
         assert any("counted against a bed" in note for note in cards), cards
         assert any("Retrace" in sentence for sentence in tracer), tracer
+
+    #: The escapes that were closed by editing `_prose` rather than the extraction, each with
+    #: what it must be judged. Fifteen escapes are listed in `_card_notes`; these are the ones
+    #: this predicate decides, and they are pinned here so that the next person tightening it
+    #: cannot reopen one without a named failure. Mutation found every one of them; this is
+    #: what keeps them shut.
+    PROSE_CASES: tuple[tuple[bool, str], ...] = (
+        # A semicolon is English. The rule used to treat it as a statement separator.
+        (True, "Retrace it around the truck bed; the outline you drew is not one."),
+        # A sentence can end in nothing at all, or in a question mark.
+        (True, "Trace the bed around the truck bed itself and nothing more of the picture"),
+        (True, "Did you trace the watched part first, the part of the picture this camera sees?"),
+        # Prose is hyphenated too, and the rule that replaced the punctuation test dropped
+        # this one — a REGRESSION, caught by review before it merged.
+        (True, "Retrace it around the truck-bed, not the frame-band."),
+        # What the hyphen rule was written to exclude, and did not: all plain words, no
+        # punctuation, no function words. `FUNCTION_WORDS` is what actually rejects it.
+        (False, "relative flex hidden block truncate italic underline uppercase sticky visible"),
+        # Still code, still not prose.
+        (False, "const tracingPill = TRACING_PILL[state] ?? TRACING_PILL.none"),
+        # Still a label rather than a sentence: under eight words.
+        (False, "Retrace the truck bed"),
+    )
+
+    def test_the_rules_that_decide_what_counts_as_a_sentence_are_each_pinned(self) -> None:
+        """Each escape this predicate has had, as a case it must now judge correctly.
+
+        Three successive versions of `_prose` were each an escape: `[=;{}]` threw away a
+        semicolon, the punctuation requirement threw away a sentence with no full stop, and the
+        hyphen requirement that replaced it threw away `truck-bed`. Every one of the three was
+        found by someone writing the escaping sentence onto the page and watching the gate stay
+        green. This asserts the same thing without needing the page.
+        """
+        for expected, text in self.PROSE_CASES:
+            assert (self._prose(text) is not None) is expected, text
 
     def test_no_four_word_run_appears_on_both(self) -> None:
         shared: set[str] = set()

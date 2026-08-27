@@ -22,8 +22,34 @@ BBox = tuple[float, float, float, float]
 #: see on a 100x100 canvas is many orders of magnitude above this, so it excludes nothing real.
 AREA_THAT_IS_NO_AREA = 1e-9
 
-#: Slack for "this point lies on that segment". Segment ends are compared after an exact
-#: collinearity test, so this only absorbs the rounding in the comparison itself.
+#: Slack for "this point lies on that segment", applied to the span comparison in
+#: `_on_segment`.
+#:
+#: This comment once said the collinearity test above was EXACT. `_turn` is a difference of two
+#: products of floats: for genuinely collinear triples it is exactly 0 on the INTEGER grid
+#: (measured: 100%), but on the 4-decimal grid `BedTracer` produces (`toFixed(4)`) a large
+#: share land within ~1e-16 of 0 instead of on it. The exact fraction is not quoted because it
+#: is sampling-dependent — different ways of drawing "a genuinely collinear 4-dp triple" gave
+#: anything from an eighth to over half in review, and no single number is meaningful — but the
+#: qualitative fact is stable and is the point: on canvas coordinates, exact-0 is common but far
+#: from universal, so `d == 0` cannot be relied on to catch every true collinearity. The claim
+#: was false; it survived because the tests use 1-decimal coordinates, where exact-0 is more
+#: frequent still.
+#:
+#: So `d == 0` catches only the exactly-representable collinear cases, and everything a whisker
+#: off — including most true collinearities at canvas precision — is judged NOT collinear and
+#: falls through to the crossing branch, which needs a genuine sign change. A bare touch a
+#: whisker off the line is therefore NOT reported as meeting itself. That is the conservative
+#: direction, and it is what a fuzz confirms: over 300k 4-dp polygons against exact-`Fraction`
+#: ground truth, zero were wrongly REFUSED. Some ARE wrongly accepted — a couple of hundred in
+#: that run — but every one is a bare touch, a vertex landing on a non-adjacent edge, and a bare
+#: touch does not cancel the shoelace: its measured area equals its true area, so the coverage
+#: figure the caller reads is still right. The escapes that WOULD matter — a genuine crossing,
+#: whose lobes cancel the shoelace — are the ones that need corners within ~1e-9 of a line to
+#: slip past `d == 0`, and `toFixed(4)` cannot produce those. So the guard misses only the
+#: harmless case, which is why zero shapes are wrongly refused and the fuzz finds no crossing
+#: among the escapes. `_TOUCHING` is the slack on the span comparison in `_on_segment`, not on
+#: the `d == 0` test.
 _TOUCHING = 1e-12
 
 

@@ -119,8 +119,18 @@ const turn = (a: Point, b: Point, c: Point): number =>
   (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
 
 /**
- * Slack for "this point lies on that segment". The collinearity test above it is exact, so
- * this only absorbs the rounding in the comparison itself. The server's `_TOUCHING`.
+ * Slack for "this point lies on that segment", applied to the span comparison in `onSegment`.
+ * The server's `_TOUCHING`, and it is on the span test, NOT on `d === 0`.
+ *
+ * `turn` is a difference of two products of floats. It is exactly 0 for collinear triples on
+ * the integer grid, but on the 4-decimal grid this component produces — see `toFixed(4)` in
+ * `pointFor` — a large share land within ~1e-16 of 0 instead. The fraction is sampling-
+ * dependent (review measured anything from an eighth to over half) so no number is quoted; the
+ * stable fact is that exact-0 is common but not universal at canvas precision. So `d === 0`
+ * catches only the exactly-representable collinear cases; anything a whisker off reads as not
+ * collinear and needs a real sign change to count as a crossing. The effect is to refuse fewer
+ * shapes rather than more — a bare touch a whisker off the line is not flagged — matching the
+ * server, whose comment on `_TOUCHING` carries the same caveat.
  */
 const TOUCHING = 1e-12
 
