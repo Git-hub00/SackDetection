@@ -1,6 +1,6 @@
 # HANDOVER — AI-Based Sack Detection
 
-> **Last updated: 2026-08-27 13:00 IST** · maintained by the Claude agent currently working this repo.
+> **Last updated: 2026-08-27 13:10 IST** · maintained by the Claude agent currently working this repo.
 > This file is refreshed continuously (≈ every 15 min and on every state change) and pushed to `main`.
 > If you are a **new Claude account picking this up because the previous session ran out of tokens**,
 > this is your entry point. Read it top to bottom, then read the sources it names, then continue
@@ -101,6 +101,11 @@ than one camera in one loading area and also the model wanna detect and count as
 - Detection and counting **unchanged** — proven **byte-identical** to the pre-SAC-80 baseline
   `f54c440` on every review round (12 fixed images through the real ONNX detector + 20 real
   `CameraPipeline` runs).
+- **Mixed camera kinds in one area work.** A camera's `kind` is `RTSP` (CCTV, or an ingest URL) or
+  `IPWEBCAM` (an **Android phone running the free "IP Webcam" app**). Both `kind` and `area_id` are
+  per-camera columns, so a CCTV camera and a phone can point at the SAME loading area, each with its
+  own traced bed. The Add-Camera dialog (`SetupDialogs.tsx`) has the kind selector with phone-specific
+  help. Schema: `CameraKindName = Literal["RTSP","IPWEBCAM"]` in `app/schemas/api.py`.
 
 Everything before SAC-80 (the whole platform, dashboard, upload pipeline, multi-camera reconciliation
 SAC-117, training pipeline, etc.) is also done and merged — see Jira and `GATES.md` history.
@@ -129,24 +134,18 @@ SAC-117, training pipeline, etc.) is also done and merged — see Jira and `GATE
 
 ---
 
-## 6. WHAT IS IN FLIGHT RIGHT NOW (this is the active task)
+## 6. WHAT WAS JUST FINISHED (no dev task is currently in flight)
 
-**Ticket: SAC-122** — the nine follow-up findings that round 9 of the SAC-80 review raised (all
-gate-strength or record-accuracy; **no product code changes** — application files change only
-comments/docstrings). **PR #48**, branch `claude/project-flow-review-sp8opa`, base `main`.
+**Ticket: SAC-122 — MERGED to `main` as `ca725cc`** (PR #48, squash), **Done** in Jira. It was the
+nine follow-up findings from round 9 of the SAC-80 review — all gate-strength or record-accuracy,
+**no product code changed** (application files were comment/docstring-only, proven by AST equality).
+It went through **three independent adversarial review rounds** (round 1 DO-NOT-MERGE: my stutter
+"fix" was itself a regression; round 2 DO-NOT-MERGE: a missed component + a wrong mypy count; round 3
+MERGE with one LOW comment nit, fixed before merge). A 300k-polygon fuzz confirmed **no product
+defect**. The working branch has been reset to `main` (`ca725cc`); the tree is clean.
 
-**Current branch tip: `13543e4`.** Three commits on top of `568453a`:
-- `3c0d393` — first cut of the SAC-122 fixes.
-- `4c16edb` — round-1 review fixes (my stutter "fix" was itself a regression; four records still wrong).
-- `13543e4` — round-2 review fixes (compute the page's render scope instead of hand-listing it; mypy
-  count was measured with the wrong binary; etc.).
-
-**Review status:** independent review **round 3 is running** as of this update; its verdict is not
-yet in. The full backend suite on `13543e4` is clean (2,941 passed; the 10 pre-existing failures
-only, verified by name against `f54c440`). Rounds 1 and 2 both returned DO-NOT-MERGE with **no
-product defect** — only gate holes and record errors, each fixed. The pattern: the stutter gate kept
-having new escapes; it is now structural (import-closure scope + whole-token function-word
-discriminator) rather than a growing list of special cases.
+**There is no active development task right now.** The next work is whatever the owner asks for. If
+they ask nothing new, the open items are the optional follow-ups in §10 and SAC-121 (§9).
 
 **The ten SAC-122 findings and their state (all fixed unless noted):**
 1. Two more stutter-gate escapes (`;`, non-`.` terminators) — closed; then 3 more found by review
@@ -166,29 +165,30 @@ discriminator) rather than a growing list of special cases.
    8/6 was a stale local mypy 1.19.** ruff format = 4 files, unchanged from base.
 10. minor: `ops/first-camera.md` "1920x11" → 1920x10.8 px — corrected.
 
+**All ten are shipped.** The commits: `3c0d393`, `4c16edb`, `13543e4`, `3c4cea3` — squashed into
+`ca725cc` on `main`.
+
 ---
 
 ## 7. WHERE TO RESUME  ← START HERE after reading the sources
 
-**If review round 3 (or later) came back clean (VERDICT: MERGE):**
-1. Confirm gates on the branch tip (see §8).
-2. Squash-merge **PR #48** into `main` (owner has standing merge authorization).
-3. Restart the branch from the new `main` if you do further follow-up work
-   (`git fetch origin main && git checkout -B claude/project-flow-review-sp8opa origin/main`).
-4. Update **Jira SAC-122** with the merge commit and close it.
-5. Update **Confluence 170721281** to record the SAC-122 merge.
-6. Leave **SAC-121 open and unfixed** — see §9.
+**SAC-122 is merged; there is no dev task mid-flight.** So resuming means:
+1. **Confirm the state**: `git fetch origin main` — the tip should be `ca725cc` or later. Read the
+   newest Jira comments on SAC-122/SAC-121 and the top of `GATES.md` in case the owner or a later
+   session moved things after this file was written.
+2. **Wait for / take the owner's next request.** Whatever they ask, follow the workflow below.
+3. If they ask for a **new feature or fix**: branch off `main`
+   (`git checkout -B claude/project-flow-review-sp8opa origin/main`), do TDD, keep changes scoped,
+   run every gate in §8, open a PR whose body mirrors the template, get an **independent adversarial
+   review** (never self-approve), fold findings with **reproduce → fix → mutation-prove → re-review**,
+   and squash-merge only when a round comes back clean.
+4. **SAC-121** is the one known open item (§9) — but it is operator-facing wording; do it only if the
+   owner asks, and as its own change.
 
-**If review came back DO-NOT-MERGE:**
-1. Read the findings. For each: reproduce it yourself, fix it, and **prove the fix by mutation**
-   (write the escaping input, watch the gate go red before and green after — or vice-versa).
-2. Keep application code **comment-only** (verify: Python AST identical with docstrings blanked; TS
-   diff touches no non-comment line — see §8 for the exact check).
-3. Re-run all gates (§8). Commit (trailer!), push, and **re-review** (spawn a fresh adversarial
-   subagent). Repeat until clean. Do **not** self-approve.
-
-**If you cannot tell the review's verdict:** re-run an independent review round yourself before doing
-anything else.
+**The general loop for any review that returns DO-NOT-MERGE:** reproduce each finding, fix it, prove
+the fix by mutation (write the escaping input, watch the gate flip), keep application code minimal
+(and prove "comment-only" when you claim it), re-run all gates, commit with the trailer, push, and
+re-review with a fresh adversarial subagent. Repeat until clean.
 
 ---
 
@@ -261,11 +261,11 @@ worth flagging to the owner, not something to "fix" blindly.)
 
 ## 10. Pending checklist (keep this current)
 
-- [ ] SAC-122 / PR #48 — drive to clean independent review, then squash-merge to `main`.
-- [ ] After merge: update Jira SAC-122 (merge commit + close) and Confluence 170721281.
-- [ ] SAC-121 — remains open, unfixed, by design.
-- [ ] (Optional follow-ups surfaced by review) pin `mypy` in `pyproject`; ticket the "GitHub Actions
-      produces no signal" infra failure for the owner.
+- [x] SAC-122 / PR #48 — merged to `main` as `ca725cc`; Jira **Done**; Confluence 170721281 updated.
+- [ ] SAC-121 — remains open, unfixed, by design (do only if the owner asks; §9).
+- [ ] (Optional follow-ups surfaced by review) pin `mypy` in `pyproject` so its red count is stable;
+      ticket the "GitHub Actions produces no signal" infra failure for the owner.
+- [ ] No active dev task — awaiting the owner's next request.
 - [ ] Keep THIS file updated every ~15 min and on every state change; push to `main`.
 
 ---
