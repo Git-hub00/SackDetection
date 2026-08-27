@@ -1,6 +1,7 @@
 # HANDOVER — AI-Based Sack Detection
 
-> **Last updated: 2026-08-27 13:10 IST** · maintained by the Claude agent currently working this repo.
+> **Last updated: 2026-08-27 13:18 IST** · maintained by the Claude agent currently working this repo.
+> **Heartbeat 13:18 IST:** SAC-122 merged (`ca725cc`), tree clean, no dev task in flight — no change since 13:10.
 > This file is refreshed continuously (≈ every 15 min and on every state change) and pushed to `main`.
 > If you are a **new Claude account picking this up because the previous session ran out of tokens**,
 > this is your entry point. Read it top to bottom, then read the sources it names, then continue
