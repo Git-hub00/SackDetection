@@ -702,9 +702,61 @@ export const api = {
     >,
   ) =>
     request<Camera>(`/api/cameras/${id}`, { method: 'PUT', body: JSON.stringify(body) }),
+  /**
+   * Store this camera's traced bed and watched part (FS-103).
+   *
+   * Back, with a screen behind it. It was removed when the calibration screen was dropped —
+   * *"calibration is not something this UI shows at all"* — and the consequence was the
+   * defect SAC-80 is about: tracing a bed became a hand-written API call, so a camera in the
+   * field ended up holding the whole frame as its bed, which silences every explanation the
+   * product has for a count of zero.
+   *
+   * Coordinates are fractions of the frame, 0 to 1, never pixels. The server validates by
+   * converting to pixels against this camera's probed size and refuses a shape that would be
+   * degenerate — including a bed that covers the watched part, which is the one this endpoint
+   * used to accept.
+   *
+   * **The screen pre-empts SOME of those refusals, not all of them**, and the difference is
+   * which ones need the camera's pixel size. From the shapes alone it can see an outline that
+   * MEETS itself — crossing, touching, or doubling back onto another part of itself — too few
+   * corners, a shape enclosing no area, an upside-down band and the coverage rule, and it
+   * disables Save with the reason named for those. THREE need the probed frame size the screen
+   * does not have — a bed, a band or a watched part too small in PIXELS — and those arrive as
+   * the server's own sentence after the save, shown verbatim. Three rather than "exactly
+   * three": a fourth needs the frame size as well and takes a watched part AND a band both
+   * inside one pixel to reach, and its sentence is developer-facing.
+   *
+   * (There is no separate "bed drawn on a line"
+   * refusal — that IS `polygonArea(bed) <= AREA_THAT_IS_NO_AREA`, already named by "enclosing
+   * no area". Listing it twice was this branch's own doing, and the identical duplicate was
+   * corrected in `docs/TROUBLESHOOTING.md` one commit before this file.)
+   *
+   * The corrections this one comment has needed, kept because the list is the argument for
+   * reading it carefully: the first version claimed the screen caught everything; the second
+   * named two of the three; the third left out the enclosing-no-area refusals; the fourth said
+   * "crosses itself" for a rule widened to three causes and "a flat bed" for one that had
+   * stopped meaning axis-aligned; the fifth listed one rule twice; the sixth said "exactly
+   * three" of a count that is three only if you discount a fourth.
+   */
+  setCalibration: (
+    id: number,
+    body: {
+      loading_zone: [number, number][]
+      bed_band: { y1: number; y2: number }
+      fixed_bed_zone?: [number, number][] | null
+      // `ref_frame` is deliberately absent. The server's `CalibrationIn.ref_frame` is a BOOL
+      // defaulting to true, and this type declared it `string | null` — so a caller obeying
+      // the type would have been refused with a 422. Nothing here sends it; the field is
+      // omitted rather than declared wrongly.
+    },
+  ) =>
+    request<Camera>(`/api/cameras/${id}/calibration`, {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    }),
+
   // Removed with the screens that called them, rather than left as a suggestion that those
-  // screens exist: `setCalibration` (drawing a loading zone — calibration is not something this
-  // UI shows at all), `setRecording` (per-camera retention, superseded by the one site-wide
+  // screens exist: `setRecording` (per-camera retention, superseded by the one site-wide
   // "how long to keep recordings"), and `setAreaMode` (per-point AUTO/MANUAL, superseded by
   // the site-wide "how loads start"). The endpoints still exist server-side.
 

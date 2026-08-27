@@ -697,3 +697,41 @@ a.nav-item,a.btn,a.linklike{text-decoration:none}
    weight as .pill--short, because red is red and the queue must not soften a real red;
    a separate class so the source can be checked for which meaning it is claiming. */
 .pill--alarm{color:var(--danger);background:var(--danger-bg)}
+
+
+/* ============================================================
+   Tracing the truck bed on the camera's own picture (SAC-80).
+
+   The screen this product shipped without, and whose absence is
+   why a camera in the field holds the whole frame as its bed.
+   The overlay works in a 0-100 viewBox so nothing here has to
+   know the frame's pixel size — the stored value is a fraction
+   of the frame, and `preserveAspectRatio: none` makes the two
+   agree at whatever size the picture is rendered.
+   ============================================================ */
+.tracer-frame{
+  position:relative; width:100%; background:var(--ink-2, #111);
+  border-radius:var(--r2); overflow:hidden; line-height:0;
+}
+.tracer-frame img{ width:100%; height:auto; display:block }
+/* Absolute over the picture rather than a sibling: a click has to land on the same
+   rectangle the picture occupies, or every traced point is offset by the layout. */
+.tracer-svg{ position:absolute; inset:0; width:100%; height:100% }
+/* `crosshair` only while a shape is armed. A screen that always looks clickable and
+   only sometimes is teaches the operator that their clicks are unreliable. */
+.tracer-svg.drawing{ cursor:crosshair }
+
+/* The watched part and the bed are told apart by COLOUR AND DASH, not colour alone:
+   these two shapes decide whether the camera counts at all, and on a mill monitor in
+   daylight a hue difference is the first thing to go. */
+.zone-watched{ fill:rgba(90,140,255,0.14); stroke:#5a8cff; stroke-width:0.5; vector-effect:non-scaling-stroke }
+.zone-bed{ fill:rgba(255,196,90,0.20); stroke:#ffc45a; stroke-width:0.7; stroke-dasharray:3 2; vector-effect:non-scaling-stroke }
+.band-line{ stroke:#ff7a59; stroke-width:0.4; stroke-dasharray:2 2; vector-effect:non-scaling-stroke }
+/* The bed's counting BOX — what a sack actually has to be inside. Fainter than the bed
+   outline and un-filled, because on an ordinary rectangle it sits almost on top of it and
+   should read as confirmation rather than as a second shape; on a bed that is not a
+   rectangle the gap between the two IS the thing worth seeing. */
+.zone-bed-box{ fill:none; stroke:#ffc45a; stroke-width:0.35; stroke-opacity:0.55; stroke-dasharray:1 3; vector-effect:non-scaling-stroke }
+.pt{ stroke:#fff; stroke-width:0.25; vector-effect:non-scaling-stroke }
+.pt-watched{ fill:#5a8cff }
+.pt-bed{ fill:#ffc45a }

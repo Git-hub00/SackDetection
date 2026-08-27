@@ -144,6 +144,27 @@ class Calibration:
     #: None keeps the FS-306 behaviour, which stays the default because a derived
     #: zone follows a truck that parks slightly differently each time.
     fixed_bed_zone: list[tuple[float, float]] | None = None
+    #: The same two shapes AS THE OPERATOR DREW THEM — normalised 0–1 — kept beside the pixel
+    #: ones purely so `bed_covers_watched_share` can measure the numbers every other surface
+    #: measures. None on a hand-built `Calibration` that never went through `from_normalised`.
+    #:
+    #: **This exists because "a ratio of two areas is scale-free" is true and was not enough.**
+    #: The ratio is; the two guards ABOVE the division are not. `AREA_THAT_IS_NO_AREA` compares
+    #: an absolute area against a constant, and `polygon_meets_itself` is float arithmetic on
+    #: whatever coordinates it is handed. So one stored shape got three different answers:
+    #:
+    #:     [[2/3,2/3], [0.5,0.0], [1.0,0.5], [0.0,1.0]]   against an ordinary 0.3–0.7 bed
+    #:       normalised (the screen, and the write path)   meets itself: no    share 0.230
+    #:       pixels at 1920x1080 (the pipeline)            meets itself: YES   share None
+    #:       pixels at 1280x720                            meets itself: no    share 0.230
+    #:
+    #: An operator can save that through the ordinary screen today. The camera page then shows
+    #: a green pill while every load carries "the part of the picture this camera watches is not
+    #: a shape that can be measured" — and whether the note appears at all depends on the
+    #: camera's resolution, which no screen mentions. Measuring the drawn shapes makes the two
+    #: surfaces bit-identical by construction rather than by luck.
+    drawn_loading_zone: list[tuple[float, float]] | None = None
+    drawn_fixed_bed_zone: list[tuple[float, float]] | None = None
 
     @property
     def uses_fixed_bed(self) -> bool:
@@ -180,6 +201,12 @@ class Calibration:
             raise ValueError(f"frame size {width}x{height} cannot scale a calibration")
         return cls(
             loading_zone=[(x * width, y * height) for x, y in loading_zone],
+            # Kept unscaled, so the coverage figure is measured on what was drawn. See the
+            # field's own note for the three answers one shape gave before this.
+            drawn_loading_zone=[(float(x), float(y)) for x, y in loading_zone],
+            drawn_fixed_bed_zone=(
+                [(float(x), float(y)) for x, y in fixed_bed_zone] if fixed_bed_zone else None
+            ),
             bed_band=(bed_band[0] * height, bed_band[1] * height),
             bed_inset=bed_inset,
             fixed_bed_zone=(
@@ -226,6 +253,34 @@ class Calibration:
                 "coordinates but Calibration is in PIXELS — use "
                 "Calibration.from_normalised(..., width=..., height=...)"
             )
+
+    @property
+    def bed_covers_watched_share(self) -> float | None:
+        """What share of the watched area this run's traced bed covers, or None (SAC-80).
+
+        On the CALIBRATION rather than read back off the camera row, for the same reason
+        `uses_fixed_bed` is: the row can be edited while a load or an analysis is in flight,
+        and a coverage figure taken from a bed traced after the run started would describe a
+        different run.
+
+        **Measured on the shapes AS DRAWN, not on the pixel ones**, and the difference is a
+        disagreement an operator could see. A ratio of two areas is scale-free, so the third
+        line of this function is the same number either way — but the two GUARDS above it are
+        not: one compares an absolute area against a constant and the other is float arithmetic
+        on the coordinates it is given. One stored shape answered "fine" normalised, "not
+        measurable" at 1920x1080 and "fine" again at 1280x720. `drawn_loading_zone` records why
+        in full.
+
+        Falls back to the pixel shapes when there are no drawn ones — a `Calibration` built by
+        hand rather than through `from_normalised`, which in practice means a test double. That
+        keeps such callers exactly where they were; every camera the product builds goes through
+        `calibration_from_stored`, which goes through `from_normalised`.
+        """
+        from app.vision.calibration_store import bed_covers_the_watched_area
+
+        if self.drawn_loading_zone is not None:
+            return bed_covers_the_watched_area(self.drawn_fixed_bed_zone, self.drawn_loading_zone)
+        return bed_covers_the_watched_area(self.fixed_bed_zone, self.loading_zone)
 
     def contains(self, bbox: tuple[float, float, float, float]) -> bool:
         """Loading-zone membership uses the bbox bottom-center (ground plane)."""

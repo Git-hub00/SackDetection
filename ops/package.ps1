@@ -86,7 +86,7 @@ $RepoRoot  = (Resolve-Path (Join-Path $ScriptDir "..")).Path
 #
 # Directory prefixes. Order is fixed and asserted against ops/package.sh.
 $ExcludeDirs = @(
-    "training/"                  # 346.4 MB / 8,818 files. The whole point. Nothing under
+    "training/"                  # 346.1 MB / 8,817 files. The whole point. Nothing under
                                  # backend/app imports it; models/*.onnx is its output.
     "backend/tests/"             # the test suite runs in the repository, not on the VM
     "frontend/src/__tests__/"    # same

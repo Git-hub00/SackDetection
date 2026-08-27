@@ -1675,8 +1675,16 @@ class TestProvisionalFrameBandCounts:
             frames_with_sacks_thrown_away=result.frames_with_sacks_outside_zone,
             frames_with_truck_thrown_away=result.frames_with_vehicle_outside_zone,
             bed_traced=pipeline.calibration.uses_fixed_bed,
+            # SAC-80 round 5, off the same calibration and for the same reason as the line
+            # above: measured, so a run whose watched part stopped being usable changes the
+            # note here rather than describing a run that no longer happens.
+            watched_traced=len(pipeline.calibration.loading_zone) >= 3,
             camera_named=True,
             region_provisional=pipeline.uses_provisional_region,
+            # SAC-80. Measured off this run's own calibration, which has no bed at all here
+            # — so the share is None, case 7 cannot fire, and the guessed-strip note is what
+            # is left. Passing a literal would let case 7 take this load unnoticed.
+            bed_covers_watched=pipeline.calibration.bed_covers_watched_share,
         ).note()
         assert note is not None, "a guessed count must not be reported in silence"
         assert note["kind"] == NOTE_BED_GUESSED

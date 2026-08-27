@@ -105,6 +105,24 @@ export const hasCaveats = (load: SessionSummary): boolean =>
  * this the same camera says nothing at all, which reads as an ordinary measured count: the
  * failure the four above it exist to end, with the sign reversed.
  *
+ * `TRUCK_BED_COVERS_WATCHED_PART` is the sixth, added for SAC-80, and it is the one whose
+ * absence was invisible: a truck bed marked out over the whole of the watched part. Every
+ * one of the five above it is individually satisfied — a bed IS marked out, so the first
+ * cannot fire; the bed and the watched part are one shape, so they cannot disagree and the
+ * third cannot fire; a marked-out bed is on every frame, so the second cannot fire; and the
+ * fifth is about having no bed at all. So a camera in that state said NOTHING, and a count on
+ * it read as an ordinary measured one. It earns its place here because it is the only kind
+ * that reports the loss of the diagnosis itself.
+ *
+ * `WATCHED_PART_UNUSABLE` is the seventh, and it is the SIXTH one's own fix leaving the same
+ * hole one shape over. The sixth is measured against the watched part; that measurement
+ * answers "unanswerable" when the watched part itself is not a usable shape — it meets itself,
+ * or it encloses no area at all — and for one round that answer produced no note at all, from
+ * the very change that removed the sixth's silence. It is the worst of the set to lose: the
+ * server tests membership with an even-odd ray cast, so on such a shape the region really
+ * counted in is not the one drawn, and on a shape with no area nothing can be inside it and a
+ * count of zero is certain rather than measured.
+ *
  * The list is kept as bare strings, one a line and no comments between them, because
  * `backend/tests/test_unexplained_zero.py` reads this declaration out of this file to prove
  * the page renders every kind the server writes.
@@ -115,6 +133,8 @@ export const COUNT_NOTE_KINDS = [
   'TRUCK_BED_NOT_WATCHED',
   'TRUCK_OUTSIDE_WATCHED_PART',
   'TRUCK_BED_GUESSED',
+  'TRUCK_BED_COVERS_WATCHED_PART',
+  'WATCHED_PART_UNUSABLE',
 ]
 
 /**

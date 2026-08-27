@@ -560,6 +560,7 @@ class UploadRunner:
         no traced bed, which is the same answer.
         """
         from app.services.counting_region import RegionReport
+        from app.vision.calibration_store import MIN_ZONE_POINTS
 
         calibration = getattr(pipeline, "calibration", None)
         return RegionReport(
@@ -581,6 +582,10 @@ class UploadRunner:
                 getattr(result, "frames_with_vehicle_outside_zone", 0) or 0
             ),
             bed_traced=bool(getattr(calibration, "uses_fixed_bed", False)),
+            # SAC-80 round 5. Off the SAME calibration as the line above and for the same
+            # reason. False for a caller-supplied stub with no calibration, which is the
+            # honest answer — nothing drawn — and leaves that run's note exactly where it was.
+            watched_traced=len(getattr(calibration, "loading_zone", None) or []) >= MIN_ZONE_POINTS,
             camera_named=camera_id is not None,
             # Read off the PIPELINE and not the calibration, because the mode is a fact
             # about the pair: no traced bed AND a detector with no `vehicle` class. The
@@ -590,6 +595,13 @@ class UploadRunner:
             # does not answer counts against a region it derived some other way, which is
             # what every such object did before this mode existed.
             region_provisional=bool(getattr(pipeline, "uses_provisional_region", False)),
+            # SAC-80. Off the CALIBRATION for the same reason `bed_traced` above is: the
+            # camera row can be edited while a long analysis is in flight, and a coverage
+            # figure taken from a bed retraced after this run started would describe a
+            # different run. `getattr` for the same reason as its neighbours — a
+            # caller-supplied stub that carries no calibration reports None, which is
+            # "unanswerable" and leaves every such run exactly where it was.
+            bed_covers_watched=getattr(calibration, "bed_covers_watched_share", None),
         ).note()
 
     #: The statuses a checkpoint is allowed to move between. Anything else — CANCELLED

@@ -14,9 +14,11 @@ wrong once in a way it now records rather than hides.
    perfectly good address fails with an error that reads like a wrong password. It cost a
    day.
 2. **§5 — tracing the truck bed.** A camera can be perfectly connected, streaming a sharp
-   picture, and count zero for ever because the bed was never traced. That was the single
-   largest defect found in this product, and it is now at least *reported* rather than
-   silent — but it is still a zero.
+   picture, and count against the whole frame for ever because the bed was never traced —
+   every sack anywhere in shot, including ones that never went onto a truck. That was the
+   single largest defect found in this product. It is now *reported* rather than silent, and
+   the total is no longer zero, which is more useful and more dangerous: a wrong number looks
+   like a right one, where a zero at least looked wrong.
 
 Everything between those two is easier than it looks.
 
@@ -665,22 +667,84 @@ was a real defect, fixed and tested.
 
 ## 5. Trace the truck bed — the step that decides everything
 
-**Do this before the first load.** A camera with no traced bed counts **zero**, because
-the part of the picture the count happens in is otherwise worked out from a detected
-vehicle, and the shipped detector has no vehicle class at all.
+**Do this before the first load.** A camera with no traced bed **counts against the whole
+picture** — every sack anywhere in shot, including sacks that never went onto the truck.
+The region a count happens in is otherwise worked out from a detected vehicle, and the
+shipped detector has no vehicle class at all, so with nothing traced there is nothing to
+narrow it down to.
 
-Measured on real mill footage: sack boxes found on **1,770 of 1,775 frames** at 0.84–0.92
-confidence, and a final count of **0**. Nothing was wrong with the camera, the network or
-the detector.
+*It used to count nothing at all, and that is worth knowing because the old symptom is
+what most of this section was written about.* Measured on real mill footage: sack boxes
+found on **1,770 of 1,775 frames** at 0.84–0.92 confidence, and a final count of **0**.
+Nothing was wrong with the camera, the network or the detector. That zero is now a total
+instead — which is more useful and more dangerous, because a wrong number looks like a
+right one and a zero at least looked wrong.
 
-A live load that closes at zero for this reason now says so on its own record. That is a
-report, not a fix — the count is still zero.
+Either way the load says so on its own record. That is a report, not a fix: an untraced
+camera's total is not a count against the truck bed.
 
-### There is no screen for this yet
+### Trace it on the camera's own picture
 
-Stated plainly because it is the step most likely to stop somebody: **the dashboard has no
-bed-tracing screen.** It is an API call, and the frontend deliberately removed its
-half rather than leaving a button that implied a screen existed.
+Open the camera in the dashboard. The card **What this camera watches** is on that camera's
+own page, over its live picture, and does the whole job:
+
+1. **Draw the watched part** — click the corners of everything this camera should pay
+   attention to. Detections outside it are thrown away before anything else happens.
+2. **Draw the truck bed** — click the corners of where a sack has to end up to be counted.
+   Trace it **inside** the watched part and **generously**; see below.
+3. **Save this tracing.**
+
+Three things about the card are worth knowing before you use it:
+
+* **It starts disarmed.** Nothing is drawn until you press one of the two buttons, so a
+  first click on the picture cannot leave a stray corner behind. **Undo the last corner**
+  and **Start this shape again** appear while you are drawing.
+* **It tells you what is wrong before you save — for the faults it can see from the
+  fractions alone.** Under the picture it prints the share of the watched part covered by the
+  faint **box around your bed's corners** — not by the outline you drew. The two are the same
+  only for a rectangle, and it is the box that the counting is done inside, so the box is what
+  the figure measures. **Save** is disabled with the reason named for the faults it can see
+  from the shapes alone: an outline that meets itself, a shape with too few corners, a watched
+  part or a bed that marks out no area, an upside-down band, and a bed whose box covers the
+  watched part. Three refusals need the camera's frame size, which the screen does
+  not have — a bed, a band or a watched part too small in **pixels** — and those come back as
+  the server's own sentence after you press Save, shown word for word. (Three, not *exactly*
+  three: a fourth needs the frame size too and takes an absurd calibration to reach — a watched
+  part and a band both small enough to land inside a single pixel — and its message is written
+  for a developer rather than for you.)
+* **The pill in the card head has six states, not two** — *no bed traced*, *watched part
+  unusable*, *bed meets itself*, *bed covers nothing*, *bed covers everything*, *bed traced*.
+  The four middle ones are calibrations that have corners and do no work:
+
+  * *watched part unusable* — the part of the picture the camera watches runs into itself, or
+    it encloses no area at all. The area a sack is really tested against is then not the shape
+    on screen, and where there is no area nothing can be tested into it at all, so a total of
+    zero is certain rather than measured. Nothing about the count can be checked.
+  * *bed meets itself* — the outline crosses, touches or doubles back onto another part of
+    itself, so nothing can measure it and counting happens inside a rectangle nobody drew.
+  * *bed covers nothing* — the bed marks out no area at all. **On a level line the rectangle
+    round its corners has no height, so nothing is ever counted; on a sloping one that
+    rectangle is as wide as the corners are spread and as tall as they climb, and totals ARE
+    taken inside it.** How big it gets depends entirely on the line: a bed drawn
+    `(0.1,0.35) → (0.9,0.85)` gives 1536x540 px on a 1920x1080 frame — two fifths of it — while
+    `(0,0.5) → (1,0.51)` gives 1920x11, and `(0,0.05) → (1,0.95)` gives nine tenths of the
+    frame. The rule is the area, not the rectangle, which is why a sloping line is caught too:
+    for two rounds it was not, and such a bed showed a green *bed traced* pill on a shape the
+    server refuses.
+  * *bed covers everything* — drawn over the whole picture, the failure described below.
+
+  Calling any of them "traced" is what let them survive.
+* **What the percentage is about.** Counting happens inside the **box** around the bed's
+  corners, not inside the outline — the system tests whether a sack is inside a rectangle
+  (FS-308). So the screen draws that box faintly over your outline and the percentage is the
+  box's. On a bed traced as a rectangle the two sit on top of each other; on any other shape
+  the gap between them is worth looking at, because the gap is counted too.
+
+Underneath the picture is **every camera at this loading point**, with whether each has a
+bed. **Each camera is traced separately, on its own picture** — see §7.
+
+The API call the screen makes is still there, and is the right thing for a scripted
+install:
 
 ```
 PUT /api/cameras/<id>/calibration
@@ -693,8 +757,12 @@ PUT /api/cameras/<id>/calibration
 
 Coordinates are **fractions of the frame, 0 to 1** — `0,0` top-left, `1,1` bottom-right —
 not pixels, so a bed traced once survives the camera changing resolution. Pixel values are
-refused. Read the numbers off a still from the camera: the picture is on the camera's own
-page in the dashboard.
+refused. The screen sends the same two polygons to the same endpoint, so a tracing made by
+hand and one made by clicking cannot disagree about the shapes. It sends `bed_band` too — it
+has to, the field is required — but it sends the band it is **showing**: the stored one, or
+the same 0.35–0.95 default an uncalibrated camera has always had. There is no band control on
+the screen, so a band other than those two has to be set with this call. `ref_frame` is the
+one field the screen omits; the server defaults it.
 
 `fixed_bed_zone` is the truck bed drawn directly, and it is what you want where **the
 camera looks down into the bed and the truck fills the frame** — nothing vehicle-shaped
@@ -716,14 +784,23 @@ empty, for two reasons that are easy to miss:
 
 * **It silences the diagnostics.** A load that counts zero is explained when *no bed was
   traced* — and one is traced here. Or when *the bed sits outside the part of the picture
-  the camera watches* — and here they are the same shape. So a zero on that camera is
-  still a **silent** zero, which is the exact failure the explanation was built to remove.
+  the camera watches* — and here there is next to nothing between the two shapes. So a zero
+  on that camera used to be a **silent** zero, which is the exact failure the explanation was
+  built to remove. Since SAC-80 it is not: any load on a camera whose bed covers 95% or more
+  of its watched part carries a note saying so and naming the percentage. The note is a
+  report, not a fix — retrace the bed.
 * **It stops loads starting on their own.** Any bed of three or more points makes the
   system treat the camera as pointed into a bed, so the loading point reports
   `auto_sessions_possible: false` even with "start a load on its own" switched on.
 
 Clear it by sending `fixed_bed_zone: null` — omitting the field does the same thing — or
 trace a real one. **Do not leave a rectangle covering the frame.**
+
+**Since SAC-80 you cannot newly create one.** A bed covering 95% or more of the watched
+area is refused by the API with the measurement in it, and the screen disables **Save** and
+says the same thing before a request is made. A camera that already holds one keeps it —
+storage was never rewritten — and the card head reports it as *bed covers everything*
+rather than as a traced bed, which is what it is.
 
 ### Trace it generously
 
@@ -793,21 +870,33 @@ automatically. So when you add a second camera to a bed that already has one, le
 
 This is worth stating because it looks like double counting and is not.
 
-Each counting camera keeps **its own tally** for the load. The load's figure is the
-**highest** of them, never their sum. The reason is a fact about how cameras fail: a camera
-undercounts when a sack passes behind a worker or leaves the frame early, and **a camera
-does not invent a sack that was never carried.** So a disagreement is nearly always one
-camera having missed something, and the higher figure is the one closer to the truth.
+Each counting camera keeps **its own tally** for the load, and the load's figure is
+**never their sum**. What it *is* has four ranks, and rank 2 changed in SAC-117:
 
-The lower figure is shown anyway, with the gap named, on the load's own page and on the
-live card. **A widening gap is how a mill learns a camera needs moving.**
+| | The load's figure | When |
+|---|---|---|
+| 1 | **an operator's correction** | somebody counted by hand and decided |
+| 2 | **the reconciled count** | the two cameras' crossings grouped into one cluster per physical sack and counted once each |
+| 3 | **the highest per-camera tally** | no reconciliation was computed — one camera, an upload, or a load finished before SAC-117 |
+| 4 | **the session's own counters** | a load taken before per-camera tallies existed |
+
+Rank 2 counts distinct sacks. Rank 3 compares totals, which needs an assumption: that a
+camera undercounts when a sack passes behind a worker but **never invents a sack that was
+never carried**. The first half holds; the second needs precision of exactly 1.0, which no
+real detector has — so the highest-total rule crowns whichever camera erred upward. That is
+why it is now the fallback rather than the rule. Where it *is* the rule it remains the best
+available argument.
+
+Either way the lower figure is shown, with the gap named, on the load's own page and on the
+live card. **A widening gap is how a mill learns a camera needs moving** — averaging would
+destroy exactly that signal.
 
 Three consequences worth knowing before you look at a screen and think something is wrong:
 
 * **With one counting camera the cross-check panel renders nothing at all.** A panel
   listing a single camera would imply a comparison that never happened.
-* **An operator's own correction outranks every camera.** A person who counted by hand and
-  decided is rank 1; the highest camera tally is rank 2.
+* **An operator's own correction outranks everything**, including the reconciliation.
+  Rank 1 is a person who counted by hand and decided.
 * **The raw event total is not the number of sacks on the truck** where two cameras count.
   Two cameras each commit their own +1 for one physical sack, and the resolution to one
   figure happens when the figure is read, not when the events are written. Every screen
@@ -817,6 +906,21 @@ Three consequences worth knowing before you look at a screen and think something
 Cameras that do **not** count still earn their place: they run full detection and tracking
 for the picture, for corroboration and for health, and their own uncertainty conditions
 still raise against the same load.
+
+### Every camera is traced separately
+
+**One tracing cannot serve two cameras**, and this is the mistake most likely to make a
+second camera worthless. Two cameras watch the same truck from different angles: the
+polygon that is the truck bed in one picture is the cab and the yard in the other. The bed
+is stored per camera (`cameras.calibration` is a column on the camera row, not a site
+setting), so tracing one leaves the other exactly as it was — including its version
+history.
+
+An untraced second camera is the quiet version of this. It reports healthy on every other
+screen, its total is measured against the whole frame rather than against a bed, and the
+cross-check it was mounted for silently never happens — the two cameras are no longer
+counting the same thing. The **What this camera watches** card therefore lists every camera at the loading
+point with whether each has a bed, and an untraced one is a link straight to its page.
 
 ### What it costs: frame rate, and more than you would guess
 
@@ -870,10 +974,6 @@ fine-tuned something. Set it per camera with `detect_model`; a name that is not 
 is refused with a `422` **naming the detectors that are**, so a typo cannot quietly leave
 the camera on the wrong model. `GET /api/detectors` lists them with what is measured about
 each.
-
-Which **categories** a camera watches is per-camera in the same way (`detect_categories`).
-Unset means every category; an explicitly empty list means count nothing, which is a
-decision somebody made rather than a default.
 
 ### One ingest path per camera, if you are relaying
 
@@ -1044,7 +1144,6 @@ cost, not a fault.
 * **This system does not speak ONVIF.** ONVIF is useful here as a way to *discover* an
   RTSP address; what you paste into the dashboard is an ordinary RTSP URL.
 * **`rtsps://` is not supported anywhere in this product.**
-* **There is no screen for tracing the truck bed** — §5. It is an API call.
 * **The dashboard has no login**, and on the deployed VM port 80 answers the whole
   internet. Restricting it to your own network needs your source address — see
   `ops/DEPLOY.md` §7.

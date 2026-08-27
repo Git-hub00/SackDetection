@@ -651,7 +651,7 @@ class TestTheDeliberateSilenceOverAGenuineZeroIsUntouched:
                 "`counting_region.py`'s deliberate silence lives on that channel"
             )
 
-    def test_the_coverage_note_kinds_are_the_five_that_are_meant_to_be_there(self) -> None:
+    def test_the_coverage_note_kinds_are_the_seven_that_are_meant_to_be_there(self) -> None:
         """The parity test's own set, restated as a guard on this change.
 
         `Caveats.tsx` holds `COUNT_NOTE_KINDS` and `FLAGGED_EVENT_NOTE_KINDS` and
@@ -666,6 +666,23 @@ class TestTheDeliberateSilenceOverAGenuineZeroIsUntouched:
         it exist to end. It is listed here as a literal for the same reason the other four
         are — the set is the contract, and a kind arriving without this line being edited is
         the drift this test is for.
+
+        `TRUCK_BED_COVERS_WATCHED_PART` is the sixth (SAC-80), and it is deliberate in the
+        same way and for a sharper reason: a truck bed traced over the whole of the watched
+        part satisfies every one of the five checks above it individually, so that camera was
+        reported in the SAME silence this class exists to protect — the silence that means "a
+        real zero, measured". Widening the set is how a new channel makes the old silence
+        noisy; this entry is the opposite, a state that was wrongly inside the silence being
+        taken out of it.
+
+        `WATCHED_PART_UNUSABLE` is the seventh, and it is the SIXTH one's fix leaving the same
+        state inside the silence one shape over. The sixth is measured against the watched
+        part, and that measurement answers "unanswerable" when the watched part is not a shape
+        that can be measured — so for one round a camera in THAT state was returned to exactly
+        the silence the sixth had just been taken out of. It is the sharpest case of the lot:
+        membership is an even-odd ray cast, so the region really counted in is not the one
+        drawn, and on a watched part with no area nothing can be inside it at all, which makes
+        a count of zero certain rather than measured.
         """
         source = (
             Path(__file__).resolve().parents[2] / "frontend" / "src" / "components" / "Caveats.tsx"
@@ -674,10 +691,12 @@ class TestTheDeliberateSilenceOverAGenuineZeroIsUntouched:
         coverage = coverage[: coverage.index("]")]
         assert sorted(re.findall(r"'([A-Z_]+)'", coverage)) == [
             "NO_TRUCK_BED",
+            "TRUCK_BED_COVERS_WATCHED_PART",
             "TRUCK_BED_GUESSED",
             "TRUCK_BED_NOT_WATCHED",
             "TRUCK_OUTSIDE_WATCHED_PART",
             "TRUCK_SEEN_PART_OF_THE_TIME",
+            "WATCHED_PART_UNUSABLE",
         ]
         flagged = source[source.index("export const FLAGGED_EVENT_NOTE_KINDS = [") :]
         flagged = flagged[: flagged.index("]")]

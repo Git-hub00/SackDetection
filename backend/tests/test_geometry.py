@@ -247,3 +247,164 @@ def test_width_fraction_of_a_degenerate_zone_is_zero() -> None:
 def test_width_fraction_of_an_inverted_box_is_zero_not_negative() -> None:
     zone = Box(100.0, 100.0, 200.0, 200.0)
     assert width_fraction((80.0, 0.0, 40.0, 10.0), zone) == 0.0
+
+
+# ── polygon_meets_itself and its helpers (SAC-80) ─────────────────────────────
+#
+# These live HERE, in the engine's own unit suite, rather than in
+# `test_per_camera_calibration.py` where the behaviour is exercised end to end — because
+# `.github/workflows/ci.yml`'s "Counting engine 100% branch coverage gate" measures
+# `app.vision.geometry` against THIS file's tests and two others, and its comment says why:
+# "named explicitly so the gate measures coverage earned by tests that target the engine, not
+# incidental coverage from integration tests elsewhere. Adding an engine test file means adding
+# it here too. A red gate is never to be fixed by lowering fail-under."
+#
+# SAC-80 added 137 lines to this module and tested them from an integration suite the gate does
+# not read. The gate went from 100% to 93.88% and the branch reported "gates green" without ever
+# running it — round 2's finding, repeated. Widening the gate's file list would have got the
+# number back at the cost of the property the comment protects; the tests belong here instead.
+
+
+def test_a_triangle_and_anything_smaller_cannot_meet_itself() -> None:
+    """Three edges that meet only at shared corners. Fewer than three points is not a polygon.
+
+    A degenerate triangle — three corners on one line — is NOT this function's business: it
+    encloses no area, which the callers reject by area. Answering True here would tell an
+    operator their outline crosses itself when it does not.
+    """
+    from app.vision.geometry import polygon_meets_itself
+
+    assert polygon_meets_itself([]) is False
+    assert polygon_meets_itself([(0.0, 0.0)]) is False
+    assert polygon_meets_itself([(0.0, 0.0), (1.0, 0.0)]) is False
+    assert polygon_meets_itself([(0.0, 0.0), (1.0, 0.0), (0.5, 1.0)]) is False
+    assert polygon_meets_itself([(0.0, 0.2), (0.5, 0.7), (0.7, 0.9)]) is False
+
+
+def test_an_ordinary_polygon_does_not_meet_itself() -> None:
+    from app.vision.geometry import polygon_meets_itself
+
+    square = [(0.1, 0.1), (0.9, 0.1), (0.9, 0.9), (0.1, 0.9)]
+    concave = [(0.0, 0.0), (0.4, 0.0), (0.4, 0.6), (1.0, 0.6), (1.0, 1.0), (0.0, 1.0)]
+    star = [
+        (0.5, 0.0),
+        (0.65, 0.4),
+        (1.0, 0.4),
+        (0.7, 0.6),
+        (0.8, 1.0),
+        (0.5, 0.75),
+        (0.2, 1.0),
+        (0.3, 0.6),
+        (0.0, 0.4),
+        (0.35, 0.4),
+    ]
+    for shape in (square, concave, star):
+        assert polygon_meets_itself(shape) is False
+
+
+def test_the_three_ways_an_outline_meets_itself() -> None:
+    """One assertion per shape that defeated a previous version of this guard.
+
+    The rule is deliberately broader than the three: ANY intersection between two non-adjacent
+    edges. It is stated as a rule rather than a list because each of these was found only after
+    the previous round's list was declared complete.
+    """
+    from app.vision.geometry import polygon_meets_itself
+
+    # A proper crossing — the only one the first version caught.
+    assert polygon_meets_itself([(0.1, 0.1), (0.9, 0.1), (0.1, 0.9), (0.9, 0.9)]) is True
+    # Two lobes pinched at one shared corner. Crosses nothing.
+    assert (
+        polygon_meets_itself(
+            [(0.5, 0.5), (0.05, 0.05), (0.95, 0.05), (0.5, 0.5), (0.4, 0.9), (0.6, 0.9)]
+        )
+        is True
+    )
+    # An edge ending on the MIDDLE of another edge. Crosses nothing, repeats no corner.
+    assert (
+        polygon_meets_itself(
+            [
+                (0.0, 1.0),
+                (0.6, 0.8),
+                (0.9, 0.3),
+                (0.4, 0.8),
+                (0.8, 0.8),
+                (0.3, 1.0),
+                (0.2, 1.0),
+            ]
+        )
+        is True
+    )
+    # Two non-adjacent edges lying ALONG each other, which the collinear branch catches.
+    assert (
+        polygon_meets_itself([(0.0, 0.0), (1.0, 0.0), (0.5, 0.0), (0.5, 1.0), (0.0, 1.0)]) is True
+    )
+
+
+def test_the_clumsy_tracings_a_shaky_hand_produces_are_not_refused() -> None:
+    """The other side of the broad rule, and the reason adjacent edges are exempt.
+
+    A corner clicked twice and three corners in a row on one line are things operators really
+    draw, and both leave the shoelace area correct — which is the only property this guard
+    protects. Refusing them would refuse ordinary work.
+    """
+    from app.vision.geometry import polygon_area, polygon_meets_itself
+
+    square = [(0.1, 0.1), (0.9, 0.1), (0.9, 0.9), (0.1, 0.9)]
+    for shape in (
+        [(0.1, 0.1), (0.9, 0.1), (0.9, 0.1), (0.9, 0.9), (0.1, 0.9)],  # double-clicked
+        [(0.1, 0.1), (0.5, 0.1), (0.9, 0.1), (0.9, 0.9), (0.1, 0.9)],  # three on a line
+        [*square, (0.1, 0.1)],  # closed by hand
+    ):
+        assert polygon_meets_itself(shape) is False
+        assert polygon_area(shape) == pytest.approx(polygon_area(square))
+
+
+def test_repeated_corners_are_dropped_only_when_consecutive() -> None:
+    """`_without_repeated_corners`, which is what keeps a double-click adjacent.
+
+    Without it the zero-length edge sits BETWEEN two edges that genuinely share a point, the
+    adjacency exemption stops recognising them as neighbours, and an ordinary square drawn with
+    one double-click is reported as meeting itself. A corner reused LATER must survive intact —
+    that is the pinch the function exists to catch.
+    """
+    from app.vision.geometry import _without_repeated_corners
+
+    assert _without_repeated_corners([]) == []
+    assert _without_repeated_corners([(0.0, 0.0)]) == [(0.0, 0.0)]
+    assert _without_repeated_corners([(0.0, 0.0), (0.0, 0.0)]) == [(0.0, 0.0)]
+    assert _without_repeated_corners([(0.0, 0.0), (1.0, 0.0), (0.0, 0.0)]) == [
+        (0.0, 0.0),
+        (1.0, 0.0),
+    ]
+    kept = _without_repeated_corners([(0.5, 0.5), (0.0, 0.0), (1.0, 0.0), (0.5, 0.5), (0.4, 0.9)])
+    assert kept.count((0.5, 0.5)) == 2, "a corner reused later is the pinch, not a stutter"
+
+
+def test_two_segments_meet_when_they_touch_as_well_as_when_they_cross() -> None:
+    """`_segments_meet`, and the reversal it represents.
+
+    An earlier version tested for a PROPER crossing only, reasoning that a shape merely touching
+    itself was drawn clumsily rather than wrongly. An edge ending on the middle of another
+    cancels the shoelace exactly as a crossing does, so touching counts here and the
+    clumsy-tracing cases are protected by the caller skipping ADJACENT edges instead.
+    """
+    from app.vision.geometry import _on_segment, _segments_meet, _turn
+
+    a1, a2 = (0.0, 0.0), (1.0, 0.0)
+    assert _segments_meet(a1, a2, (0.5, -1.0), (0.5, 1.0)) is True  # crosses
+    assert _segments_meet(a1, a2, (0.5, 0.0), (0.5, 1.0)) is True  # T-touch on a's middle
+    assert _segments_meet(a1, a2, (1.0, 0.0), (2.0, 1.0)) is True  # touch at an endpoint
+    assert _segments_meet(a1, a2, (0.5, 0.0), (2.0, 0.0)) is True  # lies along
+    assert _segments_meet(a1, a2, (0.0, 1.0), (1.0, 1.0)) is False  # parallel, apart
+    assert _segments_meet(a1, a2, (2.0, 0.0), (3.0, 0.0)) is False  # collinear, apart
+    assert _segments_meet(a1, a2, (2.0, -1.0), (2.0, 1.0)) is False  # crosses the LINE, not it
+
+    # The two helpers, directly, so a sign error in either is a named failure.
+    assert _turn((0.0, 0.0), (1.0, 0.0), (0.0, 1.0)) > 0  # left turn
+    assert _turn((0.0, 0.0), (1.0, 0.0), (0.0, -1.0)) < 0  # right turn
+    assert _turn((0.0, 0.0), (1.0, 0.0), (2.0, 0.0)) == 0  # collinear
+    assert _on_segment((0.0, 0.0), (1.0, 0.0), (0.5, 0.0)) is True
+    assert _on_segment((0.0, 0.0), (1.0, 0.0), (2.0, 0.0)) is False
+    assert _on_segment((0.0, 0.0), (0.0, 1.0), (0.0, 0.5)) is True
+    assert _on_segment((0.0, 0.0), (0.0, 1.0), (0.0, 2.0)) is False

@@ -1352,7 +1352,7 @@ def _source_haystack() -> str:
 #: That last sentence is enforced and not merely asserted:
 #: `test_every_entry_is_the_output_of_a_builder_this_module_runs` runs the builder behind
 #: every entry below and compares this whole mapping against what they produced. It was
-#: written because the claim used to be true of two of these ten entries and was excused for
+#: written because the claim used to be true of two of these twelve entries and was excused for
 #: the other eight on nothing but this list's own say-so.
 def _by_sentence(*pairs: tuple[str, ...]) -> dict[str, str]:
     """`(builder, *sentence-fragments)` -> `{sentence: builder}`.
@@ -1374,6 +1374,28 @@ COMPOSED_SENTENCES = _by_sentence(
         "This camera is not being watched because the counting system's database is not "
         "answering. Nothing is wrong with the camera. The system needs restarting, or its "
         "database does.",
+    ),
+    (
+        "app.services.counting_region (case 7, the bed over the watched part)",
+        "The box the counting happens inside covers 100% of the part of the picture this "
+        "camera watches, so it barely narrows anything down. (Counting happens inside the box "
+        "around the marked-out bed, not inside its outline, so a bed that is not a rectangle "
+        "has a bigger box than shape.) A sack seen almost anywhere in the watched part is "
+        "inside that box, so the count on this video is not a count against the truck bed — "
+        "and neither is a count of nothing: every check that would explain one compares the "
+        "bed against the watched part, and here there is next to nothing between them. Mark "
+        "the bed out around the truck bed itself and put the file through again for a count "
+        "taken against the bed itself.",
+    ),
+    (
+        "app.services.counting_region (case 8, the unusable watched part)",
+        "The part of the picture this camera watches is not a shape that can be measured, so "
+        "nothing about the count on this video could be checked against the truck bed. Its "
+        "outline either meets itself or encloses no area at all. What the camera really "
+        "counted inside is not the shape anybody drew — and where it encloses no area, "
+        "nothing could be inside it at all, which makes a count of zero certain rather than "
+        "measured. Retrace the watched part on the camera's own screen and put the file "
+        "through again for a count taken against the bed itself.",
     ),
     (
         "app.services.counts (the disagreement note)",
@@ -1539,7 +1561,7 @@ def _sentences_every_builder_produces() -> dict[str, str]:
 
     The executable half of that allow-list, in the same shape, so the two can be compared
     whole. Every builder named below is pure — no database, no ORM row, no camera, no
-    running pipeline — which is what lets all ten be run in one function instead of two
+    running pipeline — which is what lets all twelve be run in one function instead of two
     being run and eight being described.
 
     The frame counts and tallies are the guide's own numbers, so each sentence is assembled
@@ -1558,7 +1580,7 @@ def _sentences_every_builder_produces() -> dict[str, str]:
     def said(report: RegionReport) -> str:
         """A report's sentence, refusing the `None` that means "nothing to say".
 
-        Each report below is built to be one of the five states that speak. A `None` here
+        Each report below is built to be one of the states that speak. A `None` here
         would mean the state was constructed wrong and the entry it was meant to cover is
         silently uncovered again, so it is an error and not a skip.
         """
@@ -1611,9 +1633,11 @@ def _sentences_every_builder_produces() -> dict[str, str]:
                 frames_with_sacks=with_sacks,
                 frames_with_sacks_thrown_away=0,
                 frames_with_truck_thrown_away=0,
+                watched_traced=True,
                 bed_traced=False,
                 camera_named=True,
                 region_provisional=False,
+                bed_covers_watched=None,
             )
         ): "app.services.counting_region (case 1)",
         # SAC-76: a bed and a watched part that never meet, so no sack reaches the bed.
@@ -1624,9 +1648,11 @@ def _sentences_every_builder_produces() -> dict[str, str]:
                 frames_with_sacks=0,
                 frames_with_sacks_thrown_away=thrown_away,
                 frames_with_truck_thrown_away=0,
+                watched_traced=True,
                 bed_traced=True,
                 camera_named=True,
                 region_provisional=False,
+                bed_covers_watched=None,
             )
         ): "app.services.counting_region (case 4, SAC-76)",
         # SAC-78: no bed, and the watched part shut out the truck one would be derived from.
@@ -1637,9 +1663,11 @@ def _sentences_every_builder_produces() -> dict[str, str]:
                 frames_with_sacks=0,
                 frames_with_sacks_thrown_away=0,
                 frames_with_truck_thrown_away=thrown_away,
+                watched_traced=True,
                 bed_traced=False,
                 camera_named=True,
                 region_provisional=False,
+                bed_covers_watched=None,
             )
         ): "app.services.counting_region (case 5, SAC-78)",
         # Case 1 again on the upload path, whose six words differ — `RegionReport`, and no
@@ -1651,9 +1679,11 @@ def _sentences_every_builder_produces() -> dict[str, str]:
                 frames_with_sacks=with_sacks,
                 frames_with_sacks_thrown_away=0,
                 frames_with_truck_thrown_away=0,
+                watched_traced=True,
                 bed_traced=False,
                 camera_named=False,
                 region_provisional=False,
+                bed_covers_watched=None,
             )
         ): "app.services.counting_region (case 1, upload wording)",
         # A region that came and went: the truck was in shot for part of the load.
@@ -1664,9 +1694,11 @@ def _sentences_every_builder_produces() -> dict[str, str]:
                 frames_with_sacks=in_shot,
                 frames_with_sacks_thrown_away=0,
                 frames_with_truck_thrown_away=0,
+                watched_traced=True,
                 bed_traced=True,
                 camera_named=True,
                 region_provisional=False,
+                bed_covers_watched=None,
             )
         ): "app.services.counting_region (partial coverage)",
         # Case 6: no bed marked out and a detector with no `vehicle` class, so the load was
@@ -1679,11 +1711,47 @@ def _sentences_every_builder_produces() -> dict[str, str]:
                 frames_with_sacks=with_sacks,
                 frames_with_sacks_thrown_away=0,
                 frames_with_truck_thrown_away=0,
+                watched_traced=True,
                 bed_traced=False,
                 camera_named=True,
                 region_provisional=True,
+                bed_covers_watched=None,
             )
         ): "app.services.counting_region (case 6, the guessed strip)",
+        # SAC-80 case 7: a bed marked out over the whole of the watched part. Upload wording,
+        # because §3.3 quotes the upload sentences; the coverage figure is the one the
+        # placeholder produces, so the percentage in the guide is built rather than typed.
+        said(
+            RegionReport(
+                frames_analysed=analysed,
+                frames_with_region=analysed,
+                frames_with_sacks=analysed,
+                frames_with_sacks_thrown_away=0,
+                frames_with_truck_thrown_away=0,
+                watched_traced=True,
+                bed_traced=True,
+                camera_named=True,
+                region_provisional=False,
+                bed_covers_watched=1.0,
+            )
+        ): "app.services.counting_region (case 7, the bed over the watched part)",
+        # SAC-80 case 8: the watched part itself cannot be measured. `bed_covers_watched`
+        # is None WITH a watched part drawn, which is the whole distinction the field
+        # `watched_traced` was added to carry.
+        said(
+            RegionReport(
+                frames_analysed=analysed,
+                frames_with_region=analysed,
+                frames_with_sacks=analysed,
+                frames_with_sacks_thrown_away=0,
+                frames_with_truck_thrown_away=0,
+                watched_traced=True,
+                bed_traced=True,
+                camera_named=True,
+                region_provisional=False,
+                bed_covers_watched=None,
+            )
+        ): "app.services.counting_region (case 8, the unusable watched part)",
     }
 
 
@@ -1691,8 +1759,8 @@ class TestTheComposedSentencesAreQuotedAsBuilt:
     """The sentences that cannot be grepped, verified by running what builds them.
 
     `COMPOSED_SENTENCES` is an allow-list, and an allow-list with nothing behind it is how a
-    wrong sentence gets past a parity check. Every one of its ten entries has a builder in
-    `backend/app/`, and `_sentences_every_builder_produces` runs all ten.
+    wrong sentence gets past a parity check. Every one of its twelve entries has a builder in
+    `backend/app/`, and `_sentences_every_builder_produces` runs all twelve.
 
     The two tests under that one are not redundant with it. It proves the guide's sentence
     is the one the code builds; they prove the further things that make two of these
@@ -1710,7 +1778,7 @@ class TestTheComposedSentencesAreQuotedAsBuilt:
         `frontend/src/format.ts` for a sentence assembled in `app.services.counts`, where
         `PerCamera.tsx` renders only a separate `they agree` pill.
 
-        Before this test, eight of the ten entries were excused from parity with no builder
+        Before this test, eight of the then-ten entries were excused from parity with no builder
         ever called, so rewording one in the guide and in this list together left both guide
         test files green. A document claiming coverage it does not have is this project's
         signature defect, and an allow-list is where it hides.

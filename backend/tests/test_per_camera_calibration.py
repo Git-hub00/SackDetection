@@ -1,0 +1,1430 @@
+"""Two cameras on one truck, each with its own traced bed — SAC-67 · FS-103, FS-306.
+
+SAC-117 put two cameras on one loading area and made their counts reconcile. It did not
+answer the question an operator asks next: *the bed is not the same shape in the two
+pictures*. One camera looks down the length of the trailer, the other across it, and the
+polygon that is the truck bed in one is the cab and the yard in the other. A single shared
+bed is therefore wrong for at least one of the two cameras — and wrong here means a count
+of zero out of a detector that is seeing every sack, because the bed IS the counting
+region in fixed-bed mode (FS-306).
+
+`cameras.calibration` was already a per-camera JSONB column rather than a site setting, so
+this is not a schema change. What was missing was any test that says so, and a screen:
+`ops/first-camera.md` §5 said in writing that *"the dashboard has no bed-tracing screen.
+It is an API call"*, which is how the pilot camera came to hold the whole frame as its bed
+(SAC-80).
+
+Three things get pinned here, in the order in which a wrong one would bite:
+
+1. **Storage.** Tracing camera B leaves camera A's bed and A's version history untouched.
+2. **The pixel region.** Two stored beds become two different regions, and a point in one
+   is outside the other — including when the two cameras run at different resolutions,
+   because the normalised 0-1 wire format is scaled per camera against that camera's own
+   probe.
+3. **The pipeline.** The zone each camera counts against is that camera's own bed. This is
+   the one that matters, because the first two can both be right while something
+   downstream still reads one shared calibration.
+
+The geometry below is two rectangles that do not overlap, which is the point: they stand
+for two cameras whose beds share no pixels at all. Both are traced generously (26% and 44%
+of their own watched areas), so both are comfortably inside the SAC-80 guard — which is
+itself measured per camera, against each camera's OWN watched area.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+from uuid import uuid4
+
+import pytest
+import sqlalchemy as sa
+from fastapi.testclient import TestClient
+
+from app.models import Camera, LoadingArea
+
+pytestmark = pytest.mark.postgres
+
+
+#: Down the length of the trailer: a tall bed in the left half of the picture.
+A_WATCHED = [[0.05, 0.05], [0.95, 0.05], [0.95, 0.95], [0.05, 0.95]]
+A_BED = [[0.10, 0.30], [0.45, 0.30], [0.45, 0.90], [0.10, 0.90]]
+A_BAND = {"y1": 0.30, "y2": 0.90}
+
+#: Across the trailer from the other side: a wide bed in the right half, and a narrower
+#: watched area, because this camera also has half the yard in shot.
+B_WATCHED = [[0.50, 0.20], [0.98, 0.20], [0.98, 0.90], [0.50, 0.90]]
+B_BED = [[0.55, 0.35], [0.92, 0.35], [0.92, 0.75], [0.55, 0.75]]
+B_BAND = {"y1": 0.35, "y2": 0.75}
+
+#: In A's bed and outside B's, and the reverse. Normalised, scaled per camera below.
+IN_A_ONLY = (0.25, 0.60)
+IN_B_ONLY = (0.70, 0.55)
+
+
+def _body(watched: list[list[float]], bed: list[list[float]], band: dict) -> dict:
+    return {"loading_zone": watched, "bed_band": band, "fixed_bed_zone": bed}
+
+
+@pytest.fixture()
+def one_area_two_cameras(api_engine: sa.engine.Engine) -> tuple[int, int, int]:
+    """One loading area, two cameras on it, at DIFFERENT resolutions.
+
+    The resolutions differ deliberately. The wire format is normalised 0–1 and each
+    camera's own probe is the ruler it is scaled by, so two cameras at one resolution
+    would let a shared-scaling bug through: the same fractions would land on the same
+    pixels for both and every assertion below would still pass.
+    """
+    from app.core.db import make_session_factory
+
+    with make_session_factory(api_engine)() as db:
+        # Unique per test: `api_engine` is migrated once and not truncated between
+        # tests, and `loading_areas.name` is unique.
+        tag = uuid4().hex[:8]
+        area = LoadingArea(name=f"bay-two-angles-{tag}")
+        db.add(area)
+        db.flush()
+        cameras = [
+            Camera(
+                name=f"{name}-{tag}",
+                area_id=area.id,
+                stream_url=f"rtsp://cam/{name}",
+                is_primary=primary,
+                counts_sacks=True,
+                status="OK",
+                probe={"width": width, "height": height},
+            )
+            for name, primary, width, height in (
+                ("down-the-trailer", True, 1920, 1080),
+                ("across-the-trailer", False, 1280, 720),
+            )
+        ]
+        db.add_all(cameras)
+        db.commit()
+        return int(area.id), int(cameras[0].id), int(cameras[1].id)
+
+
+def _stored(api_engine: sa.engine.Engine, camera_id: int) -> dict:
+    with api_engine.begin() as conn:
+        return conn.execute(
+            sa.text("select calibration from cameras where id = :i"), {"i": camera_id}
+        ).scalar_one()
+
+
+# ── 1. Storage: one write, one camera ─────────────────────────────────────
+
+
+class TestTracingOneCameraLeavesTheOtherAlone:
+    def test_each_camera_holds_the_bed_it_was_given(
+        self,
+        client: TestClient,
+        api_engine: sa.engine.Engine,
+        one_area_two_cameras: tuple[int, int, int],
+    ) -> None:
+        _, cam_a, cam_b = one_area_two_cameras
+
+        assert (
+            client.put(
+                f"/api/cameras/{cam_a}/calibration", json=_body(A_WATCHED, A_BED, A_BAND)
+            ).status_code
+            == 200
+        )
+        assert (
+            client.put(
+                f"/api/cameras/{cam_b}/calibration", json=_body(B_WATCHED, B_BED, B_BAND)
+            ).status_code
+            == 200
+        )
+
+        # Read from the table rather than the response. A response echoing its own input
+        # would pass this with one shared row underneath, which is the bug being excluded.
+        assert _stored(api_engine, cam_a)["current"]["fixed_bed_zone"] == A_BED
+        assert _stored(api_engine, cam_b)["current"]["fixed_bed_zone"] == B_BED
+        assert _stored(api_engine, cam_a)["current"]["bed_band"]["y1"] == 0.30
+        assert _stored(api_engine, cam_b)["current"]["bed_band"]["y1"] == 0.35
+
+    def test_the_second_camera_s_history_does_not_pick_up_the_first_s_bed(
+        self,
+        client: TestClient,
+        api_engine: sa.engine.Engine,
+        one_area_two_cameras: tuple[int, int, int],
+    ) -> None:
+        """FS-103 keeps the previous version of a calibration. Per camera.
+
+        A shared history would make the audit trail lie in the most confusing possible
+        way: camera B would appear to have been traced twice, once with a bed it never
+        held, and the "what changed" question would be unanswerable on either camera.
+        """
+        _, cam_a, cam_b = one_area_two_cameras
+        client.put(f"/api/cameras/{cam_a}/calibration", json=_body(A_WATCHED, A_BED, A_BAND))
+        client.put(f"/api/cameras/{cam_b}/calibration", json=_body(B_WATCHED, B_BED, B_BAND))
+        # Retrace A only.
+        client.put(
+            f"/api/cameras/{cam_a}/calibration",
+            json=_body(A_WATCHED, A_BED, {"y1": 0.32, "y2": 0.88}),
+        )
+
+        assert len(_stored(api_engine, cam_a)["history"]) == 1
+        assert _stored(api_engine, cam_b)["history"] == []
+        assert _stored(api_engine, cam_b)["current"]["bed_band"]["y1"] == 0.35
+
+    def test_one_camera_traced_leaves_the_other_saying_it_has_no_bed(
+        self,
+        client: TestClient,
+        api_engine: sa.engine.Engine,
+        one_area_two_cameras: tuple[int, int, int],
+    ) -> None:
+        """The half-configured state, which is what an area looks like mid-install.
+
+        It has to be *visible* rather than merely tolerated: the traced camera counts
+        against a measured bed and the untraced one falls back to the provisional whole
+        frame, so the two cameras are answering different questions about one truck while
+        both report healthy. The camera page names the untraced sibling for this reason.
+        """
+        _, cam_a, cam_b = one_area_two_cameras
+        client.put(f"/api/cameras/{cam_a}/calibration", json=_body(A_WATCHED, A_BED, A_BAND))
+
+        assert _stored(api_engine, cam_a)["current"]["fixed_bed_zone"] == A_BED
+        assert _stored(api_engine, cam_b) is None
+
+    def test_the_bed_guard_measures_each_camera_against_its_own_watched_area(
+        self,
+        client: TestClient,
+        api_engine: sa.engine.Engine,
+        one_area_two_cameras: tuple[int, int, int],
+    ) -> None:
+        """SAC-80's ratio is per camera, and it has to be.
+
+        `B_BED` is 0.148 of the frame. Against B's own watched area (0.336) that is 44% —
+        accepted. Against A's wider watched area (0.81) it would be 18%, and against a bed
+        traced to fill B's narrow watched area the ratio would be 100% — refused. A guard
+        that reached for one shared watched area would give at least one of the two
+        cameras the wrong answer, in whichever direction the shared value happened to lie.
+        """
+        _, cam_a, cam_b = one_area_two_cameras
+        client.put(f"/api/cameras/{cam_a}/calibration", json=_body(A_WATCHED, A_BED, A_BAND))
+
+        # B's own watched area, traced as B's bed: refused, even though the identical
+        # polygon is a perfectly ordinary 41% bed inside A's wider watched area.
+        refused = client.put(
+            f"/api/cameras/{cam_b}/calibration", json=_body(B_WATCHED, B_WATCHED, B_BAND)
+        )
+        assert refused.status_code == 422
+        assert "100% of the watched area" in json.dumps(refused.json())
+
+        accepted = client.put(
+            f"/api/cameras/{cam_a}/calibration", json=_body(A_WATCHED, B_WATCHED, A_BAND)
+        )
+        assert accepted.status_code == 200
+
+
+class TestTheScreenAndTheServerAgreeOnTheThreshold:
+    """SAC-80's ratio is written down twice, and until this class nothing held the two together.
+
+    `BedTracer.tsx` carries `BED_COVERS_WATCHED_WARN` so the screen can disable **Save** before
+    a request is made, and `calibration_store.py` carries `BED_COVERS_WATCHED_AREA_RATIO` so the
+    server can refuse the write. Independent review mutated the TypeScript copy to 0.99 and to
+    a strict `>` and **all 392 frontend tests still passed** — so a bed at exactly 0.95 would
+    have got a green *bed traced* pill, an enabled Save, and a 422 from the server.
+
+    Read out of the real file, in the manner of `test_unexplained_zero`'s `COUNT_NOTE_KINDS`
+    parity test: it is the weaker claim that the two DECLARATIONS agree, and it catches the
+    realistic mistake, which is editing one of them.
+    """
+
+    SOURCE = (
+        Path(__file__).resolve().parents[2] / "frontend" / "src" / "components" / "BedTracer.tsx"
+    )
+
+    def test_the_two_declarations_are_the_same_number(self) -> None:
+        from app.vision.calibration_store import BED_COVERS_WATCHED_AREA_RATIO
+
+        source = self.SOURCE.read_text(encoding="utf-8")
+        match = re.search(r"BED_COVERS_WATCHED_WARN\s*=\s*([0-9.]+)", source)
+        assert match is not None, "the screen's threshold constant has been renamed or removed"
+        assert float(match.group(1)) == BED_COVERS_WATCHED_AREA_RATIO, (
+            f"the screen warns at {match.group(1)} and the server refuses at "
+            f"{BED_COVERS_WATCHED_AREA_RATIO}: a bed between the two gets a green pill, an "
+            "enabled Save, and a 422"
+        )
+
+    def test_the_screen_compares_inclusively_like_the_server(self) -> None:
+        """`>=`, not `>`. The server's boundary is inclusive — a bed at exactly 0.95 is refused
+        — and the mutation to a strict `>` on the screen killed no test either."""
+        source = self.SOURCE.read_text(encoding="utf-8")
+        comparisons = re.findall(r"(covers|coverage)\s*(>=?|<=?)\s*BED_COVERS_WATCHED_WARN", source)
+        assert comparisons, "nothing on the screen compares against the threshold any more"
+        assert all(operator == ">=" for _, operator in comparisons), (
+            f"the screen compares {comparisons!r}; the server refuses inclusively, so a strict "
+            "'>' leaves a bed at exactly the threshold accepted by the screen and refused by "
+            "the API"
+        )
+
+    def test_the_screens_starting_band_is_the_servers_own_default(self) -> None:
+        """The screen draws the bed band and has no control for it, so whatever it holds is
+        SAVED for a camera that had no band before.
+
+        It held 0.40–0.90 while `calibration_store.DEFAULT_BED_BAND` — the documented band for
+        an uncalibrated camera — is 0.35–0.95. So tracing a watched part on a fresh camera
+        quietly narrowed that camera's counting strip, with nothing on any screen or in the
+        runbook saying so. Found by independent review.
+        """
+        from app.vision.calibration_store import DEFAULT_BED_BAND
+
+        source = self.SOURCE.read_text(encoding="utf-8")
+        match = re.search(
+            r"DEFAULT_BAND\s*=\s*\{\s*y1:\s*([0-9.]+),\s*y2:\s*([0-9.]+)\s*\}", source
+        )
+        assert match is not None, "the screen's starting band has been renamed or removed"
+        assert (float(match.group(1)), float(match.group(2))) == DEFAULT_BED_BAND, (
+            f"the screen starts at {match.groups()} and an uncalibrated camera counts against "
+            f"{DEFAULT_BED_BAND} — so saving a watched part with no bed silently moves the "
+            "strip this camera counts in"
+        )
+
+    def test_the_server_really_does_refuse_at_exactly_the_threshold(
+        self,
+        client: TestClient,
+        one_area_two_cameras: tuple[int, int, int],
+    ) -> None:
+        """The fact the two tests above are parity WITH. A strip 95% of the watched area's
+        width: the ratio is 0.95 exactly, and it is refused."""
+        _, cam_a, _ = one_area_two_cameras
+        unit = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]
+        at_threshold = [[0.0, 0.0], [0.95, 0.0], [0.95, 1.0], [0.0, 1.0]]
+        refused = client.put(
+            f"/api/cameras/{cam_a}/calibration", json=_body(unit, at_threshold, A_BAND)
+        )
+        assert refused.status_code == 422
+        assert "95% of the watched area" in json.dumps(refused.json())
+
+        # And a hair under is accepted, so the assertion above is about the boundary and not
+        # about the guard firing on everything.
+        under = [[0.0, 0.0], [0.94, 0.0], [0.94, 1.0], [0.0, 1.0]]
+        assert (
+            client.put(
+                f"/api/cameras/{cam_a}/calibration", json=_body(unit, under, A_BAND)
+            ).status_code
+            == 200
+        )
+
+
+class TestAShapeThatCrossesItselfIsRefusedRatherThanMeasured:
+    """SAC-80, round 3. **A share of an area cannot exceed 1 — and three versions of this
+    measurement each said so and each was measured breaking it.**
+
+    `polygon_area` is ``abs(shoelace) / 2``, and the shoelace sum lets the lobes of a crossed
+    polygon cancel. So a crossed WATCHED part reports an area smaller than the region it
+    covers, the clipped numerator does not shrink with it, and the ratio climbs: **112%**
+    through the real endpoint on a five-cornered watched part with an ordinary rectangle bed,
+    and 2.5e15 in the limit — which would have rendered as
+    *"covers 246076683639523400% of the watched area"*.
+
+    The fix is not a clamp. A clamp on its own would print 100% about a shape nothing had
+    measured. The shape is refused, on the write path and on the screen, with a sentence about
+    the crossing — and the clamp is kept underneath as the last line, because this file's
+    history is three assertions of a bound that nothing enforced.
+    """
+
+    #: Five corners with two edges cutting through each other. The shoelace cancels to 0.194
+    #: of the frame while the shape plainly covers more.
+    CROSSED = [(0.27, 0.45), (0.84, 0.15), (0.52, 0.06), (0.86, 0.74), (0.34, 0.88)]
+    RECTANGLE = [(0.25, 0.28), (0.88, 0.28), (0.88, 0.83), (0.25, 0.83)]
+    BOWTIE = [(0.1, 0.1), (0.9, 0.9), (0.9, 0.1), (0.1, 0.9)]
+
+    def test_the_endpoint_refuses_a_watched_part_that_meets_itself_and_says_why(
+        self,
+        client: TestClient,
+        api_engine: sa.engine.Engine,
+        one_area_two_cameras: tuple[int, int, int],
+    ) -> None:
+        _, cam_a, _ = one_area_two_cameras
+        response = client.put(
+            f"/api/cameras/{cam_a}/calibration",
+            json=_body([list(p) for p in self.CROSSED], [list(p) for p in self.RECTANGLE], A_BAND),
+        )
+        assert response.status_code == 422
+        detail = json.dumps(response.json())
+        assert "watched area meets itself" in detail
+        assert "without doubling back" in detail
+        # And emphatically NOT a percentage, which is what it used to answer.
+        assert "%" not in detail
+        assert _stored(api_engine, cam_a) is None
+
+    def test_the_endpoint_refuses_a_crossed_BED_too(
+        self, client: TestClient, one_area_two_cameras: tuple[int, int, int]
+    ) -> None:
+        """On the WRITE path, and only there. Counting inside a box nobody drew is worth
+        stopping before it is stored; refusing to EXPLAIN one already stored is not, which is
+        what the test above is about."""
+        _, cam_a, _ = one_area_two_cameras
+        response = client.put(
+            f"/api/cameras/{cam_a}/calibration",
+            json=_body(A_WATCHED, [list(p) for p in self.BOWTIE], A_BAND),
+        )
+        assert response.status_code == 422
+        assert "vehicle-bed area meets itself" in json.dumps(response.json())
+
+    def test_an_ordinary_clumsy_outline_is_not_called_crossed(
+        self, client: TestClient, one_area_two_cameras: tuple[int, int, int]
+    ) -> None:
+        """A repeated corner or three corners on one line is a shape somebody drew slightly
+        clumsily, and its shoelace area IS its area. Refusing those would refuse ordinary
+        tracings, so only a proper crossing counts."""
+        from app.vision.geometry import polygon_meets_itself
+
+        assert not polygon_meets_itself(
+            [(0.1, 0.1), (0.9, 0.1), (0.9, 0.1), (0.9, 0.9), (0.1, 0.9)]
+        )
+        assert not polygon_meets_itself([(0.1, 0.5), (0.5, 0.5), (0.9, 0.5)])
+        assert not polygon_meets_itself(
+            [
+                (0.5, 0.0),
+                (0.65, 0.4),
+                (1.0, 0.4),
+                (0.7, 0.6),
+                (0.8, 1.0),
+                (0.5, 0.75),
+                (0.2, 1.0),
+                (0.3, 0.6),
+                (0.0, 0.4),
+                (0.35, 0.4),
+            ]
+        )
+        _, cam_a, _ = one_area_two_cameras
+        wobbly = [[0.05, 0.05], [0.5, 0.05], [0.95, 0.05], [0.95, 0.95], [0.05, 0.95]]
+        assert (
+            client.put(
+                f"/api/cameras/{cam_a}/calibration", json=_body(wobbly, A_BED, A_BAND)
+            ).status_code
+            == 200
+        )
+
+    def test_the_ratio_underneath_the_clamp_stays_within_the_bound(self) -> None:
+        """**The clamp is deliberately routed round here, because asserting past it proved
+        nothing.**
+
+        The version that shipped for one round asserted `0.0 <= covers <= 1.0` on what
+        `bed_covers_the_watched_area` RETURNS — which is `min(1.0, ...)`. Deleting the clamp
+        left it green. It could only ever have failed on a NaN or a negative, so it certified
+        that a clamp existed, not that anything underneath it was right.
+
+        So this recomputes the ratio the way the function does, WITHOUT the clamp, and asserts
+        on that. Now a guard weakened later fails a test instead of being rounded off to 100%
+        and printed to an operator as "your bed covers the whole watched area".
+
+        The fuzz runs over GRID-ALIGNED coordinates, and that is the point rather than a
+        detail: 30,000 pairs of independent `random()` floats produce no repeated corner, no
+        collinear triple and no edge ending on another edge, so they exercise none of the three
+        shapes that actually broke this. On a 1/6 grid the same fuzz produced ratios of 3.0 and
+        6.5e14 against the guard as it stood one round ago.
+        """
+        import random
+        import sys
+
+        from app.vision.calibration_store import _clip_to_box, polygon_area
+        from app.vision.geometry import (
+            AREA_THAT_IS_NO_AREA,
+            bounding_box,
+            polygon_meets_itself,
+        )
+
+        #: Ten ulps. The bound is exact in exact arithmetic and NOT exact in floating point:
+        #: a watched part lying wholly inside the bed's box divides one area by the same area
+        #: computed along a different path, and 1.0000000000000004 comes out. Asserting a bare
+        #: `<= 1.0` would fail on that, and rounding the assertion up to `<= 1.1` would stop
+        #: distinguishing rounding from the 124.6% this test exists for. Ten ulps is far above
+        #: the 2 observed and ~14 orders of magnitude below the smallest real defect.
+        ROUNDING = 10 * sys.float_info.epsilon
+
+        def raw_ratio(bed: list[tuple[float, float]], watched: list[tuple[float, float]]):
+            """`bed_covers_the_watched_area` with the final `min(1.0, ...)` removed."""
+            if len(bed) < 3 or len(watched) < 3:
+                return None
+            watched_area = polygon_area(watched)
+            if watched_area <= AREA_THAT_IS_NO_AREA:
+                return None
+            if polygon_meets_itself(watched):
+                return None
+            return polygon_area(_clip_to_box(watched, bounding_box(bed))) / watched_area
+
+        answered = 0
+        worst = 0.0
+        for grid in (3, 4, 5, 6, 8, 10, 16, 20, 50):
+            for seed in (1, 20260827, 99991):
+                rng = random.Random(seed)
+                for _ in range(600):
+                    watched, bed = (
+                        [
+                            (rng.randrange(grid + 1) / grid, rng.randrange(grid + 1) / grid)
+                            for _ in range(rng.randint(3, 9))
+                        ]
+                        for _ in range(2)
+                    )
+                    ratio = raw_ratio(bed, watched)
+                    if ratio is None:
+                        continue
+                    answered += 1
+                    assert ratio == ratio, (watched, bed)  # noqa: PLR0124 - only NaN differs
+                    assert 0.0 <= ratio <= 1.0 + ROUNDING, (grid, seed, watched, bed, ratio)
+                    worst = max(worst, ratio)
+        assert answered > 3000, f"only {answered} pairs were answerable — check the guards"
+        assert worst == pytest.approx(1.0), f"nothing reached the bound; worst was {worst}"
+        # And the slack is really only slack: one pair in 4,286 came out above 1, by 2 ulps —
+        # a watched part lying wholly inside the bed's box, where numerator and denominator are
+        # the same area reached by two different routes. That is what the clamp in
+        # `bed_covers_the_watched_area` actually absorbs. The shapes that drove the figure to
+        # 112%, 124.6% and 6.5e16% are absorbed by the two guards, not by the clamp, and
+        # `test_the_three_shapes_that_each_broke_the_bound_are_each_refused` pins each one.
+        assert worst - 1.0 <= ROUNDING, f"excess {worst - 1.0:.3e} is a shape, not rounding"
+
+    #: The one pair in 4,286 whose raw ratio comes out above 1 — by two ulps. The watched part
+    #: lies wholly inside the bed's box, so the numerator and the denominator are the same area
+    #: reached along two different paths and the division does not land on exactly 1.0.
+    TWO_ULPS_OVER = (
+        [(0.9, 0.4), (0.1, 0.1), (0.7, 0.6), (0.4, 0.9)],
+        [(1.0, 0.4), (0.1, 0.1), (0.5, 0.7), (0.8, 0.3)],
+    )
+
+    def test_the_clamp_is_what_absorbs_float_rounding_and_here_is_the_pair(self) -> None:
+        """**The clamp, pinned to the one thing it really does.**
+
+        It shipped for a round with no test at all: the fuzz asserted the bound on the value
+        `bed_covers_the_watched_area` returns, which is `min(1.0, ...)`, so deleting the clamp
+        left every test green. Then the fuzz was moved to the ratio underneath it, which is
+        the right place — but that leaves the clamp itself unasserted again.
+
+        This is what it is for, exactly: a raw ratio of 1.0000000000000004, turned into 1.0.
+        Not a shape defect, not a percentage over 100 — two ulps of division. The shapes are
+        held off by the guards, and `test_the_three_shapes...` pins those.
+        """
+        from app.vision.calibration_store import (
+            _clip_to_box,
+            bed_covers_the_watched_area,
+            polygon_area,
+        )
+        from app.vision.geometry import bounding_box
+
+        watched, bed = self.TWO_ULPS_OVER
+        raw = polygon_area(_clip_to_box(list(watched), bounding_box(list(bed)))) / polygon_area(
+            list(watched)
+        )
+        assert raw > 1.0, f"this pair no longer overshoots — raw was {raw!r}"
+        assert raw == pytest.approx(1.0), f"{raw!r} is a shape defect, not rounding"
+        # And what a caller sees is exactly 1.0 — not 1.0000000000000004.
+        assert bed_covers_the_watched_area(bed, watched) == 1.0
+
+    def test_the_three_shapes_that_each_broke_the_bound_are_each_refused(self) -> None:
+        """The regression suite for the bound, as shapes rather than as a range check.
+
+        Each of these was found in a different review round, each defeated the guard that the
+        previous round had just added, and each printed a percentage over 100 to an operator.
+        They are listed as literals so that a guard rewritten for one of them cannot quietly
+        stop catching the other two.
+        """
+        from app.vision.calibration_store import bed_covers_the_watched_area, polygon_area
+        from app.vision.geometry import polygon_meets_itself
+
+        anywhere = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
+
+        #: Round 3 — a proper crossing. Printed 112%, and 2.5e15% at the limit.
+        crossing = [(0.1, 0.1), (0.9, 0.1), (0.1, 0.9), (0.9, 0.9)]
+        #: Round 4 — two lobes pinched at one shared corner, crossing nothing. Printed 124.6%.
+        pinched = [
+            (0.5, 0.5),
+            (0.05, 0.05),
+            (0.95, 0.05),
+            (0.5, 0.5),
+            (0.4, 0.9),
+            (0.6, 0.9),
+        ]
+        #: Round 5 — an edge ending on the MIDDLE of another edge. Printed 6.5e16%.
+        t_touch = [
+            (0.0, 1.0),
+            (0.6, 0.8),
+            (0.9, 0.3),
+            (0.4, 0.8),
+            (0.8, 0.8),
+            (0.3, 1.0),
+            (0.2, 1.0),
+        ]
+        #: Round 5 — three corners on one line. Its shoelace area is 2.8e-17, not 0.0, so a
+        #: `<= 0` floor let it be a denominator.
+        flat = [(0.0, 0.2), (0.5, 0.7), (0.7, 0.9)]
+
+        for name, shape in (("crossing", crossing), ("pinched", pinched), ("t_touch", t_touch)):
+            assert polygon_meets_itself(shape), name
+            assert bed_covers_the_watched_area(anywhere, shape) is None, name
+
+        # The flat one meets itself nowhere — a triangle cannot. It is refused by area.
+        #
+        # The figure is pinned, not bounded, because five places in prose quote it as the reason
+        # `AREA_THAT_IS_NO_AREA` is not `<= 0` — and four of them quoted a figure exactly
+        # TWICE this size for a while, which is not what this shape measures. (The wrong
+        # figure is described rather than written, because the loop below now includes this
+        # file and would otherwise fail on its own history.) A number in a comment that does
+        # not reproduce from the shape beside it is the defect this file is about, in its
+        # documentation form; the loose `< 1e-12` bound that was here could not have caught it.
+        #
+        # **This file is in the loop below, and leaving it out was its own instance of the
+        # same defect.** The first version checked geometry.py, calibration_store.py and
+        # BedTracer.tsx — every file except the one the check lives in, which was still
+        # carrying the doubled figure twice while asserting nobody else did.
+        assert not polygon_meets_itself(flat)
+        assert polygon_area(flat) == pytest.approx(2.8e-17, rel=0.02), polygon_area(flat)
+        assert bed_covers_the_watched_area(anywhere, flat) is None
+        # The wrong figure is COMPUTED, never written. It is exactly twice the right one — the
+        # shoelace of a degenerate triangle, doubled by leaving out the `/ 2` — and writing it
+        # as a literal would make this check fail on its own source the moment this file was
+        # added to the loop below, which is what happened on the first attempt.
+        measured = f"{polygon_area(flat):.1e}"
+        doubled = f"{2 * polygon_area(flat):.1e}"
+        assert (measured, doubled) == ("2.8e-17", "5.6e-1" + "7"), (measured, doubled)
+        for quoted in (
+            Path(__file__),
+            Path(__file__).resolve().parents[1] / "app" / "vision" / "geometry.py",
+            Path(__file__).resolve().parents[1] / "app" / "vision" / "calibration_store.py",
+            Path(__file__).resolve().parents[2]
+            / "frontend"
+            / "src"
+            / "components"
+            / "BedTracer.tsx",
+            # The frontend TEST file too. It quotes the figure and sat outside this loop —
+            # the same "scoped around itself" shape this loop was widened to close, one file
+            # over, found by review rather than by the check.
+            Path(__file__).resolve().parents[2]
+            / "frontend"
+            / "src"
+            / "__tests__"
+            / "bed-tracer.test.tsx",
+        ):
+            text = quoted.read_text()
+            assert doubled not in text, f"{quoted.name} quotes a figure this shape does not give"
+            assert measured in text, f"{quoted.name} no longer quotes the measured figure"
+
+    def test_the_clumsy_tracings_an_operator_really_produces_are_still_accepted(self) -> None:
+        """The other side of the broadened rule, and the reason it is worth stating.
+
+        Widening "crosses itself" to "meets itself anywhere" risks refusing ordinary work. Two
+        things a shaky hand genuinely produces must still pass, and both do because ADJACENT
+        edges are exempt: a corner clicked twice in a row, and three corners in a row on one
+        line. Both leave the shoelace area correct, which is the only thing the guard protects.
+        """
+        from app.vision.geometry import polygon_area, polygon_meets_itself
+
+        square = [(0.1, 0.1), (0.9, 0.1), (0.9, 0.9), (0.1, 0.9)]
+        double_clicked = [(0.1, 0.1), (0.9, 0.1), (0.9, 0.1), (0.9, 0.9), (0.1, 0.9)]
+        collinear_middle = [(0.1, 0.1), (0.5, 0.1), (0.9, 0.1), (0.9, 0.9), (0.1, 0.9)]
+        closed_by_hand = [*square, (0.1, 0.1)]
+
+        for name, shape in (
+            ("double-clicked corner", double_clicked),
+            ("three corners on one line", collinear_middle),
+            ("first point repeated at the end", closed_by_hand),
+        ):
+            assert not polygon_meets_itself(shape), name
+            assert polygon_area(shape) == pytest.approx(polygon_area(square)), name
+
+
+class TestWhatTheCoverageFigureActuallyMeasures:
+    """`area(watched ∩ box(bed)) / area(watched)` — SAC-80, and arrived at by getting it wrong
+    twice. Both wrong versions produced a false SENTENCE, which is why this has its own class.
+
+    **First version: a plain ratio of two areas.** It says nothing about where the shapes are.
+    A bed on the left of the picture and a watched part on the right — equal areas, no shared
+    pixels — measured 1.0, so the endpoint refused the write claiming the bed *"covers 100% of
+    the watched area"* about a bed that is entirely elsewhere.
+
+    **Second version: a bounding-box containment precondition** (answer only when one box
+    contains the other). It leaked both ways. It started ACCEPTING a trapezoid watched part
+    with a rectangle bed over 98% of it — the placeholder, wearing a shape the precondition did
+    not recognise — and it still answered **122%** for an L-shaped watched part with the bed in
+    the notch and no shared pixels, a figure a share of an area cannot take.
+
+    **Third version, this one: clip the watched polygon to the bed's box and compare areas.**
+    It needs no precondition, and it measures the region the product actually counts in:
+    `CameraPipeline._derive_zones` uses `bounding_box(fixed_bed_zone)`, so the BOX is the bed as
+    far as counting goes.
+
+    **What it does NOT do is guarantee the bound on its own,** and saying it did was the fourth
+    version of a claim this file has never been able to keep. Clipping is correct only if the
+    denominator is really the watched part's area, and `polygon_area` is `abs(shoelace) / 2`,
+    which it is not for an outline that meets itself. Three separate shapes each got past the
+    guard of the day and printed over 100% to an operator — a crossing (112%), two lobes
+    pinched at a corner (124.6%), an edge ending on the middle of another (6.5e16%) — and a
+    fourth, three corners on one line, got past the `<= 0` area floor with a denominator of
+    2.8e-17. The bound is held by `polygon_meets_itself` and `AREA_THAT_IS_NO_AREA` above the
+    division, tested by `test_the_three_shapes_that_each_broke_the_bound_are_each_refused`; and
+    even then it holds only to within float rounding, which is what the `min` is for.
+    """
+
+    LEFT = [(0.0, 0.0), (0.5, 0.0), (0.5, 1.0), (0.0, 1.0)]
+    RIGHT = [(0.5, 0.0), (1.0, 0.0), (1.0, 1.0), (0.5, 1.0)]
+    WHOLE = [(0.02, 0.02), (0.98, 0.02), (0.98, 0.98), (0.02, 0.98)]
+    FRAME = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
+    #: An L: the bottom strip plus the left column. Its box is the whole unit square.
+    L_SHAPE = [(0.0, 0.0), (0.4, 0.0), (0.4, 0.6), (1.0, 0.6), (1.0, 1.0), (0.0, 1.0)]
+    #: In the L's notch — inside its BOX, and sharing not one pixel with the L itself.
+    NOTCH = [(0.5, 0.05), (0.95, 0.05), (0.95, 0.5), (0.5, 0.5)]
+    TRAPEZOID = [(0.2, 0.1), (0.8, 0.1), (0.95, 0.9), (0.05, 0.9)]
+    TRAPEZOID_BED = [(0.05, 0.1), (0.95, 0.1), (0.95, 0.9), (0.05, 0.9)]
+
+    def test_two_shapes_that_share_no_pixels_measure_zero(self) -> None:
+        from app.vision.calibration_store import bed_covers_the_watched_area, polygon_area
+
+        # Equal areas, so a plain ratio answers 1.0 — which is what the first version did.
+        assert polygon_area(self.LEFT) == pytest.approx(polygon_area(self.RIGHT))
+        assert bed_covers_the_watched_area(self.RIGHT, self.LEFT) == 0.0
+
+    def test_the_l_shaped_watched_part_measures_zero_and_never_over_one(self) -> None:
+        """The case the containment precondition answered **122%** for.
+
+        Clipping answers it for the right reason — the L and the notch share no pixels, so the
+        clipped part is empty. It does NOT make the bound structural on its own, which is what
+        this docstring used to claim: clipping is only as sound as its denominator, and three
+        later rounds each found a shape whose `polygon_area` was not its area. Those are held
+        off above the division, not here.
+        """
+        from app.vision.calibration_store import bed_covers_the_watched_area
+
+        assert bed_covers_the_watched_area(self.NOTCH, self.L_SHAPE) == 0.0
+
+    def test_the_trapezoid_placeholder_is_refused_again(self) -> None:
+        """The escape the containment precondition opened: a rectangle bed over a trapezoid
+        watched part, covering all of it, with neither box nested in the other."""
+        from app.vision.calibration_store import (
+            BED_COVERS_WATCHED_AREA_RATIO,
+            bed_covers_the_watched_area,
+        )
+
+        covers = bed_covers_the_watched_area(self.TRAPEZOID_BED, self.TRAPEZOID)
+        assert covers is not None and covers >= BED_COVERS_WATCHED_AREA_RATIO
+
+    def test_the_shape_the_guard_exists_for_is_untouched(self) -> None:
+        from app.vision.calibration_store import bed_covers_the_watched_area
+
+        assert bed_covers_the_watched_area(self.WHOLE, self.WHOLE) == pytest.approx(1.0)
+        # A bed drawn LARGER than the watched area covers all of it: detections outside the
+        # watched part are discarded before the bed is tested, so its effective extent is the
+        # whole watched area. 1.0, structurally, not the 104% a raw ratio printed.
+        assert bed_covers_the_watched_area(self.FRAME, self.WHOLE) == pytest.approx(1.0)
+
+    def test_the_runbook_example_measures_what_the_constant_says_it_does(self) -> None:
+        """§5's own polygons. **0.876, not the 0.856 an earlier version of this suite pinned**
+        — because the figure is now the bed's BOX against the watched part rather than the
+        bed's outline, and §5's bed is not quite a rectangle. Still comfortably accepted, and
+        the constant's docstring carries the re-measured table."""
+        from app.vision.calibration_store import bed_covers_the_watched_area
+
+        covers = bed_covers_the_watched_area(
+            [(0.08, 0.35), (0.92, 0.35), (0.94, 0.95), (0.06, 0.95)],
+            [(0.05, 0.3), (0.95, 0.3), (0.95, 0.97), (0.05, 0.97)],
+        )
+        assert covers == pytest.approx(0.876, abs=0.001)
+
+    def test_a_self_crossing_bed_is_measured_by_its_box(self) -> None:
+        """Four rounds, four answers, and this is the one that holds. Round 2: "covers
+        nothing" — false, its box counts. Round 3: 69% and a green "traced" pill — false, the
+        server refuses that bed. Round 4 (first attempt): no figure at all — which left the
+        camera unexplained, the silent count this ticket is about. What is true: the box is
+        the region, so the box is what is measured; and the bed is refused on write."""
+        from app.vision.calibration_store import bed_covers_the_watched_area, polygon_area
+
+        bowtie = [(0.1, 0.1), (0.9, 0.9), (0.9, 0.1), (0.1, 0.9)]
+        assert polygon_area(bowtie) == pytest.approx(0.0, abs=1e-12)
+        covers = bed_covers_the_watched_area(bowtie, self.WHOLE)
+        assert covers is not None and 0.6 < covers < 0.75
+
+    def test_a_flat_bed_measures_zero_because_its_box_is_flat(self) -> None:
+        from app.vision.calibration_store import bed_covers_the_watched_area
+
+        assert bed_covers_the_watched_area([(0.1, 0.5), (0.5, 0.5), (0.9, 0.5)], self.WHOLE) == 0.0
+
+    def test_a_bed_somewhere_else_entirely_is_no_longer_refused_with_a_false_reason(
+        self,
+        client: TestClient,
+        one_area_two_cameras: tuple[int, int, int],
+    ) -> None:
+        """Through the endpoint, because the false sentence was the operator-facing harm."""
+        _, cam_a, _ = one_area_two_cameras
+        response = client.put(
+            f"/api/cameras/{cam_a}/calibration",
+            json=_body(
+                [list(point) for point in self.LEFT],
+                [list(point) for point in self.RIGHT],
+                A_BAND,
+            ),
+        )
+        body = json.dumps(response.json())
+        assert "of the watched area" not in body
+        assert "barely narrows anything down" not in body
+
+    def test_the_python_and_the_typescript_agree_on_every_shape_here(self) -> None:
+        """One rule, two renderings — the screen prints this figure and the server refuses on
+        it, so a disagreement is a screen promising what the API declines. Checked by running
+        the TypeScript, not by reading it."""
+        import json as _json
+        import subprocess
+
+        shapes = [
+            ("placeholder", self.WHOLE, self.WHOLE),
+            ("engulfing", self.FRAME, self.WHOLE),
+            ("disjoint", self.RIGHT, self.LEFT),
+            ("l-notch", self.NOTCH, self.L_SHAPE),
+            ("trapezoid", self.TRAPEZOID_BED, self.TRAPEZOID),
+            ("bowtie", [(0.1, 0.1), (0.9, 0.9), (0.9, 0.1), (0.1, 0.9)], self.WHOLE),
+            ("flat", [(0.1, 0.5), (0.5, 0.5), (0.9, 0.5)], self.WHOLE),
+            ("tight", [(0.3, 0.4), (0.6, 0.4), (0.6, 0.7), (0.3, 0.7)], self.WHOLE),
+            # The four shapes that each defeated a previous version of the guard, as WATCHED
+            # parts — where they do damage. Each must come back `null` on both sides. Without
+            # these the parity check compares two implementations of the easy cases only, and
+            # the screen and the server could disagree on exactly the shapes that broke them.
+            ("watched crosses", self.WHOLE, [(0.1, 0.1), (0.9, 0.1), (0.1, 0.9), (0.9, 0.9)]),
+            (
+                "watched pinched",
+                self.WHOLE,
+                [(0.5, 0.5), (0.05, 0.05), (0.95, 0.05), (0.5, 0.5), (0.4, 0.9), (0.6, 0.9)],
+            ),
+            (
+                "watched t-touch",
+                self.WHOLE,
+                [
+                    (0.0, 1.0),
+                    (0.6, 0.8),
+                    (0.9, 0.3),
+                    (0.4, 0.8),
+                    (0.8, 0.8),
+                    (0.3, 1.0),
+                    (0.2, 1.0),
+                ],
+            ),
+            ("watched collinear", self.WHOLE, [(0.0, 0.2), (0.5, 0.7), (0.7, 0.9)]),
+            # And the two clumsy tracings that must NOT be refused, for the same reason: a
+            # screen that refuses what the server accepts is the same defect facing the other
+            # way, and it stops an operator saving a bed that is perfectly good.
+            (
+                "double-clicked corner",
+                [(0.3, 0.4), (0.6, 0.4), (0.6, 0.4), (0.6, 0.7), (0.3, 0.7)],
+                self.WHOLE,
+            ),
+            (
+                "three corners on one line",
+                [(0.3, 0.4), (0.45, 0.4), (0.6, 0.4), (0.6, 0.7), (0.3, 0.7)],
+                self.WHOLE,
+            ),
+        ]
+        frontend = Path(__file__).resolve().parents[2] / "frontend"
+        script = (
+            "import { bedCoverage } from './src/components/BedTracer.tsx';"
+            f"const cases = {_json.dumps([[b, w] for _, b, w in shapes])};"
+            "console.log(JSON.stringify(cases.map(([bed, watched]) =>"
+            "  bedCoverage({ watched, bed, band: { y1: 0.35, y2: 0.95 } }))));"
+        )
+        run = subprocess.run(  # noqa: S603
+            ["npx", "tsx", "-e", script],  # noqa: S607
+            cwd=frontend,
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+        assert run.returncode == 0, run.stderr[-2000:]
+        from app.vision.calibration_store import bed_covers_the_watched_area
+
+        typescript = _json.loads(run.stdout.strip().splitlines()[-1])
+        refused = 0
+        for (name, bed, watched), theirs in zip(shapes, typescript, strict=True):
+            ours = bed_covers_the_watched_area(bed, watched)
+            if ours is None or theirs is None:
+                assert ours is None and theirs is None, f"{name}: python {ours}, ts {theirs}"
+                refused += 1
+                continue
+            assert theirs == pytest.approx(ours, abs=1e-9), f"{name}: python {ours}, ts {theirs}"
+        assert refused == 4, f"{refused} shapes were refused — the four bound-breakers, no more"
+        assert bed_covers_the_watched_area(*shapes[-1][1:]) is not None, "clumsy tracing refused"
+
+
+# ── 2. The pixel region each camera ends up with ──────────────────────────
+
+
+def _pixels(stored: dict | None, width: int, height: int):  # noqa: ANN202
+    from app.vision.calibration_store import calibration_from_stored
+
+    return calibration_from_stored(stored, width, height)
+
+
+class TestTwoBedsBecomeTwoRegions:
+    def test_the_same_fractions_scale_to_each_camera_s_own_frame(self) -> None:
+        """A and B run at 1920x1080 and 1280x720. The normalised store is resolution-free
+        precisely so that one camera's bed cannot be measured with the other's ruler."""
+        stored = {
+            "current": {"loading_zone": A_WATCHED, "bed_band": A_BAND, "fixed_bed_zone": A_BED}
+        }
+
+        big = _pixels(stored, 1920, 1080)
+        small = _pixels(stored, 1280, 720)
+
+        assert big.fixed_bed_zone[0] == pytest.approx((192.0, 324.0))
+        assert small.fixed_bed_zone[0] == pytest.approx((128.0, 216.0))
+        # Same shape, different rulers — so the fraction of the frame is identical.
+        assert big.bed_band == pytest.approx((324.0, 972.0))
+        assert small.bed_band == pytest.approx((216.0, 648.0))
+
+    def test_a_sack_in_one_camera_s_bed_is_outside_the_other_s(self) -> None:
+        """The consequence of a shared bed, stated as a coordinate.
+
+        These two beds share no pixels. If the pipeline read one calibration for the area,
+        one of the two cameras would test every sack against a region the sack is never
+        in, and count zero for ever while its detector saw everything.
+        """
+        from app.vision.geometry import bounding_box
+
+        a_bed = bounding_box(
+            _pixels(
+                {
+                    "current": {
+                        "loading_zone": A_WATCHED,
+                        "bed_band": A_BAND,
+                        "fixed_bed_zone": A_BED,
+                    }
+                },
+                1920,
+                1080,
+            ).fixed_bed_zone
+        )
+        b_bed = bounding_box(
+            _pixels(
+                {
+                    "current": {
+                        "loading_zone": B_WATCHED,
+                        "bed_band": B_BAND,
+                        "fixed_bed_zone": B_BED,
+                    }
+                },
+                1920,
+                1080,
+            ).fixed_bed_zone
+        )
+
+        in_a = (IN_A_ONLY[0] * 1920, IN_A_ONLY[1] * 1080)
+        in_b = (IN_B_ONLY[0] * 1920, IN_B_ONLY[1] * 1080)
+        assert a_bed.contains(in_a) and not b_bed.contains(in_a)
+        assert b_bed.contains(in_b) and not a_bed.contains(in_b)
+
+    def test_an_untraced_camera_falls_back_rather_than_borrowing(self) -> None:
+        """The untraced sibling gets the documented no-zone fallback, not the other
+        camera's bed. `uses_fixed_bed` False is what routes it to the provisional region,
+        which still counts (`DEFAULT_BED_BAND`) — the point is that it counts against the
+        whole frame it can actually see, not against a shape drawn on another picture."""
+        assert _pixels(None, 1280, 720).uses_fixed_bed is False
+        assert (
+            _pixels(
+                {
+                    "current": {
+                        "loading_zone": A_WATCHED,
+                        "bed_band": A_BAND,
+                        "fixed_bed_zone": A_BED,
+                    }
+                },
+                1920,
+                1080,
+            ).uses_fixed_bed
+            is True
+        )
+
+
+# ── 3. The zone each camera's own pipeline counts against ─────────────────
+
+
+class TestEachPipelineCountsAgainstItsOwnBed:
+    """Asserted on the pipeline `camera_worker.build_pipeline` actually assembles, for the
+    same reason `test_worker_counting_gate.py` is: a test that reads the source text of
+    `_calibration(camera, ...)` passes the moment somebody writes that call and keeps
+    passing if the value is later dropped on the floor."""
+
+    @staticmethod
+    def _vehicle_zone(name: str, calibration: dict | None, width: int, height: int):  # noqa: ANN205
+        from app.core.settings import load_settings
+        from app.vision.camera_worker import build_pipeline
+        from app.vision.pipeline import FIXED_BED_KEY
+
+        camera = Camera(
+            id=abs(hash(name)) % 1000 + 1,
+            name=name,
+            area_id=1,
+            stream_url=f"rtsp://cam/{name}",
+            is_primary=True,
+            counts_sacks=True,
+            status="OK",
+            probe={"width": width, "height": height},
+            calibration=calibration,
+        )
+        pipeline = build_pipeline(load_settings(), lambda: None, camera, session_id=1)
+        zones = pipeline._derive_zones([], frame_size=(width, height))  # noqa: SLF001
+        return zones[FIXED_BED_KEY]
+
+    @classmethod
+    def _zone(cls, name: str, calibration: dict | None, width: int, height: int):  # noqa: ANN206
+        return cls._vehicle_zone(name, calibration, width, height).zone
+
+    def test_two_cameras_in_one_area_count_against_two_different_regions(self) -> None:
+        a = self._zone(
+            "down-the-trailer",
+            {"current": {"loading_zone": A_WATCHED, "bed_band": A_BAND, "fixed_bed_zone": A_BED}},
+            1920,
+            1080,
+        )
+        b = self._zone(
+            "across-the-trailer",
+            {"current": {"loading_zone": B_WATCHED, "bed_band": B_BAND, "fixed_bed_zone": B_BED}},
+            1280,
+            720,
+        )
+
+        assert (a.x1, a.y1, a.x2, a.y2) == pytest.approx((192.0, 324.0, 864.0, 972.0))
+        assert (b.x1, b.y1, b.x2, b.y2) == pytest.approx((704.0, 252.0, 1177.6, 540.0))
+        assert not a.is_degenerate() and not b.is_degenerate()
+
+    def test_each_region_still_holds_the_sack_meant_for_it(self) -> None:
+        """The two assertions above are about numbers; these two are about counting. A
+        sack put on the trailer is inside the bed of the camera watching it and outside
+        the other's — which is exactly the disagreement SAC-117's reconciliation resolves,
+        and it can only resolve a disagreement that each camera is entitled to have."""
+        a = self._zone(
+            "down-the-trailer",
+            {"current": {"loading_zone": A_WATCHED, "bed_band": A_BAND, "fixed_bed_zone": A_BED}},
+            1920,
+            1080,
+        )
+        b = self._zone(
+            "across-the-trailer",
+            {"current": {"loading_zone": B_WATCHED, "bed_band": B_BAND, "fixed_bed_zone": B_BED}},
+            1920,
+            1080,
+        )
+        assert a.contains((IN_A_ONLY[0] * 1920, IN_A_ONLY[1] * 1080))
+        assert not b.contains((IN_A_ONLY[0] * 1920, IN_A_ONLY[1] * 1080))
+        assert b.contains((IN_B_ONLY[0] * 1920, IN_B_ONLY[1] * 1080))
+        assert not a.contains((IN_B_ONLY[0] * 1920, IN_B_ONLY[1] * 1080))
+
+    def test_a_traced_bed_carries_bed_traced_and_an_untraced_one_does_not(self) -> None:
+        """`bed_traced` gates `FsmParams.max_sack_bed_width_frac`, the one rule that takes
+        a sack OFF a count, and it may only apply against a bed somebody measured. Two
+        cameras in one area can be on either side of that line at the same time."""
+        from app.core.settings import load_settings
+        from app.vision.camera_worker import build_pipeline
+        from app.vision.pipeline import FIXED_BED_KEY, PROVISIONAL_BED_KEY
+
+        untraced = Camera(
+            id=901,
+            name="untraced",
+            area_id=1,
+            stream_url="rtsp://cam/u",
+            is_primary=True,
+            counts_sacks=True,
+            status="OK",
+            probe={"width": 1280, "height": 720},
+            calibration=None,
+        )
+        zones = build_pipeline(load_settings(), lambda: None, untraced, session_id=1)._derive_zones(
+            [], frame_size=(1280, 720)
+        )
+        assert FIXED_BED_KEY not in zones
+        assert zones[PROVISIONAL_BED_KEY].bed_traced is False
+
+        traced = self._vehicle_zone(
+            "traced",
+            {"current": {"loading_zone": A_WATCHED, "bed_band": A_BAND, "fixed_bed_zone": A_BED}},
+            1920,
+            1080,
+        )
+        assert traced.bed_traced is True
+        assert not traced.zone.is_degenerate()
+
+
+class TestTheSameShapeGetsTheSameAnswerAtEveryResolution:
+    """One camera, one stored shape, one answer — whatever size its frames are.
+
+    **"A ratio of two areas is scale-free" is true, and it was not enough.** That sentence sat
+    above `bed_covers_the_watched_area` for several rounds as the reason the screen and the
+    server could not disagree. The ratio is scale-free; the two GUARDS above the division are
+    not. `AREA_THAT_IS_NO_AREA` compares an absolute area against a constant, and
+    `polygon_meets_itself` is float arithmetic on the coordinates it is handed. So the write
+    path (normalised) and the pipeline path (pixels) were running the same rule on different
+    numbers, and a fuzz over eight shape generators found them disagreeing both ways.
+
+    The fix is that `Calibration` carries the shapes as drawn and the share is measured on
+    those. This pins it at four real frame sizes including the owner's own 352x288 camera.
+    """
+
+    #: The shape the round-7 fuzz found. Normalised it does not meet itself; multiplied up to
+    #: 1920x1080 it does, so the same stored calibration answered 0.230 / None / 0.230 at
+    #: three resolutions — and the screen, which is always normalised, showed a green pill.
+    UNSTABLE = [(2 / 3, 2 / 3), (0.5, 0.0), (1.0, 0.5), (0.0, 1.0)]
+    ORDINARY_BED = [(0.3, 0.3), (0.7, 0.3), (0.7, 0.7), (0.3, 0.7)]
+
+    #: 1920x1080 and 1280x720 are the two the branch's own fixtures use; 352x288 and 478x268
+    #: are the owner's two real cameras, whose frames are that small.
+    SIZES = ((1920, 1080), (1280, 720), (1600, 900), (352, 288), (478, 268))
+
+    def _shares(self, watched: list, bed: list) -> list[float | None]:
+        from app.vision.calibration_store import calibration_from_stored
+
+        stored = {
+            "current": {
+                "loading_zone": [list(point) for point in watched],
+                "fixed_bed_zone": [list(point) for point in bed],
+                "bed_band": {"y1": 0.3, "y2": 0.9},
+            }
+        }
+        return [
+            calibration_from_stored(stored, width, height).bed_covers_watched_share
+            for width, height in self.SIZES
+        ]
+
+    def test_the_shape_that_answered_three_different_ways_now_answers_once(self) -> None:
+        from app.vision.calibration_store import bed_covers_the_watched_area
+
+        shares = self._shares(self.UNSTABLE, self.ORDINARY_BED)
+        assert len(set(shares)) == 1, dict(zip(self.SIZES, shares, strict=True))
+        # And the one answer is the one the SCREEN gets, bit for bit — not merely a consistent
+        # answer of its own. The screen only ever sees normalised numbers, so if the server
+        # settled on a different constant value the two would still be describing one camera
+        # differently; they would just be doing it at every resolution equally.
+        assert shares[0] == bed_covers_the_watched_area(self.ORDINARY_BED, self.UNSTABLE)
+
+    def test_an_ordinary_calibration_is_unchanged_by_all_of_this(self) -> None:
+        """The other half: measuring the drawn shapes must not move a normal camera's figure."""
+        shares = self._shares(A_WATCHED, A_BED)
+        assert len(set(shares)) == 1, dict(zip(self.SIZES, shares, strict=True))
+        assert shares[0] is not None and 0.0 < shares[0] < 1.0
+
+    def test_a_calibration_built_by_hand_still_answers_off_its_pixels(self) -> None:
+        """The fallback, stated so it is a decision rather than an accident.
+
+        A `Calibration` that never went through `from_normalised` has no drawn shapes to
+        measure — test doubles, and nothing the product builds. Those callers keep exactly the
+        behaviour they had, which is the only change-free option available.
+        """
+        from app.vision.pipeline import Calibration
+
+        # In PIXELS — `Calibration.validate()` refuses 0-1 values in a pixel field, which is
+        # its own guard against exactly the units confusion this class is about.
+        by_hand = Calibration(
+            loading_zone=[(0.0, 0.0), (1920.0, 0.0), (1920.0, 1080.0), (0.0, 1080.0)],
+            bed_band=(324.0, 972.0),
+            fixed_bed_zone=[(384.0, 216.0), (1536.0, 216.0), (1536.0, 864.0), (384.0, 864.0)],
+        )
+        assert by_hand.drawn_loading_zone is None
+        assert by_hand.bed_covers_watched_share == pytest.approx(0.36)
+
+
+class TestWhatTheTwoBuildersReadOffTheCalibration:
+    """`watched_traced` at both ends, because being REQUIRED is not the same as being right.
+
+    `RegionReport.watched_traced`'s own docstring argues it must be required rather than
+    defaulted, and gives the reason: defaulted True, every camera with no watched part drawn
+    would be handed a note about a shape they never drew, and **no test would notice**. Being
+    required forces each caller to pass something; it does not test WHAT. Hardcoding
+    `watched_traced=True` at either builder left 476 tests across eight files green.
+
+    So this reads the field off a real `Calibration` the way each builder does, for the two
+    calibrations whose answers differ — and it is the wiring, not the predicate, under test.
+    """
+
+    #: A watched part that was DRAWN and cannot be measured (it crosses itself), and one that
+    #: was never drawn at all. Same bed, same counters — `watched_traced` is the only
+    #: difference between them, which is what makes the two outcomes a measurement of it.
+    CROSSED = [[0.1, 0.1], [0.9, 0.1], [0.1, 0.9], [0.9, 0.9]]
+    DRAWN = {"loading_zone": CROSSED, "bed_band": A_BAND, "fixed_bed_zone": A_BED}
+    NONE_DRAWN = {"bed_band": A_BAND, "fixed_bed_zone": A_BED}
+
+    @staticmethod
+    def _uploads_answer(stored: dict) -> bool:
+        """What the REAL `uploads._region_note` reads, not a copy of its expression.
+
+        The first version of this helper reimplemented the expression, and hardcoding
+        `watched_traced=True` in `uploads.py` then left it green — a test asserting a property
+        it did not exercise, which is this project's own defect wearing test clothes. It now
+        runs the actual builder against a stub pipeline and reads the answer back out of the
+        note the builder produces: with no watched part drawn the note is silence, and with one
+        drawn that cannot be measured it is `WATCHED_PART_UNUSABLE`. Those two outcomes differ
+        ONLY by this field.
+        """
+        from types import SimpleNamespace
+
+        from app.services.counting_region import NOTE_WATCHED_UNUSABLE
+        from app.services.uploads import UploadRunner
+        from app.vision.calibration_store import calibration_from_stored
+
+        calibration = calibration_from_stored({"current": stored}, 1920, 1080)
+        note = UploadRunner._region_note(
+            SimpleNamespace(calibration=calibration, uses_provisional_region=False),
+            SimpleNamespace(
+                frames_processed=48,
+                frames_with_region=48,
+                frames_with_sacks=48,
+                frames_with_sacks_outside_zone=0,
+                frames_with_vehicle_outside_zone=0,
+            ),
+            1,
+        )
+        return (note or {}).get("kind") == NOTE_WATCHED_UNUSABLE
+
+    def test_a_drawn_watched_part_reads_true_and_an_absent_one_reads_false(self) -> None:
+        # `DRAWN` here is a watched part that MEETS ITSELF, so the builder's answer to
+        # "was one drawn" is the only thing separating the two outcomes.
+        assert self._uploads_answer(self.DRAWN) is True
+        assert self._uploads_answer(self.NONE_DRAWN) is False
+
+    def test_the_live_worker_reads_the_same_answer_off_the_same_calibration(self) -> None:
+        """Not a copy of the expression — the real `LoadCoverage` constructor.
+
+        The two builders are separate code and have drifted before; a camera whose upload says
+        one thing and whose live load says another is the disagreement `test_live_zero_note.py`
+        exists for, arriving by a new route.
+        """
+        from app.vision.calibration_store import calibration_from_stored
+        from app.vision.camera_worker import LoadCoverage
+
+        for name, stored, expected in (
+            ("drawn", self.DRAWN, True),
+            ("none drawn", self.NONE_DRAWN, False),
+        ):
+            calibration = calibration_from_stored({"current": stored}, 1920, 1080)
+            worker = LoadCoverage(None, camera_id=1, calibration=calibration)
+            assert worker._watched_traced is expected, name
+            assert self._uploads_answer(stored) is worker._watched_traced, name
+
+    def test_a_caller_with_no_calibration_at_all_reads_false(self) -> None:
+        """The defensive path both builders share. False is the honest answer — nothing drawn
+        — and it leaves such a run's note exactly where it was before this field existed."""
+        from app.vision.camera_worker import LoadCoverage
+
+        assert LoadCoverage(None, camera_id=1, calibration=None)._watched_traced is False
+
+
+class TestTheCardAndTheTracerDoNotSayTheSameWords:
+    """**A stutter that has now been introduced three times, made into a gate.**
+
+    The camera page shows two things about one shape an inch apart: a card note, which says
+    what a bad bed means for the COUNT, and the tracer's own sentence under the picture, which
+    says what is wrong with the shape and what to redraw. They are deliberately different
+    messages, and three review rounds running found them drifting into the same words:
+
+        round 1   both said "100% of the watched part"
+        round 2   both said "barely narrows anything down"
+        round 4   both said "the box counting happens inside covers",
+                  and both said "truck bed crosses itself"
+
+    Each time it was found by reading, fixed by rewording, and reintroduced by the next edit —
+    which is what a test is for. Four words is the bar because it is the shortest of the four
+    phrases above; at the time of writing the two surfaces share no four-word run at all, so
+    the bar costs nothing to hold.
+    """
+
+    #: Short domain phrases that are the only natural way to say a thing, and whose repetition
+    #: is not a stutter. Empty today, and here so that the fix for a future collision is to
+    #: name it deliberately rather than to raise the bar and lose the other three.
+    ALLOWED: tuple[str, ...] = ()
+
+    GRAM = 4
+
+    @staticmethod
+    def _grams(text: str, size: int) -> set[str]:
+        words = re.findall(r"[a-z]+", text.lower())
+        return {" ".join(words[i : i + size]) for i in range(len(words) - size + 1)}
+
+    @classmethod
+    def _card_notes(cls) -> list[str]:
+        """Every run of operator-facing prose on the camera page — wherever it is written.
+
+        **Not "the text inside `<Note>` tags", which is what this was for two rounds.** That
+        extraction had an outside, and every escape found since has simply been a way of
+        standing in it:
+
+            `<Note>{"…"}</Note>`     a double-quoted literal — `LITERAL` matched three forms
+                                     and the extraction produced nothing for the fourth
+            `<Note tone="alarm">`    a single prop — the tag regex required no attributes
+            `const S = '…'` + `{S}`  the sentence declared one line away and referenced
+            `<p className="sub">`    the sentence in a sibling element on the same card
+
+        Each of them rendered a tracer sentence verbatim an inch above the tracer with all 414
+        frontend tests green, because a note the extractor cannot see is also not in the count
+        that is supposed to catch a missing note. The tracer side reached the same conclusion
+        one commit earlier and its comment states it: reading the file entire is the only
+        version with no outside to escape to. This is that, for the page.
+
+        Two sources, because prose reaches a React page two ways: as a string literal (any
+        quote style) and as JSX text between tags. Comments are stripped first — they quote
+        these sentences on purpose. Runs holding `=`, `;`, `{` or `}` are code that happened to
+        sit between a `>` and a `<`; eight words plus sentence punctuation is what separates a
+        sentence from a label.
+        """
+        src = (
+            Path(__file__).resolve().parents[2] / "frontend" / "src" / "pages" / "CameraDetail.tsx"
+        ).read_text()
+        body = re.sub(r"/\*.*?\*/", " ", src, flags=re.S)
+        body = re.sub(r"//[^\n]*", " ", body)
+
+        def prose(text: str) -> str | None:
+            if re.search(r"[=;{}]", text):
+                return None
+            text = re.sub(r"\s+", " ", text).strip()
+            if len(re.findall(r"[a-z]{2,}", text)) >= 8 and re.search(r"[.:\u2014]", text):
+                return text
+            return None
+
+        out = []
+        for match in cls.LITERAL.finditer(body):
+            literal = next(group for group in match.groups() if group is not None)
+            found = prose(re.sub(r"\$\{[^}]*\}", " ", literal))
+            if found:
+                out.append(found)
+        for match in re.finditer(r">([^<>{}]{40,})<", body):
+            found = prose(match.group(1))
+            if found:
+                out.append(found)
+        return out
+
+    #: A quoted literal in any of TypeScript's three forms, tolerating escapes.
+    #:
+    #: The double-quoted form was missing for a round, and that was an escape rather than an
+    #: omission: a `<Note>{"…"}</Note>` carrying a tracer sentence verbatim contributed nothing
+    #: to the extraction, dropped out of `cards` entirely, and left `len(cards) == 7` satisfied.
+    #: `npm run lint` is `tsc --noEmit` with no ESLint, so nothing else in the repo would have
+    #: objected to the quote style either.
+    LITERAL = re.compile(r"'((?:[^'\\]|\\.)*)'" r'|"((?:[^"\\]|\\.)*)"' r"|`((?:[^`\\]|\\.)*)`")
+
+    @classmethod
+    def _tracer_sentences(cls) -> list[str]:
+        """Every operator-facing sentence `tracingProblem` can return.
+
+        The sentences are written as adjacent literals joined by `+` across several lines, so
+        adjacent literals are CONCATENATED here the way the bundler will join them — an earlier
+        version of this extractor matched each fragment separately and swept up the code
+        between them, which turned the gate below into a comparison of source text and let
+        "so there is no one region it marks out" sit on both surfaces undetected.
+        """
+        src = (
+            Path(__file__).resolve().parents[2]
+            / "frontend"
+            / "src"
+            / "components"
+            / "BedTracer.tsx"
+        ).read_text()
+        # The WHOLE module, not a slice of it. The slice version read only what lay between
+        # `tracingProblem` and `pathFor`, and a sentence declared as a `const` a line above
+        # `tracingProblem` was simply invisible: the gate never compared it against anything,
+        # and pinning the sentence COUNT did not help, because the escaped sentence was not in
+        # the count either. A mutant doing exactly that survived. Reading the file entire is
+        # the only version with no outside to escape to — and it is also more honest about the
+        # gate's subject, which is every sentence this component shows an operator, not only
+        # its refusals.
+        body = re.sub(r"/\*.*?\*/", " ", src, flags=re.S)  # block comments quote the sentences
+        body = re.sub(r"//[^\n]*", " ", body)  # and so do line comments, on purpose
+        merged: list[list[object]] = []
+        for match in cls.LITERAL.finditer(body):
+            text = next(group for group in match.groups() if group is not None)
+            gap = body[int(merged[-1][1]) : match.start()] if merged else None
+            if gap is not None and re.fullmatch(r"[\s+]*", gap):
+                merged[-1][1] = match.end()
+                merged[-1][2] = str(merged[-1][2]) + text
+            else:
+                merged.append([match.start(), match.end(), text])
+        sentences = []
+        for _, _, raw in merged:
+            text = re.sub(r"\s+", " ", re.sub(r"\$\{[^}]*\}", " ", str(raw))).strip()
+            # Prose, not an identifier or a two-word label: five words and some punctuation.
+            if len(re.findall(r"[a-z]{2,}", text)) >= 5 and re.search(r"[.:\u2014]", text):
+                sentences.append(text)
+        return sentences
+
+    def test_both_surfaces_were_actually_found(self) -> None:
+        """Without this, a renamed component turns the test below into a test of nothing."""
+        cards, tracer = self._card_notes(), self._tracer_sentences()
+        # EXACT counts, not floors. A floor passes while a sentence sits outside the source
+        # slice this extractor reads: declare one as a `const` above `tracingProblem` and it is
+        # invisible here, the gate never compares it against anything, and `>= 8` is still
+        # satisfied. Exact numbers make adding or moving a sentence fail loudly, which is the
+        # right trade for a gate whose whole job is to notice wording.
+        # Eight: the five tracing states plus three other notes on the page (not connected,
+        # and two about starting a load). They are in scope on purpose — any note on THIS page
+        # sits within an inch of the tracer, and the stutter this gate is for does not care
+        # which card a sentence was written into.
+        # Fourteen runs of prose on the page: the five tracing notes, the three other notes,
+        # and six shorter sentences elsewhere on it (the pill subtitles and the start/finish
+        # buttons' explanations). All of them are within an inch of the tracer and none of them
+        # may borrow its words, which is why the extraction no longer stops at `<Note>`.
+        assert len(cards) == 14, f"{len(cards)} prose runs, expected 14 — did one move or arrive?"
+        assert len(tracer) == 11, (
+            f"{len(tracer)} tracer sentences, expected 11 — the eight refusals plus the three "
+            "instructions. A new one is fine; update this number so the change is deliberate"
+        )
+        # Whole sentences on both sides, not fragments: the check below compares word runs, and
+        # a stray five-word fragment cannot carry a four-word run that means anything. The floor
+        # is the extractor's own — eight words of prose — so this asserts the property rather
+        # than restating the constant, and cannot drift away from it.
+        assert all(sentence[0].isupper() for sentence in tracer), tracer
+        assert all(sentence.rstrip().endswith(".") for sentence in tracer), tracer
+        # One landmark from each surface, so a renamed component fails here rather than
+        # silently reducing the gate to comparing two empty lists.
+        assert any("counted against a bed" in note for note in cards), cards
+        assert any("Retrace" in sentence for sentence in tracer), tracer
+
+    def test_no_four_word_run_appears_on_both(self) -> None:
+        shared: set[str] = set()
+        for note in self._card_notes():
+            for sentence in self._tracer_sentences():
+                shared |= self._grams(note, self.GRAM) & self._grams(sentence, self.GRAM)
+        assert sorted(shared - set(self.ALLOWED)) == [], (
+            "the camera card and the tracer under it now say the same words, an inch apart, "
+            "at the moment an operator is working out what to change"
+        )
+
+
+class TestTheScreenQuotesTheServerRatherThanAParaphrase:
+    """The frontend proves it shows a 422 verbatim — using a fixture written by hand.
+
+    That test is only as good as its fixture, and its fixture was a sentence the server had
+    STOPPED saying: it still read "the vehicle-bed area covers 97% ... so nothing can be told
+    apart", which was replaced twice — once because the absolute claim is false at the 95% the
+    check fires from, and once because it named the bed's outline for a figure measured on its
+    box. A verbatim-passthrough test whose fixture is fiction proves the passthrough and
+    nothing about the words.
+
+    So the fixtures now carry the real wording, and this asserts they still match what
+    `set_calibration` really raises.
+    """
+
+    FIXTURE = (
+        "the box round the vehicle-bed area covers {pct}% of the watched area, so it barely "
+        "narrows anything down: a sack seen almost anywhere this camera watches is inside "
+        "that box"
+    )
+
+    def test_the_frontend_fixtures_are_the_sentence_the_endpoint_raises(
+        self, client: TestClient, one_area_two_cameras: tuple[int, int, int]
+    ) -> None:
+        _, camera_id, _ = one_area_two_cameras
+        whole = [[0.02, 0.02], [0.98, 0.02], [0.98, 0.98], [0.02, 0.98]]
+        response = client.put(
+            f"/api/cameras/{camera_id}/calibration", json=_body(whole, whole, A_BAND)
+        )
+        assert response.status_code == 422, response.text
+        detail = response.json()["detail"]
+        assert self.FIXTURE.format(pct=100) in detail, detail
+
+        for name, path in (
+            ("cameras.test.tsx", ("__tests__", "cameras.test.tsx")),
+            ("bed-tracer.test.tsx", ("__tests__", "bed-tracer.test.tsx")),
+        ):
+            source = (
+                Path(__file__).resolve().parents[2].joinpath("frontend", "src", *path)
+            ).read_text()
+            # The fixtures are written as concatenated literals across lines; rejoin them the
+            # way the bundler will and compare against the server's own sentence.
+            flat = re.sub(r"'\s*\+\s*\n?\s*'", "", source)
+            assert self.FIXTURE.format(pct=97) in flat or self.FIXTURE.format(pct=100) in flat, (
+                f"{name} no longer quotes the server's real refusal"
+            )

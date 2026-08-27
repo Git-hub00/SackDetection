@@ -111,11 +111,13 @@ from app.models import Camera, LoadingArea, MediaAsset, SessionRow, Upload
 from app.services.counting_region import (
     COUNT_COVERAGE_KINDS,
     DISCARDED_SHARE_THAT_MEANS_DISAGREEMENT,
+    NOTE_BED_COVERS_WATCHED,
     NOTE_BED_GUESSED,
     NOTE_BED_NOT_WATCHED,
     NOTE_NO_TRUCK_BED,
     NOTE_PART_OF_THE_VIDEO,
     NOTE_TRUCK_NOT_WATCHED,
+    NOTE_WATCHED_UNUSABLE,
     VEHICLE_SHARE_THAT_MEANS_THE_TRUCK_WAS_SHUT_OUT,
     RegionReport,
 )
@@ -174,6 +176,17 @@ def _report(**overrides: Any) -> RegionReport:
             # `bed_traced` is: a helper whose default already fired would let a mutation
             # that fires on everything pass every test in this class.
             "region_provisional": False,
+            # SAC-80 round 5. True, so the only thing gating case 8 in these tests is
+            # `bed_covers_watched` — which the line below keeps measurable. Defaulted the
+            # other way, every test in this file would silently stop exercising the state at
+            # all, which is the failure mode `RegionReport`'s no-defaults rule exists for.
+            "watched_traced": True,
+            # SAC-80. A bed covering 62% of the watched part: generously traced — the
+            # runbook's own example measures 0.876 — and comfortably below the threshold, so
+            # case 7 has to be moved off to fire, exactly like the two fields above it. NOT
+            # None here: None means "unanswerable", and a default of None would let a
+            # mutation that fires on every measurable bed pass every test in this class.
+            "bed_covers_watched": 0.62,
             **overrides,
         }
     )
@@ -351,7 +364,7 @@ class TestWhichKindOfZeroThisIs:
         # Parses as a timestamp — the load page and the archive both read this field.
         datetime.fromisoformat(note["at"])
 
-    def test_the_five_kinds_are_distinct_and_pinned_as_stored(self) -> None:
+    def test_the_seven_kinds_are_distinct_and_pinned_as_stored(self) -> None:
         """The kinds are wire values, so they are asserted as LITERALS.
 
         Every other assertion here compares a note's kind against the constant that
@@ -359,19 +372,23 @@ class TestWhichKindOfZeroThisIs:
         testing collapsed both kinds to one string and all 24 tests passed. A kind is
         written into `sessions.notes`, comes back out of `GET /api/sessions/{id}`, and is
         matched by name in `frontend/src/components/Caveats.tsx` — the literals are the
-        contract, and the five being DISTINCT is the point of there being five.
+        contract, and the seven being DISTINCT is the point of there being seven.
         """
         assert NOTE_NO_TRUCK_BED == "NO_TRUCK_BED"
         assert NOTE_PART_OF_THE_VIDEO == "TRUCK_SEEN_PART_OF_THE_TIME"
         assert NOTE_BED_NOT_WATCHED == "TRUCK_BED_NOT_WATCHED"
         assert NOTE_TRUCK_NOT_WATCHED == "TRUCK_OUTSIDE_WATCHED_PART"
         assert NOTE_BED_GUESSED == "TRUCK_BED_GUESSED"
+        assert NOTE_BED_COVERS_WATCHED == "TRUCK_BED_COVERS_WATCHED_PART"
+        assert NOTE_WATCHED_UNUSABLE == "WATCHED_PART_UNUSABLE"
         assert COUNT_COVERAGE_KINDS == {
             "NO_TRUCK_BED",
             "TRUCK_SEEN_PART_OF_THE_TIME",
             "TRUCK_BED_NOT_WATCHED",
             "TRUCK_OUTSIDE_WATCHED_PART",
             "TRUCK_BED_GUESSED",
+            "TRUCK_BED_COVERS_WATCHED_PART",
+            "WATCHED_PART_UNUSABLE",
         }
 
         nowhere = _report(frames_with_region=0, bed_traced=False).note()
@@ -741,6 +758,355 @@ class TestATruckTheWatchedPartShutOut:
         assert empty.note() is None
 
 
+def _covers_first(report: RegionReport) -> str | None:
+    """The kind this report would get if case 7 were tried FIRST, instead of last.
+
+    A subclass rather than an edit to the chain, so the real order stays under test while the
+    counterfactual is measured. Used by the two tests below to state exactly which of the six
+    earlier states are unreachable from case 7 and which one is separated only by the order.
+    """
+    from app.services.counting_region import NOTE_BED_COVERS_WATCHED as _COVERS
+    from app.services.counting_region import RegionReport as _Report
+
+    class CoversFirst(_Report):
+        def _verdict(self) -> tuple[str, str] | None:
+            if self.the_bed_covers_the_watched_part:
+                return (_COVERS, "reordered")
+            return super()._verdict()
+
+    note = CoversFirst(
+        **{field: getattr(report, field) for field in report.__dataclass_fields__}
+    ).note()
+    return None if note is None else note["kind"]
+
+
+def _unusable_first(report: RegionReport) -> str | None:
+    """The kind this report would get if case 8 were tried FIRST, instead of last.
+
+    The counterfactual case 8's docstring promises, written the same way as `_covers_first`
+    and for a sharper reason: case 8's first draft claimed `bed_traced` alone kept it away
+    from cases 1, 5 and 6, and that was false of case 1 — whose third `_cause()` branch is a
+    bed that covers nothing, which a run with an unmeasurable watched part can satisfy at the
+    same time. Order is what separates them, and an order-only separation has to be measured
+    rather than asserted.
+    """
+    from app.services.counting_region import NOTE_WATCHED_UNUSABLE as _UNUSABLE
+    from app.services.counting_region import RegionReport as _Report
+
+    class UnusableFirst(_Report):
+        def _verdict(self) -> tuple[str, str] | None:
+            if self.the_watched_part_cannot_be_measured:
+                return (_UNUSABLE, "reordered")
+            return super()._verdict()
+
+    note = UnusableFirst(
+        **{field: getattr(report, field) for field in report.__dataclass_fields__}
+    ).note()
+    return None if note is None else note["kind"]
+
+
+class TestAWatchedPartThatCannotBeMeasured:
+    """SAC-80 case 8 — the seventh state's own fix leaving the same silence one shape over.
+
+    Case 7 is measured by `bed_covers_the_watched_area`, which answers None when the WATCHED
+    part is not a usable shape. Round 4 found that refusing to measure a self-meeting BED left
+    a load with no note; round 5 narrowed the refusal to the watched part, which is correct
+    arithmetic and left the identical silence behind it. This class is the state that closes.
+    """
+
+    def test_a_drawn_watched_part_that_cannot_be_measured_gets_the_note(self) -> None:
+        assert (_report(bed_covers_watched=None).note() or {}).get("kind") == NOTE_WATCHED_UNUSABLE
+
+    def test_a_camera_with_no_watched_part_drawn_stays_silent(self) -> None:
+        """The benign fourth cause of None, and the whole reason `watched_traced` exists.
+
+        A camera with nothing drawn watches the entire frame on purpose. A note here would be
+        about a shape nobody drew — which is this project's own defect, aimed the other way.
+        """
+        assert _report(bed_covers_watched=None, watched_traced=False).note() is None
+
+    def test_a_camera_with_no_bed_is_not_told_about_its_watched_part(self) -> None:
+        """The predicate's `bed_traced` lock, exercised. Such a run is case 1 or case 6."""
+        assert (
+            _report(bed_covers_watched=None, bed_traced=False, frames_with_region=0).note() or {}
+        ).get("kind") == NOTE_NO_TRUCK_BED
+
+    def test_only_case_four_overlaps_it_over_the_whole_field_space(self) -> None:
+        """Which earlier states can co-hold with case 8 — searched, not argued.
+
+        The answer is ONE, case 4, and it is the same overlap case 7 has for the same reason.
+        Every other state is ruled out by the predicate itself.
+
+        **The predicate needed a third clause to make this true, and the search is what found
+        it.** The first draft claimed `bed_traced` alone kept case 8 away from cases 1, 5 and
+        6 — false for case 1, whose third `_cause()` branch is a bed that covers nothing. The
+        second draft added a hand-listed five and immediately failed on case 3. Only then did
+        it become clear that case 8 wants `region_existed_throughout` for exactly the reason
+        case 7 does, and with that clause every overlap closes at once.
+
+        So this enumerates the field space instead of naming states: 432 combinations of the
+        seven fields that decide a verdict, filtered to those case 8's predicate holds for,
+        and each must ALSO come out of the real chain as case 8. A hand-written list of "the
+        ones that cannot reach it" is exactly what was wrong twice.
+        """
+        analysed = 48
+        seen = 0
+        overlapping = 0
+        for region in (0, 20, analysed):
+            for sacks in (0, analysed):
+                for thrown in (0, 2, 40):
+                    for trucks in (0, 2, 40):
+                        for bed in (True, False):
+                            for provisional in (True, False):
+                                for watched in (True, False):
+                                    report = _report(
+                                        # BOTH, and that is not tidiness: `_report`'s default
+                                        # `frames_analysed` is 1775, so a search that sets only
+                                        # `frames_with_region` never satisfies
+                                        # `region_existed_throughout` and finds nothing at all.
+                                        # The first draft did exactly that and reported
+                                        # "disjoint" over an empty set, which is why the floor
+                                        # below is asserted rather than assumed.
+                                        frames_analysed=analysed,
+                                        frames_with_region=region,
+                                        frames_with_sacks=sacks,
+                                        frames_with_sacks_thrown_away=thrown,
+                                        frames_with_truck_thrown_away=trucks,
+                                        bed_traced=bed,
+                                        region_provisional=provisional,
+                                        watched_traced=watched,
+                                        bed_covers_watched=None,
+                                    )
+                                    if not report.the_watched_part_cannot_be_measured:
+                                        continue
+                                    seen += 1
+                                    kind = (report.note() or {}).get("kind")
+                                    if kind == NOTE_BED_NOT_WATCHED:
+                                        # The ONE overlap, and it is case 7's overlap exactly:
+                                        # a watched part that shuts every sack out is still a
+                                        # watched part, and it can be an unmeasurable one.
+                                        # Case 4 keeps the run by the order of the chain, for
+                                        # the reason `the_bed_covers_the_watched_part` gives —
+                                        # an operator who widens the watched part on case 4's
+                                        # advice is told about this one on the next load,
+                                        # whereas the reverse order strands them.
+                                        overlapping += 1
+                                        assert report.bed_was_never_watched, kind
+                                        continue
+                                    assert kind == NOTE_WATCHED_UNUSABLE, (
+                                        f"{kind} claims a run case 8's predicate holds for: "
+                                        f"region={region} sacks={sacks} thrown={thrown} "
+                                        f"trucks={trucks} bed={bed} provisional={provisional}"
+                                    )
+        assert seen >= 12, f"only {seen} combinations reached the predicate — check the search"
+        assert overlapping > 0, "the case-4 overlap vanished — this test no longer measures it"
+
+    def test_and_the_order_is_the_second_lock_rather_than_the_only_one(self) -> None:
+        """Disjointness stated the other way round: moving the branch to the FRONT changes
+        nothing. That is what makes "tested last" a convention here, and it is what would fail
+        first if a later edit weakened the predicate back to its first or second draft."""
+        for name, report in (
+            ("no bed", _report(frames_with_region=0, bed_traced=False, bed_covers_watched=None)),
+            ("part of the video", _report(frames_with_region=20, bed_covers_watched=None)),
+            (
+                "a bed covering nothing, no region",
+                _report(frames_with_region=0, bed_covers_watched=None),
+            ),
+            (
+                "bed not watched",
+                _report(
+                    frames_with_sacks=0,
+                    frames_with_sacks_thrown_away=40,
+                    bed_covers_watched=None,
+                ),
+            ),
+            (
+                "bed guessed",
+                _report(region_provisional=True, bed_traced=False, bed_covers_watched=None),
+            ),
+        ):
+            first = report.note()
+            assert first is not None, name
+            assert _unusable_first(report) == first["kind"], (
+                f"case 8 tried first changes {name}'s note from {first['kind']} — it is not "
+                "disjoint from that state after all"
+            )
+
+
+class TestABedTracedOverTheWholeWatchedPart:
+    """SAC-80, case 7. The state the other six could not reach, and the reason for that.
+
+    The pilot camera holds `fixed_bed_zone` byte-identical to its `loading_zone` — the whole
+    picture, stored to get past a form that had no screen behind it. Before this case, every
+    single check was individually satisfied on that camera and the load was therefore
+    reported with **no note at all**: `NO_TRUCK_BED` cannot fire because a bed IS traced,
+    `TRUCK_BED_NOT_WATCHED` cannot fire because two shapes that are one shape cannot
+    disagree, `TRUCK_SEEN_PART_OF_THE_TIME` cannot fire because a traced bed is the region on
+    every frame, and `TRUCK_BED_GUESSED` is about having no bed. Silence is case 2's answer,
+    and case 2's answer means "a real zero, measured" — which about this camera is false.
+
+    So this class is about a note that has to appear, and about five notes that must not
+    change. The second half is the larger risk: a seventh state that took a load from one of
+    the six would replace a true sentence with a different true-sounding one, which is this
+    project's signature defect.
+    """
+
+    def test_a_bed_over_the_whole_watched_part_is_reported(self) -> None:
+        note = _report(bed_covers_watched=1.0).note()
+        assert note is not None, "the state the whole ticket is about must not be silent"
+        assert note["kind"] == NOTE_BED_COVERS_WATCHED
+        assert "100% of the part of the picture this camera watches" in note["message"]
+        # And it names the BOX, because the box is what counting happens inside — a bed that
+        # is not a rectangle has a bigger box than outline, and the figure is about the box.
+        assert "The box the counting happens inside" in note["message"]
+
+    def test_it_says_the_diagnosis_itself_is_gone_and_not_only_that_shapes_match(self) -> None:
+        """The half an operator cannot work out for themselves.
+
+        "The two shapes are the same" invites a retrace and nothing else. What it costs is
+        that a count of nothing on this camera has had no explanation — and every explanation
+        this product has compares the bed against the watched part. Without that sentence an
+        operator retraces and never learns what the silence they were living with was.
+        """
+        message = _report(bed_covers_watched=1.0).message() or ""
+        assert "every check that would explain one compares the bed" in message
+        assert "next to nothing between them" in message
+        # And it must not claim the count was nought. This state says nothing about the
+        # total — it says the total is not about the truck bed.
+        assert "No sacks were counted" not in message
+        # Nor may it make the absolute claim it made first. The note fires from 95%, where a
+        # twentieth of the watched part IS outside the bed, so "a sack anywhere in the watched
+        # part is inside it" and "they are the same shape" are false at the boundary the
+        # sentence is newest at. Asserted at 95% as well as at 100%, because a wording checked
+        # only at the extreme is a wording checked where it happens to be true.
+        for covers in (0.95, 1.0):
+            said = _report(bed_covers_watched=covers).message() or ""
+            assert "barely narrows anything down" in said
+            assert "A sack seen almost anywhere" in said
+            assert "the same shape" not in said
+            assert "A sack anywhere in the watched part is inside it" not in said
+
+    def test_the_percentage_is_printed_rather_than_rounded_to_a_claim(self) -> None:
+        """A sentence saying "the whole watched part" about a bed measuring 96% would be the
+        nearly-true label this module exists to stop shipping. It is also what an operator
+        checks a retrace against."""
+        assert "96% of the part of the picture" in (
+            _report(bed_covers_watched=0.9612).message() or ""
+        )
+        assert "100% of the part of the picture" in (
+            _report(bed_covers_watched=1.0).message() or ""
+        )
+
+    def test_a_generously_traced_bed_is_left_alone(self) -> None:
+        """The runbook tells operators to trace GENEROUSLY, and its own worked example
+        measures 0.876. A guard that fired on the shapes the documentation hands out would be
+        the SAC-118 mistake repeated: a threshold set against one hand-picked example."""
+        assert _report(bed_covers_watched=0.876).note() is None
+        assert _report(bed_covers_watched=0.94).note() is None
+
+    def test_the_threshold_is_the_one_the_endpoint_refuses_a_write_on(self) -> None:
+        """One rule, two readers. A camera refused a shape by the API on Tuesday and told
+        nothing about the identical STORED shape on Wednesday would be the same defect from
+        the other end — and the two numbers living in two files is how that happens."""
+        from app.vision.calibration_store import BED_COVERS_WATCHED_AREA_RATIO
+
+        assert BED_COVERS_WATCHED_AREA_RATIO == 0.95
+        assert _report(bed_covers_watched=BED_COVERS_WATCHED_AREA_RATIO).note() is not None
+        assert _report(bed_covers_watched=BED_COVERS_WATCHED_AREA_RATIO - 0.001).note() is None
+
+    def test_an_unanswerable_measurement_is_not_read_as_a_number(self) -> None:
+        """None is never this note. A helper that read it as 0.0 would be harmless here; one
+        that read it as 1.0 would put this note on every uncalibrated camera in the mill.
+
+        It is no longer SILENCE either — that was true for one round and was the same hole
+        this fix opened one shape over. With a watched part drawn, an unanswerable measurement
+        is case 8; with none drawn, it stays silence. Both are asserted here so the two cannot
+        be collapsed back into one.
+        """
+        from app.services.counting_region import NOTE_WATCHED_UNUSABLE
+
+        assert (_report(bed_covers_watched=None).note() or {}).get("kind") == NOTE_WATCHED_UNUSABLE
+        assert _report(bed_covers_watched=None, watched_traced=False).note() is None
+
+    def test_a_camera_with_no_bed_is_not_told_its_bed_covers_everything(self) -> None:
+        """The second lock in the predicate, exercised. A run with no traced bed is case 1 or
+        case 6, whose sentences are about a bed nobody drew."""
+        assert (
+            _report(bed_covers_watched=1.0, bed_traced=False, frames_with_region=0).note() or {}
+        ).get("kind") == NOTE_NO_TRUCK_BED
+
+    def test_it_takes_no_load_from_any_of_the_six_states_before_it(self) -> None:
+        """The claim in the predicate's docstring, enforced rather than asserted.
+
+        Each of the six is set up in its own state AND handed a placeholder bed measurement,
+        and each must keep its own note. This is what makes "tested last" a convention rather
+        than the only thing holding the six in place: if the branch were reachable from any of
+        these, the sentence an operator reads about their run would change.
+        """
+        placeholder = {"bed_covers_watched": 1.0}
+        assert (_report(frames_with_region=0, bed_traced=False, **placeholder).note() or {})[
+            "kind"
+        ] == NOTE_NO_TRUCK_BED
+        assert (_report(frames_with_region=412, **placeholder).note() or {})[
+            "kind"
+        ] == NOTE_PART_OF_THE_VIDEO
+        assert (_unwatched_bed(**placeholder).note() or {})["kind"] == NOTE_BED_NOT_WATCHED
+        assert (_truck_shut_out(**placeholder).note() or {})["kind"] == NOTE_TRUCK_NOT_WATCHED
+        assert (_guessed_bed(**placeholder).note() or {})["kind"] == NOTE_BED_GUESSED
+        # And case 2 — the genuine zero — is the one it IS allowed to take, because case 2's
+        # answer is "measured, and real", which about this camera is the false claim.
+        assert (_report(**placeholder).note() or {})["kind"] == NOTE_BED_COVERS_WATCHED
+
+    def test_four_of_the_six_stay_unreachable_with_the_branch_moved_to_the_front(self) -> None:
+        """ "Disjoint by predicate" as a fact rather than a comment.
+
+        Cases 1, 3, 5 and 6 are re-verified against a subclass whose verdict tries case 7
+        FIRST. If any of them could also satisfy case 7, this reordering would silently change
+        the note on a real load — the thing the "test it last" convention protects against and
+        the thing a comment claiming disjointness cannot catch.
+
+        Case 4 is deliberately not in this list. See the test below it: case 4 CAN hold at the
+        same time as case 7, and it keeps its run by the order of the chain.
+        """
+        placeholder = {"bed_covers_watched": 1.0}
+        for report in (
+            _report(frames_with_region=0, bed_traced=False, **placeholder),
+            _report(frames_with_region=412, **placeholder),
+            _truck_shut_out(**placeholder),
+            _guessed_bed(**placeholder),
+        ):
+            first = report.note()
+            assert first is not None
+            assert _covers_first(report) == first["kind"], (
+                f"case 7 tried first changes this run's note from {first['kind']} — it is "
+                "not disjoint from that state after all"
+            )
+
+    def test_a_narrow_watched_part_traced_over_by_its_own_bed_stays_case_four(self) -> None:
+        """The one overlap, and the one place the ORDER of the chain decides an answer.
+
+        Reachable on a real camera, not just on a hand-built dataclass: a narrow watched part
+        with the bed traced identically over it, and the sacks somewhere else in the picture.
+        Then the bed covers 100% of the watched part AND every sack was thrown away before it
+        could reach the bed — both measurements are true at once.
+
+        Case 4 keeps it, and the reason is what an operator should do first. Case 7's fix is
+        "mark the bed out around the truck bed itself", and on this camera that is the wrong
+        first move: the watched part is what is in the wrong place, and retracing the bed
+        inside it leaves every sack outside both shapes. Case 4's sentence is incomplete here
+        rather than false — widen the watched part on its advice and the next load is told
+        about the bed by case 7.
+
+        Asserted in BOTH directions, because "case 4 wins" is only meaningful beside the fact
+        that case 7 would otherwise have taken it. Without the second half this test would
+        still pass if the case-7 predicate were deleted entirely.
+        """
+        both = _unwatched_bed(bed_covers_watched=1.0)
+        assert (both.note() or {})["kind"] == NOTE_BED_NOT_WATCHED
+        assert both.the_bed_covers_the_watched_part is True
+        assert _covers_first(both) == NOTE_BED_COVERS_WATCHED
+
+
 # ── Part 2: the three numbers the diagnosis rests on ───────────────────────────
 
 
@@ -1067,12 +1433,20 @@ class TestThePipelineMeasuresWhetherItCouldCountAtAll:
                 frames_with_sacks_thrown_away=result.frames_with_sacks_outside_zone,
                 frames_with_truck_thrown_away=result.frames_with_vehicle_outside_zone,
                 bed_traced=True,
+                # Off the same calibration, not asserted: this run's watched part is the real
+                # one, so if it ever stopped being a usable shape the note would change and
+                # this test would say so rather than describing a run that no longer happens.
+                watched_traced=len(pipeline.calibration.loading_zone) >= 3,
                 camera_named=True,
                 # The bed was traced, so this run cannot be the provisional one — read off
                 # the pipeline that produced the numbers rather than asserted, so a
                 # pipeline that somehow chose the guessed strip over a drawn bed fails
                 # here instead of being described as a drawn bed.
                 region_provisional=pipeline.uses_provisional_region,
+                # SAC-80. Off the calibration this run actually counted with, which is the
+                # real one built from `TRACED_BED` — so the figure here is measured by the
+                # same code the endpoint's guard uses, not asserted from a literal.
+                bed_covers_watched=pipeline.calibration.bed_covers_watched_share,
             ).note()
             is None
         )

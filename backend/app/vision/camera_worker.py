@@ -530,6 +530,20 @@ class LoadCoverage:
         #: named the fix from a bed traced after the load began would describe a different
         #: load. Same rule, and the same reason, as `uploads._region_note`.
         self._bed_traced = bool(getattr(calibration, "uses_fixed_bed", False))
+        #: SAC-80. Read once, from the same calibration and for the same reason as the line
+        #: above. None means the question is unanswerable, and it has FOUR causes — no bed, no
+        #: watched part, a watched part that meets itself, and one whose corners enclose no
+        #: area. Three of those are faults; the field below is what tells them from the one
+        #: that is not.
+        self._bed_covers_watched = getattr(calibration, "bed_covers_watched_share", None)
+        #: SAC-80 round 5. Whether a watched part was drawn at all, off the same calibration.
+        #: Without it a camera watching the whole frame on purpose — a perfectly ordinary
+        #: state — would be handed a note about a shape nobody drew.
+        from app.vision.calibration_store import MIN_ZONE_POINTS
+
+        self._watched_traced = (
+            len(getattr(calibration, "loading_zone", None) or []) >= MIN_ZONE_POINTS
+        )
         #: Whether this worker counts against the provisional strip — the frame narrowed to
         #: the bed band — because no bed is traced and its detector has no `vehicle` class
         #: (`CameraPipeline.uses_provisional_region`). Read once for the same reason as the
@@ -589,10 +603,12 @@ class LoadCoverage:
             frames_with_sacks_thrown_away=span.frames_with_sacks_thrown_away,
             frames_with_truck_thrown_away=span.frames_with_truck_thrown_away,
             bed_traced=self._bed_traced,
+            watched_traced=self._watched_traced,
             # A live load is always attributable to the camera that counted it, which is
             # this one. The "no camera was named" state belongs to uploads alone.
             camera_named=True,
             region_provisional=self._provisional_region,
+            bed_covers_watched=self._bed_covers_watched,
         ).note()
         if note is None:
             # Case 2: a region that was there throughout, nothing crossed it, and nothing

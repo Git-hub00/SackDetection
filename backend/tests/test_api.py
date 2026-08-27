@@ -584,6 +584,110 @@ class TestCameras:
         )
         assert response.status_code == 422
 
+    def test_a_bed_traced_over_the_whole_watched_area_is_refused(self, client: Any) -> None:
+        """SAC-80. The pilot camera's actual stored state: a `fixed_bed_zone` byte-identical
+        to its `loading_zone`, the whole picture, put there to get past a form.
+
+        Worse than no bed, because every check that would explain a zero reads the SHAPE and
+        each is individually satisfied — `NO_TRUCK_BED` cannot fire because a bed IS traced,
+        `TRUCK_BED_NOT_WATCHED` cannot fire because the two are one shape. The zero becomes
+        silent, which is the failure the four-state diagnosis exists to remove.
+        """
+        _, camera_id, _ = make_session(client.factory)
+        whole = [[0.02, 0.02], [0.98, 0.02], [0.98, 0.98], [0.02, 0.98]]
+        response = client.put(
+            f"/api/cameras/{camera_id}/calibration",
+            json={
+                "loading_zone": whole,
+                "bed_band": {"y1": 0.3, "y2": 0.9},
+                "fixed_bed_zone": whole,
+            },
+        )
+        assert response.status_code == 422
+        detail = response.json()["detail"]
+        assert "100% of the watched area" in detail
+        assert "barely narrows anything down" in detail
+        # It must say what to do, not only that it refused.
+        assert "Trace the bed around the truck bed itself" in detail
+        # And it must not overclaim. The refusal fires from 95%, where a twentieth of the
+        # watched area IS outside the bed, so "nothing can be told apart from anything" — the
+        # first wording — is false at the boundary it is newest at.
+        assert "nothing can be told apart" not in detail
+
+    def test_a_bed_a_hair_inside_the_watched_area_is_refused_too(self, client: Any) -> None:
+        """Equality is not the test — a bed one percent inside distinguishes nothing either,
+        and a check comparing coordinates rather than area would wave it through."""
+        _, camera_id, _ = make_session(client.factory)
+        response = client.put(
+            f"/api/cameras/{camera_id}/calibration",
+            json={
+                "loading_zone": [[0.02, 0.02], [0.98, 0.02], [0.98, 0.98], [0.02, 0.98]],
+                "bed_band": {"y1": 0.3, "y2": 0.9},
+                "fixed_bed_zone": [[0.03, 0.03], [0.97, 0.03], [0.97, 0.97], [0.03, 0.97]],
+            },
+        )
+        assert response.status_code == 422
+
+    def test_the_runbook_s_OWN_example_bed_is_accepted(self, client: Any) -> None:
+        """The acceptance criterion most likely to be broken by an over-eager fix, and the one
+        that caught my first threshold.
+
+        These are the exact polygons `ops/first-camera.md` §5 tells operators to copy. They
+        come out at **0.876** of the watched area, because §5 says to trace *"more generously
+        than feels necessary"*. A first attempt set the bar at 0.9, which left 0.024 of margin
+        above the documentation's own example — a guard that would have refused the beds its
+        own justification cited.
+
+        0.876, not the 0.856 this docstring said for six rounds: the figure became the bed's
+        BOX against the watched part rather than a plain ratio, and this file was not one of the
+        places the correction reached. It matters more here than most, because these two
+        sentences are the stated reason the shipped threshold is 0.95 rather than 0.9 — a
+        threshold justified by a number the code had stopped producing. A mutation lowering the
+        threshold to catch a generous bed must fail here.
+        """
+        _, camera_id, _ = make_session(client.factory)
+        response = client.put(
+            f"/api/cameras/{camera_id}/calibration",
+            json={
+                "loading_zone": [[0.05, 0.30], [0.95, 0.30], [0.95, 0.97], [0.05, 0.97]],
+                "bed_band": {"y1": 0.40, "y2": 0.90},
+                "fixed_bed_zone": [[0.08, 0.35], [0.92, 0.35], [0.94, 0.95], [0.06, 0.95]],
+            },
+        )
+        assert response.status_code == 200, response.text
+        stored = response.json()
+        assert stored["calibration"]["current"]["fixed_bed_zone"] is not None
+
+    def test_a_generously_traced_bed_five_percent_inside_is_accepted(self, client: Any) -> None:
+        """0.879 of the watched area — larger than the runbook's example and still a real bed
+        with a real boundary. The fixture uses DIFFERENT numbers on the two sides deliberately:
+        a fixture where both were the whole frame could not tell the cases apart, which is how
+        several tests in this project passed while their subject was broken."""
+        _, camera_id, _ = make_session(client.factory)
+        response = client.put(
+            f"/api/cameras/{camera_id}/calibration",
+            json={
+                "loading_zone": [[0.02, 0.02], [0.98, 0.02], [0.98, 0.98], [0.02, 0.98]],
+                "bed_band": {"y1": 0.3, "y2": 0.9},
+                "fixed_bed_zone": [[0.05, 0.05], [0.95, 0.05], [0.95, 0.95], [0.05, 0.95]],
+            },
+        )
+        assert response.status_code == 200, response.text
+
+    def test_a_camera_with_no_fixed_bed_is_untouched_by_the_guard(self, client: Any) -> None:
+        """Bed-band mode, the ordinary configuration for a camera that is not bed-pointed.
+        `None` is a different state with its own sentence (`NO_TRUCK_BED`) and must not be
+        treated as a bed of area zero."""
+        _, camera_id, _ = make_session(client.factory)
+        response = client.put(
+            f"/api/cameras/{camera_id}/calibration",
+            json={
+                "loading_zone": [[0.02, 0.02], [0.98, 0.02], [0.98, 0.98], [0.02, 0.98]],
+                "bed_band": {"y1": 0.3, "y2": 0.9},
+            },
+        )
+        assert response.status_code == 200, response.text
+
     def test_a_bed_band_too_thin_to_hold_a_sack_is_refused(self, client: Any) -> None:
         """The neighbour of the zone-area guard, and it was missing.
 

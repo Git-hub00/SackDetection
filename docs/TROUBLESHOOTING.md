@@ -415,8 +415,14 @@ this. Open `/loads/<id>` for the load that counted zero and read the sentence di
 under the figure (`frontend/src/pages/LoadDetail.tsx:329`, rendered by
 `frontend/src/components/Caveats.tsx:142`).
 
-There are **six** states and the sentence names which one it is. Quoted as
-`backend/app/services/counting_region.py` produces them:
+There are **eight** states — seven sentences and a deliberate silence — and the sentence
+names which one it is. Quoted as `backend/app/services/counting_region.py` produces them.
+
+*This said "six" for two rounds after the seventh arrived and again after the eighth, and
+`test_troubleshooting_guide.py` could not notice: its `COMPOSED_SENTENCES` map is an
+allow-list of what this file already quotes, so a kind the file never mentions is not a
+mismatch to it. The count and the sections are checked by reading; the WORDING of every
+sentence below is checked against a real builder run.*
 
 ---
 
@@ -439,16 +445,24 @@ did not.
 Read the middle sentence. *Sacks were in the picture on 1,770 of 1,775 frames and the count
 was zero* — the footage was fine and the setup was not.
 
-**The fix.** Trace the truck bed for that camera:
-[`ops/first-camera.md`](../ops/first-camera.md) §5. **There is no screen for this** — it is
-a `PUT /api/cameras/<id>/calibration` call, and §5 has the exact body. The frontend
-deliberately has no button rather than a button implying a screen exists.
+**The fix.** Trace the truck bed for that camera. Open the camera in the dashboard: the card
+**What this camera watches** is on that camera's own page, over its live picture — click the
+corners of the watched part, then of the truck bed, then **Save this tracing**. It prints the
+share of the watched part your bed's counting box covers, and it disables **Save** with the
+reason named for the faults it can see from the shapes alone — an outline that MEETS itself
+(it crosses, touches or doubles back onto another part of itself), too few corners, a shape
+enclosing no area, an upside-down band, a bed whose box covers the
+watched part. Three refusals need the camera's frame size, which the screen
+does not have — a bed, a band or a watched part too small in **pixels** — and those come back
+as the server's own sentence after you press Save. [`ops/first-camera.md`](../ops/first-camera.md) §5 has the detail, and the same
+`PUT /api/cameras/<id>/calibration` body for a scripted install.
 
 Two traps in §5 worth naming here, because they produce this same zero:
 
-- a `fixed_bed_zone` covering the **whole frame** is worse than none: it silences this very
-  diagnostic, so the zero goes back to being a *silent* zero, **and** it stops loads
-  starting on their own;
+- a `fixed_bed_zone` covering the **whole frame** is worse than none: it USED to silence this
+  very diagnostic, so the zero went back to being a *silent* zero. Since SAC-80 it does not —
+  such a load carries §3.3(g) with the percentage in it — but the bed is still not a bed, and
+  it still stops loads starting on their own;
 - trace it **generously**. A bed too small to hold a sack is refused with the measurement
   in it, in the server's own words.
 
@@ -514,11 +528,56 @@ nothing.
 > truck can fall inside that strip and be counted. Mark out the truck bed on this camera's
 > picture so the next load is counted against the bed itself.`
 
-**Not a zero.** This is the only one of the six that sits under a figure that counted, and
-what it says is where the figure came from: a sack resting on the ground inside that strip
-counts the same as one on the bed. **The fix is (a)'s fix** — trace the truck bed
-([`ops/first-camera.md`](../ops/first-camera.md) §5) — and until it is done the number is
-usable rather than trustworthy.
+**Not a zero.** This is one of the three that sit under a figure that counted — (g) and (h)
+are the others — and what it says is where the figure came from: a sack resting on the ground
+inside that strip counts the same as one on the bed. **The fix is (a)'s fix** — trace the
+truck bed ([`ops/first-camera.md`](../ops/first-camera.md) §5) — and until it is done the
+number is usable rather than trustworthy.
+
+---
+
+#### (g) The truck bed is marked out over the whole of the watched part
+
+**A filled-in field, not an empty one**, and worse than leaving the bed blank: every other
+check reads the SHAPE and each one is individually satisfied, so a zero on such a camera used
+to arrive with no sentence at all. It fires from 95% (SAC-80).
+
+> `The box the counting happens inside covers 100% of the part of the picture this camera
+> watches, so it barely narrows anything down. (Counting happens inside the box around the
+> marked-out bed, not inside its outline, so a bed that is not a rectangle has a bigger box
+> than shape.) A sack seen almost anywhere in the watched part is inside that box, so the
+> count on this video is not a count against the truck bed — and neither is a count of
+> nothing: every check that would explain one compares the bed against the watched part, and
+> here there is next to nothing between them. Mark the bed out around the truck bed itself and
+> put the file through again for a count taken against the bed itself.`
+
+**The percentage is printed** because a sentence saying "covers the whole watched part" about
+a bed measuring 96% would be the nearly-true label this whole diagnosis exists to refuse — and
+because it is what an operator checks their retrace against. **The fix** is to trace the bed
+around the truck bed itself: generously is fine, the whole picture is not.
+
+---
+
+#### (h) The part of the picture the camera watches is not a shape that can be measured
+
+**The seventh state's own fix leaving the same silence one shape over.** (g) is measured
+against the watched part, and that measurement has no answer when the watched part itself
+meets its own outline or encloses no area at all — so for one round a camera in THAT
+state was returned to exactly the silence (g) had just been taken out of.
+
+> `The part of the picture this camera watches is not a shape that can be measured, so nothing
+> about the count on this video could be checked against the truck bed. Its outline either
+> meets itself or encloses no area at all. What the camera really counted inside is not the
+> shape anybody drew — and where it encloses no area, nothing could be inside it at all, which
+> makes a count of zero certain rather than measured. Retrace the watched part on the camera's
+> own screen and put the file through again for a count taken against the bed itself.`
+
+**Why it is the sharpest of the set.** Membership is an even-odd ray cast, so on an outline
+that meets itself the region really tested is the odd-winding lobes rather than the shape
+drawn; and on one enclosing no area, no sack's bottom-centre can land on it, so the total is
+guaranteed zero rather than measured. **The fix** is to retrace the watched part on
+the camera's own page — before the bed, since nothing about the bed can be checked until it
+is a usable shape.
 
 ---
 
@@ -1169,7 +1228,7 @@ paperwork.
 
 #### (b) It was accepted and the count came back zero
 
-This is §3.3, and it is the same five states — but the wording is about a *file* rather than
+This is §3.3, and it is the same eight states — but the wording is about a *file* rather than
 a load, and it tells you to put the file through again once you have traced the bed. Open
 the resulting load's page at `/loads/<id>` and read the sentence under the figure.
 
@@ -1462,12 +1521,18 @@ in [`docs/failure-messages.md`](failure-messages.md).
   missing.` (`Caveats.tsx:23`) — but not which window.
 - **Two publishers on one relay ingest path** is a wrong count with nothing reporting it.
   This is the one on the list you can prevent outright: one path per camera (§3.4).
-- **A `fixed_bed_zone` covering the whole frame** silences the zero-count diagnostics
-  entirely, so a camera that counts nothing goes back to counting nothing *silently*. Never
-  store a placeholder rectangle (§3.3a).
-- **There is no bed-tracing screen** (§3.3a) and **no upload screen** (§3.11), and the **Add
-  a camera** form cannot add a phone (§3.1). Those are missing surfaces, not faults — but
-  looking for them wastes an afternoon.
+- **A `fixed_bed_zone` covering the whole frame** is no longer on this list, and it is left
+  here as a correction rather than deleted. It used to silence the zero-count diagnostics
+  entirely; since SAC-80 such a load carries §3.3(g) naming the percentage, so it is reported
+  rather than silent. The old wording also said "a camera that counts nothing" — a bed on
+  every frame produces real totals, taken against a shape that narrows nothing down. Never
+  store a placeholder rectangle (§3.3a). A new one can no longer be created — the API refuses
+  95% or more of the watched area and the screen disables **Save** — but a camera that already
+  holds one still has it, and the camera page reports that as *bed covers everything*.
+- **There is no upload screen** (§3.11), and the **Add a camera** form cannot add a phone
+  (§3.1). Those are missing surfaces, not faults — but looking for them wastes an afternoon.
+  The bed-tracing screen that used to head this line now exists: **What this camera
+  watches**, on the camera's own page.
 
 ---
 

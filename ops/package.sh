@@ -11,12 +11,16 @@
 #
 # Somebody who has never seen this repository has to take ONE file to ONE machine,
 # follow ONE document, and end up with a stack they can paste an RTSP URL into. A
-# `git clone` is not that: it is 551.8 MB across 9,123 files, and 346.4 MB of it —
-# 8,818 files, 63% of the bytes — is `training/`, the model training pipeline. A
+# `git clone` is not that: it is 553.4 MB across 9,160 files, and 346.1 MB of it —
+# 8,817 files, 63% of the bytes — is `training/`, the model training pipeline. A
 # deployer never runs it. Nothing under `backend/app/` imports it; the detector the
 # stack loads is the `.onnx` file in `models/`, and `training/` is how that file was
-# produced, not what runs it. So it is excluded, and the numbers above are printed by
-# this script on every run so the claim stays checked rather than remembered.
+# produced, not what runs it. So it is excluded.
+#
+# The figures above are printed by this script on every run, and this comment used to say
+# that made the claim "checked rather than remembered". It does not: printing a number
+# beside a reader is not comparing it to anything, and these four went stale for months
+# while being printed every time. Only the bundle row in docs/PACKAGING.md is under test.
 #
 # WHAT COMES OUT
 #
@@ -143,7 +147,7 @@ fi
 #
 # Directory prefixes. Order is fixed and asserted against ops/package.ps1.
 EXCLUDE_DIRS=(
-    "training/"                 # 346.4 MB / 8,818 files. The whole point. Nothing under
+    "training/"                 # 346.1 MB / 8,817 files. The whole point. Nothing under
                                 # backend/app imports it; models/*.onnx is its output.
     "backend/tests/"            # the test suite runs in the repository, not on the VM
     "frontend/src/__tests__/"   # same

@@ -15,6 +15,17 @@ from dataclasses import dataclass
 Point = tuple[float, float]
 BBox = tuple[float, float, float, float]
 
+#: Below this, a polygon's shoelace area is nothing — an outline whose corners lie on one line,
+#: whose "area" is only the last bits of the arithmetic. It is not zero because it is not
+#: computed as zero: `[(0.0,0.2), (0.5,0.7), (0.7,0.9)]` gives 2.8e-17, not 0.0, and a `<= 0`
+#: guard let that through as a denominator and printed a ratio of 6.5e14. Anything a person can
+#: see on a 100x100 canvas is many orders of magnitude above this, so it excludes nothing real.
+AREA_THAT_IS_NO_AREA = 1e-9
+
+#: Slack for "this point lies on that segment". Segment ends are compared after an exact
+#: collinearity test, so this only absorbs the rounding in the comparison itself.
+_TOUCHING = 1e-12
+
 
 @dataclass(frozen=True)
 class Box:
@@ -164,6 +175,132 @@ def polygon_area(polygon: list[Point]) -> float:
         x2, y2 = polygon[(index + 1) % len(polygon)]
         total += x1 * y2 - x2 * y1
     return abs(total) / 2.0
+
+
+def polygon_meets_itself(polygon: list[Point]) -> bool:
+    """Does this outline meet itself anywhere it should not — cross, touch, or double back to a
+    corner it has already used?
+
+    **Why this exists at all: `polygon_area` cannot be trusted on a shape that meets itself.**
+    It is `abs(shoelace) / 2`, and the shoelace sum lets the lobes of such a polygon cancel — so
+    a real, visible shape can report an area near zero, or half its true area. Every guard and
+    every operator-facing percentage in the calibration path divides by or compares against that
+    number, and one of them was measured printing **112%** of a watched area, and 2.5e15% at the
+    limit. This is why: an area that is not the shape's area, used as a denominator.
+
+    So a shape that meets itself is refused rather than measured, on both the write path and the
+    screen. That is also the honest answer for the bed: `_derive_zones` counts against
+    `bounding_box(fixed_bed_zone)`, so for such a bed the region the camera counts in is *not the
+    shape the operator drew* — a rectangle they never asked for.
+
+    **Three ways to meet itself, found one round at a time, which is why the rule is now the
+    broad one rather than a list of cases.**
+
+    1. A proper crossing — the obvious one, and the only one the first version caught.
+    2. An outline that returns to a corner it has already used: two lobes pinched at one shared
+       point, crossing nothing.
+       `[(0.5,0.5),(0.05,0.05),(0.95,0.05),(0.5,0.5),(0.4,0.9),(0.6,0.9)]` reports a shoelace
+       area of 0.1625 for a shape covering 0.2425, and the coverage figure computed from it came
+       out at **1.246** — refusing an ordinary bed with "covers 100% of the watched area".
+    3. An edge that runs into the *middle* of another edge, or lies along it — a T-touch rather
+       than a corner-touch. `[(0.0,1.0),(0.6,0.8),(0.9,0.3),(0.4,0.8),(0.8,0.8),(0.3,1.0),
+       (0.2,1.0)]` cancels to a shoelace area of 2.8e-17 and drove the ratio to **6.5e14**.
+
+    Because the third was found after two rounds of enumerating cases, the test is no longer a
+    list of cases: **any intersection at all between two non-adjacent edges** counts. Adjacent
+    edges are exempt — they share a vertex by construction — and so is the closing/opening pair,
+    for the same reason. That exemption is what still permits the two things operators really do
+    produce: a corner clicked twice in a row (a zero-length edge from a shaky mouse) and three
+    corners in a row on one line. Both leave the shoelace correct.
+
+    O(n²) over edge pairs, which is nothing: a hand-traced polygon has a handful of corners and
+    this runs once per write.
+    """
+    polygon = _without_repeated_corners(polygon)
+    count = len(polygon)
+    if count < 4:
+        # A triangle's three edges all touch each other at shared corners and nowhere else, so
+        # it cannot meet itself. (It CAN be degenerate — three corners on one line — but that is
+        # a zero-area shape, which the callers reject by area, not here.)
+        return False
+    for first in range(count):
+        a1, a2 = polygon[first], polygon[(first + 1) % count]
+        for second in range(first + 1, count):
+            if second == first + 1 or (first == 0 and second == count - 1):
+                continue
+            if _segments_meet(a1, a2, polygon[second], polygon[(second + 1) % count]):
+                return True
+    return False
+
+
+def _without_repeated_corners(polygon: list[Point]) -> list[Point]:
+    """The same outline with consecutive duplicate corners dropped, wrap-around included.
+
+    **A corner clicked twice in a row must survive the check below, and without this it does
+    not.** The zero-length edge it leaves sits BETWEEN two edges that genuinely share a point,
+    so the adjacency exemption — which skips neighbours by index — no longer recognises them as
+    neighbours, and an ordinary square drawn with one double-click is reported as meeting
+    itself. Dropping the duplicate first restores the adjacency the shape really has.
+
+    Only CONSECUTIVE repeats go. A corner reused later in the outline is the pinch this whole
+    function exists to catch and must reach it intact.
+    """
+    if not polygon:
+        return []
+    kept = [polygon[0]]
+    for point in polygon[1:]:
+        if point != kept[-1]:
+            kept.append(point)
+    while len(kept) > 1 and kept[-1] == kept[0]:
+        kept.pop()
+    return kept
+
+
+def _turn(a: Point, b: Point, c: Point) -> float:
+    """Twice the signed area of the triangle abc — positive for a left turn."""
+    return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+
+
+def _on_segment(a: Point, b: Point, point: Point) -> bool:
+    """Is ``point`` — already known to be collinear with a→b — within the segment's span?"""
+    return (
+        min(a[0], b[0]) - _TOUCHING <= point[0] <= max(a[0], b[0]) + _TOUCHING
+        and min(a[1], b[1]) - _TOUCHING <= point[1] <= max(a[1], b[1]) + _TOUCHING
+    )
+
+
+def _segments_meet(a1: Point, a2: Point, b1: Point, b2: Point) -> bool:
+    """Do the two CLOSED segments share any point at all — cross, touch at a point, or overlap?
+
+    **Touching counts**, and that is a deliberate reversal. The first version tested for a
+    *proper* crossing only, reasoning that a polygon which merely touches itself was drawn
+    clumsily rather than wrongly and its area was still what the shoelace said. That reasoning
+    was wrong twice over, and a fuzz across grid-aligned coordinates found the second case: an
+    edge ending exactly on the middle of another edge cancels the shoelace just as thoroughly as
+    a crossing, and produced a coverage ratio of 6.5e14.
+
+    The clumsy-tracing cases the old reasoning wanted to protect are protected instead by the
+    caller, which never asks about ADJACENT edges — so a repeated corner and three collinear
+    corners still pass, because those only ever touch adjacent edges.
+    """
+    d1, d2 = _turn(b1, b2, a1), _turn(b1, b2, a2)
+    d3, d4 = _turn(a1, a2, b1), _turn(a1, a2, b2)
+    if (
+        ((d1 > 0) != (d2 > 0))
+        and ((d3 > 0) != (d4 > 0))
+        and d1 != 0
+        and d2 != 0
+        and d3 != 0
+        and d4 != 0
+    ):
+        return True
+    # Collinear or endpoint-touching: an endpoint of one lying on the other.
+    return (
+        (d1 == 0 and _on_segment(b1, b2, a1))
+        or (d2 == 0 and _on_segment(b1, b2, a2))
+        or (d3 == 0 and _on_segment(a1, a2, b1))
+        or (d4 == 0 and _on_segment(a1, a2, b2))
+    )
 
 
 def bounding_box(polygon: list[Point]) -> Box:

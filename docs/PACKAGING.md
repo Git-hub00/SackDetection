@@ -29,13 +29,14 @@ dist/sackcount-<version>/          the bundle, as a directory
 dist/sackcount-<version>.tar.gz    the same thing, as one file to move
 ```
 
-### Measured, on this repository, at commit `9307504`
+### Measured, on this repository, at the tip of this branch
 
-Re-measured every round, and the checkout row does move: it was 9,122 files at `778e37e`
-and is 9,123 here, because this round added `programs/sack-detection/solution-notes/SAC-99.md`.
-That row describes the tree the script is packaging, which is the branch — a re-derivation
-against `origin/main` gives 9,118 / 551.58 MiB, and 9,118 + 5 added files = 9,123. Both
-numbers are right about different trees, so this one names its commit.
+Re-measured every round, and the checkout row does move: it was 9,122 files at `778e37e`,
+9,123 at `9307504`, and is 9,160 here. **The heading names the tree rather than a commit
+hash, because the hash was stale by construction:** every round labelled the table with the
+commit it was measured at, and the very act of editing this document moved the bundle figure
+off that commit. That row describes the tree the script is packaging,
+which is the branch, so it names its commit.
 
 `backend/tests/test_packaging.py` asserts the **bundle** row of this table against a
 really-built bundle, so that row cannot drift quietly. The others are measured here and
@@ -43,35 +44,68 @@ dated; figures are to a tenth of a MiB.
 
 > **That precision does not in fact survive an edit to this document, and this line used to
 > claim it did.** The bundle ships `docs/`, so editing any document in it moves the total —
-> the SAC-117 round moved it 203.2 → 203.7 → 203.8 through doc edits alone, breaking
-> `test_the_doc_names_the_real_sizes_and_they_are_still_true` twice. The test is right to
+> the SAC-117 round moved it 203.2 → 203.7 → 203.8 through doc edits alone, and SAC-80's
+> round 5 moved it to 203.9 the same way, breaking
+> `test_the_doc_names_the_real_sizes_and_they_are_still_true` three times. The test is right to
 > pin it and the number is right to be exact; what was wrong was the claim that a tenth of a
 > MiB is coarse enough to ignore. Expect to update this table whenever you edit a shipped
 > document, and treat the test failure as the reminder rather than as a fault.
 
 The bundle row counts **everything in the bundle**, `MANIFEST.txt` included. The script's
-own run prints `195 files, 203.8 MB` a line earlier, which is the same bundle measured
-without the manifest — see §3.1 for why that count is always one short of the total.
+own run prints `196 files, 203.8 MB` a line earlier, which is the same bundle measured
+without the manifest — see §3.1 for why that count is always one short of the total. (The
+manifest is the only file the script leaves out of its own count. `VERSION` is generated
+too and IS counted, which is why the bundle holds 197 files but only 195 of them come from
+the checkout — the number that makes `Left out` add up.)
 
-This paragraph used to say the script printed a smaller figure than the table, and explained
-the difference. There is no such difference: the manifest is a few kilobytes, which does not
-move a figure rounded to a tenth of a megabyte, so both lines print the same size. A reader
-who saw one number twice was being told to expect something else. The **file count** differs
-by one, for the reason §3.1 gives, and that is the whole of it.
+**So the two figures now differ in BOTH columns: 196 files / 203.8 MB from the script,
+197 / 203.9 MB in the table.** This paragraph said the opposite for two rounds — that the
+manifest "is a few kilobytes, which does not move a figure rounded to a tenth of a MiB, so
+both lines print the same size". That was true when it was written and stopped being true
+here: the bundle sits a shade over 203.85 MiB and the manifest is ~19 KiB, which is enough to
+carry it across the rounding boundary. A claim that two numbers agree is only ever true of the
+two numbers it was checked against.
+
+*No byte count is quoted in this paragraph, and that is deliberate. The first version gave
+one — 213,757,350 — and it was already stale when it was written, because the edit that added
+the paragraph changed the bundle it described. A figure that cannot survive its own commit
+does not belong in prose; the two the test pins (the file count and the MiB) are in the table
+above, and `ops/package.sh` prints the exact bytes on every run.*
 
 | | files | size |
 |---|---:|---:|
-| The git checkout | 9,123 | 551.8 MB |
-| **The bundle** | **196** | **203.8 MB** |
+| The git checkout | 9,160 | 553.4 MB |
+| **The bundle** | **197** | **203.9 MB** |
 | — as `.tar.gz` | 1 | 169.2 MB |
-| Left out | 8,935 | 348.6 MB |
-| — of which `training/` | 8,818 | 346.4 MB |
+| Left out | 8,965 | 349.5 MB |
+| — of which `training/` | 8,817 | 346.1 MB |
 
-`training/` is 63% of the bytes and 97% of the files, and a deployment never touches it.
+> **Every row except the `.tar.gz` one was re-measured on 27 Aug** against a real
+> `ops/package.sh --no-archive` run and `git ls-files` — see the note under the table for why
+> three of them needed it. The `.tar.gz` row is the one figure NOT re-measured — building the
+> archive was not worth the disk in this sandbox — so treat 169.2 MB as dating from the run
+> that produced it.
+
+`training/` is 63% of the bytes and 96% of the files, and a deployment never touches it.
 Nothing under `backend/app/` imports it; the detector the stack loads is an `.onnx` file in
 `models/`, and `training/` is how that file was produced, not what runs it. The numbers in
 that table are **printed by `ops/package.sh` on every run**, measured from the tree in
-front of it, so they cannot quietly go stale.
+front of it.
+
+That is not the same as their being checked, and this sentence used to claim it was. Only the
+BUNDLE row is asserted by a test (`test_the_doc_names_the_real_sizes_and_they_are_still_true`).
+The other three were printed on every run for months and went stale anyway: they said 9,123
+checkout files against a real 9,160, and 8,935 + 195 did not add up to 9,123 either. A number
+printed beside a reader is not a number anybody compares. All four are re-measured as of
+27 Aug; only the bundle row will tell you if it drifts again.
+
+**The row that adds up is `Left out` + the bundle's CHECKOUT files, which is 195 and not 197.**
+Two of the bundle's files exist nowhere in the tree — `MANIFEST.txt` and `VERSION`, both
+written by the script — so 8,965 + 195 = 9,160 while 8,965 + 197 does not. This paragraph is
+here because the round-5 edit "corrected" `Left out` to 8,963 by subtracting 197 from 9,160
+rather than by measuring, and was wrong: the arithmetic that looks obvious is off by exactly
+the number of generated files. Measure it (`git ls-files` against the built bundle); do not
+derive it.
 
 ### What is in it
 
@@ -265,7 +299,7 @@ One line per file — `sha256`, two spaces, path — sorted bytewise, LF line en
 total:
 
 ```
-TOTAL 189 files <total bytes> bytes sha256=<64 hex characters>
+TOTAL 196 files <total bytes> bytes sha256=<64 hex characters>
 ```
 
 The byte total is written out in full by the script; it is a placeholder here for the same
@@ -274,7 +308,7 @@ reason the digest is. A literal was printed in this document twice and was wrong
 so it is not a number worth remembering, and pinning it would only produce a third wrong
 one. What is worth remembering is the count.
 
-**One less than the file count.** The bundle holds 196 files; `MANIFEST.txt` lists 195 of
+**One less than the file count.** The bundle holds 197 files; `MANIFEST.txt` lists 196 of
 them, because it cannot contain its own digest. That is the one number in the bundle that is
 deliberately one less than the other, and it is spelled out here so nobody spends ten minutes
 looking for the missing file.
@@ -755,8 +789,11 @@ Open `http://<host>/` — port 80, or whatever §4.5 chose.
 3. **Tick *Sacks* on the camera.** `counts_sacks` defaults to `false`: until you tick it the
    camera streams a healthy picture and contributes nothing to any count. This is the single
    most common "it does not work" that is not a fault.
-4. **Trace the truck bed.** A bed that was never traced counts zero, and a bed traced as the
-   whole frame is *worse* than none — it silences the diagnostic that would have told you.
+4. **Trace the truck bed.** A camera with no bed traced does not count zero — it counts
+   against the WHOLE PICTURE, so a sack that never went onto the truck still adds one. A bed
+   traced as the whole frame is *worse* than none: it used to silence the diagnostic that
+   would have told you, and since SAC-80 it does not — the load carries a note naming the
+   percentage — but the bed still narrows nothing down.
 
 Saving is a **probe, not a save**: the server opens the stream and waits up to 8 s for a
 picture, and dials the address again to work out why if none comes. A long wait is not a

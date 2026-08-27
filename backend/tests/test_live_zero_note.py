@@ -1074,6 +1074,12 @@ class TestTheLiveWordingIsTrueOfALiveLoad:
                     "bed_traced": True,
                     "camera_named": True,
                     "region_provisional": False,
+                    # SAC-80. A generously traced bed, below the threshold, for the same
+                    # reason as every other default here: case 7 has to be moved off to fire.
+                    "bed_covers_watched": 0.62,
+                    # SAC-80 round 5. True, so case 8 is gated only by the line above — which
+                    # keeps it measurable, so case 8 also has to be moved off to fire.
+                    "watched_traced": True,
                     **overrides,
                 }
             )
@@ -1097,6 +1103,11 @@ class TestTheLiveWordingIsTrueOfALiveLoad:
             # which is why its live wording is the hardest of the six to get right: the
             # load WAS counted, so "so the next load can be counted" would be false here.
             report(bed_traced=False, region_provisional=True),
+            # 7 (SAC-80): a bed marked out over the whole of the watched part. Like case 6
+            # this is not about a zero — the load has a total — and its live wording has the
+            # same trap: "so the next load can be counted" would be false, because this one
+            # WAS counted, against a bed that told nothing apart from anything.
+            report(bed_covers_watched=1.0),
         ]
         messages = [report_.message() or "" for report_ in reports]
         assert all(messages), "every state above must produce a sentence"
@@ -1135,21 +1146,40 @@ class TestOnlyOnePlaceDecides:
     """
 
     @pytest.mark.parametrize(
-        ("region", "sacks", "thrown_away", "trucks_thrown_away", "bed_traced", "provisional"),
+        (
+            "region",
+            "sacks",
+            "thrown_away",
+            "trucks_thrown_away",
+            "bed_traced",
+            "provisional",
+            "covers",
+            "watched_traced",
+        ),
         [
-            (0, 48, 0, 0, False, False),
-            (0, 0, 0, 0, False, False),
-            (0, 48, 0, 0, True, False),
-            (20, 48, 0, 0, False, False),
-            (48, 48, 0, 0, True, False),
-            (48, 0, 0, 0, True, False),
-            (48, 0, 40, 0, True, False),
-            (48, 0, 2, 0, True, False),
-            (0, 48, 0, 40, False, False),
-            (0, 48, 0, 2, False, False),
-            (48, 48, 0, 0, False, True),
-            (48, 0, 0, 0, False, True),
-            (0, 48, 0, 0, False, True),
+            (0, 48, 0, 0, False, False, None, True),
+            (0, 0, 0, 0, False, False, None, True),
+            (0, 48, 0, 0, True, False, 0.62, True),
+            (20, 48, 0, 0, False, False, None, True),
+            (48, 48, 0, 0, True, False, 0.62, True),
+            (48, 0, 0, 0, True, False, 0.62, True),
+            (48, 0, 40, 0, True, False, 0.62, True),
+            (48, 0, 2, 0, True, False, 0.62, True),
+            (0, 48, 0, 40, False, False, None, True),
+            (0, 48, 0, 2, False, False, None, True),
+            (48, 48, 0, 0, False, True, None, True),
+            (48, 0, 0, 0, False, True, None, True),
+            (0, 48, 0, 0, False, True, None, True),
+            # SAC-80. Case 7, and the two neighbours that must NOT be it — the threshold
+            # exactly, which fires, and a hair under, which is silence.
+            (48, 48, 0, 0, True, False, 1.0, True),
+            (48, 48, 0, 0, True, False, 0.95, True),
+            (48, 48, 0, 0, True, False, 0.949, True),
+            # SAC-80 round 5. Case 8 and the state it must be told apart from: an
+            # unmeasurable watched part that WAS drawn, and a camera with none drawn, which
+            # watches the whole frame on purpose and gets no note.
+            (48, 48, 0, 0, True, False, None, True),
+            (48, 48, 0, 0, True, False, None, False),
         ],
         ids=[
             "nowhere to count, sacks seen",
@@ -1165,6 +1195,11 @@ class TestOnlyOnePlaceDecides:
             "a guessed strip that counted",
             "a guessed strip that counted nothing",
             "a guessed strip that never resolved",
+            "a bed marked out over the whole watched part",
+            "a bed at the threshold exactly",
+            "a generously marked-out bed, just inside",
+            "a watched part that cannot be measured",
+            "no watched part drawn at all",
         ],
     )
     def test_the_live_report_reaches_the_upload_paths_verdict(
@@ -1175,6 +1210,8 @@ class TestOnlyOnePlaceDecides:
         trucks_thrown_away: int,
         bed_traced: bool,
         provisional: bool,
+        covers: float | None,
+        watched_traced: bool,
     ) -> None:
         from app.services.counting_region import LiveLoadReport, RegionReport
 
@@ -1187,6 +1224,11 @@ class TestOnlyOnePlaceDecides:
             "bed_traced": bed_traced,
             "camera_named": True,
             "region_provisional": provisional,
+            "bed_covers_watched": covers,
+            # SAC-80 round 5. Part of the SHAPE both reports are built from, so the parity
+            # this test is for covers case 8 as well: a watched part the upload path calls
+            # unusable and the live path calls fine would be the same drift by a new route.
+            "watched_traced": watched_traced,
         }
         upload, live = RegionReport(**shape).note(), LiveLoadReport(**shape).note()
 

@@ -1384,8 +1384,11 @@ biggest defects this product has had:
 
 1. **`counts_sacks` defaults to `false`.** Tick **Sacks** on the camera. Until you do, it
    streams a healthy tile and contributes nothing to any count.
-2. **A truck bed that was never traced counts zero** — and a bed traced as the *whole
-   frame* is worse than none, because it silences the diagnostic that would have told you.
+2. **A truck bed that was never traced does not count zero — it counts against the whole
+   picture**, so a sack that never went onto the truck still adds one. And a bed traced as the
+   *whole frame* is worse than none: it used to silence the diagnostic that would have told
+   you, and since SAC-80 it does not — the load carries a note naming the percentage — but the
+   bed still narrows nothing down.
 
 Both are [`ops/first-camera.md`](../ops/first-camera.md) §4 and §5, which is where the
 measurements live. Do not skip §5; it is worth more than every threshold in the system.
@@ -1417,7 +1420,10 @@ about before you mount anything.
 
 * **`counts_sacks` is per camera and any number may have it set.** Two cameras over one
   truck bed is a deliberate cross-check: each keeps its own tally, the load's figure is
-  the **higher** of the two and never their sum, and the gap is shown underneath.
+  never their sum: since SAC-117 it is the **reconciled** count — the two cameras'
+  crossings grouped into one cluster per physical sack — falling back to the **higher**
+  of the two tallies for a load no reconciliation was computed for. The gap between the
+  two cameras is shown underneath either way.
 * **`is_primary` is per loading point and exactly one camera can hold it.** It decides
   whose picture is the main view and nothing about counting. Setting it on the second
   camera **silently demotes the first**, so leave it alone when adding to a bed that

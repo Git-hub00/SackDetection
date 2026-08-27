@@ -67,7 +67,11 @@ from app.services.alerts import CATALOGUE
 from app.services.events import OPEN_SESSION_STATUSES
 from app.services.recovery import WAITING_KEY, WORKER_FAULT_KEY
 from app.services.retention import storage_verdict
-from app.vision.geometry import polygon_area
+from app.vision.calibration_store import (
+    BED_COVERS_WATCHED_AREA_RATIO,
+    bed_covers_the_watched_area,
+)
+from app.vision.geometry import polygon_area, polygon_meets_itself
 from app.vision.model_catalog import UnknownDetector, available_detectors, resolve_choice
 from app.vision.sources import Resolution, redacted
 
@@ -738,6 +742,37 @@ def set_calibration(
                 "frame — too thin to contain a sack, so the camera would count nothing"
             ),
         )
+    # Before ANY area is measured, because `polygon_area` is `abs(shoelace) / 2` and a shape
+    # that crosses itself lets its own lobes cancel — so every guard below it, and every
+    # percentage printed to an operator, is computed from a number that is not the shape's
+    # area. That is not hypothetical: three successive versions of the coverage measurement
+    # each claimed "a share of an area cannot exceed 1" and each was measured printing over
+    # 100% out of a crossed watched part (112%, and 2.5e15% at the limit).
+    #
+    # It is also the honest refusal for a crossed BED on its own account: `_derive_zones`
+    # counts against `bounding_box(fixed_bed_zone)`, so the region such a camera counts in is
+    # a rectangle nobody drew rather than the shape on the screen.
+    for name, shape in (
+        ("watched area", list(body.loading_zone)),
+        ("vehicle-bed area", list(body.fixed_bed_zone or [])),
+    ):
+        if len(shape) >= MIN_ZONE_POINTS and polygon_meets_itself(
+            [(float(x), float(y)) for x, y in shape]
+        ):
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    # Three causes, not two. The guard catches ANY meeting between two
+                    # non-adjacent edges, and an earlier wording named only crossings and
+                    # reused corners — leaving an operator whose edge merely ran into the
+                    # middle of another edge reading a reason that did not describe their
+                    # shape. "Touches" covers all three without listing them.
+                    f"the {name} meets itself — somewhere its outline crosses, touches or "
+                    "doubles back onto another part of itself, so there is no one region it "
+                    "marks out. Retrace it as a simple outline, going round the shape once "
+                    "without doubling back."
+                ),
+            )
     if body.fixed_bed_zone is not None:
         # Same guard as the loading zone, and for the same reason: a bed drawn too
         # small to hold a sack counts nothing while the camera reports healthy. It
@@ -749,6 +784,42 @@ def set_calibration(
                 detail=(
                     f"the vehicle-bed area needs at least {MIN_ZONE_POINTS} points; a "
                     "half-drawn one would make the camera count nothing"
+                ),
+            )
+        # SAC-80. Refused on WRITE, while the operator is still looking at the form, rather
+        # than left to be discovered as a silent zero weeks later. Refusing rather than
+        # warning: a warning on this form is exactly what got ignored last time — the runbook
+        # already tells operators not to do this in prose and the pilot camera does it anyway.
+        # A 422 costs a legitimate wide bed one retrace with a real boundary; accepting it
+        # costs a count of zero with no explanation, and the second is the failure this whole
+        # project is audited against.
+        covers = bed_covers_the_watched_area(
+            [(float(x), float(y)) for x, y in body.fixed_bed_zone],
+            [(float(x), float(y)) for x, y in body.loading_zone],
+        )
+        if covers is not None and covers >= BED_COVERS_WATCHED_AREA_RATIO:
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    # "barely narrows anything down", not "nothing can be told apart from
+                    # anything". This fires from 95%, where a twentieth of the watched area IS
+                    # outside the bed — so the absolute claim is false at the boundary the
+                    # message is newest at, which is the nearly-true label this project keeps
+                    # shipping. Every clause here is true at 95% and at 100%.
+                    # "the box round the vehicle-bed area", not "the vehicle-bed area".
+                    # Counting happens inside `bounding_box(fixed_bed_zone)`, so the box is
+                    # what this figure measures — and for a bed that is not a rectangle the two
+                    # differ a lot: a diamond covering half the watched area has a box covering
+                    # all of it, and this printed "the vehicle-bed area covers 100%" about it.
+                    # Naming the box is also the only way the number and the picture agree,
+                    # since the screen now draws the box.
+                    f"the box round the vehicle-bed area covers {covers * 100:.0f}% of the "
+                    "watched area, so it barely narrows anything down: a sack seen almost "
+                    "anywhere this camera watches is inside that box, and there is next to "
+                    "nothing between it and the watched area to explain a count of zero. Trace "
+                    "the bed around the truck bed itself — generously is fine, the whole "
+                    "picture is not. A bed that is not a rectangle has a bigger box than "
+                    "outline, and it is the box that counts."
                 ),
             )
         bed_px = polygon_area(pixels.fixed_bed_zone or [])
