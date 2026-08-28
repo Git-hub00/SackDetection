@@ -910,14 +910,13 @@ describe('a camera screen when the feed goes quiet', () => {
 })
 
 describe('removing a camera', () => {
-  it('asks first, and says what happens to the loads it counted', async () => {
+  it('asks first, before anything is removed', async () => {
+    // SAC-124: the dialog's explainer paragraph was removed at the owner's request. It now
+    // just asks — the confirm step, and no DELETE until the second click, are what matter.
     api = fakeApi({ '/api/sessions': sessionsRoute([]) })
     mount(<CameraDetail />, { route: '/cameras/1', path: '/cameras/:id' })
     await userEvent.click(await screen.findByRole('button', { name: 'Remove camera' }))
     expect(screen.getByText('Remove camera', { selector: '.card-title' })).toBeInTheDocument()
-    expect(
-      screen.getByText('Loads it has already counted are kept. Only the camera goes.'),
-    ).toBeInTheDocument()
     // Nothing is gone until the second click.
     expect(api.calls.some((call) => call.method === 'DELETE')).toBe(false)
   })
@@ -927,21 +926,26 @@ describe('removing a camera', () => {
     mount(<CameraDetail />, { route: '/cameras/1', path: '/cameras/:id' })
     await userEvent.click(await screen.findByRole('button', { name: 'Remove camera' }))
     await userEvent.click(screen.getByRole('button', { name: 'Keep it' }))
-    await waitFor(() => expect(screen.queryByText(/Only the camera goes/)).toBeNull())
+    // The dialog closes and nothing was deleted.
+    await waitFor(() =>
+      expect(screen.queryByText('Remove camera', { selector: '.card-title' })).toBeNull(),
+    )
     expect(api.calls.some((call) => call.method === 'DELETE')).toBe(false)
     expect(screen.getByText('This camera')).toBeInTheDocument()
   })
 
-  it('says why a camera could not be removed rather than pretending it was', async () => {
+  it('shows the server’s reason if a removal fails rather than pretending it worked', async () => {
+    // A camera is always removable now (SAC-124), so this is no longer a 409 the server
+    // raises — but a network error or a 500 still must surface in the dialog rather than
+    // silently claiming success, and the box must stay open with the camera still there.
     api = fakeApi({
       '/api/sessions': sessionsRoute([]),
-      'DELETE /api/cameras/1': new Refuse(409, 'a load is open on this camera'),
+      'DELETE /api/cameras/1': new Refuse(500, 'the server could not remove it'),
     })
     mount(<CameraDetail />, { route: '/cameras/1', path: '/cameras/:id' })
     await userEvent.click(await screen.findByRole('button', { name: 'Remove camera' }))
     await userEvent.click(screen.getByRole('button', { name: 'Remove' }))
-    expect(await screen.findByText('a load is open on this camera')).toBeInTheDocument()
-    // The box stays open: the camera is still there and the operator has to know that.
+    expect(await screen.findByText('the server could not remove it')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Remove' })).toBeInTheDocument()
   })
 })

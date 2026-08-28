@@ -18,7 +18,7 @@ import pytest
 import sqlalchemy as sa
 from sqlalchemy import select
 
-from app.models import Camera, LoadingArea, SessionCameraCount, SessionRow
+from app.models import Camera, CountEvent, LoadingArea, SessionCameraCount, SessionRow
 from app.vision.stream import IPWEBCAM_MJPEG_PATHS
 
 pytestmark = pytest.mark.postgres
@@ -709,21 +709,16 @@ class TestTheKindThatWasWrongIsNamedByEveryRouteAndNotOnlyByTheHelper:
 # ── Deleting a camera that has counted ─────────────────────────────────────
 
 
-def test_a_camera_that_has_counted_is_refused_rather_than_500ing(
+def test_a_camera_that_has_counted_is_still_removable_and_keeps_its_history(
     client: Any, factory: Any, monkeypatch: Any
 ) -> None:
-    """The pre-existing fault this build found, and what it now answers instead.
+    """SAC-124. A camera that HAS counted is removable, and removing it keeps its history.
 
-    `count_events.camera_id` has NO ON DELETE clause — `delete_camera`'s docstring claimed
-    `SET NULL` and the schema disagrees — so this endpoint has been returning a 500 with a
-    foreign-key violation for any camera that ever committed a count. Nothing caught it
-    because every existing delete test uses a camera that never saw a sack.
-
-    The count events are the evidence a disputed count is re-derived from, so they are not
-    deleted to make room, and nulling their camera reference would collide with the FS-304
-    dedup UNIQUE (`NULLS NOT DISTINCT`) as soon as two cameras counted the same track id on
-    one load. So: a 409 that names what holds the camera and what to do instead — and the
-    load's count, which is what actually matters, is untouched by the refusal.
+    This used to be refused with a 409 (before that, a 500 foreign-key violation). The owner
+    chose that any camera is removable and its count history stays: the camera row goes, but
+    its `count_events` (the evidence a disputed count is re-derived from) and its
+    `session_camera_counts` tally survive, keeping their `camera_id`. The camera_id is kept,
+    not nulled, so the FS-304 dedup UNIQUE cannot collide. The load's count is untouched.
     """
     _allow_probe(monkeypatch)
     area = _area(client)
@@ -770,27 +765,45 @@ def test_a_camera_that_has_counted_is_refused_rather_than_500ing(
             == 1
         ), "the camera really did leave a tally"
 
-    response = client.delete(f"/api/cameras/{camera_id}")
-    assert response.status_code == 409, response.text
-    assert response.json()["detail"]["holds"] == {"count_events": 3}
-    assert "counts_sacks" in response.json()["detail"]["instead"]
+    assert client.delete(f"/api/cameras/{camera_id}").status_code == 204
 
     with factory() as db:
-        assert db.get(Camera, camera_id) is not None, "nothing was deleted"
+        assert db.get(Camera, camera_id) is None, "the camera is gone"
+        # The count records survive, still carrying this camera_id.
+        assert (
+            db.execute(
+                select(sa.func.count())
+                .select_from(CountEvent)
+                .where(CountEvent.camera_id == camera_id)
+            ).scalar_one()
+            == 3
+        ), "the audit events survive"
+        assert (
+            db.execute(
+                select(SessionCameraCount.net_count).where(
+                    SessionCameraCount.camera_id == camera_id
+                )
+            ).scalar_one()
+            == 3
+        ), "the per-camera tally survives"
         assert int(db.get(SessionRow, load_id).net_count) == 3
-    assert client.get(f"/api/sessions/{load_id}").json()["final_count"] == 3
+    # The load still reports its count, and still says which camera counted it — by number now.
+    detail = client.get(f"/api/sessions/{load_id}").json()
+    assert detail["final_count"] == 3
+    tally = next(row for row in detail["per_camera"] if row["camera_id"] == camera_id)
+    assert tally["camera_name"] == f"Camera {camera_id}"
 
 
-def test_a_camera_that_never_counted_is_still_deletable_with_its_tally(
+def test_a_camera_with_a_tally_but_no_events_is_removable_and_keeps_the_tally(
     client: Any, factory: Any, monkeypatch: Any
 ) -> None:
-    """SAC-43's own cases — a wrong URL, a phone that moved — must stay removable, and a
-    per-camera tally must not be what stops them.
+    """SAC-43's cases — a wrong URL, a phone that moved — stay removable, and SAC-124 keeps
+    whatever they counted.
 
-    The tally here is written directly with no matching count events, which is the only
-    shape that reaches the projection cleanup: `session_camera_counts.camera_id` is also
-    restricting, so without that cleanup this delete would be the same 500 by another
-    constraint.
+    The tally here is written directly with no matching count events. Before SAC-124 the
+    endpoint DELETED the tally along with the camera; now it survives, keeping its camera_id,
+    and the load still reports the figure it drove — read back as "Camera <id>" once the name
+    is gone.
     """
     _allow_probe(monkeypatch)
     area = _area(client)
@@ -822,11 +835,12 @@ def test_a_camera_that_never_counted_is_still_deletable_with_its_tally(
                     SessionCameraCount.session_id == load_id
                 )
             ).scalar_one()
-            == 0
-        )
-    # The load falls back to its own counters, which is what it reported before the tally
-    # existed — not to zero.
-    assert client.get(f"/api/sessions/{load_id}").json()["final_count"] == 0
+            == 1
+        ), "the tally survives the camera"
+    # The load still reports the tally's figure, now attributed to "Camera <id>".
+    detail = client.get(f"/api/sessions/{load_id}").json()
+    assert detail["final_count"] == 4
+    assert detail["per_camera"][0]["camera_name"] == f"Camera {camera_id}"
 
 
 # ── SAC-68 AC5: the timeouts the endpoints actually use ────────────────────

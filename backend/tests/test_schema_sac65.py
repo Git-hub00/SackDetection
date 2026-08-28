@@ -232,10 +232,10 @@ class TestDeletingALoadOrACamera:
     def test_deleting_a_load_takes_its_per_camera_tallies_with_it(
         self, engine: sa.engine.Engine
     ) -> None:
-        # ON DELETE CASCADE, and the reason it is safe here is that these rows are a
-        # projection: the durable record of what was counted is `count_events`, whose FK
-        # still restricts. A tally left behind would keep appearing in per-camera
-        # aggregates belonging to a load that no longer exists.
+        # ON DELETE CASCADE on session_id, and the reason it is safe here is that these rows
+        # are a projection: the durable record of what was counted is `count_events`. A tally
+        # left behind would keep appearing in per-camera aggregates belonging to a load that
+        # no longer exists.
         with engine.begin() as conn:
             area = _area(conn)
             session_id = _session(conn, area)
@@ -245,28 +245,39 @@ class TestDeletingALoadOrACamera:
             conn.execute(sa.text("DELETE FROM sessions WHERE id = :s"), {"s": session_id})
             assert self._tally_count(conn, session_id) == 0
 
-    def test_deleting_a_camera_a_load_still_credits_is_refused(
+    def test_deleting_a_camera_a_load_still_credits_keeps_the_tally(
         self, engine: sa.engine.Engine
     ) -> None:
-        # No ON DELETE clause on `camera_id`, deliberately: "which camera counted these
-        # 47?" is the question the table exists to answer, and SET NULL would leave a
-        # tally belonging to nobody.
+        # SAC-124: no foreign key on `camera_id` any more. The owner chose that any camera is
+        # removable and its count history stays, so deleting a camera a load still credits
+        # SUCCEEDS and the tally SURVIVES, keeping the camera_id that answers "which camera
+        # counted these 47?" — by number, read back through the OUTER JOIN in
+        # `services.counts.load_tallies`, once the camera's name is gone. (This used to raise
+        # IntegrityError; the RESTRICT it relied on was dropped in f8c1a4b7e2d9.)
         with engine.begin() as conn:
             area = _area(conn)
             camera_id = _camera(conn, area)
-            _tally(conn, _session(conn, area), camera_id, loaded=47)
-        with engine.connect() as conn:
-            with pytest.raises(IntegrityError) as raised:
-                conn.execute(sa.text("DELETE FROM cameras WHERE id = :c"), {"c": camera_id})
-            conn.rollback()
-        assert "session_camera_counts" in str(raised.value)
+            session_id = _session(conn, area)
+            _tally(conn, session_id, camera_id, loaded=47)
+        with engine.begin() as conn:
+            conn.execute(sa.text("DELETE FROM cameras WHERE id = :c"), {"c": camera_id})
         with engine.connect() as conn:
             assert (
                 conn.execute(
                     sa.text("SELECT count(*) FROM cameras WHERE id = :c"), {"c": camera_id}
                 ).scalar_one()
-                == 1
-            )
+                == 0
+            ), "the camera is gone"
+            assert (
+                conn.execute(
+                    sa.text(
+                        "SELECT net_count FROM session_camera_counts"
+                        " WHERE session_id = :s AND camera_id = :c"
+                    ),
+                    {"s": session_id, "c": camera_id},
+                ).scalar_one()
+                == 47
+            ), "its tally survives, still naming the camera by id"
 
     @staticmethod
     def _tally_count(conn: sa.Connection, session_id: int) -> int:

@@ -23,7 +23,7 @@ from typing import Protocol
 import structlog
 from fastapi import APIRouter, HTTPException, Query, Response
 from fastapi.responses import FileResponse
-from sqlalchemy import delete, func, select, text, update
+from sqlalchemy import func, select, text, update
 from sqlalchemy.orm import Session
 
 from app.api.deps import (
@@ -37,12 +37,9 @@ from app.core.settings import Settings
 from app.models import (
     Alert,
     Camera,
-    CountEvent,
-    Gap,
     LoadingArea,
     MediaAsset,
     ModelVersion,
-    SessionCameraCount,
     SessionRow,
     SystemState,
 )
@@ -564,89 +561,33 @@ def update_camera(
     return _one_camera_out(row, settings, db)
 
 
-def _what_holds_the_camera(db: Session, camera_id: int) -> dict[str, int]:
-    """Which durable records name this camera, and how many of each.
-
-    Counted rather than merely detected, because the number is what makes the 409 useful:
-    "3 counts on 1 load" is a decision an operator can make, and "this camera is in use" is
-    not. Every table listed here has a restricting foreign key to `cameras`; a table added
-    to that set later and left out of this dict would come back as a 500 again, so the two
-    are kept together deliberately.
-    """
-    counts = {
-        "count_events": select(func.count(CountEvent.id)).where(CountEvent.camera_id == camera_id),
-        "alerts": select(func.count(Alert.id)).where(Alert.camera_id == camera_id),
-        "gaps": select(func.count(Gap.id)).where(Gap.camera_id == camera_id),
-    }
-    return {
-        name: total
-        for name, query in counts.items()
-        if (total := int(db.execute(query).scalar_one())) > 0
-    }
-
-
 @router.delete("/cameras/{camera_id}", status_code=204)
 def delete_camera(camera_id: int, db: Session = DbSession) -> Response:
-    """SAC-43. There was no way to remove a camera at all.
+    """SAC-124. Any camera can be removed, and removing it keeps its count history.
 
-    A wrong URL, a phone that moved, a camera created to hold a calibration — every
-    mistake was permanent, and a camera whose stream can never open leaves a worker
-    crash-looping and a red row on the screen for ever. Every one of those cases has
-    counted nothing, and every one of them is still removable here.
+    A camera used to be un-removable the moment it had counted, raised an alert, or recorded
+    a blind window: the RESTRICT foreign keys from `count_events`, `session_camera_counts`,
+    `alerts` and `gaps` made the delete a 409. That held a *watching* camera that had counted
+    NOTHING un-removable too, because one quality alert against it was enough.
 
-    **A camera that HAS counted is refused with a 409, and this docstring used to claim
-    otherwise.** It said `count_events.camera_id` is `SET NULL` so the history survives the
-    camera. It is not: the constraint is `NO ACTION`, so this endpoint has been answering
-    500 with a foreign-key violation for any camera that ever committed a count — a fault
-    nothing caught, because the tests only ever deleted cameras that had never seen a sack.
-    `alerts.camera_id` and `gaps.camera_id` are the same.
+    The owner's decision: a camera is always removable, and removing it never deletes a count
+    record. Migration `f8c1a4b7e2d9` dropped those four foreign keys, so a row keeps its
+    `camera_id` and outlives the camera. `services.counts.load_tallies` reads a tally through
+    an OUTER JOIN and names an absent camera "Camera <id>", so a finished load still says which
+    camera counted its sacks — by number once the name is gone. `count_events` keeps the audit
+    trail a correction is argued against (FS-1001); the id is kept, not nulled, so the FS-304
+    dedup UNIQUE cannot collide.
 
-    Reported rather than worked around, because both of the ways to make the delete succeed
-    are worse than refusing it:
-
-    * deleting the events destroys the only record a disputed count can be re-derived from
-      — the audit trail a correction is argued against (FS-1001) — which is exactly why
-      `tables.SessionCameraCount` records those foreign keys as restricting *on purpose*;
-    * nulling `count_events.camera_id` cannot be done safely anyway — the FS-304 dedup
-      UNIQUE is `(session_id, camera_id, track_id, type) NULLS NOT DISTINCT`, so two
-      cameras that counted the same track id on one load would collide the moment their
-      camera reference became NULL, and the delete would fail with a different violation.
-
-    So the answer is a 409 naming what holds the camera, and the message names the two
-    things an operator can actually do instead: stop it counting (`counts_sacks: false`) or
-    point it somewhere else.
-
-    The per-camera tallies in `session_camera_counts` ARE deleted with the camera when
-    nothing else blocks it. They are a projection of counts whose durable record is
-    `count_events`, not evidence in their own right, and a tally belonging to no camera
-    could not answer the one question the table exists for — which camera counted these.
+    The one thing that cascades is the Primary: deleting the Primary of an area promotes the
+    oldest remaining camera, so the area does not silently stop counting (FS-501).
     """
     row = db.get(Camera, camera_id)
     if row is None:
         raise HTTPException(status_code=404, detail="camera not found")
-    holders = _what_holds_the_camera(db, camera_id)
-    if holders:
-        raise HTTPException(
-            status_code=409,
-            detail={
-                "error": (
-                    "this camera's own record is part of the evidence behind counts that "
-                    "have already been reported, so removing it would delete the only "
-                    "answer to 'which camera counted these'"
-                ),
-                "holds": holders,
-                "instead": (
-                    "to stop it counting, set counts_sacks to false; to move it, change "
-                    "its stream URL — both keep the history it has already produced"
-                ),
-            },
-        )
     was_primary, area_id = row.is_primary, row.area_id
-    # SAC-67. The projection goes with the camera. Reachable only for a camera with tallies
-    # and no events — a load whose events were removed by hand, or a tally rebuilt from an
-    # emptied log — but written because the alternative is the foreign-key 500 this endpoint
-    # was already answering for the neighbouring case.
-    db.execute(delete(SessionCameraCount).where(SessionCameraCount.camera_id == camera_id))
+    # The camera row goes; its count_events, session_camera_counts, alerts and gaps stay, each
+    # keeping the camera_id it was written with — their foreign keys were dropped in
+    # f8c1a4b7e2d9 precisely so the history can outlive the camera.
     db.delete(row)
     db.flush()
     if was_primary:

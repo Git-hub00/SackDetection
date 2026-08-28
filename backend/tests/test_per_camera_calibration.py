@@ -1538,13 +1538,14 @@ class TestTheCardAndTheTracerDoNotSayTheSameWords:
         #                           other notes (the "+1" legend, the finish-button note, the
         #                           not-connected refusal, the auto-start note)
         #   LoadDialogs.tsx     3   what starting and finishing a load will do
-        #   SetupDialogs.tsx    2   naming a camera; what removing one keeps
+        #   SetupDialogs.tsx    1   naming a camera (SAC-124 removed the "what removing one
+        #                           keeps" explainer from the Remove-camera dialog)
         #   Caveats.tsx         1   sacks already on the truck when the load started
         #   TodayHere.tsx       1   no earlier days to compare with
         #
         # Everything past `CameraDetail` is in scope because it RENDERS on this page, within an
         # inch of the tracer, and a stutter does not care which file a sentence lives in.
-        assert len(cards) == 22, f"{len(cards)} prose runs, expected 22 — did one move or arrive?"
+        assert len(cards) == 21, f"{len(cards)} prose runs, expected 21 — did one move or arrive?"
         assert len(tracer) == 12, (
             f"{len(tracer)} tracer sentences, expected 12. A new one is fine; update this number "
             "so the change is deliberate"

@@ -309,11 +309,12 @@ class SessionCameraCount(Base):
     session_id: Mapped[int] = mapped_column(
         ForeignKey("sessions.id", ondelete="CASCADE"), nullable=False
     )
-    # No ON DELETE clause, i.e. RESTRICT: a camera cannot be deleted while a load's count
-    # sheet still attributes part of its total to it. The alternative — SET NULL — would
-    # leave a tally belonging to no camera, and "which camera counted these 47?" is the
-    # question the whole table exists to answer.
-    camera_id: Mapped[int] = mapped_column(ForeignKey("cameras.id"), nullable=False)
+    # SAC-124: a plain integer, no foreign key. The owner chose that ANY camera can be
+    # removed, and removing one must not delete its count history — so a tally OUTLIVES its
+    # camera. The id is KEPT, never nulled: `load_tallies` reads it through an OUTER JOIN and
+    # names an absent camera "Camera <id>", so "which camera counted these 47?" is still
+    # answered — by number once the name is gone. (Was RESTRICT, which forbade that removal.)
+    camera_id: Mapped[int] = mapped_column(Integer, nullable=False)
     # This camera's own +1s and -1s, on the same meanings FS-301 gives the session
     # counters. NOT NULL DEFAULT 0 rather than nullable: a camera that is counting and has
     # seen nothing has counted zero, and a blank in that position would read as a number
@@ -375,7 +376,11 @@ class CountEvent(Base):
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
     session_id: Mapped[int] = mapped_column(ForeignKey("sessions.id"), nullable=False)
-    camera_id: Mapped[int | None] = mapped_column(ForeignKey("cameras.id"), nullable=True)
+    # SAC-124: no foreign key — the audit trail a disputed count is re-derived from OUTLIVES
+    # the camera it names, so a camera can be removed without deleting its events. The id is
+    # kept, never nulled: nulling would collide the FS-304 dedup UNIQUE and lose which camera
+    # saw it.
+    camera_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     track_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
     vehicle_label: Mapped[str] = mapped_column(Text, nullable=False)
     type: Mapped[str] = mapped_column(Text, nullable=False)  # LOAD | REMOVE
@@ -410,7 +415,9 @@ class Alert(Base):
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
     session_id: Mapped[int | None] = mapped_column(ForeignKey("sessions.id"), nullable=True)
-    camera_id: Mapped[int | None] = mapped_column(ForeignKey("cameras.id"), nullable=True)
+    # SAC-124: no foreign key, so a removed camera keeps the alerts raised about it on the
+    # loads they belong to.
+    camera_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     code: Mapped[str] = mapped_column(Text, nullable=False)  # FS-601 catalogue
     severity: Mapped[str] = mapped_column(Text, nullable=False)
     message: Mapped[str] = mapped_column(Text, nullable=False)
@@ -520,7 +527,8 @@ class Gap(Base):
     __tablename__ = "gaps"
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
-    camera_id: Mapped[int] = mapped_column(ForeignKey("cameras.id"), nullable=False)
+    # SAC-124: no foreign key — a removed camera keeps the blind windows recorded against it.
+    camera_id: Mapped[int] = mapped_column(Integer, nullable=False)
     session_id: Mapped[int | None] = mapped_column(ForeignKey("sessions.id"), nullable=True)
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     ended_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)

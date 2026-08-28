@@ -1968,6 +1968,57 @@ class TestRemovingACamera:
         survivor = next(c for c in client.get("/api/cameras").json() if c["id"] == second["id"])
         assert survivor["is_primary"] is True, "the area would count nothing"
 
+    def test_removing_a_camera_that_has_counted_keeps_its_history(self, client) -> None:  # noqa: ANN001
+        """SAC-124. A camera that HAS counted is removable, and its count records survive.
+
+        It used to be refused with a 409 (and a watching camera with only a quality alert
+        was refused the same way). Now the camera row goes and everything it produced stays:
+        the per-camera tally that answers "which camera counted these", the audit events a
+        correction is argued against, and the alerts raised about it. Read back, the tally
+        falls to "Camera <id>" — the number standing in for the name that is gone.
+        """
+        from app.models import SessionCameraCount
+
+        _area_id, camera_id, session_id = make_session(client.factory)
+        # A per-camera tally, so the finished load attributes part of its count to this camera.
+        with client.factory() as db:
+            db.add(
+                SessionCameraCount(
+                    session_id=session_id, camera_id=camera_id, loaded_count=6, removed_count=0
+                )
+            )
+            db.commit()
+
+        # Deletes cleanly, though it has a tally, an event and an alert against it.
+        assert client.delete(f"/api/cameras/{camera_id}").status_code == 204
+        assert all(c["id"] != camera_id for c in client.get("/api/cameras").json())
+
+        # The count records survive, still carrying this camera_id.
+        with client.factory() as db:
+            assert (
+                db.execute(
+                    sa.select(SessionCameraCount.net_count).where(
+                        SessionCameraCount.camera_id == camera_id
+                    )
+                ).scalar_one()
+                == 6
+            )
+            assert (
+                db.execute(
+                    sa.select(sa.func.count())
+                    .select_from(CountEvent)
+                    .where(CountEvent.camera_id == camera_id)
+                ).scalar_one()
+                == 1
+            )
+
+        # And the load still says which camera counted its sacks — by number now the name
+        # is gone. This is the OUTER-JOIN fallback the whole change rests on.
+        detail = client.get(f"/api/sessions/{session_id}").json()
+        tally = next(row for row in detail["per_camera"] if row["camera_id"] == camera_id)
+        assert tally["camera_name"] == f"Camera {camera_id}"
+        assert tally["net_count"] == 6
+
 
 class TestTheCameraReportsItsAnalysisRate:
     """SAC-45: the rate a camera is actually analysed at, and the warning it earns.

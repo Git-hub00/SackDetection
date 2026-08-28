@@ -391,9 +391,6 @@ export function RemoveCameraDialog({
       <p style={{ margin: 0 }}>
         Remove <b>{camera.name}</b>?
       </p>
-      <p className="sub" style={{ margin: 'var(--s2) 0 0' }}>
-        Loads it has already counted are kept. Only the camera goes.
-      </p>
       {error && <Note>{error}</Note>}
     </Modal>
   )

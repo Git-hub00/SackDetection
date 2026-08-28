@@ -363,10 +363,11 @@ def load_tallies(db: Session, session_ids: Iterable[int]) -> dict[int, list[Came
             SessionCameraCount.last_count_at,
             Camera.name,
         )
-        # OUTER join: `session_camera_counts.camera_id` is RESTRICT so a tally cannot
-        # outlive its camera today, but a tally that lost its name must still be counted.
-        # Dropping the row would silently lower a load's figure, which is the one
-        # outcome this module exists to prevent.
+        # OUTER join: since SAC-124 `session_camera_counts.camera_id` has no foreign key, so a
+        # tally OUTLIVES its camera — removing a camera keeps the count it made. A tally that
+        # lost its name must still be counted; dropping the row would silently lower a load's
+        # figure, which is the one outcome this module exists to prevent. The name falls back
+        # to "Camera <id>" below.
         .outerjoin(Camera, Camera.id == SessionCameraCount.camera_id)
         .where(SessionCameraCount.session_id.in_(ids))
     ).all()
