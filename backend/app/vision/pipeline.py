@@ -50,6 +50,7 @@ from app.vision.counting_fsm import (
     FsmAlert,
     FsmEvent,
     FsmNote,
+    FsmParams,
     SackObservation,
     VehicleZone,
 )
@@ -70,6 +71,7 @@ from app.vision.health import (
     measure_quality,
     static_cell_mask,
 )
+from app.vision.line_counter import CountingLine, LineCrossingCounter
 from app.vision.observations import FrameObservation, TrackedObject
 from app.vision.overlay import FlashEvent, OverlayInput, OverlayStyle, render
 from app.vision.stream import Frame, FrameSource, Sampler
@@ -99,6 +101,19 @@ FIXED_BED_KEY = "bed"
 #: A reader of `count_events.vehicle_key` can tell which of the three modes produced a
 #: count, which is the only record of that fact the event rows carry.
 PROVISIONAL_BED_KEY = "frame-band"
+
+
+def counting_engine_for(calibration: Calibration, params: FsmParams):  # noqa: ANN201
+    """The counting engine this camera's calibration asks for.
+
+    A camera with a drawn counting line counts by line crossing
+    (:class:`app.vision.line_counter.LineCrossingCounter`); every other camera keeps
+    the zone FSM. One place makes the choice so the live worker and the upload worker
+    cannot pick differently and break FS-804's "identical analysis pipeline" promise.
+    """
+    if calibration.counts_on_a_line:
+        return LineCrossingCounter(calibration.counting_line, params)
+    return CountingFsm(params)
 
 
 @dataclass(frozen=True)
@@ -165,11 +180,22 @@ class Calibration:
     #: surfaces bit-identical by construction rather than by luck.
     drawn_loading_zone: list[tuple[float, float]] | None = None
     drawn_fixed_bed_zone: list[tuple[float, float]] | None = None
+    #: An optional hand-drawn counting LINE (in PIXELS). When present the camera counts
+    #: a sack the instant its track crosses this line — the doorway-counter method the
+    #: operator sees in a line-crossing demo — instead of when it settles inside a bed
+    #: zone. None keeps the zone FSM, which stays the default: line counting is opt-in,
+    #: chosen by drawing a line, so an existing camera's behaviour is unchanged.
+    counting_line: CountingLine | None = None
 
     @property
     def uses_fixed_bed(self) -> bool:
         """Whether counting is against a drawn bed rather than a detected vehicle."""
         return bool(self.fixed_bed_zone) and len(self.fixed_bed_zone or []) >= 3
+
+    @property
+    def counts_on_a_line(self) -> bool:
+        """Whether this camera counts by line crossing rather than the zone FSM."""
+        return self.counting_line is not None and not self.counting_line.is_degenerate()
 
     def __post_init__(self) -> None:
         # On the dataclass itself, so `Calibration(...)` and `replace(...)` are
@@ -187,6 +213,7 @@ class Calibration:
         height: int,
         bed_inset: float = 0.05,
         fixed_bed_zone: list[tuple[float, float]] | None = None,
+        counting_line: dict | None = None,
     ) -> Calibration:
         """Convert an operator-drawn 0–1 calibration to pixels for this frame size.
 
@@ -196,9 +223,22 @@ class Calibration:
 
         `fixed_bed_zone` is scaled the same way and for the same reason — it is drawn
         in the same editor, on the same picture.
+
+        `counting_line`, when given, is ``{"a": [x, y], "b": [x, y], "inside": [x, y]}``
+        in 0–1 coordinates — the two line ends and a point on the truck side — scaled
+        here into a pixel :class:`CountingLine` for the same single-conversion reason.
         """
         if width <= 0 or height <= 0:
             raise ValueError(f"frame size {width}x{height} cannot scale a calibration")
+        line = None
+        if counting_line:
+            line = CountingLine.from_normalised(
+                tuple(counting_line["a"]),
+                tuple(counting_line["b"]),
+                tuple(counting_line["inside"]),
+                width=width,
+                height=height,
+            )
         return cls(
             loading_zone=[(x * width, y * height) for x, y in loading_zone],
             # Kept unscaled, so the coverage figure is measured on what was drawn. See the
@@ -212,6 +252,7 @@ class Calibration:
             fixed_bed_zone=(
                 [(x * width, y * height) for x, y in fixed_bed_zone] if fixed_bed_zone else None
             ),
+            counting_line=line,
         )
 
     @staticmethod
@@ -252,6 +293,15 @@ class Calibration:
                 f"calibration {self.loading_zone or self.bed_band} is in normalised 0-1 "
                 "coordinates but Calibration is in PIXELS — use "
                 "Calibration.from_normalised(..., width=..., height=...)"
+            )
+        if self.counting_line is not None and self.counting_line.is_degenerate():
+            # A line whose two ends coincide, or whose marked truck side sits on the
+            # line itself, has no side to cross and would count nothing — the same
+            # silent zero every other guard here refuses rather than stores.
+            raise ValueError(
+                "the counting line's two ends are in the same place, or the side marked as "
+                "the truck is on the line itself — draw a line with two distinct ends and mark "
+                "a side clearly to one side of it"
             )
 
     @property
@@ -920,6 +970,11 @@ class CameraPipeline:
                 vehicle_labels={v.track_id: self.vehicle_label for v in vehicles},
                 session_status=self.session_status,
                 commits_enabled=self.sink.commits_events,
+                counting_line=(
+                    (self.calibration.counting_line.p1, self.calibration.counting_line.p2)
+                    if self.calibration.counts_on_a_line
+                    else None
+                ),
             )
             if self.on_frame is not None:
                 annotated = render(overlay_input, self.overlay_style)

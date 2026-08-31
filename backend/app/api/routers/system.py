@@ -654,6 +654,17 @@ def set_calibration(
     # frame is large enough for the degeneracy check to be meaningful.
     width = int(probe.get("width") or 1920)
     height = int(probe.get("height") or 1080)
+    # Built once and reused for validation and storage so the two cannot disagree on
+    # what was drawn. None when no line was drawn, keeping the camera on bed counting.
+    line_dict = (
+        {
+            "a": list(body.counting_line.a),
+            "b": list(body.counting_line.b),
+            "inside": list(body.counting_line.inside),
+        }
+        if body.counting_line
+        else None
+    )
     try:
         pixels = Calibration.from_normalised(
             [(float(x), float(y)) for x, y in body.loading_zone],
@@ -665,6 +676,7 @@ def set_calibration(
                 if body.fixed_bed_zone
                 else None
             ),
+            counting_line=line_dict,
         )
     except ValueError as exc:
         # A half-drawn polygon or an inverted bed band makes the camera count zero
@@ -795,6 +807,10 @@ def set_calibration(
             "fixed_bed_zone": (
                 [list(point) for point in body.fixed_bed_zone] if body.fixed_bed_zone else None
             ),
+            # None keeps the camera on bed-zone counting; a dict switches it to line
+            # crossing. Stored even when None, mirroring fixed_bed_zone, so a reader can
+            # tell "chose bed counting" from "predates the counting-line option".
+            "counting_line": line_dict,
             "saved_at": datetime.now(UTC).isoformat(),
         },
         "history": history[-20:],

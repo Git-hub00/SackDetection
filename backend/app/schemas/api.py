@@ -148,6 +148,19 @@ NormalisedPoint = tuple[
 ]
 
 
+class CountingLineIn(Model):
+    """A hand-drawn counting line, in normalised 0-1 coordinates.
+
+    Two endpoints and a point on the truck ('in') side. The side is marked rather
+    than inferred from the order of the endpoints, so the drawing order cannot
+    silently flip which direction of crossing scores +1.
+    """
+
+    a: NormalisedPoint
+    b: NormalisedPoint
+    inside: NormalisedPoint
+
+
 class CalibrationIn(Model):
     """FS-103 calibration **in normalised 0-1 coordinates**.
 
@@ -172,6 +185,10 @@ class CalibrationIn(Model):
     #: Omitted (the default) keeps FS-306, which is better where the whole truck IS
     #: visible because the zone follows a truck that parks differently each time.
     fixed_bed_zone: list[NormalisedPoint] | None = None
+    #: An optional line-crossing counting mode. When present the camera counts a sack
+    #: as its track crosses this line, instead of when it settles in the bed zone.
+    #: Omitted (the default) keeps the bed-zone counting the camera has today.
+    counting_line: CountingLineIn | None = None
 
 
 class RecordingIn(Model):

@@ -188,8 +188,8 @@ def build_pipeline_factory(settings: Settings, factory):  # noqa: ANN201
     def make(*, session_id: int, path: Path, camera_id: int | None = None):  # noqa: ANN202
         from app.core.redisbus import make_redis
         from app.services.events import EventCommitter
-        from app.vision.counting_fsm import CountingFsm, FsmParams
-        from app.vision.pipeline import CameraPipeline
+        from app.vision.counting_fsm import FsmParams
+        from app.vision.pipeline import CameraPipeline, counting_engine_for
         from app.vision.stream import FileSource, Sampler
         from app.vision.tracker import (
             SackTracker,
@@ -213,6 +213,10 @@ def build_pipeline_factory(settings: Settings, factory):  # noqa: ANN201
         # the named camera's own model (SAC-61).
         upload_override = _upload_model(factory, camera_id)
         detector = _detector(settings, factory, model=upload_override)
+        # Built here so the engine choice and the pipeline agree on one calibration: a
+        # named camera with a drawn counting line makes this upload count on the line too,
+        # keeping FS-804's "identical analysis pipeline" true for the line mode as well.
+        calibration = _upload_calibration(factory, camera_id, path)
         # SAC-103: report the counting model this worker ACTUALLY loaded to the same
         # Redis the workers publish liveness on, so /api/health reports the running model
         # and whether it is a degraded fallback. Guarded end-to-end — reporting the model
@@ -252,8 +256,10 @@ def build_pipeline_factory(settings: Settings, factory):  # noqa: ANN201
                     tracker_params, t_vehicle_absent_s=settings.sessions.t_vehicle_absent_s
                 ),
             ),
-            fsm=CountingFsm(FsmParams.from_config(settings.fsm, settings.pipeline)),
-            calibration=_upload_calibration(factory, camera_id, path),
+            fsm=counting_engine_for(
+                calibration, FsmParams.from_config(settings.fsm, settings.pipeline)
+            ),
+            calibration=calibration,
             sink=EventCommitter(factory, make_redis(settings.redis_url)),
             source_tag="UPLOAD",
             retain=None,  # offline runs terminate and need the whole sequence

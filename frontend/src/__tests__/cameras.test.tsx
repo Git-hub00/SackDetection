@@ -17,7 +17,6 @@ import { CameraTile } from '../components/CameraTile'
 import { PerCameraPane } from '../components/PerCamera'
 import { PerCameraBuildUp, buildUps, soloEventIds } from '../components/PerCameraBuildUp'
 import { EXAMPLE_ADDRESS, probeBudgetS, probeWords } from '../components/SetupDialogs'
-import { tracingState } from '../components/BedTracer'
 import { CameraDetail } from '../pages/CameraDetail'
 import { Cameras } from '../pages/Cameras'
 import { CAMERA_POLL_MS, CAMERA_REFETCH_THROTTLE_MS } from '../hooks/useCameras'
@@ -1196,21 +1195,27 @@ describe('what the page promises about loads starting on their own (SAC-80)', ()
     const said = await screen.findByText(/A load cannot start on its own at Main gate/)
     expect(said.textContent).toContain('has a bed marked out')
     expect(said.textContent).not.toContain('traced')
-    // And the pill on the same page, so the two are asserted together rather than apart.
-    expect(screen.getByText('bed covers everything')).toBeInTheDocument()
+    // The calibration card no longer carries a bed pill — the counting line replaced the bed
+    // tracing — so only the auto-start wording is asserted here now.
   })
 })
 
-describe('tracing the bed, and every camera in the bay (SAC-80)', () => {
-  const WHOLE: [number, number][] = [[0.02, 0.02], [0.98, 0.02], [0.98, 0.98], [0.02, 0.98]]
-  const BED: [number, number][] = [[0.15, 0.3], [0.5, 0.3], [0.5, 0.9], [0.12, 0.88]]
-  const WATCHED: [number, number][] = [[0.05, 0.1], [0.62, 0.1], [0.64, 0.96], [0.04, 0.95]]
+describe('the counting line, and every camera in the bay', () => {
+  const WHOLE_FRAME: [number, number][] = [[0, 0], [1, 0], [1, 1], [0, 1]]
+  const LINE = {
+    a: [0.4, 0.05] as [number, number],
+    b: [0.4, 0.95] as [number, number],
+    inside: [0.9, 0.5] as [number, number],
+  }
 
-  const cal = (bed: [number, number][] | null, watched = WATCHED) => ({
+  // A stored line-only calibration: the watched part is the whole frame (never drawn), there
+  // is no bed, and the counting line is what the camera counts against.
+  const calLine = (line: typeof LINE | null) => ({
     current: {
-      loading_zone: watched,
-      bed_band: { y1: 0.3, y2: 0.9 },
-      fixed_bed_zone: bed,
+      loading_zone: WHOLE_FRAME,
+      bed_band: { y1: 0.3, y2: 0.95 },
+      fixed_bed_zone: null,
+      counting_line: line,
       ref_frame: null,
       saved_at: '2026-08-26T18:00:00Z',
     },
@@ -1220,7 +1225,7 @@ describe('tracing the bed, and every camera in the bay (SAC-80)', () => {
   const twoCameras = (first: unknown, second: unknown) => {
     api = fakeApi({
       '/api/cameras': [
-        camera({ id: 1, name: 'Over the bed', calibration: first as never }),
+        camera({ id: 1, name: 'Over the line', calibration: first as never }),
         camera({ id: 2, name: 'Wide view', is_primary: false, calibration: second as never }),
       ],
       '/api/sessions': sessionsRoute([]),
@@ -1228,307 +1233,153 @@ describe('tracing the bed, and every camera in the bay (SAC-80)', () => {
     mount(<CameraDetail />, { route: '/cameras/1', path: '/cameras/:id' })
   }
 
-  it('says what a fresh camera IS counting against, before offering any button', async () => {
-    // NOT "counts nothing". `CameraPipeline.uses_provisional_region` gives a camera with no
-    // bed and a sack-only detector the WHOLE FRAME, so it produces a
-    // real total — and this commit's first draft told the operator it produced zero. The
-    // useful thing to say is what the total is taken against.
+  it('says what a camera with no line is counting against, before offering the tool', async () => {
+    // Not "counts nothing": with no line the camera falls back to the whole picture and still
+    // produces a total. The useful thing to say is what that total is taken against.
     twoCameras(null, null)
-    expect(await screen.findByText('What this camera watches')).toBeInTheDocument()
-    expect(screen.getByText('no bed traced')).toBeInTheDocument()
-    const note = screen.getByText(/No bed is stored for this camera/)
-    // It must not promise a total either, which the second draft did: a camera whose detector
-    // CAN see a truck derives the region from one, so on truckless footage it counts nothing
-    // after all. Both are true of "no bed traced", so the sentence names what the count is
-    // taken AGAINST and lets the total be either.
-    //
-    // The wording moved in round 5 — it was borrowing four-word runs from the tracer's own
-    // instructions an inch below — so these assert the three PROPERTIES rather than the old
-    // sentence: what it was measured against, that "no bed" does not promise a total, and
-    // that neither branch was a bed.
-    expect(note.textContent).toContain('the entire frame')
-    expect(note.textContent).toContain('measured against a truck bed')
-    // The conditional is attached to ITS branch: a camera that counts nothing is the one
-    // whose detector looks for a truck, and an unattached clause read as "counts nothing" on
-    // the sack-only camera SAC-80 was found on.
-    expect(note.textContent).toContain(
-      'where its detector can recognise a truck, a rectangle around whichever truck it ' +
-        'found, which leaves a load with none in shot at nothing',
-    )
-    // The claim that a load can come to nothing may appear ONCE and only inside its
-    // condition. A period-anchored `not.toContain('counts nothing.')` was the first guard
-    // here and it was a hack — it passed the unconditional wording and then failed the
-    // correct one. The phrasing changed again in round 5, so this matches the CLAIM in
-    // whatever words rather than one sentence: it must be the detector-sees-a-truck branch
-    // that says it, and nothing else in the note may.
-    const said = note.textContent ?? ''
-    expect(said.match(/at nothing|counts nothing|counts zero/g) ?? []).toHaveLength(1)
-    expect(said).toMatch(/where its detector can recognise a truck[^.]*at nothing\./)
-    expect(said).not.toContain('It still produces a total')
+    expect(await screen.findByText('The counting line')).toBeInTheDocument()
+    expect(screen.getByText('no counting line')).toBeInTheDocument()
+    const note = screen.getByText(/This camera has no counting line yet/)
+    expect(note.textContent).toContain('every sack it sees')
+    expect(note.textContent).toContain('not only the ones put on the truck')
   })
 
-  it('will not call a bed drawn over the whole picture "traced"', async () => {
-    // The pilot camera's actual state. A pill keyed on "are there three points" reports it
-    // as calibrated, which sends an operator looking anywhere but at the field that is
-    // wrong — and the count of zero behind it has never had an explanation on any screen.
-    twoCameras(cal(WHOLE, WHOLE), cal(BED))
-    expect(await screen.findByText('bed covers everything')).toBeInTheDocument()
-    expect(screen.queryByText('bed traced')).not.toBeInTheDocument()
-    // The card names the consequence for the COUNT and the tracer names the measurement —
-    // and they share no four-word run, which has had to be fixed three times and is now held
-    // by a backend test (`TestTheCardAndTheTracerDoNotSayTheSameWords`) rather than by
-    // reading. Here: the card carries the consequence, the tracer carries the figure, and
-    // neither carries the other's words.
-    const note = screen.getByText(/a zero on this camera has never been explained/)
-    expect(note.textContent).not.toContain('barely narrows anything down')
-    expect(note.textContent).not.toMatch(/\d+%/)
-    const measurement = screen.getByText(/barely narrows anything down/)
-    expect(measurement.textContent).toMatch(/\d+% of the watched part/)
-    expect(measurement.textContent).not.toContain('never been explained')
-    expect(screen.getByRole('button', { name: /Save this tracing/ })).toBeDisabled()
+  it('shows a saved line as set, and drops the no-line note', async () => {
+    // The state the operator's own question was about: once the line is saved the "no counting
+    // line" mark must go, on the pill and in the note.
+    twoCameras(calLine(LINE), calLine(LINE))
+    // Both the pill and this camera's own row in the sibling list say it, so there are two.
+    expect((await screen.findAllByText('counting line set')).length).toBeGreaterThan(0)
+    expect(screen.queryByText(/This camera has no counting line yet/)).not.toBeInTheDocument()
   })
 
-  it('calls a real bed traced, and says what share of the picture it covers', async () => {
-    twoCameras(cal(BED), cal(BED))
-    expect(await screen.findByText('bed traced')).toBeInTheDocument()
-    expect(
-      screen.getByText(/The faint box around your corners covers \d+% of the\s+watched part/),
-    ).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: /Save this tracing/ })).toBeEnabled()
-  })
-
-  it('will not call a bed that meets itself "traced" either, and says what it costs', async () => {
-    // The state this round added, and the third round running in which the round's biggest
-    // new surface shipped with no test: three mutants passed all 408 — deleting the operator
-    // note, giving the state a green "bed traced" pill, and calling the sibling row "traced".
-    const BOWTIE: [number, number][] = [
-      [0.1, 0.1],
-      [0.9, 0.9],
-      [0.9, 0.1],
-      [0.1, 0.9],
-    ]
-    twoCameras(cal(BOWTIE), cal(BED))
-    expect(await screen.findByText('bed meets itself')).toBeInTheDocument()
-    expect(screen.queryByText('bed traced')).not.toBeInTheDocument()
-    const note = screen.getByText(/Nothing on this camera has ever been counted against a bed/)
-    // What it costs, and what the camera really counts inside — the BOX, which is not the
-    // shape anybody drew. Without this clause the note describes a shape problem and leaves
-    // the operator with no idea that a rectangle they never asked for is doing the counting.
-    expect(note.textContent).toContain('rectangle enclosing those corners')
-    // And it does not borrow the tracer's own sentence, an inch below it.
-    expect(note.textContent).not.toContain('no one region it marks out')
-    expect(screen.getByText(/no one region it marks out/)).toBeInTheDocument()
-    // The sibling row for THIS camera says it too, and is not a link to the page we are on.
-    expect(screen.getByText('bed meets itself — count not against a bed')).toBeInTheDocument()
-    expect(screen.queryByRole('link', { name: /meets itself/ })).not.toBeInTheDocument()
-  })
-
-  it('says none of the forbidden words in ANY of the six tracing states', async () => {
-    // The page's own trip-wire — 'below', and the quality words — had exactly one test, and it
-    // rendered a phone camera with no bed. That exercises ONE of six states, so a forbidden
-    // word in any of the other five went unchallenged; round 7 found "Redraw it below" sitting
-    // in the `watched-unusable` note, on a page whose tracer says "under" specifically because
-    // this guard exists. `BedTracer.tsx` explains the rule; this is what arms it.
-    const BOWTIE: [number, number][] = [[0.1, 0.1], [0.9, 0.9], [0.9, 0.1], [0.1, 0.9]]
-    const TILTED: [number, number][] = [[0.1, 0.35], [0.5, 0.6], [0.9, 0.85]]
-    const WHOLE_BED: [number, number][] = [[0.02, 0.02], [0.98, 0.02], [0.98, 0.98], [0.02, 0.98]]
-    const states: [string, unknown][] = [
-      ['none', cal(null)],
-      ['watched-unusable', cal(BED, BOWTIE)],
-      ['meets-itself', cal(BOWTIE)],
-      ['covers-nothing', cal(TILTED)],
-      ['covers-everything', cal(WHOLE_BED, WHOLE)],
-      ['traced', cal(BED)],
-    ]
-    for (const [name, calibration] of states) {
+  it('says none of the forbidden words in either line state', async () => {
+    // The page's own trip-wire — 'below', and the quality words — has to hold in every state
+    // the card can render, not just one. Line counting has two: no line, and a line set.
+    for (const [name, calibration] of [
+      ['none', null],
+      ['set', calLine(LINE)],
+    ] as [string, unknown][]) {
       cleanup()
-      // Assert the fixture really PRODUCED the state it is labelled with. Without this the
-      // loop names six states and tests whatever it happens to render: collapse two states in
-      // `tracingState` and it would silently cover five and still pass — the same "a test
-      // asserting a property it does not exercise" this suite has now been caught by twice.
-      expect(tracingState(calibration), `${name} fixture`).toBe(name)
-      twoCameras(calibration, cal(BED))
-      await screen.findByText('What this camera watches')
+      twoCameras(calibration, calLine(LINE))
+      await screen.findByText('The counting line')
       const words = (document.body.textContent ?? '').toLowerCase()
       for (const badge of ['below', 'quality', 'poor', 'degraded', 'unreliable'])
         expect(words, `${name} says "${badge}"`).not.toContain(badge)
     }
   })
 
-  it('will not call a camera whose WATCHED part meets itself "traced"', async () => {
-    // Round 5. The seventh state's own fix left this one behind: refusing to MEASURE a
-    // self-meeting watched part is right arithmetic, and for one round it meant the pill
-    // read a green "bed traced" — the coverage figure comes back null, so `covers-everything`
-    // cannot fire and nothing else looked at the watched part at all — while the tracer an
-    // inch below said the watched part meets itself. Two claims about one camera, side by
-    // side, which is exactly what the pill and the sibling list exist to prevent.
-    const CROSSED: [number, number][] = [
-      [0.1, 0.1],
-      [0.9, 0.1],
-      [0.1, 0.9],
-      [0.9, 0.9],
-    ]
-    twoCameras(cal(BED, CROSSED), cal(BED))
-    expect(await screen.findByText('watched part unusable')).toBeInTheDocument()
-    expect(screen.queryByText('bed traced')).not.toBeInTheDocument()
-    const card = screen.getByText(/Nothing counted on this camera can be checked at all/)
-    // What it costs: the region really tested is not the drawn one. Without this the note is
-    // a shape complaint and the operator never learns the count itself is untrustworthy.
-    expect(card.textContent).toContain('not the one on screen')
-    // The sibling row for THIS camera says it too, and is not a link to the page we are on.
-    // NOT "count not against a bed". This camera's bed is a real four-corner shape and its
-    // box IS the counting region — measured at 730x648 px on a 1920x1080 frame — so the
-    // count IS against a bed. What is broken is that nothing about it can be CHECKED, which
-    // is also what the server's own note for this camera says.
-    expect(
-      screen.getByText('watched part unusable — count cannot be checked'),
-    ).toBeInTheDocument()
-    expect(screen.queryByRole('link', { name: /watched part unusable/ })).not.toBeInTheDocument()
-  })
-
-  it('will not call a FLAT bed "traced" either', async () => {
-    // The other end of the SAC-80 defect, and TILTED on purpose. Keyed on the counting BOX
-    // being flat — as it was for two rounds — this camera reads "bed traced", in green, with
-    // Save enabled, because a box is flat only when the corners are both collinear and
-    // axis-aligned. The server answers the same shape with "the vehicle-bed area covers
-    // 0 px²". It is now keyed on the bed's own area, which does not care about the angle.
-    const FLAT: [number, number][] = [
-      [0.1, 0.35],
-      [0.5, 0.6],
-      [0.9, 0.85],
-    ]
-    twoCameras(cal(FLAT), cal(BED))
-    expect(await screen.findByText('bed covers nothing')).toBeInTheDocument()
-    expect(screen.queryByText('bed traced')).not.toBeInTheDocument()
-    // The card names the consequence for the COUNT; the tracer names the shape fault. Two
-    // surfaces, two different things to say — the first draft had both saying "no sack can be
-    // inside it", which is the duplication this card has already had to fix once.
-    // The card names the consequence for the COUNT; the tracer names the shape fault, and
-    // they share no phrase — which has now had to be fixed three times on this card.
-    // The card must NOT claim nothing was counted: this bed is on a TILTED line, so its box
-    // is an ordinary 1536x540 rectangle and counting happens inside it. That claim was true
-    // under the old flat-box key and became false with the area key, in the same commit.
-    const card = screen.getByText(/stored bed encloses nothing/)
-    // BOTH halves, because a single claim about this state is false for one of them: a LEVEL
-    // line's box is degenerate (1536x0 px) and really does count nothing, while this fixture's
-    // TILTED line has a 1536x540 box — two fifths of the frame — and counts inside it. Round 6
-    // fixed the level-only claim by replacing it with a sloping-only one.
-    expect(card.textContent).toContain('no height at all and nothing has ever been counted')
-    // The sloping half is stated as a PROPERTY of the shape, not as a share of the frame.
-    // Round 6 said "most of the frame" (false); round 7 replaced it with "two fifths" measured
-    // off this one fixture and phrased as a universal over every sloping bed — false too, and
-    // pinned right here. `(0,0.5)→(1,0.51)` gives 1%; `(0,0.05)→(1,0.95)` gives 90%.
-    expect(card.textContent).toContain('as wide as the corners are spread')
-    expect(card.textContent).not.toContain('most of the frame')
-    expect(card.textContent).not.toMatch(/two fifths|\d+% of the frame/)
-    expect(screen.getByText(/The truck bed marks out no area/)).toBeInTheDocument()
-  })
-
-  it('does not offer a tracing screen on a camera that is not sending', async () => {
-    // Every other picture on this page renders `NoPicture` once `isConnected` is false, and a
-    // bare `<img>` here would be the one place that kept a still frame under an invitation to
-    // click on it. A bed traced from memory is stored and then believed.
+  it('does not offer the line tool on a camera that is not sending', async () => {
+    // Every other picture on this page renders `NoPicture` once `isConnected` is false; a bare
+    // <img> here would be the one place that kept a still frame under an invitation to draw a
+    // line on it. A line drawn from memory is stored and then believed.
     api = fakeApi({
       '/api/cameras': [camera({ id: 1, status: 'UNREACHABLE', calibration: null })],
       '/api/sessions': sessionsRoute([]),
     })
     mount(<CameraDetail />, { route: '/cameras/1', path: '/cameras/:id' })
-    expect(await screen.findByText('What this camera watches')).toBeInTheDocument()
+    expect(await screen.findByText('The counting line')).toBeInTheDocument()
+    expect(screen.getByText(/there is nothing to draw the line on yet/)).toBeInTheDocument()
     expect(
-      screen.getByText(/there is nothing to trace the bed on yet/),
-    ).toBeInTheDocument()
-    expect(screen.queryByRole('button', { name: /Save this tracing/ })).not.toBeInTheDocument()
-    expect(screen.queryByRole('button', { name: /Draw the truck bed/ })).not.toBeInTheDocument()
+      screen.queryByRole('button', { name: /Save the counting line/ }),
+    ).not.toBeInTheDocument()
+    expect(
+      screen.queryByRole('button', { name: /Draw the counting line/ }),
+    ).not.toBeInTheDocument()
   })
 
-  it('names every camera at this loading point and whether each has a bed', async () => {
-    // Two cameras watch one truck from different angles, so one tracing cannot serve both.
-    // A second camera left untraced contributes nothing to the cross-check while every
+  it('names every camera at this loading point and whether each has a line', async () => {
+    // Two cameras watch one truck from different angles, so one line cannot serve both. A
+    // second camera left without a line contributes nothing to the cross-check while every
     // other screen shows it healthy — this list is the only place that says so.
-    twoCameras(cal(BED), null)
+    twoCameras(calLine(LINE), null)
     expect(await screen.findByText(/Cameras at Main gate/)).toBeInTheDocument()
-    const link = screen.getByRole('link', { name: /no bed traced — count not against a bed/ })
+    const link = screen.getByRole('link', { name: /no counting line yet/ })
     expect(link).toHaveAttribute('href', '/cameras/2')
   })
 
   it('does not link the camera being looked at to itself', async () => {
-    // A link back to the page you are on reads as "the fix is somewhere else", and it is
-    // not: the fix is the picture directly above the list.
-    twoCameras(null, cal(BED))
+    // A link back to the page you are on reads as "the fix is somewhere else", and it is not:
+    // the fix is the picture directly above the list.
+    twoCameras(null, calLine(LINE))
     expect(await screen.findByText(/Cameras at Main gate/)).toBeInTheDocument()
-    expect(screen.getByText('no bed traced — count not against a bed')).toBeInTheDocument()
-    expect(screen.queryByRole('link', { name: /not against a bed/ })).not.toBeInTheDocument()
+    expect(screen.getByText('no counting line yet')).toBeInTheDocument()
+    expect(screen.queryByRole('link', { name: /no counting line yet/ })).not.toBeInTheDocument()
   })
 
-  it('sends the traced shapes to this camera, as fractions', async () => {
-    twoCameras(cal(BED), cal(BED))
-    await screen.findByText('bed traced')
-    await userEvent.click(screen.getByRole('button', { name: /Save this tracing/ }))
+  it('sends the counting line and a whole-frame watched area, as fractions', async () => {
+    // The line reopens from what is stored, so Save is live without a redraw. Every value on
+    // the wire is a fraction — pixels through this endpoint were a real defect.
+    twoCameras(calLine(LINE), calLine(LINE))
+    await screen.findAllByText('counting line set')
+    await userEvent.click(screen.getByRole('button', { name: /Save the counting line/ }))
     await waitFor(() => expect(api.bodyOf('PUT /api/cameras/1/calibration')).toBeTruthy())
     const body = api.bodyOf('PUT /api/cameras/1/calibration') as {
       loading_zone: number[][]
-      fixed_bed_zone: number[][]
+      fixed_bed_zone: unknown
+      counting_line: { a: number[]; b: number[]; inside: number[] }
     }
-    // Every value a fraction. Pixels through this endpoint were a real defect: a zone
-    // ~1900x the frame that rejected every detection behind a green dot.
-    expect(body.fixed_bed_zone).toEqual(BED)
-    expect(body.loading_zone.flat().every((v) => v >= 0 && v <= 1)).toBe(true)
+    // No bed, the whole frame as the watched part, and the line's two ends unchanged.
+    expect(body.fixed_bed_zone).toBeNull()
+    expect(body.loading_zone).toEqual([[0, 0], [1, 0], [1, 1], [0, 1]])
+    expect(body.counting_line.a).toEqual(LINE.a)
+    expect(body.counting_line.b).toEqual(LINE.b)
+    const vals = [
+      ...body.loading_zone.flat(),
+      ...body.counting_line.a,
+      ...body.counting_line.b,
+      ...body.counting_line.inside,
+    ]
+    expect(vals.every((v) => v >= 0 && v <= 1)).toBe(true)
+  })
+
+  it('will not save until the line has both ends', async () => {
+    twoCameras(null, null)
+    await screen.findByText('The counting line')
+    expect(screen.getByRole('button', { name: /Save the counting line/ })).toBeDisabled()
   })
 
   it('does not put the tracer into "Saving…" when another control is saving', async () => {
-    // The file's own comment says why `tracingError` is separate: a failure from a different
-    // control must not appear inside the tracing card as though the tracing had failed. The
-    // busy flag was still shared, so toggling "counts sacks" put the tracer's button into
-    // "Saving…" and saving a tracing disabled "Start a load" — two controls reporting each
-    // other's work. Review found the split shipped untested; this is that test.
-    // TWO counting cameras, because the toggle refuses to turn the last one off and returns
-    // before it ever sets the busy flag — a one-camera fixture would make this test pass
-    // against the shared flag it exists to catch.
+    // The tracer's busy flag is its own, so a save from a different control cannot put its
+    // button into "Saving…". TWO counting cameras, because the toggle refuses to turn the last
+    // one off and returns before it ever sets a busy flag.
     api = fakeApi({
       '/api/cameras': [
-        camera({ id: 1, name: 'Over the bed', calibration: cal(BED) as never }),
+        camera({ id: 1, name: 'Over the line', calibration: calLine(LINE) as never }),
         camera({ id: 2, name: 'Wide view', is_primary: false, counts_sacks: true }),
       ],
       '/api/sessions': sessionsRoute([]),
       'PUT /api/cameras/1': new Hang(),
     })
     mount(<CameraDetail />, { route: '/cameras/1', path: '/cameras/:id' })
-    await screen.findByText('bed traced')
+    await screen.findAllByText('counting line set')
 
     await userEvent.click(screen.getByRole('button', { name: /Stop counting on this camera/i }))
-    // That request never answers, so the page-wide busy flag is stuck on — the other control
-    // really is disabled now, which is what makes the assertion under it mean something.
+    // That request never answers, so the page-wide busy flag is stuck on — which is what makes
+    // the assertion under it mean something.
     expect(screen.getByRole('button', { name: /Stop counting on this camera/i })).toBeDisabled()
 
-    const save = screen.getByRole('button', { name: /Save this tracing/ })
+    const save = screen.getByRole('button', { name: /Save the counting line/ })
     expect(save).toBeEnabled()
     expect(save.textContent).not.toContain('Saving')
   })
 
   it('shows the server’s refusal verbatim rather than a second wording of it', async () => {
     api = fakeApi({
-      '/api/cameras': [camera({ id: 1, name: 'Over the bed', calibration: cal(BED) as never })],
+      '/api/cameras': [camera({ id: 1, name: 'Over the line', calibration: calLine(LINE) as never })],
       '/api/sessions': sessionsRoute([]),
-      // The server's REAL wording, not a plausible stand-in. A test that proves a refusal is
-      // shown verbatim proves nothing if the fixture is a sentence the server stopped saying:
-      // this exact string used to be the 422 detail and was replaced twice — once because
-      // "nothing can be told apart" is false at the 95% the check fires from, and once because
-      // it named the bed's OUTLINE for a figure measured on its BOX. A backend test
-      // (`TestTheScreenQuotesTheServerRatherThanAParaphrase`) asserts this literal is still a
-      // substring of what `set_calibration` really raises.
+      // The server's real refusal for a degenerate counting line, shown verbatim. A backend
+      // test (`TestTheScreenQuotesTheServerRatherThanAParaphrase`) asserts this exact sentence
+      // is what `set_calibration` raises, so the fixture cannot drift into fiction.
       'PUT /api/cameras/1/calibration': new Refuse(
         422,
-        'the box round the vehicle-bed area covers 97% of the watched area, so it barely ' +
-          'narrows anything down: a sack seen almost anywhere this camera watches is inside ' +
-          'that box',
+        "the counting line's two ends are in the same place, or the side marked as the truck is on the line itself — draw a line with two distinct ends and mark a side clearly to one side of it",
       ),
     })
     mount(<CameraDetail />, { route: '/cameras/1', path: '/cameras/:id' })
-    await screen.findByText('bed traced')
-    await userEvent.click(screen.getByRole('button', { name: /Save this tracing/ }))
-    expect(
-      await screen.findByText(/covers 97% of the watched area/),
-    ).toBeInTheDocument()
+    await screen.findAllByText('counting line set')
+    await userEvent.click(screen.getByRole('button', { name: /Save the counting line/ }))
+    expect(await screen.findByText(/two distinct ends/)).toBeInTheDocument()
   })
 })
 

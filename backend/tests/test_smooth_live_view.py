@@ -76,8 +76,11 @@ def _overlay_with_one_sack(frame: np.ndarray) -> OverlayInput:
     return OverlayInput(
         frame=frame,
         ts=0.0,
-        sacks=[TrackedObject(track_id=1, bbox=(6.0, 6.0, 26.0, 26.0), confidence=0.9,
-                             class_name="sack", zones={})],
+        sacks=[
+            TrackedObject(
+                track_id=1, bbox=(6.0, 6.0, 26.0, 26.0), confidence=0.9, class_name="sack", zones={}
+            )
+        ],
         track_states={1: "CROSSING"},
         net=1,
         loaded=1,
@@ -181,8 +184,12 @@ class TestLiveViewComposesTheFrame:
     def test_stop_joins_the_publish_thread(self) -> None:
         joined: list = []
         thread = SimpleNamespace(join=lambda timeout=None: joined.append(timeout))
-        view = LiveView(publish=lambda _i: None, overlay_style=OverlayStyle(),
-                        mjpeg_fps=10, spawn=lambda target: thread)  # noqa: ARG005
+        view = LiveView(
+            publish=lambda _i: None,
+            overlay_style=OverlayStyle(),
+            mjpeg_fps=10,
+            spawn=lambda target: thread,
+        )  # noqa: ARG005
         view.start()
         view.stop()
         assert joined  # the tick thread is joined on shutdown
@@ -220,8 +227,9 @@ class TestLiveViewComposesTheFrame:
 class TestTheDrainerFeedsRawFrames:
     def test_every_decoded_frame_reaches_the_hook(self) -> None:
         got: list = []
-        drainer = _Drainer(_ScriptedCapture(3, _raw(0)), clock=_Clock(),
-                           spawn=_sync_spawn, on_raw_frame=got.append)
+        drainer = _Drainer(
+            _ScriptedCapture(3, _raw(0)), clock=_Clock(), spawn=_sync_spawn, on_raw_frame=got.append
+        )
         drainer.start()  # runs to completion under the synchronous spawn
         assert len(got) == 3  # one call per decoded frame, at camera rate
 
@@ -232,8 +240,9 @@ class TestTheDrainerFeedsRawFrames:
             calls["n"] += 1
             raise RuntimeError("live view fell over")
 
-        drainer = _Drainer(_ScriptedCapture(3, _raw(0)), clock=_Clock(),
-                           spawn=_sync_spawn, on_raw_frame=angry)
+        drainer = _Drainer(
+            _ScriptedCapture(3, _raw(0)), clock=_Clock(), spawn=_sync_spawn, on_raw_frame=angry
+        )
         drainer.start()
         # Called for all three frames despite raising every time: the drainer's job — keep the
         # analyser supplied — is never sacrificed to a display hiccup.

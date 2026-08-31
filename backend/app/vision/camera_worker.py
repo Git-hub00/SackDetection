@@ -66,10 +66,10 @@ LAST_FRAME_INTERVAL_S = 1.0
 def build_pipeline(settings: Settings, factory, camera: Camera, session_id: int):  # noqa: ANN201
     """Assemble the live pipeline for one camera."""
     from app.services.events import EventDraft  # noqa: F401 - re-exported for typing
-    from app.vision.counting_fsm import CountingFsm, FsmParams
+    from app.vision.counting_fsm import FsmParams
     from app.vision.health import CameraHealth
     from app.vision.overlay import OverlayStyle
-    from app.vision.pipeline import CameraPipeline, ShadowSink
+    from app.vision.pipeline import CameraPipeline, ShadowSink, counting_engine_for
     from app.vision.stream import RtspSource, Sampler
     from app.vision.tracker import SackTracker, TrackerBundle, VehicleTracker, params_from_config
 
@@ -89,6 +89,9 @@ def build_pipeline(settings: Settings, factory, camera: Camera, session_id: int)
     # camera is sharper there and close to blind elsewhere, so the choice belongs on the
     # camera rather than on the installation.
     detector = _detector(settings, factory, model=camera.detect_model)
+    # Built here so the engine choice and the pipeline see one calibration object: a
+    # drawn counting line selects line-crossing counting, everything else the zone FSM.
+    calibration = _calibration(camera, width, height)
     return CameraPipeline(
         camera_id=camera.id,
         session_id=session_id,
@@ -116,8 +119,10 @@ def build_pipeline(settings: Settings, factory, camera: Camera, session_id: int)
                 params, t_vehicle_absent_s=settings.sessions.t_vehicle_absent_s
             ),
         ),
-        fsm=CountingFsm(FsmParams.from_config(settings.fsm, settings.pipeline)),
-        calibration=_calibration(camera, width, height),
+        fsm=counting_engine_for(
+            calibration, FsmParams.from_config(settings.fsm, settings.pipeline)
+        ),
+        calibration=calibration,
         # Which cameras are allowed to commit counts, gated on having a session to
         # commit them to.
         #

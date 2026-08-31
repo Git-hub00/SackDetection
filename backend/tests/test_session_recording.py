@@ -504,9 +504,7 @@ class TestSessionArchiver:
         automatic archive. No thread, no crash, no warning per finished load."""
         assert SessionArchiver(factory, None, tmp_path).archive(1) is None
 
-    def test_a_store_failure_never_escapes_the_archiver(
-        self, factory: Any, tmp_path: Path
-    ) -> None:
+    def test_a_store_failure_never_escapes_the_archiver(self, factory: Any, tmp_path: Path) -> None:
         """The guard the class docstring promises: a MinIO that refuses the put costs the
         archive and a note (written by `archive_session`), never an exception into the caller —
         because the caller is the counting loop."""

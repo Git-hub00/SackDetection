@@ -61,13 +61,21 @@ export type Point = [number, number]
 
 /** Which shape a click adds to. Null means the operator is looking, not drawing — the
  *  default, because a screen that starts armed puts a stray point on the first click. */
-export type Drawing = 'watched' | 'bed' | null
+export type Drawing = 'watched' | 'bed' | 'line' | null
 
 export interface Traced {
   watched: Point[]
   bed: Point[]
   band: { y1: number; y2: number }
+  //: An optional counting LINE: two ends then a point on the truck side, so a click order
+  //: cannot silently flip the count direction. Its three clicks are [a, b, inside]. Absent or
+  //: empty keeps the camera on bed counting; complete (three points) switches it to counting a
+  //: sack as it crosses the line. Optional so calibrations and tests that predate it still fit.
+  line?: Point[]
 }
+
+/** The three clicks that make a counting line: both ends, then the truck side. */
+export const LINE_POINTS = 3
 
 /** Fewer than this is not a polygon, and the API refuses it. Matched to the server's
  *  `MIN_ZONE_POINTS` so the screen can say so before a request is made. */
@@ -399,8 +407,14 @@ export function tracingFromCalibration(calibration: unknown): Traced | null {
   const bed = (current?.fixed_bed_zone ?? null) as Point[] | null
   const watched = (current?.loading_zone ?? null) as Point[] | null
   const band = (current?.bed_band ?? null) as { y1: number; y2: number } | null
-  if (!watched && !bed) return null
-  return { watched: watched ?? [], bed: bed ?? [], band: band ?? DEFAULT_BAND }
+  // Stored as {a, b, inside}; unpacked to the [a, b, inside] click order the tracer draws in.
+  // Absent on any calibration saved before the line option, which reads back as no line.
+  const storedLine = (current?.counting_line ?? null) as
+    | { a: Point; b: Point; inside: Point }
+    | null
+  const line = storedLine ? [storedLine.a, storedLine.b, storedLine.inside] : []
+  if (!watched && !bed && line.length === 0) return null
+  return { watched: watched ?? [], bed: bed ?? [], band: band ?? DEFAULT_BAND, line }
 }
 
 /**
@@ -487,6 +501,17 @@ export function tracingProblem(traced: Traced): string | null {
     // "below floor". The sentence only appears on an inverted band, so the trip-wire would
     // have lain dormant if a stored band ever arrives the wrong way round.
     return 'The bed band is upside down: the lower line has to sit under the upper one.'
+  // The counting line is optional, but a HALF-drawn one is not savable: two ends and a marked
+  // side, or nothing. An incomplete line would post a malformed calibration, so Save waits.
+  const line = traced.line ?? []
+  if (line.length > 0 && line.length < LINE_POINTS)
+    return line.length === 1
+      ? 'Finish the counting line — click its other end, then the truck side.'
+      : 'Finish the counting line — click the truck side of the line.'
+  if (line.length >= LINE_POINTS && line[0][0] === line[1][0] && line[0][1] === line[1][1])
+    // Mirrors the server's degenerate-line refusal: two ends in one place have no side to
+    // cross. Kept to exact coincidence so the screen refuses only what the server refuses.
+    return 'The counting line has both ends in the same place — draw it with two clearly separate ends.'
   const covers = bedCoverage(traced)
   if (covers !== null && covers >= BED_COVERS_WATCHED_WARN)
     return (
@@ -511,6 +536,62 @@ export function pathFor(points: Point[]): string {
   return points.length >= MIN_POINTS ? `${move} Z` : move
 }
 
+/**
+ * The watched part is no longer traced by hand: a line-counting camera watches the WHOLE
+ * picture, and asking an operator to draw a box they can only get wrong is a step this
+ * screen dropped. Saved on every write so the pipeline still gets a loading zone, and it is
+ * the whole frame — every detection reaches the tracker, the counting line does the rest.
+ */
+export const WHOLE_FRAME: Point[] = [
+  [0, 0],
+  [1, 0],
+  [1, 1],
+  [0, 1],
+]
+
+//: How far off the line the stored "in" point sits. Only its SIDE matters to the server, so
+//: this need only be far enough off the line to have an unambiguous sign.
+const IN_OFFSET = 0.08
+
+/** The point stored as the line's "in" side, from its two ends and which way is the truck.
+ *  `inSide` +1 is the left-hand normal of a→b; the server reads only this point's side. */
+export function insidePointFor(a: Point, b: Point, inSide: 1 | -1): Point {
+  const mx = (a[0] + b[0]) / 2
+  const my = (a[1] + b[1]) / 2
+  const len = Math.hypot(b[0] - a[0], b[1] - a[1]) || 1
+  const nx = (-(b[1] - a[1]) / len) * inSide
+  const ny = ((b[0] - a[0]) / len) * inSide
+  const clamp = (v: number) => Math.min(0.999, Math.max(0.001, v))
+  return [Number(clamp(mx + nx * IN_OFFSET).toFixed(4)), Number(clamp(my + ny * IN_OFFSET).toFixed(4))]
+}
+
+/** Which side a stored `inside` point is on, so a saved line reopens with its arrow the
+ *  right way round. The sign of (b−a) × (inside−a); +1 is the left-hand normal side. */
+export function inSideOf(a: Point, b: Point, inside: Point): 1 | -1 {
+  const cross = (b[0] - a[0]) * (inside[1] - a[1]) - (b[1] - a[1]) * (inside[0] - a[0])
+  return cross >= 0 ? 1 : -1
+}
+
+/** The arrow that shows which way across the line is "into the truck" (counted as loaded).
+ *  Returned in the 0-100 SVG space: a shaft from the line's midpoint out to the in-side, and
+ *  two short barbs forming the head. This is the whole answer to "which side is in". */
+function inArrow(a: Point, b: Point, inSide: 1 | -1) {
+  const mx = (a[0] + b[0]) / 2
+  const my = (a[1] + b[1]) / 2
+  const len = Math.hypot(b[0] - a[0], b[1] - a[1]) || 1
+  const nx = (-(b[1] - a[1]) / len) * inSide // unit normal toward the in-side
+  const ny = ((b[0] - a[0]) / len) * inSide
+  const ux = (b[0] - a[0]) / len // unit along the line
+  const uy = (b[1] - a[1]) / len
+  const L = 0.16 // shaft length, as a fraction of the frame
+  const H = 0.05 // barb length
+  const tip: Point = [mx + nx * L, my + ny * L]
+  const b1: Point = [tip[0] - nx * H + ux * H, tip[1] - ny * H + uy * H]
+  const b2: Point = [tip[0] - nx * H - ux * H, tip[1] - ny * H - uy * H]
+  const p = (q: Point) => `${q[0] * 100} ${q[1] * 100}`
+  return { mid: [mx * 100, my * 100] as const, tip, barbs: `${p(b1)} ${p(tip)} ${p(b2)}` }
+}
+
 export function BedTracer({
   camera,
   stored,
@@ -524,88 +605,85 @@ export function BedTracer({
   error?: string | null
   onSave: (traced: Traced) => void
 }) {
-  // Starts from what is already stored, so opening the screen on a calibrated camera shows
-  // its bed rather than a blank overlay inviting somebody to redraw it from nothing.
-  const [traced, setTraced] = useState<Traced>(
-    stored ?? { watched: [], bed: [], band: DEFAULT_BAND },
+  // The line's two ends, and which way is "into the truck". Reopened from what is stored so a
+  // calibrated camera shows its own line rather than a blank picture inviting a redraw.
+  const storedLine = stored?.line ?? []
+  const [pts, setPts] = useState<Point[]>(
+    storedLine.length >= LINE_POINTS ? [storedLine[0], storedLine[1]] : [],
   )
-  const [drawing, setDrawing] = useState<Drawing>(null)
+  const [inSide, setInSide] = useState<1 | -1>(
+    storedLine.length >= LINE_POINTS
+      ? inSideOf(storedLine[0], storedLine[1], storedLine[2])
+      : 1,
+  )
+  const [armed, setArmed] = useState(false)
+
+  const complete = pts.length === 2
+  // The full tracing sent to the server: the whole frame as the watched part (never asked),
+  // no bed, and the counting line as its two ends plus the synthesised in-side point.
+  const line: Point[] = complete
+    ? [pts[0], pts[1], insidePointFor(pts[0], pts[1], inSide)]
+    : [...pts]
+  const traced: Traced = { watched: WHOLE_FRAME, bed: [], band: DEFAULT_BAND, line }
 
   const addPoint = (event: React.MouseEvent<SVGSVGElement>) => {
-    if (!drawing) return
+    if (!armed || pts.length >= 2) return
     // Read the click against the RENDERED box, not the frame's pixel size: the picture is
     // scaled to fit and the stored value is a fraction, so the two agree at any size.
     const box = event.currentTarget.getBoundingClientRect()
-    // A zero-sized box divides to NaN, and `Math.min(1, Math.max(0, NaN))` is NaN — the clamp
-    // does not defend against it. NaN would then be stored, serialise to `null` in the request
-    // body, and print "The bed covers NaN% of the watched part" with Save still enabled. A
-    // collapsed frame has no hit area so this is hard to reach through a real click, which is
-    // exactly why it is guarded rather than left to be reached one day.
+    // A zero-sized box divides to NaN, and the clamp does not defend against it — NaN would be
+    // stored and serialise to null. A collapsed frame has no hit area, so this is guarded
+    // rather than left to be reached one day.
     if (box.width <= 0 || box.height <= 0) return
     const x = Math.min(1, Math.max(0, (event.clientX - box.left) / box.width))
     const y = Math.min(1, Math.max(0, (event.clientY - box.top) / box.height))
     if (!Number.isFinite(x) || !Number.isFinite(y)) return
     const point: Point = [Number(x.toFixed(4)), Number(y.toFixed(4))]
-    setTraced((current) =>
-      drawing === 'watched'
-        ? { ...current, watched: [...current.watched, point] }
-        : { ...current, bed: [...current.bed, point] },
-    )
+    setPts((current) => {
+      if (current.length >= 2) return current
+      const next = [...current, point]
+      if (next.length === 2) setArmed(false) // both ends down — stop adding
+      return next
+    })
   }
 
-  const undo = () =>
-    setTraced((current) =>
-      drawing === 'bed'
-        ? { ...current, bed: current.bed.slice(0, -1) }
-        : { ...current, watched: current.watched.slice(0, -1) },
-    )
-  const clear = () =>
-    setTraced((current) =>
-      drawing === 'bed' ? { ...current, bed: [] } : { ...current, watched: [] },
-    )
+  const undo = () => setPts((current) => current.slice(0, -1))
+  const startArmed = () => {
+    setPts([])
+    setArmed(true)
+  }
 
-  // Nothing to trace on, so nothing is offered. A camera that is not sending would otherwise
-  // get "Click the corners of the truck bed" over a picture that is not there — and a tracing
-  // made from memory on a blank box is worse than no tracing, because it is stored and
-  // believed. `isConnected` is the same test every other picture on this page uses.
+  // Nothing to draw on, so nothing is offered. A line drawn from memory on a blank box is
+  // worse than no line, because it is stored and then believed. `isConnected` is the same
+  // test every other picture on this page uses.
   if (!isConnected(camera)) {
     return (
       <div className="tracer">
         <div className="tracer-frame">
           <NoPicture>
-            This camera is not sending a picture, so there is nothing to trace the bed on yet.
+            This camera is not sending a picture, so there is nothing to draw the line on yet.
           </NoPicture>
         </div>
         <p className="sub">
-          Get the picture back first — a bed traced from memory is stored and then believed.
+          Get the picture back first — a line drawn from memory is stored and then believed.
         </p>
       </div>
     )
   }
 
   const problem = tracingProblem(traced)
-  const coverage = bedCoverage(traced)
-  // When the coverage is itself the fault, `problem` below already names the percentage AND
-  // says what to do about it. Printing the bare figure above that as well puts the same
-  // number on the screen twice in adjacent lines, so the standalone line steps aside and
-  // the sentence that explains the number is the only one left.
-  const coversTooMuch = coverage !== null && coverage >= BED_COVERS_WATCHED_WARN
+  const arrow = complete ? inArrow(pts[0], pts[1], inSide) : null
 
   return (
     <div className="tracer">
       <div className="tracer-frame">
-        {/* `CameraPicture` rather than a bare `<img>`, which is what this was first. That
-            component carries the rule every other caller of the picture obeys — re-arm the
-            stream on a blip, and never leave a still frame looking live — and a second,
-            simpler copy of the picture here would be the one place in the product that
-            silently kept the last frame under an invitation to click on it.
-
-            This IS a second concurrent MJPEG connection for the same camera while a camera
-            page is open, and there is no way round it: the tracing has to happen on the
-            picture, and the card above shows the picture too. Stated rather than hidden. */}
+        {/* `CameraPicture` rather than a bare `<img>`: it re-arms the stream on a blip and
+            never leaves a still frame looking live. This is a second concurrent MJPEG
+            connection while the page is open, and there is no way round it — the line has to
+            be drawn on the picture. Stated rather than hidden. */}
         <CameraPicture
           camera={camera}
-          alt={`Live picture from ${camera.name}, to trace the truck bed on`}
+          alt={`Live picture from ${camera.name}, to draw the counting line on`}
         />
         {/* One SVG over the picture in the same 0-100 space the points are stored in, so
             nothing here needs to know the frame's pixel size. `viewBox` does the scaling. */}
@@ -613,88 +691,63 @@ export function BedTracer({
           viewBox="0 0 100 100"
           preserveAspectRatio="none"
           onClick={addPoint}
-          className={drawing ? 'tracer-svg drawing' : 'tracer-svg'}
+          className={armed ? 'tracer-svg drawing' : 'tracer-svg'}
           role="presentation"
         >
-          <path d={pathFor(traced.watched)} className="zone-watched" />
-          <path d={pathFor(traced.bed)} className="zone-bed" />
-          {/* The box round the bed's corners, because THAT is what a sack has to be inside:
-              `CameraPipeline._derive_zones` counts against `bounding_box(fixed_bed_zone)` and
-              the FSM tests membership against a `Box`. Drawing only the outline showed the
-              operator one region while the product counted in another — invisible on a
-              tightly-drawn rectangle and wide open on any shape that is not one. It is drawn
-              faintly and behind nothing: on an ordinary bed it sits almost exactly on the
-              outline, which is itself the useful signal. */}
-          {traced.bed.length >= MIN_POINTS &&
-            (() => {
-              const box = boxOf(traced.bed)
-              return (
-                <rect
-                  className="zone-bed-box"
-                  x={box.x1 * 100}
-                  y={box.y1 * 100}
-                  width={(box.x2 - box.x1) * 100}
-                  height={(box.y2 - box.y1) * 100}
-                />
-              )
-            })()}
-          {/* The bed band, as two lines across the picture. Drawn after the shapes so a
-              band inside a bed stays visible. */}
-          <line x1={0} x2={100} y1={traced.band.y1 * 100} y2={traced.band.y1 * 100} className="band-line" />
-          <line x1={0} x2={100} y1={traced.band.y2 * 100} y2={traced.band.y2 * 100} className="band-line" />
-          {traced.watched.map(([x, y], i) => (
-            <circle key={`w${i}`} cx={x * 100} cy={y * 100} r={1.1} className="pt pt-watched" />
-          ))}
-          {traced.bed.map(([x, y], i) => (
-            <circle key={`b${i}`} cx={x * 100} cy={y * 100} r={1.1} className="pt pt-bed" />
+          {complete && (
+            <line
+              x1={pts[0][0] * 100}
+              y1={pts[0][1] * 100}
+              x2={pts[1][0] * 100}
+              y2={pts[1][1] * 100}
+              className="count-line"
+            />
+          )}
+          {/* The in-arrow: the whole answer to "which side is in". Its head points into the
+              truck; a sack crossing that way is counted. `Flip` swaps it. */}
+          {arrow && (
+            <>
+              <line
+                x1={arrow.mid[0]}
+                y1={arrow.mid[1]}
+                x2={arrow.tip[0] * 100}
+                y2={arrow.tip[1] * 100}
+                className="count-arrow"
+              />
+              <polyline points={arrow.barbs} className="count-arrow" fill="none" />
+            </>
+          )}
+          {pts.map(([x, y], i) => (
+            <circle key={`l${i}`} cx={x * 100} cy={y * 100} r={1.3} className="pt pt-line" />
           ))}
         </svg>
       </div>
 
       <div className="row" style={{ marginTop: 'var(--s3)', flexWrap: 'wrap', gap: 'var(--s2)' }}>
-        <Btn
-          variant={drawing === 'watched' ? 'primary' : 'ghost'}
-          onClick={() => setDrawing(drawing === 'watched' ? null : 'watched')}
-        >
-          {traced.watched.length >= MIN_POINTS ? 'Redraw the watched part' : 'Draw the watched part'}
+        <Btn variant={armed ? 'primary' : 'ghost'} onClick={armed ? () => setArmed(false) : startArmed}>
+          {complete && !armed ? 'Redraw the counting line' : 'Draw the counting line'}
         </Btn>
-        <Btn
-          variant={drawing === 'bed' ? 'primary' : 'ghost'}
-          onClick={() => setDrawing(drawing === 'bed' ? null : 'bed')}
-        >
-          {traced.bed.length >= MIN_POINTS ? 'Redraw the truck bed' : 'Draw the truck bed'}
+        <Btn variant="ghost" onClick={() => setInSide((s) => (s === 1 ? -1 : 1))} disabled={!complete}>
+          Flip the in/out direction
         </Btn>
-        {drawing && (
-          <>
-            <Btn variant="ghost" onClick={undo} disabled={
-              (drawing === 'bed' ? traced.bed : traced.watched).length === 0
-            }>
-              Undo the last corner
-            </Btn>
-            <Btn variant="ghost" onClick={clear}>
-              Start this shape again
-            </Btn>
-          </>
+        {armed && (
+          <Btn variant="ghost" onClick={undo} disabled={pts.length === 0}>
+            Undo the last point
+          </Btn>
         )}
       </div>
 
-      {/* What the operator is doing right now, said plainly. A screen where clicking
-          sometimes adds a point and sometimes does nothing needs to say which. */}
+      {/* What the operator is doing right now, said plainly. */}
       <p className="sub">
-        {drawing === 'watched'
-          ? 'Click the corners of the part of the picture this camera should look at.'
-          : drawing === 'bed'
-            ? 'Click the corners of the truck bed — where a sack has to end up to be counted. Generously is fine.'
-            : 'Pick a shape to draw. The bed decides what the count is taken against; without one it is taken against the whole picture instead.'}
+        {armed
+          ? pts.length === 0
+            ? 'Click one end of the line, where sacks cross into the truck.'
+            : 'Click the other end of the line.'
+          : complete
+            ? 'The arrow points the way into the truck: a sack crossing toward it is counted, the other way is a removal. Use Flip if the arrow points the wrong way.'
+            : 'Draw a line at the point sacks are carried in. Every crossing of it is one sack.'}
       </p>
 
-      {coverage !== null && !coversTooMuch && (
-        <p className="sub">
-          The faint box around your corners covers {Math.round(coverage * 100)}% of the
-          watched part. That box is where counting happens — not the outline itself — so on a
-          bed that is not a rectangle the two are not the same figure.
-        </p>
-      )}
       {problem && <p className="sub sub--fault">{problem}</p>}
       {error && <p className="sub sub--fault">{error}</p>}
 
@@ -702,9 +755,9 @@ export function BedTracer({
         <Btn
           variant="primary"
           onClick={() => onSave(traced)}
-          disabled={busy || problem !== null}
+          disabled={busy || problem !== null || !complete}
         >
-          {busy ? 'Saving…' : 'Save this tracing'}
+          {busy ? 'Saving…' : 'Save the counting line'}
         </Btn>
       </div>
     </div>

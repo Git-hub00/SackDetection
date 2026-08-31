@@ -18,8 +18,10 @@ import {
   DEFAULT_BAND,
   MIN_POINTS,
   AREA_THAT_IS_NO_AREA,
+  WHOLE_FRAME,
   bedCoverage,
   boxOf,
+  insidePointFor,
   tracingState,
   polygonMeetsItself,
   pathFor,
@@ -571,19 +573,19 @@ describe('the screen itself', () => {
   })
 
   it('turns a click into the fraction of the picture it landed on', async () => {
-    // The one piece of arithmetic that decides what gets STORED, and it had no test: the only
-    // click test asserted zero points. jsdom reports a zero-sized box, so the real conversion
-    // is only exercised by stubbing the rectangle the way a browser would report it.
+    // The one piece of arithmetic that decides what gets STORED. jsdom reports a zero-sized
+    // box, so the real conversion is only exercised by stubbing the rectangle the way a
+    // browser would report it — then a click becomes a `pt-line` dot at that fraction.
     const { container } = render(<BedTracer camera={cam} stored={null} onSave={() => {}} />)
     const svg = container.querySelector('.tracer-svg') as SVGSVGElement
     svg.getBoundingClientRect = () =>
       ({ left: 100, top: 50, width: 800, height: 400 }) as DOMRect
 
-    await userEvent.click(screen.getByRole('button', { name: /Draw the watched part/ }))
-    // 300px across an 800px-wide frame starting at x=100, and 150px down a 400px-tall frame
+    await userEvent.click(screen.getByRole('button', { name: /Draw the counting line/ }))
+    // 200px across an 800px-wide frame starting at x=100, and 100px down a 400px-tall frame
     // starting at y=50: a quarter of the way across and a quarter of the way down.
     fireEvent.click(svg, { clientX: 100 + 200, clientY: 50 + 100 })
-    const dot = container.querySelector('circle.pt-watched') as SVGCircleElement
+    const dot = container.querySelector('circle.pt-line') as SVGCircleElement
     // Drawn in the 0-100 space, so a stored 0.25 is cx=25.
     expect(Number(dot.getAttribute('cx'))).toBeCloseTo(25, 4)
     expect(Number(dot.getAttribute('cy'))).toBeCloseTo(25, 4)
@@ -591,19 +593,14 @@ describe('the screen itself', () => {
 
   it('drops a click on a frame with no size rather than storing NaN', async () => {
     // A zero-sized box divides to NaN, and the clamp does not defend against it: NaN would be
-    // stored, serialise to `null` in the request body, and print "covers NaN% of the watched
-    // part" with Save enabled. jsdom's default rectangle IS zero-sized, so this is the state
-    // the suite runs in.
+    // stored and serialise to `null` in the request body. jsdom's default rectangle IS
+    // zero-sized, so this is the state the suite runs in.
     //
-    // **The tool has to be ARMED for this to test anything**, and the first version of this
-    // test did not arm it — so `addPoint` returned at `if (!drawing) return` and the test
-    // passed against an empty handler. Both guards could be deleted with the whole suite
-    // green. Review caught it. With the click armed, deleting BOTH guards fails here —
-    // deleting either one alone does not, and cannot: they are deliberately redundant (a
-    // zero-sized box and a non-finite result are the same fault caught twice), so no test can
-    // kill a single deletion. An earlier version of this comment claimed otherwise.
+    // **The tool has to be ARMED for this to test anything**: unarmed, `addPoint` returns at
+    // its `if (!armed …) return` and never reaches the guard under test. With the click armed,
+    // the zero-sized-box guard is what stops the point.
     const { container } = render(<BedTracer camera={cam} stored={null} onSave={() => {}} />)
-    await userEvent.click(screen.getByRole('button', { name: /Draw the watched part/ }))
+    await userEvent.click(screen.getByRole('button', { name: /Draw the counting line/ }))
     const svg = container.querySelector('.tracer-svg') as SVGSVGElement
     expect(svg.classList.contains('drawing')).toBe(true)
 
@@ -613,107 +610,224 @@ describe('the screen itself', () => {
     expect(container.textContent).not.toContain('NaN')
   })
 
-  it('draws the COUNTING BOX, not just the outline the operator clicked', () => {
-    // The overlay drew the bed's outline while `_derive_zones` counts inside
-    // `bounding_box(fixed_bed_zone)` — so the picture showed one region and the product used
-    // another. Invisible on a tightly-drawn rectangle and wide open on any other shape: a
-    // diamond covering half the watched part has a box covering all of it.
-    //
-    // This shipped with no test at all, and three separate mutants passed the whole suite:
-    // deleting the rect, drawing the WATCHED box instead, and deleting the sentence that says
-    // which of the two the percentage is about. All three fail here.
-    const diamond: Point[] = [
-      [0.5, 0.2],
-      [0.8, 0.5],
-      [0.5, 0.8],
-      [0.2, 0.5],
-    ]
+  it('opens on a stored line rather than a blank overlay', () => {
     const { container } = render(
-      <BedTracer camera={cam} stored={traced({ bed: diamond })} onSave={() => {}} />,
-    )
-    const box = container.querySelector('rect.zone-bed-box') as SVGRectElement
-    expect(box).not.toBeNull()
-    // The bed's own box in the 0-100 space the overlay draws in — NOT the watched part's,
-    // which spans 5..95.
-    expect(Number(box.getAttribute('x'))).toBeCloseTo(20, 4)
-    expect(Number(box.getAttribute('y'))).toBeCloseTo(20, 4)
-    expect(Number(box.getAttribute('width'))).toBeCloseTo(60, 4)
-    expect(Number(box.getAttribute('height'))).toBeCloseTo(60, 4)
-    // And the screen says which of the two shapes the percentage is about.
-    expect(container.textContent).toContain('That box is where counting happens')
-  })
-
-  it('draws no counting box before there is a bed to box', () => {
-    const { container } = render(
-      <BedTracer camera={cam} stored={traced({ bed: [] })} onSave={() => {}} />,
-    )
-    expect(container.querySelector('rect.zone-bed-box')).toBeNull()
-  })
-
-  it('opens on what is already stored rather than a blank overlay', () => {
-    const { container } = render(<BedTracer camera={cam} stored={traced()} onSave={() => {}} />)
-    // Four corners each for the watched part and the bed.
-    expect(container.querySelectorAll('circle')).toHaveLength(8)
-    expect(container.querySelector('.zone-bed')?.getAttribute('d')).toContain('Z')
-  })
-
-  it('will not save a tracing the server would refuse', () => {
-    const onSave = vi.fn()
-    render(
       <BedTracer
         camera={cam}
-        stored={traced({ watched: square(0.02, 0.98), bed: square(0.02, 0.98) })}
-        onSave={onSave}
+        stored={traced({ line: [[0.4, 0.1], [0.6, 0.9], [0.95, 0.5]] })}
+        onSave={() => {}}
       />,
     )
-    expect(screen.getByRole('button', { name: /Save this tracing/ })).toBeDisabled()
-    // The figure appears ONCE, inside the sentence that explains it. It used to appear twice
-    // — the plain coverage line above, then the refusal repeating the same number — which
-    // reads as a stutter at exactly the moment the operator is trying to work out what to fix.
-    expect(screen.getAllByText(/100% of the watched part/)).toHaveLength(1)
-    expect(screen.getByText(/barely narrows anything down/)).toBeInTheDocument()
+    // The two ends of the stored line, and the tripwire drawn between them.
+    expect(container.querySelectorAll('circle.pt-line')).toHaveLength(2)
+    expect(container.querySelector('line.count-line')).not.toBeNull()
+  })
+
+  it('will not save until the line is complete', () => {
+    const onSave = vi.fn()
+    render(<BedTracer camera={cam} stored={traced({ line: [] })} onSave={onSave} />)
+    // Nothing drawn yet, so there is no line to save.
+    expect(screen.getByRole('button', { name: /Save the counting line/ })).toBeDisabled()
     expect(onSave).not.toHaveBeenCalled()
   })
 
-  it('hands back exactly what was stored when nothing was changed', async () => {
-    const onSave = vi.fn()
-    const start = traced()
-    render(<BedTracer camera={cam} stored={start} onSave={onSave} />)
-    await userEvent.click(screen.getByRole('button', { name: /Save this tracing/ }))
-    expect(onSave).toHaveBeenCalledWith(start)
-  })
-
-  it('says which shape the operator is drawing, and stops saying it when disarmed', async () => {
-    render(<BedTracer camera={cam} stored={null} onSave={() => {}} />)
-    expect(screen.getByText(/Pick a shape to draw/)).toBeInTheDocument()
-    await userEvent.click(screen.getByRole('button', { name: /Draw the truck bed/ }))
-    expect(screen.getByText(/where a sack has to end up to be counted/)).toBeInTheDocument()
-    await userEvent.click(screen.getByRole('button', { name: /Draw the truck bed/ }))
-    expect(screen.getByText(/Pick a shape to draw/)).toBeInTheDocument()
-  })
-
-  it('reports the coverage as a plain figure once both shapes exist', () => {
-    render(<BedTracer camera={cam} stored={traced()} onSave={() => {}} />)
+  it('says nothing to draw on when the camera is not sending', () => {
+    // A line drawn from memory on a blank box is worse than no line: it is stored and then
+    // believed. So a camera that is not sending gets the words, not a still frame to click on.
+    render(
+      <BedTracer camera={camera({ id: 1, status: 'UNREACHABLE' })} stored={null} onSave={() => {}} />,
+    )
     expect(
-      screen.getByText(/The faint box around your corners covers 60% of the\s+watched part/),
+      screen.getByText(
+        /This camera is not sending a picture, so there is nothing to draw the line on yet/,
+      ),
     ).toBeInTheDocument()
+    expect(
+      screen.getByText(/a line drawn from memory is stored and then believed/),
+    ).toBeInTheDocument()
+    // No picture, so nothing to arm or save.
+    expect(screen.queryByRole('button', { name: /Draw the counting line/ })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /Save the counting line/ })).not.toBeInTheDocument()
+  })
+
+  it('says what to do, and changes it as the line is drawn', async () => {
+    const { container } = render(
+      <BedTracer camera={cam} stored={traced({ line: [] })} onSave={() => {}} />,
+    )
+    const svg = container.querySelector('.tracer-svg') as SVGSVGElement
+    svg.getBoundingClientRect = () => ({ left: 0, top: 0, width: 100, height: 100 }) as DOMRect
+    expect(screen.getByText(/Draw a line at the point sacks are carried in/)).toBeInTheDocument()
+    await userEvent.click(screen.getByRole('button', { name: /Draw the counting line/ }))
+    expect(screen.getByText(/Click one end of the line/)).toBeInTheDocument()
+    fireEvent.click(svg, { clientX: 50, clientY: 0 })
+    expect(screen.getByText(/Click the other end of the line/)).toBeInTheDocument()
   })
 
   it('shows the server’s own refusal verbatim rather than a second wording of it', () => {
     render(
       <BedTracer
         camera={cam}
-        stored={traced()}
-        // The server's real 422 wording (see the note in cameras.test.tsx) — a stand-in
-        // sentence cannot prove a refusal is passed through untouched.
+        stored={traced({ line: [] })}
+        // The server's own 422 wording — a stand-in sentence cannot prove a refusal is passed
+        // through untouched. Kept verbatim and matched by a backend test
+        // (`TestTheScreenQuotesTheServerRatherThanAParaphrase`) against what `set_calibration`
+        // raises for a degenerate counting line.
         error={
-          'the box round the vehicle-bed area covers 100% of the watched area, so it barely ' +
-          'narrows anything down: a sack seen almost anywhere this camera watches is inside ' +
-          'that box'
+          "the counting line's two ends are in the same place, or the side marked as the truck is on the line itself — draw a line with two distinct ends and mark a side clearly to one side of it"
         }
         onSave={() => {}}
       />,
     )
-    expect(screen.getByText(/covers 100% of the watched area/)).toBeInTheDocument()
+    expect(screen.getByText(/two distinct ends/)).toBeInTheDocument()
+  })
+})
+
+describe('the counting line', () => {
+  const cam = camera({ id: 1, name: 'Main gate' })
+
+  it('unpacks a stored counting line into its three clicks', () => {
+    const t = tracingFromCalibration({
+      current: {
+        loading_zone: square(0.05, 0.95),
+        bed_band: { y1: 0.35, y2: 0.95 },
+        counting_line: { a: [0.5, 0], b: [0.5, 1], inside: [0.9, 0.5] },
+      },
+    })
+    expect(t?.line).toEqual([
+      [0.5, 0],
+      [0.5, 1],
+      [0.9, 0.5],
+    ])
+  })
+
+  it('is optional: a calibration without one reads back as no line', () => {
+    const t = tracingFromCalibration({
+      current: { loading_zone: square(0.05, 0.95), bed_band: { y1: 0.35, y2: 0.95 } },
+    })
+    expect(t?.line ?? []).toEqual([])
+  })
+
+  it('will not save a half-drawn line', () => {
+    expect(tracingProblem(traced({ line: [[0.5, 0.1]] }))).toMatch(/Finish the counting line/)
+    expect(
+      tracingProblem(
+        traced({
+          line: [
+            [0.5, 0.1],
+            [0.5, 0.9],
+          ],
+        }),
+      ),
+    ).toMatch(/truck side/)
+  })
+
+  it('refuses a line whose two ends are the same place, as the server does', () => {
+    expect(
+      tracingProblem(
+        traced({
+          line: [
+            [0.5, 0.5],
+            [0.5, 0.5],
+            [0.9, 0.5],
+          ],
+        }),
+      ),
+    ).toMatch(/both ends in the same place/)
+  })
+
+  it('accepts a complete line', () => {
+    expect(
+      tracingProblem(
+        traced({
+          line: [
+            [0.5, 0.1],
+            [0.5, 0.9],
+            [0.9, 0.5],
+          ],
+        }),
+      ),
+    ).toBeNull()
+  })
+
+  it('draws a stored line as a tripwire with an in-direction arrow', () => {
+    const { container } = render(
+      <BedTracer
+        camera={cam}
+        stored={traced({
+          line: [
+            [0.4, 0.1],
+            [0.6, 0.9],
+            [0.95, 0.5],
+          ],
+        })}
+        onSave={() => {}}
+      />,
+    )
+    const wire = container.querySelector('line.count-line') as SVGLineElement
+    expect(wire).not.toBeNull()
+    expect(Number(wire.getAttribute('x1'))).toBeCloseTo(40, 4)
+    expect(Number(wire.getAttribute('x2'))).toBeCloseTo(60, 4)
+    // The truck side is now shown as an arrow, not a third dot: two endpoint dots and the
+    // in-direction arrow between them.
+    expect(container.querySelector('.count-arrow')).not.toBeNull()
+    expect(container.querySelectorAll('circle.pt-line')).toHaveLength(2)
+  })
+
+  it('draws the line by hand and saves it as {a, b, inside} over the whole frame', async () => {
+    const onSave = vi.fn()
+    const { container } = render(
+      <BedTracer camera={cam} stored={traced({ line: [] })} onSave={onSave} />,
+    )
+    const svg = container.querySelector('.tracer-svg') as SVGSVGElement
+    svg.getBoundingClientRect = () => ({ left: 0, top: 0, width: 100, height: 100 }) as DOMRect
+    await userEvent.click(screen.getByRole('button', { name: /Draw the counting line/ }))
+    fireEvent.click(svg, { clientX: 50, clientY: 0 }) // one end
+    fireEvent.click(svg, { clientX: 50, clientY: 100 }) // the other end — the tool disarms itself
+    await userEvent.click(screen.getByRole('button', { name: /Save the counting line/ }))
+    expect(onSave).toHaveBeenCalledTimes(1)
+    const saved = onSave.mock.calls[0][0] as Traced
+    // The two ends clicked, then the in-side point the component synthesises for them (default
+    // side +1) — never a third click.
+    expect(saved.line).toEqual([
+      [0.5, 0],
+      [0.5, 1],
+      insidePointFor([0.5, 0], [0.5, 1], 1),
+    ])
+    // The watched part is never drawn now — it is the whole frame on every save.
+    expect(saved.watched).toEqual(WHOLE_FRAME)
+  })
+
+  it('flips which side of the line counts as into the truck', async () => {
+    const onSave = vi.fn()
+    render(
+      <BedTracer
+        camera={cam}
+        stored={traced({ line: [[0.5, 0], [0.5, 1], insidePointFor([0.5, 0], [0.5, 1], 1)] })}
+        onSave={onSave}
+      />,
+    )
+    // The line reopens on its stored (+1) side; one Flip stores the opposite side.
+    await userEvent.click(screen.getByRole('button', { name: /Flip the in\/out direction/ }))
+    await userEvent.click(screen.getByRole('button', { name: /Save the counting line/ }))
+    const saved = onSave.mock.calls[0][0] as Traced
+    expect(saved.line).toEqual([
+      [0.5, 0],
+      [0.5, 1],
+      insidePointFor([0.5, 0], [0.5, 1], -1),
+    ])
+  })
+
+  it('stops taking clicks once both ends are down', async () => {
+    const { container } = render(
+      <BedTracer camera={cam} stored={traced({ line: [] })} onSave={() => {}} />,
+    )
+    const svg = container.querySelector('.tracer-svg') as SVGSVGElement
+    svg.getBoundingClientRect = () => ({ left: 0, top: 0, width: 100, height: 100 }) as DOMRect
+    await userEvent.click(screen.getByRole('button', { name: /Draw the counting line/ }))
+    fireEvent.click(svg, { clientX: 50, clientY: 0 })
+    fireEvent.click(svg, { clientX: 50, clientY: 100 })
+    fireEvent.click(svg, { clientX: 10, clientY: 50 }) // a third click — both ends are down, ignored
+    expect(container.querySelectorAll('circle.pt-line')).toHaveLength(2)
+    expect(svg.classList.contains('drawing')).toBe(false)
   })
 })

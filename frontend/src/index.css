@@ -735,3 +735,12 @@ a.nav-item,a.btn,a.linklike{text-decoration:none}
 .pt{ stroke:#fff; stroke-width:0.25; vector-effect:non-scaling-stroke }
 .pt-watched{ fill:#5a8cff }
 .pt-bed{ fill:#ffc45a }
+/* The counting line — a tripwire, in its own colour so it does not read as a zone
+   outline. The truck-side dot is a distinct green: it is the one thing that says which
+   way across the line scores a +1. */
+.count-line{ stroke:#2dd4bf; stroke-width:0.8; stroke-dasharray:2 1.5; vector-effect:non-scaling-stroke }
+.pt-line{ fill:#2dd4bf }
+.pt-inside{ fill:#16a34a }
+/* The in-arrow — which way across the line is "into the truck" (a crossing that is counted).
+   Solid and a touch heavier than the line so the direction reads at a glance. */
+.count-arrow{ stroke:#16a34a; stroke-width:1; stroke-linejoin:round; stroke-linecap:round; vector-effect:non-scaling-stroke }

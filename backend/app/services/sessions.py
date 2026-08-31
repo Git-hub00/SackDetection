@@ -553,8 +553,7 @@ class SessionCoordinator:
         # after t_vehicle_confirm_s of REAL sightings — robust to adaptive sampling, and
         # tied to the same "latest sighting" quantity BR-15 uses for departure.
         confirmed = (
-            self._vehicle_last_seen - self._vehicle_present_since
-            >= self.params.t_vehicle_confirm_s
+            self._vehicle_last_seen - self._vehicle_present_since >= self.params.t_vehicle_confirm_s
         )
         if not confirmed and not any(r.load_activity for r in fresh):
             return

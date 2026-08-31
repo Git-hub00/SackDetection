@@ -505,7 +505,13 @@ class TestCountsAndBanners:
         assert white.size > 0
         height, width = rendered.shape[:2]
         assert white[:, 0].max() < height // 2, "count block must stay in the top half"
-        assert white[:, 1].max() < width // 2, "…and the left half"
+        # The headline row (the large NET, drawn with its baseline at y=40) is what must sit
+        # in the top-left corner where the eye lands first. The breakdown beneath it —
+        # "loaded 9  removed 2" — is smaller but longer and legitimately runs past the
+        # horizontal midline, so the left-half rule is asserted on the headline alone.
+        headline = white[white[:, 0] < 48]
+        assert headline.size > 0, "the NET headline must be drawn"
+        assert headline[:, 1].max() < width // 2, "the NET headline must stay in the left half"
         default = OverlayStyle()
         assert default.count_font_scale > default.font_scale
 

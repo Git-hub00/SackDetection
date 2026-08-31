@@ -112,6 +112,59 @@ def _stored(api_engine: sa.engine.Engine, camera_id: int) -> dict:
         ).scalar_one()
 
 
+def _line_body(watched: list[list[float]], bed: list[list[float]], band: dict, line: dict) -> dict:
+    body = _body(watched, bed, band)
+    body["counting_line"] = line
+    return body
+
+
+class TestTheCountingLineIsStoredPerCamera:
+    """The hand-drawn counting line threads through PUT /calibration into the JSONB, scoped
+    to the camera it was drawn on, and a line with no side to cross is refused on write —
+    the same silent-zero guard every other shape on this endpoint gets."""
+
+    A_LINE = {"a": [0.5, 0.05], "b": [0.5, 0.95], "inside": [0.9, 0.5]}
+
+    def test_a_saved_line_is_stored_and_leaves_the_other_camera_alone(
+        self,
+        client: TestClient,
+        api_engine: sa.engine.Engine,
+        one_area_two_cameras: tuple[int, int, int],
+    ) -> None:
+        _, cam_a, cam_b = one_area_two_cameras
+        assert (
+            client.put(
+                f"/api/cameras/{cam_a}/calibration",
+                json=_line_body(A_WATCHED, A_BED, A_BAND, self.A_LINE),
+            ).status_code
+            == 200
+        )
+        # The other camera saves no line, so it must store an explicit null — not the
+        # neighbour's line, the exact per-camera-isolation bug the bed test also guards.
+        assert (
+            client.put(
+                f"/api/cameras/{cam_b}/calibration", json=_body(B_WATCHED, B_BED, B_BAND)
+            ).status_code
+            == 200
+        )
+        assert _stored(api_engine, cam_a)["current"]["counting_line"] == self.A_LINE
+        assert _stored(api_engine, cam_b)["current"]["counting_line"] is None
+
+    def test_a_degenerate_line_is_refused_before_it_can_silence_the_camera(
+        self,
+        client: TestClient,
+        one_area_two_cameras: tuple[int, int, int],
+    ) -> None:
+        _, cam_a, _ = one_area_two_cameras
+        both_ends_one_place = {"a": [0.5, 0.5], "b": [0.5, 0.5], "inside": [0.9, 0.5]}
+        resp = client.put(
+            f"/api/cameras/{cam_a}/calibration",
+            json=_line_body(A_WATCHED, A_BED, A_BAND, both_ends_one_place),
+        )
+        assert resp.status_code == 422
+        assert "counting line" in resp.json()["detail"].lower()
+
+
 # ── 1. Storage: one write, one camera ─────────────────────────────────────
 
 
@@ -1534,20 +1587,22 @@ class TestTheCardAndTheTracerDoNotSayTheSameWords:
         # is narrower: notice when a sentence is added to or moved within the rendered page.
         # It is still exact because that is cheap and catches a silent drop. Per file, measured:
         #
-        #   CameraDetail.tsx   15   5 toasts, 1 page subtitle, 5 tracing-state notes, and 4
-        #                           other notes (the "+1" legend, the finish-button note, the
-        #                           not-connected refusal, the auto-start note)
+        #   CameraDetail.tsx   11   the counting-line toast, the page subtitle, the auto-start
+        #                           note, the "+1" legend, the finish-button note, the
+        #                           not-connected refusals, the counts-here / second-view notes,
+        #                           and the single "no counting line yet" note. The old bed
+        #                           explainer and its five tracing-state notes went when the
+        #                           screen became line-only.
         #   LoadDialogs.tsx     3   what starting and finishing a load will do
-        #   SetupDialogs.tsx    1   naming a camera (SAC-124 removed the "what removing one
-        #                           keeps" explainer from the Remove-camera dialog)
+        #   SetupDialogs.tsx    1   naming a camera
         #   Caveats.tsx         1   sacks already on the truck when the load started
         #   TodayHere.tsx       1   no earlier days to compare with
         #
         # Everything past `CameraDetail` is in scope because it RENDERS on this page, within an
         # inch of the tracer, and a stutter does not care which file a sentence lives in.
-        assert len(cards) == 21, f"{len(cards)} prose runs, expected 21 — did one move or arrive?"
-        assert len(tracer) == 12, (
-            f"{len(tracer)} tracer sentences, expected 12. A new one is fine; update this number "
+        assert len(cards) == 17, f"{len(cards)} prose runs, expected 17 — did one move or arrive?"
+        assert len(tracer) == 16, (
+            f"{len(tracer)} tracer sentences, expected 16. A new one is fine; update this number "
             "so the change is deliberate"
         )
         # Whole sentences, not fragments: they begin with a capital. The old version also
@@ -1558,8 +1613,8 @@ class TestTheCardAndTheTracerDoNotSayTheSameWords:
         assert all(sentence[0].isupper() for sentence in tracer), tracer
         # One landmark from each surface, so a renamed component fails here rather than
         # silently reducing the gate to comparing two empty lists.
-        assert any("counted against a bed" in note for note in cards), cards
-        assert any("Retrace" in sentence for sentence in tracer), tracer
+        assert any("counting line" in note.lower() for note in cards), cards
+        assert any("into the truck" in sentence.lower() for sentence in tracer), tracer
 
     #: The escapes that were closed by editing `_prose` rather than the extraction, each with
     #: what it must be judged. Fifteen escapes are listed in `_card_notes`; these are the ones
@@ -1621,11 +1676,10 @@ class TestTheScreenQuotesTheServerRatherThanAParaphrase:
     `set_calibration` really raises.
     """
 
-    FIXTURE = (
-        "the box round the vehicle-bed area covers {pct}% of the watched area, so it barely "
-        "narrows anything down: a sack seen almost anywhere this camera watches is inside "
-        "that box"
-    )
+    # The screen is line-only now, so the refusal an operator meets when saving is the
+    # degenerate-line one — a line with no side to cross. That is the sentence the frontend
+    # fixtures must quote, and it is the one `set_calibration` really raises for such a line.
+    FIXTURE = "draw a line with two distinct ends and mark a side clearly to one side of it"
 
     def test_the_frontend_fixtures_are_the_sentence_the_endpoint_raises(
         self, client: TestClient, one_area_two_cameras: tuple[int, int, int]
@@ -1633,11 +1687,14 @@ class TestTheScreenQuotesTheServerRatherThanAParaphrase:
         _, camera_id, _ = one_area_two_cameras
         whole = [[0.02, 0.02], [0.98, 0.02], [0.98, 0.98], [0.02, 0.98]]
         response = client.put(
-            f"/api/cameras/{camera_id}/calibration", json=_body(whole, whole, A_BAND)
+            f"/api/cameras/{camera_id}/calibration",
+            json=_line_body(
+                whole, None, A_BAND, {"a": [0.5, 0.5], "b": [0.5, 0.5], "inside": [0.9, 0.5]}
+            ),
         )
         assert response.status_code == 422, response.text
         detail = response.json()["detail"]
-        assert self.FIXTURE.format(pct=100) in detail, detail
+        assert self.FIXTURE in detail, detail
 
         for name, path in (
             ("cameras.test.tsx", ("__tests__", "cameras.test.tsx")),
@@ -1649,6 +1706,4 @@ class TestTheScreenQuotesTheServerRatherThanAParaphrase:
             # The fixtures are written as concatenated literals across lines; rejoin them the
             # way the bundler will and compare against the server's own sentence.
             flat = re.sub(r"'\s*\+\s*\n?\s*'", "", source)
-            assert self.FIXTURE.format(pct=97) in flat or self.FIXTURE.format(pct=100) in flat, (
-                f"{name} no longer quotes the server's real refusal"
-            )
+            assert self.FIXTURE in flat, f"{name} no longer quotes the server's real refusal"

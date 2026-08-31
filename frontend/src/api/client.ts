@@ -744,6 +744,13 @@ export const api = {
       loading_zone: [number, number][]
       bed_band: { y1: number; y2: number }
       fixed_bed_zone?: [number, number][] | null
+      // An optional line-crossing counting line: two ends plus a point on the truck side.
+      // Null (or omitted) keeps the camera on bed counting, matching the server's default.
+      counting_line?: {
+        a: [number, number]
+        b: [number, number]
+        inside: [number, number]
+      } | null
       // `ref_frame` is deliberately absent. The server's `CalibrationIn.ref_frame` is a BOOL
       // defaulting to true, and this type declared it `string | null` — so a caller obeying
       // the type would have been refused with a 422. Nothing here sends it; the field is

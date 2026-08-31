@@ -63,6 +63,10 @@ COLOR_COUNTED = bgr(HEX_COUNTED)
 COLOR_CRITICAL = bgr(HEX_CRITICAL)
 COLOR_CHROME = bgr(HEX_CHROME)
 COLOR_TEXT = (255, 255, 255)
+#: The counting line (a line-crossing tripwire), same teal the calibration screen draws it
+#: in, so the picture the operator traced on and the counted video read as one thing.
+HEX_COUNTING_LINE = "#2dd4bf"
+COLOR_COUNTING_LINE = bgr(HEX_COUNTING_LINE)
 
 #: FS-601 severity per banner: red for an outage or missing evidence, orange for
 #: an advisory. Drawing every chip red made a critical outage indistinguishable
@@ -130,6 +134,12 @@ class OverlayStyle:
     flash_ms: int = 800
     show_zones: bool = True
     show_diagnostics: bool = False  # FR-902: business info first
+    #: Draw a short class tag on each sack box — ``#<id> sack <conf>`` — the way a
+    #: line-crossing demo labels what it is tracking. On by default so an operator can
+    #: see the system IS following each sack and read its confidence; the earlier
+    #: "business info first" rule was about the engineering fields (state, raw ids),
+    #: which stay behind ``show_diagnostics``. A single class tag is light, not clutter.
+    show_class_labels: bool = True
     #: Burn the running total and the "+1" flash into the frame. True everywhere that
     #: produces a KEPT artefact — an evidence clip or an annotated upload has to carry
     #: its own numbers, because it will be looked at away from this dashboard.
@@ -171,6 +181,10 @@ class OverlayInput:
     flashes: list[FlashEvent] = field(default_factory=list)
     banners: list[str] = field(default_factory=list)
     vehicle_labels: dict[int, str] = field(default_factory=dict)
+    #: The counting line's two endpoints in this frame's PIXELS, when the camera counts by
+    #: line crossing. Drawn as a tripwire so the video shows what a sack is being counted
+    #: against. None on a bed-zone camera, which has no line.
+    counting_line: tuple[tuple[float, float], tuple[float, float]] | None = None
     bring_up_model: bool = False
     #: FR-1307 requires the session status on saved video, not only in the UI.
     session_status: str = ""
@@ -206,6 +220,24 @@ def sack_color(state: str | None) -> tuple[int, int, int]:
     return COLOR_PENDING
 
 
+def _sack_label(sack: TrackedObject, state: str | None, style: OverlayStyle) -> str:
+    """The text drawn above a sack box.
+
+    ``#<id> <class> <conf>`` when class labels are on — the doorway-counter look the
+    operator sees in a line-crossing demo — with the engineering state appended only
+    when diagnostics are also on. With class labels off, diagnostics alone keep their
+    id/conf/state form; with both off, nothing is drawn.
+    """
+    if style.show_class_labels:
+        label = f"#{sack.track_id} {sack.class_name} {sack.confidence:.2f}"
+        if style.show_diagnostics and state:
+            label = f"{label} {state}"
+        return label
+    if style.show_diagnostics:
+        return f"#{sack.track_id} {sack.confidence:.2f} {state or ''}".strip()
+    return ""
+
+
 def render(overlay: OverlayInput, style: OverlayStyle | None = None) -> np.ndarray:
     """Draw the overlay onto a COPY of the frame; the input is never mutated."""
     import cv2
@@ -237,6 +269,19 @@ def render(overlay: OverlayInput, style: OverlayStyle | None = None) -> np.ndarr
                 cv2.LINE_AA,
             )
 
+    # 1b. The counting line, when this camera counts by crossing it. Drawn under the
+    # sacks so a box on the line stays readable, but over the zones so it is not hidden.
+    if overlay.counting_line is not None:
+        (lx1, ly1), (lx2, ly2) = overlay.counting_line
+        cv2.line(
+            canvas,
+            (int(lx1), int(ly1)),
+            (int(lx2), int(ly2)),
+            COLOR_COUNTING_LINE,
+            2,
+            cv2.LINE_AA,
+        )
+
     # 2. Vehicles with label chips.
     for vehicle in sorted(overlay.vehicles, key=lambda v: v.track_id):
         x1, y1, x2, y2 = (int(v) for v in vehicle.bbox)
@@ -251,10 +296,11 @@ def render(overlay: OverlayInput, style: OverlayStyle | None = None) -> np.ndarr
             continue  # pre-existing cargo is not this session's business (FS-404)
         x1, y1, x2, y2 = (int(v) for v in sack.bbox)
         cv2.rectangle(canvas, (x1, y1), (x2, y2), sack_color(state), style.box_thickness)
-        if style.show_diagnostics:
+        label = _sack_label(sack, state, style)
+        if label:
             cv2.putText(
                 canvas,
-                f"#{sack.track_id} {sack.confidence:.2f} {state or ''}".strip(),
+                label,
                 (x1, max(10, y1 - 4)),
                 font,
                 style.font_scale,
@@ -289,9 +335,20 @@ def render(overlay: OverlayInput, style: OverlayStyle | None = None) -> np.ndarr
 def _draw_counters(canvas, overlay: OverlayInput, style: OverlayStyle, font) -> None:  # noqa: ANN001
     import cv2
 
+    # A line-crossing camera counts each sack the instant it crosses the tripwire, so the
+    # figures that matter are how many went each way — the "in / out" a doorway counter
+    # shows, which is what the operator asked to see on the video. LOAD is a sack carried
+    # IN (onto the truck), REMOVE one carried back OUT. A bed-zone camera has no direction
+    # of travel, so it keeps NET as the headline and the load/remove split beneath it.
+    if overlay.counting_line is not None:
+        headline = f"IN {overlay.loaded}   OUT {overlay.removed}"
+        breakdown = f"net {overlay.net}"
+    else:
+        headline = f"NET {overlay.net}"
+        breakdown = f"loaded {overlay.loaded}  removed {overlay.removed}"
     cv2.putText(
         canvas,
-        f"NET {overlay.net}",
+        headline,
         (12, 40),
         font,
         style.count_font_scale,
@@ -301,7 +358,7 @@ def _draw_counters(canvas, overlay: OverlayInput, style: OverlayStyle, font) -> 
     )
     cv2.putText(
         canvas,
-        f"loaded {overlay.loaded}  removed {overlay.removed}",
+        breakdown,
         (12, 64),
         font,
         style.font_scale,

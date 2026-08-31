@@ -906,4 +906,3 @@ def test_a_cameras_own_taken_off_is_its_own_and_not_the_loads(client: Any, facto
     assert rows[dull]["removed_count"] == 0
     assert payload["final_count"] == 19
     assert rows[dull]["is_highest"] is True and rows[sharp]["is_highest"] is False
-

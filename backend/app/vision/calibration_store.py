@@ -283,6 +283,9 @@ def calibration_from_stored(stored: dict[str, Any] | None, width: int, height: i
     zone = [(float(x), float(y)) for x, y in current.get("loading_zone", [])]
     band = current.get("bed_band") or {}
     bed = current.get("fixed_bed_zone")
+    # None on any calibration predating the line option; a dict switches the camera to
+    # line-crossing counting. Passed straight through — from_normalised scales it.
+    line = current.get("counting_line")
     return Calibration.from_normalised(
         zone,
         (
@@ -296,4 +299,5 @@ def calibration_from_stored(stored: dict[str, Any] | None, width: int, height: i
         # revert to FS-306 — and on a bed-mounted camera FS-306 counts zero, which
         # is exactly the fault this mode exists to fix.
         fixed_bed_zone=[(float(x), float(y)) for x, y in bed] if bed else None,
+        counting_line=line,
     )

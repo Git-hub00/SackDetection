@@ -20,9 +20,8 @@ import { LoadActionDialogs, finishedWords, useLoadActions } from '../components/
 import {
   BedTracer,
   MIN_POINTS,
-  tracingState,
+  LINE_POINTS,
   tracingFromCalibration,
-  type TracingState,
   type Traced,
 } from '../components/BedTracer'
 import { RemoveCameraDialog } from '../components/SetupDialogs'
@@ -80,22 +79,24 @@ import { countingCams, KIND_WORDS, pointName, runningAt } from '../yard'
  *   px on a 1920x1080 frame) and counts inside it. "Not against a bed" is the one clause true
  *   of both, and it is kept.
  */
-const TRACING_PILL: Record<TracingState, { tone: 'live' | 'idle' | 'alarm'; words: string }> = {
-  none: { tone: 'idle', words: 'no bed traced' },
-  'watched-unusable': { tone: 'alarm', words: 'watched part unusable' },
-  'meets-itself': { tone: 'alarm', words: 'bed meets itself' },
-  'covers-nothing': { tone: 'alarm', words: 'bed covers nothing' },
-  'covers-everything': { tone: 'alarm', words: 'bed covers everything' },
-  traced: { tone: 'live', words: 'bed traced' },
+/** A camera either has a counting line or it does not — the only calibration this screen
+ *  sets now. The bed and the watched part are no longer traced by hand. */
+type LineState = 'set' | 'none'
+
+const LINE_PILL: Record<LineState, { tone: 'live' | 'idle'; words: string }> = {
+  set: { tone: 'live', words: 'counting line set' },
+  none: { tone: 'idle', words: 'no counting line' },
 }
 
-const SIBLING_WORDS: Record<TracingState, string> = {
-  none: 'no bed traced — count not against a bed',
-  'watched-unusable': 'watched part unusable — count cannot be checked',
-  'meets-itself': 'bed meets itself — count not against a bed',
-  'covers-nothing': 'bed covers nothing — count not against a bed',
-  'covers-everything': 'bed covers everything — count barely narrowed down',
-  traced: 'traced',
+const LINE_SIBLING_WORDS: Record<LineState, string> = {
+  set: 'counting line set',
+  none: 'no counting line yet',
+}
+
+/** Whether this camera has a stored counting line. One rule, so the pill and the sibling
+ *  list below cannot disagree about the same camera. */
+function lineStatus(calibration: unknown): LineState {
+  return (tracingFromCalibration(calibration)?.line?.length ?? 0) >= LINE_POINTS ? 'set' : 'none'
 }
 
 export function CameraDetail() {
@@ -248,7 +249,7 @@ export function CameraDetail() {
   // `tracingState` lives beside the coverage rule it applies, and the sibling list below
   // calls the same function on every camera in the bay — one rule, so the pill and the list
   // cannot disagree about the same camera.
-  const bed = tracingState(camera.calibration)
+  const lineState = lineStatus(camera.calibration)
 
   // SAC-80. The server's own answer, which until now reached a type declaration in
   // `api/client.ts` and no screen at all. Defaulted to TRUE for an area this page cannot
@@ -277,14 +278,16 @@ export function CameraDetail() {
         // alone", and on this one field that would be the difference between a camera with no
         // bed and a camera whose bed nobody meant to keep.
         fixed_bed_zone: traced.bed.length >= MIN_POINTS ? traced.bed : null,
+        // Sent only when the operator drew a complete line (both ends and a marked side).
+        // Explicit null, like the bed above: a full replacement, so omitting a line a previous
+        // version set would read as "leave it alone" rather than "the line was removed".
+        counting_line:
+          (traced.line ?? []).length >= LINE_POINTS
+            ? { a: traced.line![0], b: traced.line![1], inside: traced.line![2] }
+            : null,
       })
       cameras.reload()
-      toast(
-        traced.bed.length >= MIN_POINTS
-          ? `Truck bed saved for ${camera.name}`
-          : `Watched part saved for ${camera.name} — no bed traced, so its count is not against a bed`,
-        traced.bed.length >= MIN_POINTS ? '✓' : '!',
-      )
+      toast(`Counting line saved for ${camera.name} — it counts a sack as it crosses the line`, '✓')
     } catch (err) {
       // The server's own sentence, verbatim. Its refusals name the measurement and say what
       // to do — a rewrite here would be a second, vaguer wording of the same rule.
@@ -557,84 +560,19 @@ export function CameraDetail() {
 
           <Card>
             <CardHead
-              title="What this camera watches"
-              right={
-                <Pill tone={TRACING_PILL[bed].tone}>{TRACING_PILL[bed].words}</Pill>
-              }
+              title="The counting line"
+              right={<Pill tone={LINE_PILL[lineState].tone}>{LINE_PILL[lineState].words}</Pill>}
             />
             <CardBody>
-              {/* Said before the picture, not after it. On a camera with no bed this is not
-                  a tip — it is what the camera's total is currently about, and the operator
-                  has to know that before they start clicking.
-
-                  It does NOT say "counts nothing", which is what it said first and which is
-                  false: `CameraPipeline.uses_provisional_region` gives a camera with no bed
-                  and a sack-only detector the WHOLE FRAME, so it produces a real total.
-
-                  Nor does it promise one, which the second draft did. On a camera whose
-                  detector CAN emit `vehicle`, the region comes from a truck it has to find
-                  first — and on footage with no truck in it that is a region on no frames and
-                  a count of nothing. Both are true of "no bed traced", so the sentence names
-                  what the count is taken against and lets the total be either. */}
-              {bed === 'none' && (
+              {/* Said before the picture: what the count is currently taken against. With no
+                  line the camera has nothing to count a crossing against, so it falls back to
+                  the whole picture — a sack seen anywhere adds one. That is what the total
+                  means until a line is drawn, so the operator has to know it before clicking. */}
+              {lineState === 'none' && (
                 <Note>
-                  No bed is stored for this camera, so every total it has produced was
-                  measured against something else: the entire frame — meaning a sack that
-                  never went onto the truck still added one — or, where its detector can
-                  recognise a truck, a rectangle around whichever truck it found, which
-                  leaves a load with none in shot at nothing. In neither case was any of it
-                  measured against a truck bed. Draw one on the picture here and that changes
-                  from the next load on.
-                </Note>
-              )}
-              {/* The three cards below and the tracer's own sentences say DIFFERENT things
-                  about the same shape. The tracer, right under the picture, says what is wrong
-                  with the shape now and what to redraw. These say what it has COST — that this
-                  camera's zeros have gone unexplained on every screen, which is the fault
-                  SAC-80 is about and which the tracer, describing only the shape in front of
-                  it, has no way to say.
-
-                  They also share no four-word run with it, and that has had to be fixed three
-                  times: round 1 both said "100% of the watched part"; round 2 both then said
-                  "barely narrows anything down"; round 4 both said "the box counting happens
-                  inside covers" AND "truck bed crosses itself". Two lines an inch apart saying
-                  the same words is a stutter exactly where an operator is working out what to
-                  change — so the wordings here are deliberately not the tracer's, and
-                  `TestTheCardAndTheTracerDoNotSayTheSameWords` now fails if they drift back. */}
-              {bed === 'watched-unusable' && (
-                <Note>
-                  Nothing counted on this camera can be checked at all. Its watched area is
-                  stored as an outline that runs into itself, or as one enclosing no area — so
-                  the region the server really tests a sack against is not the one on screen,
-                  and where there is no area nothing can be tested into it at all, which makes
-                  a total of zero certain rather than measured. Redraw it under the picture
-                  before the bed.
-                </Note>
-              )}
-              {bed === 'meets-itself' && (
-                <Note>
-                  Nothing on this camera has ever been counted against a bed. Its stored
-                  outline runs into itself somewhere, and what the camera counts inside is the
-                  rectangle enclosing those corners — not the shape anybody drew. The tracer
-                  under the picture says what to redraw.
-                </Note>
-              )}
-              {bed === 'covers-nothing' && (
-                <Note>
-                  This camera's stored bed encloses nothing, so counting falls back to the
-                  rectangle enclosing its corners. On a level line that rectangle has no height
-                  at all and nothing has ever been counted. On a sloping one it is perfectly
-                  real — as wide as the corners are spread and as tall as they climb — and
-                  totals were taken inside it. Neither is a bed. The tracer under the picture
-                  says what to change.
-                </Note>
-              )}
-              {bed === 'covers-everything' && (
-                <Note>
-                  This camera's bed is traced over nearly everything it watches, so a sack
-                  almost anywhere in shot falls inside it — and a zero on this camera has never
-                  been explained on any screen, which is the whole of this fault. The figure,
-                  and what to redraw, are under the picture.
+                  This camera has no counting line yet, so its total is every sack it sees
+                  anywhere in shot, not only the ones put on the truck. Draw one on the picture
+                  here and that changes from the next load.
                 </Note>
               )}
               <BedTracer
@@ -644,29 +582,29 @@ export function CameraDetail() {
                 error={tracingError}
                 onSave={(traced) => void saveTracing(traced)}
               />
-              {/* Every camera at this loading point, and whether it has a bed. Each camera
-                  is calibrated separately — they see the same truck from different angles, so
-                  one tracing cannot serve two — and a second camera silently left untraced
+              {/* Every camera at this loading point, and whether it has a counting line. Each
+                  camera is calibrated separately — they see the same truck from different
+                  angles, so one line cannot serve two — and a second camera with no line
                   contributes nothing to the cross-check while looking healthy. */}
               {siblings.length > 1 && (
                 <>
                   <p className="sub" style={{ marginTop: 'var(--s4)' }}>
-                    Cameras at {point}, and whether each has a bed traced. Each one is traced
+                    Cameras at {point}, and whether each has a counting line. Each one is drawn
                     on its own picture.
                   </p>
                   <KV
                     rows={siblings.map((sibling) => {
-                      const state = tracingState(sibling.calibration)
-                      const words = SIBLING_WORDS[state]
+                      const state = lineStatus(sibling.calibration)
+                      const words = LINE_SIBLING_WORDS[state]
                       return [
                         sibling.id === camera.id ? `${sibling.name} (this one)` : sibling.name,
                         // The camera being looked at is never a link. A link to the page you
                         // are already on reads as "there is somewhere else to go and fix
                         // this", and there is not — the fix is the picture above it.
-                        state === 'traced' || sibling.id === camera.id ? (
+                        state === 'set' || sibling.id === camera.id ? (
                           <span
                             key={sibling.id}
-                            className={state === 'traced' ? undefined : 'sub sub--fault'}
+                            className={state === 'set' ? undefined : 'sub sub--fault'}
                           >
                             {words}
                           </span>
