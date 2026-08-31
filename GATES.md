@@ -208,6 +208,35 @@ Each verdict row links the package the human saw, quotes the human's reply
 verbatim, and lists any conditions attached to the approval. Conditions become
 tracked work items before the next gate.
 
+## Line-crossing counting, and the review round that caught a silent undercount (2026-08-31, SAC-125)
+
+**What shipped.** `d69feb5` — a line-crossing counting engine (`LineCrossingCounter`, a peer of the
+zone FSM), a line-only calibration screen, and an IN/OUT counter burned into the annotated/downloaded
+clip. Chosen per camera by `Calibration.counts_on_a_line`; a camera without a line keeps the existing
+bed-zone / whole-frame counting unchanged (held by a pinned overlay reference-render test). PR #51,
+squash-merged after re-review returned MERGE. Real-video proof on the owner's demo clip at the
+production 12 fps: **IN 9 / OUT 4** vs a hand count of 8.
+
+**Two review passes, and why the gate earned its keep.** Round 1 returned **DO-NOT-MERGE (2 blockers)**.
+The load-bearing one was a *silent undercount*: `LineCrossingCounter.adopt_preexisting` ghosted every
+sack the pipeline offered it, and on a line camera the "watched part" is the whole frame — so a sack
+still being carried in when analysis started was adopted as cargo already aboard and its crossing was
+never counted. This is exactly the failure the feature exists to prevent, and it passed every isolated
+unit test because nothing exercised counter + whole-frame zone + adoption together. The fix makes
+adoption side-aware (`_Track.seen_out`; only ghost a track confirmed on the in side and never seen out
+— the line's analogue of the FSM's `seen_outside`), proven by a test that reproduces the pipeline
+composition (adopt-all-before-step per frame). The other blocker was 8 branch-introduced ruff errors.
+Two SHOULD-FIXes were also closed: an on-the-line "in" mark now yields `in_sign=0` so the documented
+422 fires (it was silently accepted), and `_evict_stale` bounds the track table on long live sessions.
+Round 2 re-review: **SAFE TO MERGE** — 381 backend tests, `ruff check` + `ruff format` both green,
+frontend 143 calibration tests + `tsc`. The lesson is the standing one: a Developer Agent must not
+approve its own work; the independent adversarial round is what turned a shippable-looking undercount
+into a fix.
+
+**Continuous tracking is an fps property.** At 6 fps the tracker lost each carried sack's identity
+between frames and the line counted 0; at the production 12 fps it holds one id across the crossing.
+No code depends on that rate — it is the analysis fps the upload worker already runs.
+
 ## Nine review rounds, one merge, and two gates nobody had been running (2026-08-27, SAC-80 / SAC-122)
 
 **What shipped.** `568453a` — per-camera bed tracing on the live frame, two or more cameras in

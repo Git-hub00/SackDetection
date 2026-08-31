@@ -1,8 +1,8 @@
 # HANDOVER — AI-Based Sack Detection
 
-> **Last updated: 2026-08-28 (IST)** · maintained by the Claude agent currently working this repo.
-> **Status — SAC-124 MERGED, no dev task in flight:** "Any camera can be removed, and removing it keeps its count history" + the Remove-camera dialog's explainer paragraph removed. Squash-merged to `main` as **`63e2e6d`** (PR #50), Jira **SAC-124 Done**. Independent adversarial review verdict **MERGE** (it verified no read path 500s or drops a count after a delete; migration/drift/dedup all sound); its one LOW note — a stale RESTRICT comment on `load_tallies` — was fixed in `412ca31` before merge. Owner approved the simplified Remove-dialog screenshot. **No development task is currently in flight** — awaiting the owner's next request.
-> **What SAC-124 does & how it was validated** — Migration `f8c1a4b7e2d9` drops the four RESTRICT FKs to `cameras` (`count_events`, `session_camera_counts`, `alerts`, `gaps`); the tally read path (`services.counts.load_tallies`) already OUTER-JOINs and names an absent camera "Camera &lt;id&gt;". `delete_camera` no longer 409s; it deletes the camera and promotes the Primary heir. Gates green locally: coverage 100%, model/migration drift green, frontend `tsc` + **421** tests; backend full suite = only the **pre-existing** overlay/packaging/troubleshooting failures. Tests updated: new API+schema tests (a counted camera deletes 204, tally+events survive as "Camera &lt;id&gt;"); `test_site_api.py` two delete tests rewritten; the stutter-gate prose count 22→21 (removed dialog sentence). **The SAC-80 "no bed traced / why a count is off" notes + load caveats were deliberately KEPT** (they diagnose the owner's actual count problems and are held by the stutter gate) — trim only on explicit owner confirmation. **SAC-123, SAC-80, SAC-117, SAC-122 already merged to `main`.**
+> **Last updated: 2026-08-31 (IST)** · maintained by the Claude agent currently working this repo.
+> **Status — SAC-125 MERGED, no dev task in flight:** "Count sacks by a hand-drawn counting line, with an IN/OUT counter on the clip." Squash-merged to `main` as **`d69feb5`** (PR #51), Jira **SAC-125 Done**. Owner approved the line-only calibration UI (5-step walkthrough + screen recording) and the processed demo clip (IN/OUT counter, continuous tracking). Independent adversarial review verdict **DO NOT MERGE (2 blockers)** on the first pass → all fixed in `f846bfb`/`f3a70cf` → re-review verdict **SAFE TO MERGE** (381 tests, both ruff gates green). **No development task is currently in flight** — awaiting the owner's next request.
+> **What SAC-125 does & how it was validated** — A new `LineCrossingCounter` (`app/vision/line_counter.py`) is a peer of `CountingFsm`: it counts a sack the instant its tracked centroid crosses a hand-drawn `CountingLine` (signed-distance + hysteresis margin; LOAD=IN, REMOVE=OUT), chosen per camera by `Calibration.counts_on_a_line` in all three call sites (pipeline, camera_worker, upload_worker_main). A camera **without** a line keeps the exact bed-zone / whole-frame counting (proven by a pinned overlay reference-render test). The calibration screen is **line-only** (whole-frame watched area by default, no bed to trace; `BedTracer.tsx` rewritten); the line persists **per camera** in `Camera.calibration.counting_line` (normalised). Overlay burns a teal tripwire, `#<id> sack <conf>` box labels, and an **IN/OUT** headline (keyed on the line's presence). **The two review blockers it fixed:** (1) `adopt_preexisting` used to ghost *every* whole-frame-visible sack, so a sack mid-carry at analysis start was dropped → now side-aware (`_Track.seen_out`, only ghost a track confirmed in-side and never seen out, mirroring the FSM's `seen_outside`); (2) 8 branch-introduced ruff errors. Also: on-the-line "in" mark now yields `in_sign=0` → the documented 422 fires; added `_evict_stale` so the line counter's track table is bounded on long live sessions. Continuous tracking needs the tracker to hold one id across the crossing — it does at the **production 12 fps** upload rate (6 fps fragmented ids and counted 0). Real-video proof on the owner's `sack detection demo video.mp4`: **IN 9 / OUT 4** vs a hand count of 8, every IN a real sack; the pile already aboard is adopted and neither counted nor boxed. **SAC-124, SAC-123, SAC-80, SAC-117, SAC-122 already merged to `main`.**
 > **Local test env (this session set it up; recreate it):** Postgres 16 initted at `/var/lib/postgresql/sacktest`, started as the `postgres` user (`sudo -u postgres /usr/lib/postgresql/16/bin/pg_ctl -D <dir> -o "-p 5432 -c listen_addresses=127.0.0.1 -k /tmp" start`), role+db `sackcount`/`sackcount`/`sackcount_test` (trust auth), `redis-server --daemonize yes`. Then `export DATABASE_URL="postgresql+psycopg://sackcount:sackcount@127.0.0.1:5432/sackcount_test"` and `REDIS_URL="redis://127.0.0.1:6379/0"`.
 > This file is refreshed on each milestone of the in-flight work and pushed to `main`.
 > If you are a **new Claude account picking this up because the previous session ran out of tokens**,
@@ -139,6 +139,33 @@ SAC-117, training pipeline, etc.) is also done and merged — see Jira and `GATE
 
 ## 6. WHAT WAS JUST FINISHED (no dev task is currently in flight)
 
+**Ticket: SAC-125 — MERGED to `main` as `d69feb5`** (PR #51, squash), **Done** in Jira. *"Count sacks
+by a hand-drawn counting line, with an IN/OUT counter on the clip."* A new **line-crossing** counting
+engine as a peer of the zone FSM: `app/vision/line_counter.py` (`CountingLine` + `LineCrossingCounter`)
+counts a sack the instant its tracked centroid crosses a hand-drawn line (signed-distance + hysteresis;
+LOAD=IN, REMOVE=OUT), selected per camera by `Calibration.counts_on_a_line` in all three call sites
+(pipeline, camera_worker, upload_worker_main). A camera **without** a line is byte-for-byte unchanged.
+The calibration screen is now **line-only** (`BedTracer.tsx` rewritten — whole-frame watched area by
+default, no bed to trace, draw the line + flip in/out); the line persists per camera in
+`Camera.calibration.counting_line`. Overlay burns a teal tripwire, `#<id> sack <conf>` labels, and an
+**IN/OUT** headline keyed on the line's presence. **Two independent-review blockers were fixed before
+merge:** (1) `adopt_preexisting` ghosted *every* whole-frame-visible sack, dropping a sack mid-carry at
+analysis start → now side-aware (`_Track.seen_out`, mirrors the FSM's `seen_outside`); (2) 8 ruff
+errors. Plus on-line "in"-mark now 422s (`in_sign=0`), and `_evict_stale` bounds the track table.
+First review pass **DO-NOT-MERGE (2 blockers)** → fixed in `f846bfb`/`f3a70cf` → re-review **SAFE TO
+MERGE** (381 tests, ruff check+format green, frontend 143 calibration tests + `tsc`). Real-video proof
+on the owner's demo clip at the production **12 fps**: **IN 9 / OUT 4** vs a hand count of 8, every IN a
+real sack; the pile aboard is adopted (not counted/boxed). Owner approved the UI walkthrough + the
+processed clip before merge. **Continuous tracking needs 12 fps** — 6 fps fragmented track ids and
+counted 0; the product already runs uploads at 12 fps. Files: `line_counter.py`, `overlay.py`,
+`pipeline.py`, `schemas/api.py`, `api/routers/system.py`, `calibration_store.py`, `camera_worker.py`,
+`services/upload_worker_main.py`, `BedTracer.tsx`, `CameraDetail.tsx`, `api/client.ts`, `index.css` + tests.
+
+**Ticket: SAC-124 — MERGED to `main` as `63e2e6d`** (PR #50, squash), **Done** in Jira. *"Any camera
+can be removed, and removing it keeps its count history"* + the Remove-camera dialog explainer trimmed.
+Migration `f8c1a4b7e2d9` drops the four RESTRICT FKs to `cameras`; `delete_camera` promotes the Primary
+heir; absent cameras read as "Camera &lt;id&gt;". Review verdict MERGE; owner approved the dialog screenshot.
+
 **Ticket: SAC-123 — MERGED to `main` as `c718379`** (PR #49, squash), **Done** in Jira. *"A finished
 load lists every camera attached to it, even one that counted 0."* The owner ran a real CCTV + a
 mobile phone in one loading area; the CCTV counted 6, the phone counted 0, and the finished load
@@ -190,9 +217,9 @@ they ask nothing new, the open items are the optional follow-ups in §10 and SAC
 
 ## 7. WHERE TO RESUME  ← START HERE after reading the sources
 
-**SAC-123 is merged; there is no dev task mid-flight.** So resuming means:
-1. **Confirm the state**: `git fetch origin main` — the tip should be `c718379` (SAC-123) or later.
-   Read the newest Jira comments on SAC-123/SAC-121 and the top of `GATES.md` in case the owner or a
+**SAC-125 is merged; there is no dev task mid-flight.** So resuming means:
+1. **Confirm the state**: `git fetch origin main` — the tip should be `d69feb5` (SAC-125) or later.
+   Read the newest Jira comments on SAC-125/SAC-121 and the top of `GATES.md` in case the owner or a
    later session moved things after this file was written.
 2. **Wait for / take the owner's next request.** Whatever they ask, follow the workflow below.
 3. If they ask for a **new feature or fix**: branch off `main`
