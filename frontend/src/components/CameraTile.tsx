@@ -18,7 +18,6 @@
 import type { Camera, SessionSummary } from '../api/client'
 import { loadCount, nfmt } from '../format'
 import { ShortCountPill } from './Caveats'
-import { CameraBanners } from './CameraBanners'
 import { CameraPicture, NoPicture, isConnected } from './CameraPicture'
 import { CountingPill } from './CountingPill'
 import { Pill } from './ui'
@@ -81,13 +80,7 @@ export function CameraTile({
             </Pill>
           )}
         </div>
-        <div className="meta">
-          {pointName} ·{' '}
-          {counting
-            ? 'this camera counts the sacks here'
-            : 'a second view of the same place — it does not count'}
-        </div>
-        <CameraBanners camera={camera} />
+        <div className="meta">{pointName}</div>
         <div className="open-hint">Open camera →</div>
       </div>
     </button>

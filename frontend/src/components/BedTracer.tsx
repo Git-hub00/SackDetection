@@ -664,9 +664,6 @@ export function BedTracer({
             This camera is not sending a picture, so there is nothing to draw the line on yet.
           </NoPicture>
         </div>
-        <p className="sub">
-          Get the picture back first — a line drawn from memory is stored and then believed.
-        </p>
       </div>
     )
   }

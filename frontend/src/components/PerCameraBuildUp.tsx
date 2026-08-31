@@ -195,12 +195,6 @@ export function PerCameraBuildUp({ load }: { load: SessionDetail }) {
   // would imply a cross-check that did not happen.
   if (cameras.length < 2) return null
   const rows = buildUps(load, [...cameras].sort((a, b) => b.net_count - a.net_count))
-  const anySolo = rows.some((row) => row.solo > 0)
-  // Were any sacks seen by more than one camera — i.e. is there a "rest" that was corroborated?
-  // On a load where a second camera was attached but counted nothing, every counted sack is
-  // solo and there is no agreement to speak of; claiming "the part both cameras agree on" then
-  // describes an empty set. This says whether that clause has a referent at all.
-  const anyAgreed = rows.some((row) => row.bars !== null && row.total - row.solo > 0)
   return (
     <Card>
       <CardHead
@@ -214,14 +208,6 @@ export function PerCameraBuildUp({ load }: { load: SessionDetail }) {
         }
       />
       <CardBody>
-        {/* The SERVER's sentence, verbatim.
-            It belongs here because this is the panel a finished multi-camera load actually
-            renders. It used to live on `PerCameraChart`, and replacing that component with
-            this one orphaned it — the component is imported by no page, so the reconciled
-            breakdown, the dropped-crossing margin and the "taken off by one camera only"
-            warning were all reaching nobody. A figure whose explanation is unreachable is a
-            figure with no margin, which is the thing this whole feature exists not to be. */}
-        {load.reconciled && <p className="sub">{load.reconciled.note}</p>}
         {/* A correction outranks every figure on this panel, so it has to be said HERE and
             not only in the headline. Without it the reconciled sentence reads as the load's
             answer while the answer is a number a person entered — the same defect the
@@ -242,17 +228,12 @@ export function PerCameraBuildUp({ load }: { load: SessionDetail }) {
             <div className="row row--tight">
               <div className="row-grow">
                 <b>{row.cameraName}</b>
-                {/* The fault beside the chart, not only in place of one. A camera that
-                    counted and then stopped draws bars followed by a flat tail, and that
-                    picture reads as a quiet spell on the truck unless something says
-                    otherwise. Suppressed where there is no chart, because the same sentence
-                    is already standing in for it below. */}
+                {/* Restored 2026-08-31 after review. `row.fault` is a per-camera FACT, not an
+                    explanatory sentence: a camera that counted and then stopped draws bars
+                    followed by a flat tail, and without this the picture reads as a quiet
+                    spell on the truck. Suppressed where there is no chart, because the same
+                    sentence already stands in for it below. */}
                 {row.bars && row.fault && <div className="sub sub--fault">{row.fault}</div>}
-                {row.solo > 0 && (
-                  <div className="sub">
-                    {row.solo} {row.solo === 1 ? 'sack' : 'sacks'} only this camera saw
-                  </div>
-                )}
               </div>
               <b className="num strong-num">{row.total}</b>
             </div>
@@ -267,13 +248,16 @@ export function PerCameraBuildUp({ load }: { load: SessionDetail }) {
             )}
           </div>
         ))}
-        {anySolo && (
-          <p className="sub">
-            Highlighted bars are sacks only one camera saw.{' '}
-            {anyAgreed
-              ? `The rest were seen by more than one, and are the part of this count ${cameras.length === 2 ? 'both cameras' : 'more than one camera'} agree on.`
-              : 'On this load that is every counted sack — no crossing was corroborated by another camera.'}
-          </p>
+        {/* Restored 2026-08-31 after review, cut to the legend alone. The shading it explains
+            is still drawn (`'includes a sack only this camera saw'` above), and coloured bars
+            with no key are a picture nobody can read. The longer "the part both cameras agree
+            on" paragraph the owner asked about is NOT back. */}
+        {rows.some((row) => row.solo > 0) && (
+          // "include", not "are". A bar is shaded when it CONTAINS at least one solo sack,
+          // which the per-bar title says exactly. The per-camera "N sacks only this camera
+          // saw" line that used to give the true number is gone, so "are" would let a
+          // highlighted bar of five crossings with one solo sack read as five solo sacks.
+          <p className="sub">Highlighted bars include sacks only one camera saw.</p>
         )}
       </CardBody>
     </Card>

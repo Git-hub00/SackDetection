@@ -148,7 +148,6 @@ export function CorrectCountDialog({
   const [reason, setReason] = useState(CORRECTION_REASONS[0])
   const [note, setNote] = useState('')
   const consolidated = (load as SessionDetail).consolidated ?? null
-  const reconciled = (load as SessionDetail).reconciled ?? null
   // The rule, not a guess from whichever field is populated — see `countRule`.
   const rule = countRule(load)
 
@@ -195,12 +194,6 @@ export function CorrectCountDialog({
                   load's figure became the reconciled one it was describing a count neither
                   camera reported — 6 printed as "the higher" of two cameras that both said
                   5, on the one screen where a disputed count gets changed. */}
-              {rule === 'reconciled' && reconciled && (
-                <div className="sub">
-                  {nfmt(reconciled.corroborated + reconciled.single_camera)} sacks matched
-                  across {reconciled.camera_count} cameras, counted once each
-                </div>
-              )}
               {rule === 'cameras' && consolidated && (
                 <div className="sub">
                   the higher of {consolidated.agree ? 'two cameras that agree' : `${nfmt(consolidated.count)} and ${nfmt(consolidated.count - consolidated.gap)}`}
@@ -256,10 +249,6 @@ export function CorrectCountDialog({
           onChange={(e) => setNote(e.target.value)}
         />
       </div>
-      <p className="sub" style={{ marginTop: 'var(--s3)' }}>
-        The counted number stays on the load beside the corrected one, with your name against
-        the change.
-      </p>
       {error && <Note>{error}</Note>}
     </Modal>
   )

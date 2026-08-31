@@ -11,9 +11,9 @@
 
 import { useCallback, useState, type ReactNode } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
-import { api, type CameraKind, type CameraProbe } from '../api/client'
-import { CameraBanners } from '../components/CameraBanners'
+import { api, type CameraKind } from '../api/client'
 import { CountIntegrity } from '../components/Caveats'
+import { CameraBanners } from '../components/CameraBanners'
 import { CameraPicture, NoPicture, isConnected } from '../components/CameraPicture'
 import { CountingPill } from '../components/CountingPill'
 import { LoadActionDialogs, finishedWords, useLoadActions } from '../components/LoadActions'
@@ -88,13 +88,7 @@ const LINE_PILL: Record<LineState, { tone: 'live' | 'idle'; words: string }> = {
   none: { tone: 'idle', words: 'no counting line' },
 }
 
-const LINE_SIBLING_WORDS: Record<LineState, string> = {
-  set: 'counting line set',
-  none: 'no counting line yet',
-}
-
-/** Whether this camera has a stored counting line. One rule, so the pill and the sibling
- *  list below cannot disagree about the same camera. */
+/** Whether this camera has a stored counting line — drives the card's pill. */
 function lineStatus(calibration: unknown): LineState {
   return (tracingFromCalibration(calibration)?.line?.length ?? 0) >= LINE_POINTS ? 'set' : 'none'
 }
@@ -134,7 +128,6 @@ export function CameraDetail() {
   // The removal box keeps its own failure, so the same sentence cannot appear twice on one
   // screen — once in the box and once behind it.
   const [removeError, setRemoveError] = useState<string | null>(null)
-  const [probe, setProbe] = useState<CameraProbe | null>(null)
 
   const allAreas = areas.data ?? []
   const allCameras = cameras.data ?? []
@@ -170,8 +163,7 @@ export function CameraDetail() {
    *
    * Written without re-probing, which is the server's design and the reason this is a select
    * and not part of the address form: `POST /api/cameras/{id}/test` is the call that probes,
-   * so a phone that is switched off right now can still have its kind corrected. "Check this
-   * camera now" is one button along when they want the probe.
+   * so a phone that is switched off right now can still have its kind corrected.
    */
   const changeKind = useCallback(
     async (kind: CameraKind) => {
@@ -259,11 +251,6 @@ export function CameraDetail() {
   const autoStartPossible =
     allAreas.find((row) => row.id === camera.area_id)?.auto_sessions_possible ?? true
 
-  /** Every camera at this loading point, this one included, in a stable order. */
-  const siblings = allCameras
-    .filter((row) => row.area_id === camera.area_id)
-    .sort((a, b) => a.id - b.id)
-
   const saveTracing = async (traced: Traced) => {
     setSavingTracing(true)
     setTracingError(null)
@@ -310,12 +297,7 @@ export function CameraDetail() {
       <div className="page-head">
         <div>
           <h1 className="page-title">{camera.name}</h1>
-          <div className="page-sub">
-            {point} ·{' '}
-            {camera.counts_sacks
-              ? 'this camera counts the sacks here'
-              : 'a second view of the same place — it does not count'}
-          </div>
+          <div className="page-sub">{point}</div>
         </div>
         <div className="page-actions">
           <select
@@ -362,6 +344,15 @@ export function CameraDetail() {
                   been knocked out of position (FS-104). "No picture from this camera" on its
                   own is the SAC-81 sentence again — true, and pointing nowhere. */}
               <div className="stack-notes">
+                {/* Restored 2026-08-31 after review. The owner asked for the EXPLANATORY
+                    sentences off this page, and these are not that: `banners` is empty on a
+                    healthy camera and carries only the server's diagnosis of a fault — no
+                    worker running, knocked out of position, below the quality floor, or
+                    analysing too slowly to follow a sack. Removing it took the SAC-45
+                    undercount warning off every screen at once: a camera with a green Live
+                    dot and a ticking count, analysed at 2 fps, finishes a load low with
+                    nothing anywhere saying why. It shows nothing when nothing is wrong, so
+                    the clean page the owner asked for is unaffected. */}
                 <CameraBanners camera={camera} />
               </div>
               {connected && (
@@ -511,13 +502,18 @@ export function CameraDetail() {
             <Card>
               <CardHead title="Start a load" />
               <CardBody>
-                <p className="sub">Counting begins the moment you press it.</p>
                 <div style={{ marginTop: 'var(--s4)' }}>
                   <Btn
                     variant="primary"
                     size="lg"
                     block
                     disabled={!connected}
+                    /* The reason, on the control. The page used to carry a sentence saying a
+                       load cannot be started on a disconnected camera; with that removed on
+                       2026-08-31 a greyed button with no explanation was all that was left.
+                       `title` puts the reason back where the operator is already pointing,
+                       without returning a paragraph to the page. */
+                    title={connected ? undefined : 'This camera is not sending, so a load cannot be started on it.'}
                     onClick={() => {
                       const area = allAreas.find((a) => a.id === camera.area_id)
                       if (area) actions.openStart(area, camera)
@@ -526,9 +522,7 @@ export function CameraDetail() {
                     ▶ Start a load and count
                   </Btn>
                 </div>
-                {!connected ? (
-                  <Note>This camera is not connected, so a load cannot be started on it.</Note>
-                ) : autoStartPossible ? (
+                {!connected ? null : autoStartPossible ? (
                   <p className="sub">
                     Or leave it — a load starts on its own when a truck pulls in, if that is
                     switched on in Settings.
@@ -564,17 +558,6 @@ export function CameraDetail() {
               right={<Pill tone={LINE_PILL[lineState].tone}>{LINE_PILL[lineState].words}</Pill>}
             />
             <CardBody>
-              {/* Said before the picture: what the count is currently taken against. With no
-                  line the camera has nothing to count a crossing against, so it falls back to
-                  the whole picture — a sack seen anywhere adds one. That is what the total
-                  means until a line is drawn, so the operator has to know it before clicking. */}
-              {lineState === 'none' && (
-                <Note>
-                  This camera has no counting line yet, so its total is every sack it sees
-                  anywhere in shot, not only the ones put on the truck. Draw one on the picture
-                  here and that changes from the next load.
-                </Note>
-              )}
               <BedTracer
                 camera={camera}
                 stored={storedTracing}
@@ -582,46 +565,6 @@ export function CameraDetail() {
                 error={tracingError}
                 onSave={(traced) => void saveTracing(traced)}
               />
-              {/* Every camera at this loading point, and whether it has a counting line. Each
-                  camera is calibrated separately — they see the same truck from different
-                  angles, so one line cannot serve two — and a second camera with no line
-                  contributes nothing to the cross-check while looking healthy. */}
-              {siblings.length > 1 && (
-                <>
-                  <p className="sub" style={{ marginTop: 'var(--s4)' }}>
-                    Cameras at {point}, and whether each has a counting line. Each one is drawn
-                    on its own picture.
-                  </p>
-                  <KV
-                    rows={siblings.map((sibling) => {
-                      const state = lineStatus(sibling.calibration)
-                      const words = LINE_SIBLING_WORDS[state]
-                      return [
-                        sibling.id === camera.id ? `${sibling.name} (this one)` : sibling.name,
-                        // The camera being looked at is never a link. A link to the page you
-                        // are already on reads as "there is somewhere else to go and fix
-                        // this", and there is not — the fix is the picture above it.
-                        state === 'set' || sibling.id === camera.id ? (
-                          <span
-                            key={sibling.id}
-                            className={state === 'set' ? undefined : 'sub sub--fault'}
-                          >
-                            {words}
-                          </span>
-                        ) : (
-                          <Link
-                            key={sibling.id}
-                            to={`/cameras/${sibling.id}`}
-                            className="sub sub--fault"
-                          >
-                            {words}
-                          </Link>
-                        ),
-                      ]
-                    })}
-                  />
-                </>
-              )}
             </CardBody>
           </Card>
 
@@ -709,39 +652,11 @@ export function CameraDetail() {
                     ? 'Stop counting on this camera'
                     : 'Count sacks on this camera'}
                 </Btn>
-                {/* Not in the prototype, and here because a camera that cannot be reached
-                    has to be able to say WHICH addresses were tried — "cannot reach the
-                    camera" with no detail is what wasted hours on this installation before. */}
-                <Btn
-                  size="sm"
-                  disabled={saving}
-                  onClick={() => {
-                    setProbe(null)
-                    api
-                      .testCamera(camera.id)
-                      .then(setProbe)
-                      .catch((exc: unknown) =>
-                        setProbe({
-                          ok: false,
-                          detail: exc instanceof Error ? exc.message : String(exc),
-                        }),
-                      )
-                  }}
-                >
-                  Check this camera now
-                </Btn>
-                <Btn size="sm" variant="ghost" onClick={() => setRemoving(true)}>
+                <Btn size="sm" variant="danger" onClick={() => setRemoving(true)}>
                   Remove camera
                 </Btn>
               </div>
               {writeError && <Note>{writeError}</Note>}
-              {probe && (
-                <Note>
-                  {probe.ok ? 'The camera answered. ' : 'The camera did not answer. '}
-                  {probe.detail}
-                  {probe.width && probe.height ? ` (${probe.width}×${probe.height})` : ''}
-                </Note>
-              )}
             </CardBody>
           </Card>
 

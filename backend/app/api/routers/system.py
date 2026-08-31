@@ -830,7 +830,9 @@ def unusable_address_detail(kind: str, address: str, exc: Exception) -> str:
     Password in the app and type the address on its own"* about a CCTV URL whose only fault
     was the dropdown beside it. Reachable from the browser, too — the kind selector on the
     camera page writes `kind` without re-probing, so a camera can be stored as a phone with
-    an RTSP URL and **Check this camera now** is the next thing anybody presses.
+    an RTSP URL and a probe of it is the next thing anybody does. (Until 2026-08-31 that
+    probe had a `Check this camera now` button in front of it; the button was removed at the
+    owner's request and the endpoint below is unchanged.)
 
     `wrong_kind_advice` first, for the same reason `failure_detail` consults it first:
     `str(exc)` is a sentence about the address, and the address is not what is wrong when

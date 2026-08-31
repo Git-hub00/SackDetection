@@ -642,9 +642,6 @@ describe('the screen itself', () => {
         /This camera is not sending a picture, so there is nothing to draw the line on yet/,
       ),
     ).toBeInTheDocument()
-    expect(
-      screen.getByText(/a line drawn from memory is stored and then believed/),
-    ).toBeInTheDocument()
     // No picture, so nothing to arm or save.
     expect(screen.queryByRole('button', { name: /Draw the counting line/ })).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: /Save the counting line/ })).not.toBeInTheDocument()

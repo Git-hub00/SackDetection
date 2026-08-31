@@ -113,7 +113,7 @@ nothing else.
 |---|---|---|---|---|---|
 | 1.3a | `POST /api/cameras` · stream will not open | Add a camera on an unreachable address. **Measured** in `test_camera_sources.py`. | 422, `detail.detail` = the fix named first, then every candidate URL tried and how each failed. Rendered verbatim by `SetupDialogs`. | **PASS** | — |
 | 1.3b | `POST /api/cameras` · address is not a URL | `rtsp://` with no host | 422 naming which part is missing | **PASS** | — |
-| 1.3c | `POST /api/cameras/{id}/test` | Press *Check this camera now* | 200 `ok:false` with the server's sentence and the candidates, rendered verbatim | **PASS** | — |
+| 1.3c | `POST /api/cameras/{id}/test` | Call the endpoint (the *Check this camera now* button that used to call it was removed on 2026-08-31) | 200 `ok:false` with the server's sentence and the candidates, rendered verbatim | **PASS** | — |
 | 1.3d | `POST /api/cameras` · point does not exist | **Measured** | 422 `"area_id does not exist"` | **PARTIAL** — names the field, not what to do; unreachable from the UI, which only offers points that exist | P4 |
 | 1.3e | `POST /api/cameras/{id}/calibration` · zone too small | **Measured** in `test_delete_area.py` / `test_api.py` | *"the loading zone covers 812 px² of a 1920x1080 frame — too small to contain a sack, so the camera would count nothing"* | **PASS** — a model row for the whole document | — |
 | 1.3f | Camera detector chosen that is not installed | Set `detect_model` to a typo | 422 from `UnknownDetector` naming the installed detectors | **PASS** | — |

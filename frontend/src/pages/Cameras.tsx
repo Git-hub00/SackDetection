@@ -68,9 +68,6 @@ export function Cameras() {
       <div className="page-head">
         <div>
           <h1 className="page-title">Cameras</h1>
-          <div className="page-sub">
-            Click a camera to open it, choose what to count, and start a load
-          </div>
         </div>
         <div className="page-actions">
           <Btn variant="primary" onClick={() => setAdding(true)}>

@@ -13,6 +13,13 @@
  *   `Offline` and `No picture` for a phone nobody had pressed start on, a service that was
  *   not running, a camera being analysed too slowly to count, and a camera that had been
  *   knocked out of position.
+ *
+ *   **2026-08-31, by the owner's explicit instruction:** those sentences were taken OFF the
+ *   cameras grid tile and off the camera's own page — the owner asked for both screens to
+ *   carry the name, the loading point and the Offline/Live mark only. `CameraBanners` and the
+ *   tests directly below still hold its wording, but nothing mounts it, so a camera's
+ *   diagnosis currently reaches no screen. That is a deliberate product decision, NOT the
+ *   SAC-81 defect returning; if the diagnosis is wanted back, give it one home and re-pin it.
  * * **The count-sacks toggle.** Its failure wrote into a state whose only renderer sits in a
  *   card that is not mounted while a load is running, and it did not toast either. The
  *   button appeared to do nothing.
@@ -33,7 +40,6 @@ import {
   type CameraKind,
 } from '../api/client'
 import { CameraBanners } from '../components/CameraBanners'
-import { CameraTile } from '../components/CameraTile'
 import { CameraDetail } from '../pages/CameraDetail'
 import { Dashboard } from '../pages/Dashboard'
 import { Loads } from '../pages/Loads'
@@ -50,16 +56,10 @@ import {
   Refuse,
 } from './harness'
 
-/** The five sentences the server can send about one camera, in its own words. */
-const OFFLINE = 'Camera Offline — Sack Count May Be Incomplete'
+/** Sentences the server can send about one camera, in its own words. Only the two the
+ *  surviving `CameraBanners` tests read are kept; the rest went with the mounting tests. */
 const WAITING = 'Waiting for the camera to start — no video yet'
-const NO_WORKER = 'No worker is processing this camera — nothing is being counted'
 const SLOW = 'Analysing at 2.1 fps — only 3 looks per sack, counts may be low (needs 5 fps)'
-const POOR_VIEW = 'Poor Camera View — Counting Accuracy May Be Affected'
-const A_FAULT =
-  'no detector weights found. Looked at: config model.active, the active row in ' +
-  'model_versions, and models/. Register one with training/register.py --activate. ' +
-  'This camera has stopped counting until that is fixed.'
 
 const sessionsRoute =
   (open: unknown[], finished: unknown[] = []) =>
@@ -92,83 +92,6 @@ describe('what the server says about a camera reaches the screen', () => {
     expect(container.textContent).toBe('')
   })
 
-  it('tells the grid tile a phone is waiting rather than leaving it at Offline', () => {
-    mount(
-      <CameraTile
-        camera={camera({ status: 'OFFLINE', banners: [WAITING] })}
-        pointName="Main gate"
-        load={undefined}
-        onOpen={() => {}}
-      />,
-    )
-    // The tile's badge still says Offline, which is true. What was missing is the sentence
-    // that says which kind of offline — and SAC-48 exists because "offline" here starts a
-    // hunt for a network fault on a phone somebody simply has not pressed start on.
-    expect(screen.getByText('Offline')).toBeInTheDocument()
-    expect(screen.getByText(WAITING)).toBeInTheDocument()
-  })
-
-  it('tells the grid tile a service is not running, which is not a cable', () => {
-    mount(
-      <CameraTile
-        camera={camera({ status: 'OFFLINE', banners: [OFFLINE, NO_WORKER] })}
-        pointName="Main gate"
-        load={undefined}
-        onOpen={() => {}}
-      />,
-    )
-    expect(screen.getByText(NO_WORKER)).toBeInTheDocument()
-  })
-
-  it('warns on the grid tile that a camera which looks live is counting low', () => {
-    // The worst of the five, because nothing else on the screen is wrong: the picture is
-    // live, the dot is green, the count is moving, and it is moving too slowly to be right.
-    mount(
-      <CameraTile
-        camera={camera({ status: 'OK', analysis_fps: 2.1, banners: [SLOW] })}
-        pointName="Main gate"
-        load={load({ status: 'ACTIVE', net_count: 40 })}
-        onOpen={() => {}}
-      />,
-    )
-    expect(screen.getByText(SLOW)).toBeInTheDocument()
-  })
-
-  it('warns on the grid tile that a camera sending a picture has been knocked', () => {
-    // POOR_VIEW is treated as connected, so this tile shows the picture and a green Live
-    // dot. Without the sentence a camera whose calibrated bed is now wrong looks healthy.
-    mount(
-      <CameraTile
-        camera={camera({ status: 'POOR_VIEW', banners: [POOR_VIEW] })}
-        pointName="Main gate"
-        load={undefined}
-        onOpen={() => {}}
-      />,
-    )
-    expect(screen.getByText(POOR_VIEW)).toBeInTheDocument()
-  })
-
-  it("puts the worker's own reason on the camera's page instead of No picture alone", async () => {
-    fakeApi({
-      '/api/cameras': [camera({ status: 'OFFLINE', banners: [A_FAULT] })],
-      '/api/sessions': sessionsRoute([]),
-    })
-    mount(<CameraDetail />, { route: '/cameras/1', path: '/cameras/:id' })
-    expect(await screen.findByText('No picture from this camera')).toBeInTheDocument()
-    // This is the sentence that was going to stderr as a traceback while the screen said
-    // the camera was offline, and it names a file on the server rather than the camera.
-    expect(screen.getByText(A_FAULT)).toBeInTheDocument()
-  })
-
-  it('shows a warning on the camera page even when the picture is fine', async () => {
-    fakeApi({
-      '/api/cameras': [camera({ status: 'OK', analysis_fps: 2.1, banners: [SLOW] })],
-      '/api/sessions': sessionsRoute([]),
-      '/api/areas/1/today': areaToday(),
-    })
-    mount(<CameraDetail />, { route: '/cameras/1', path: '/cameras/:id' })
-    expect(await screen.findByText(SLOW)).toBeInTheDocument()
-  })
 })
 
 describe('a setting that did not save says so', () => {
@@ -238,7 +161,12 @@ describe('a load that cannot be started says which of three things is wrong', ()
   it('says to check the camera when the one that counts is not sending', () => {
     const said = cannotStartHere([camera({ counts_sacks: true, status: 'OFFLINE' })], 1)
     expect(said).toMatch(/not sending/)
-    expect(said).toMatch(/Check this camera now/)
+    // Reworded 2026-08-31 with the removal of the button this used to name. The point of the
+    // assertion is unchanged and is the reason it is here: the sentence must send the operator
+    // SOMEWHERE. It named a control, that control was deleted, and a sentence pointing at a
+    // button that no longer exists is worse than one pointing nowhere — so it now names the
+    // screen instead, and this pins that it still names something.
+    expect(said).toMatch(/Open it to see what it says/)
   })
 
   it('says nothing when a load can be started', () => {

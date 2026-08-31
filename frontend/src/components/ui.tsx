@@ -8,6 +8,7 @@
  */
 
 import { useEffect, type ReactNode } from 'react'
+import { createPortal } from 'react-dom'
 
 export function Card({ children, className = '' }: { children: ReactNode; className?: string }) {
   return <div className={`card ${className}`.trim()}>{children}</div>
@@ -128,7 +129,7 @@ export function Pill({
 type BtnProps = {
   children: ReactNode
   onClick?: () => void
-  variant?: 'primary' | 'ghost' | 'stop'
+  variant?: 'primary' | 'ghost' | 'stop' | 'danger'
   size?: 'sm' | 'lg'
   block?: boolean
   disabled?: boolean
@@ -322,7 +323,12 @@ export function Modal({
     return () => document.removeEventListener('keydown', onKey)
   }, [onClose])
 
-  return (
+  /* Rendered into <body>, not where it is written. The "glass" skin puts a
+     `backdrop-filter` on `.topbar` and `.card`, and a backdrop-filter makes its element the
+     containing block for `position:fixed` descendants AND a new stacking context — so a
+     modal opened from the top bar was being sized to the top bar instead of the viewport,
+     and page cards painted over it. A portal takes it out of that context entirely. */
+  return createPortal(
     <div
       className="modal-back on"
       onClick={(e) => {
@@ -336,6 +342,7 @@ export function Modal({
         <div className="modal-body">{children}</div>
         <div className="modal-foot">{footer}</div>
       </div>
-    </div>
+    </div>,
+    document.body,
   )
 }

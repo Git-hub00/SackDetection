@@ -1587,20 +1587,29 @@ class TestTheCardAndTheTracerDoNotSayTheSameWords:
         # is narrower: notice when a sentence is added to or moved within the rendered page.
         # It is still exact because that is cheap and catches a silent drop. Per file, measured:
         #
-        #   CameraDetail.tsx   11   the counting-line toast, the page subtitle, the auto-start
+        #   CameraDetail.tsx    9   the counting-line toast, the page subtitle, the auto-start
         #                           note, the "+1" legend, the finish-button note, the
-        #                           not-connected refusals, the counts-here / second-view notes,
-        #                           and the single "no counting line yet" note. The old bed
-        #                           explainer and its five tracing-state notes went when the
-        #                           screen became line-only.
-        #   LoadDialogs.tsx     3   what starting and finishing a load will do
+        #                           not-connected refusals, and the Start button's hover
+        #                           reason. The old bed explainer and its five tracing-state
+        #                           notes went when the screen became line-only.
+        #   LoadDialogs.tsx     2   what starting and finishing a load will do
         #   SetupDialogs.tsx    1   naming a camera
         #   Caveats.tsx         1   sacks already on the truck when the load started
         #   TodayHere.tsx       1   no earlier days to compare with
         #
         # Everything past `CameraDetail` is in scope because it RENDERS on this page, within an
         # inch of the tracer, and a stutter does not care which file a sentence lives in.
-        assert len(cards) == 17, f"{len(cards)} prose runs, expected 17 — did one move or arrive?"
+        #
+        # **2026-08-31: 17 -> 14, by the owner's explicit instruction.** Four runs were DELETED,
+        # not moved: the camera page's counts-here / second-view notes and its "no counting line
+        # yet" note, and `LoadDialogs`' reconciled-count explanation. The owner asked for those
+        # sentences off the screen; the drop is deliberate. This gate compares whatever prose is
+        # left against the tracer, so it keeps doing its job at the lower number — a FURTHER
+        # unexplained fall is still the silent-drop this exactness is here to catch. Review
+        # then put ONE back as a `title` on the disabled Start button: the page no longer says
+        # in words why a load cannot be started on a camera that is not sending, and a greyed
+        # button with no reason anywhere was what the removal left. Hence 14, not 13.
+        assert len(cards) == 14, f"{len(cards)} prose runs, expected 14 — did one move or arrive?"
         assert len(tracer) == 16, (
             f"{len(tracer)} tracer sentences, expected 16. A new one is fine; update this number "
             "so the change is deliberate"

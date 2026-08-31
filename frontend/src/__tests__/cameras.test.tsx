@@ -84,7 +84,7 @@ describe('a camera tile says which of four things is happening', () => {
       <CameraTile camera={camera()} pointName="Main gate" load={undefined} onOpen={() => {}} />,
     )
     expect(screen.getByText('Waiting for a truck')).toBeInTheDocument()
-    expect(screen.getByText(/this camera counts the sacks here/)).toBeInTheDocument()
+    expect(screen.getByText('Main gate')).toBeInTheDocument()
     expect(view.container.querySelector('img')).toHaveAttribute('src', '/api/live/stream/1.mjpeg')
   })
 
@@ -111,9 +111,9 @@ describe('a camera tile says which of four things is happening', () => {
       />,
     )
     expect(screen.getByText('Watching')).toBeInTheDocument()
-    expect(
-      screen.getByText(/a second view of the same place — it does not count/),
-    ).toBeInTheDocument()
+    // The tile carries the loading point and the status only — the explanatory clause was
+    // removed at the owner's request, so "Watching" is what says this camera does not count.
+    expect(screen.getByText('Main gate')).toBeInTheDocument()
     // A camera that does not count must not display a count.
     expect(screen.queryByText('412')).toBeNull()
   })
@@ -129,7 +129,9 @@ describe('the cameras screen', () => {
     const { view } = mount(<Cameras />)
     await screen.findByText('Main gate — loading side')
     expect(view.container.querySelectorAll('.cam-tile')).toHaveLength(2)
-    expect(screen.getByText(/Rear yard ·/)).toBeInTheDocument()
+    // The tile prints the point name on its own now, and this camera shares that name,
+    // so 'Rear yard' legitimately appears more than once.
+    expect(screen.getAllByText('Rear yard').length).toBeGreaterThan(0)
   })
 
   it('says there are no cameras rather than showing an empty grid', async () => {
@@ -616,9 +618,6 @@ describe('one camera, with nothing being loaded', () => {
     mount(<CameraDetail />, { route: '/cameras/1', path: '/cameras/:id' })
     expect(await screen.findByText('No picture from this camera')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: /Start a load and count/ })).toBeDisabled()
-    expect(
-      screen.getByText('This camera is not connected, so a load cannot be started on it.'),
-    ).toBeInTheDocument()
   })
 
   it('shows today at this loading point, and says so when there is no average yet', async () => {
@@ -977,43 +976,6 @@ describe('what an open load says about its own coverage', () => {
   })
 })
 
-describe('checking a camera that will not answer', () => {
-  it('reports which addresses were tried, in the words the server used', async () => {
-    api = fakeApi({
-      '/api/cameras': [camera({ status: 'UNREACHABLE', kind: 'IPWEBCAM', stream_url: '192.168.1.44:8080' })],
-      '/api/sessions': sessionsRoute([]),
-      'POST /api/cameras/1/test': {
-        ok: false,
-        detail:
-          'Tried http://192.168.1.44:8080/video, http://192.168.1.44:8080/videofeed, rtsp://192.168.1.44:8080/h264_ulaw.sdp — none answered. Is "Start server" pressed in the app?',
-      },
-    })
-    mount(<CameraDetail />, { route: '/cameras/1', path: '/cameras/:id' })
-    await userEvent.click(await screen.findByRole('button', { name: 'Check this camera now' }))
-    // The detail is passed through, not summarised: "cannot reach the camera" with no detail
-    // is what wasted hours on this installation.
-    expect(await screen.findByText(/Tried http:\/\/192.168.1.44:8080\/video,/)).toBeInTheDocument()
-    expect(screen.getByText(/none answered/)).toBeInTheDocument()
-    expect(screen.getByText('Phone running the IP Webcam app')).toBeInTheDocument()
-  })
-
-  it('says the camera answered, with the size it is sending', async () => {
-    api = fakeApi({
-      '/api/sessions': sessionsRoute([]),
-      'POST /api/cameras/1/test': {
-        ok: true,
-        detail: 'http://192.168.1.44:8080/video answered',
-        width: 1280,
-        height: 720,
-      },
-    })
-    mount(<CameraDetail />, { route: '/cameras/1', path: '/cameras/:id' })
-    await userEvent.click(await screen.findByRole('button', { name: 'Check this camera now' }))
-    expect(await screen.findByText(/The camera answered\./)).toBeInTheDocument()
-    expect(screen.getByText(/1280×720/)).toBeInTheDocument()
-  })
-})
-
 describe('a phone is a camera like any other', () => {
   /**
    * An IP Webcam phone comes back with `analysis_fps: null` and `below_floor: true`, and both
@@ -1233,24 +1195,23 @@ describe('the counting line, and every camera in the bay', () => {
     mount(<CameraDetail />, { route: '/cameras/1', path: '/cameras/:id' })
   }
 
-  it('says what a camera with no line is counting against, before offering the tool', async () => {
-    // Not "counts nothing": with no line the camera falls back to the whole picture and still
-    // produces a total. The useful thing to say is what that total is taken against.
+  it('marks a camera with no line, and offers the tool', async () => {
+    // The explanatory note was removed at the owner's request, so the pill is what states
+    // which of the two states this camera is in.
     twoCameras(null, null)
     expect(await screen.findByText('The counting line')).toBeInTheDocument()
     expect(screen.getByText('no counting line')).toBeInTheDocument()
-    const note = screen.getByText(/This camera has no counting line yet/)
-    expect(note.textContent).toContain('every sack it sees')
-    expect(note.textContent).toContain('not only the ones put on the truck')
+    expect(screen.getByRole('button', { name: /Draw the counting line/ })).toBeInTheDocument()
   })
 
-  it('shows a saved line as set, and drops the no-line note', async () => {
-    // The state the operator's own question was about: once the line is saved the "no counting
-    // line" mark must go, on the pill and in the note.
+  it('shows a saved line as set', async () => {
+    // The state the operator's own question was about: once the line is saved, the pill says
+    // so. The second half of this test asserted that a "no counting line yet" note was gone;
+    // the note itself was removed on 2026-08-31, so that assertion held over an empty set and
+    // could never have failed. Deleted rather than left standing under a comment claiming it
+    // pinned something. The pill is the one place that says this now.
     twoCameras(calLine(LINE), calLine(LINE))
-    // Both the pill and this camera's own row in the sibling list say it, so there are two.
     expect((await screen.findAllByText('counting line set')).length).toBeGreaterThan(0)
-    expect(screen.queryByText(/This camera has no counting line yet/)).not.toBeInTheDocument()
   })
 
   it('says none of the forbidden words in either line state', async () => {
@@ -1286,25 +1247,6 @@ describe('the counting line, and every camera in the bay', () => {
     expect(
       screen.queryByRole('button', { name: /Draw the counting line/ }),
     ).not.toBeInTheDocument()
-  })
-
-  it('names every camera at this loading point and whether each has a line', async () => {
-    // Two cameras watch one truck from different angles, so one line cannot serve both. A
-    // second camera left without a line contributes nothing to the cross-check while every
-    // other screen shows it healthy — this list is the only place that says so.
-    twoCameras(calLine(LINE), null)
-    expect(await screen.findByText(/Cameras at Main gate/)).toBeInTheDocument()
-    const link = screen.getByRole('link', { name: /no counting line yet/ })
-    expect(link).toHaveAttribute('href', '/cameras/2')
-  })
-
-  it('does not link the camera being looked at to itself', async () => {
-    // A link back to the page you are on reads as "the fix is somewhere else", and it is not:
-    // the fix is the picture directly above the list.
-    twoCameras(null, calLine(LINE))
-    expect(await screen.findByText(/Cameras at Main gate/)).toBeInTheDocument()
-    expect(screen.getByText('no counting line yet')).toBeInTheDocument()
-    expect(screen.queryByRole('link', { name: /no counting line yet/ })).not.toBeInTheDocument()
   })
 
   it('sends the counting line and a whole-frame watched area, as fractions', async () => {
@@ -1612,13 +1554,6 @@ describe('the reconciled figure on the load page (SAC-117)', () => {
       ...over,
     })
 
-  it("shows the server's reconciled sentence on the panel the page renders", () => {
-    // The whole of F1 and F6 is in this sentence — the breakdown's arithmetic and the
-    // "taken off by one camera only" warning. Both were unreachable while it had no home.
-    render(<PerCameraBuildUp load={twoCameraLoad({ reconciled: rec })} />)
-    expect(screen.getByText(new RegExp(rec.note.slice(0, 30)))).toBeInTheDocument()
-  })
-
   it('says nothing about a reconciliation on a load that has none', () => {
     // A load one camera watched, an upload, anything before SAC-117: the panel must not
     // invent a combined figure or a sentence about one.
@@ -1828,9 +1763,11 @@ describe('how each camera counted, on a load two cameras watched (SAC-117)', () 
     expect(dropped.bars).not.toBeNull()
     expect(dropped.fault).toContain('offline during this load')
     expect(dropped.reason).toBeNull()
-
-    render(<PerCameraBuildUp load={load} />)
-    expect(screen.getByText(/offline during this load/)).toBeInTheDocument()
+    // And it REACHES the screen. Restored 2026-08-31: without this the assertions above test
+    // `buildUps` alone, so deleting the line that renders `row.fault` — which is exactly what
+    // this branch did once and review caught — passes every test in the file.
+    const { container } = render(<PerCameraBuildUp load={load} />)
+    expect(container.querySelector('.sub--fault')?.textContent).toContain('offline during this load')
   })
 
   it('does not print the fault twice when the camera has no chart either', () => {
@@ -1874,6 +1811,5 @@ describe('how each camera counted, on a load two cameras watched (SAC-117)', () 
     expect(container.querySelectorAll('.spark')).toHaveLength(2)
     expect(screen.getByText('Main gate — loading side')).toBeInTheDocument()
     expect(screen.getByText('Main gate — wide')).toBeInTheDocument()
-    expect(screen.getByText(/only this camera saw/)).toBeInTheDocument()
   })
 })

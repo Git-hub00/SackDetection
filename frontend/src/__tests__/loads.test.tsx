@@ -410,11 +410,12 @@ describe("one load's page", () => {
     // time span rather than as two totals side by side.
     expect(view.container.querySelectorAll('.spark').length).toBeGreaterThanOrEqual(2)
     expect(screen.getByText('5 apart')).toBeInTheDocument()
-    // Five of the six crossings were corroborated, so there IS an agreed part, and the
-    // footer names it — pinning the positive branch of the "agree on" wording, so a
-    // regression that always printed the "nothing was corroborated" clause would be caught.
-    expect(view.container.textContent).toContain('both cameras agree on')
-    expect(view.container.textContent).not.toContain('no crossing was corroborated by another camera')
+    // Retargeted 2026-08-31. This used to pin the positive branch of the "agree on" footer
+    // against the "nothing was corroborated" one; the owner had both clauses removed, so
+    // asserting the absence of either passed over an empty set and could not fail. What
+    // SURVIVES the removal is the shading and its one-line key, and that is what is pinned:
+    // coloured bars whose key stopped rendering is the readable regression left here.
+    expect(view.container.textContent).toContain('Highlighted bars include sacks only one camera saw.')
   })
 
   it('does not print a sacks-a-minute rate for a load two cameras watched', async () => {
@@ -691,11 +692,11 @@ describe('a load lists every camera attached to it, even one that counted nothin
     // cameras counted and the figure is reconciled across them.
     expect(screen.getByText('Sacks a minute')).toBeInTheDocument()
 
-    // The panel does not claim agreement it does not have: with the phone at zero, every sack
-    // was seen by one camera, so the footer says exactly that instead of "…both cameras agree
-    // on" a set that is empty.
-    expect(screen.getByText(/no crossing was corroborated by another camera/)).toBeInTheDocument()
-    expect(view.container.textContent).not.toContain('both cameras agree on')
+    // Retargeted 2026-08-31, same reason as above: the "both cameras agree on" clause was
+    // removed, so its absence is not a fact about this load. With the phone at zero every
+    // counted sack is solo, so the key must be there — and it must not claim an agreement.
+    expect(view.container.textContent).toContain('Highlighted bars include sacks only one camera saw.')
+    expect(view.container.textContent).not.toContain('agree')
   })
 
   it('invents no camera onto a load that has no per-camera evidence at all', async () => {

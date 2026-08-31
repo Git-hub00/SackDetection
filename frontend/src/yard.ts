@@ -110,8 +110,13 @@ export const cannotStartHere = (cameras: Camera[], areaId: number): string | nul
     return 'No camera is attached to this loading point yet. Add one in Settings.'
   if (countingCams(cameras, areaId).length === 0)
     return 'No camera here is set to count sacks. Open a camera and press “Count sacks on this camera”.'
+  // Names the screen to go to, not a control. It used to send the operator to a
+  // `Check this camera now` button, and on 2026-08-31 that button was removed at the
+  // owner's request — leaving the one instruction the product gives at the moment a truck
+  // is loading uncounted pointing at nothing, with the red `Remove camera` as the nearest
+  // thing to press. A sentence that names a control must be reworded when the control goes.
   if (!countingCams(cameras, areaId).some(isConnected))
-    return 'The camera that counts here is not sending. Open it and press “Check this camera now” to see why.'
+    return 'The camera that counts here is not sending. Open it to see what it says.'
   return null
 }
 

@@ -215,7 +215,11 @@ button,input,select{font-family:var(--font)}
 .shell{display:grid;grid-template-rows:46px 1fr;height:100%}
 .topbar{
   display:flex;align-items:center;gap:var(--s4);padding:0 var(--s4);
-  border-bottom:1px solid var(--border);background:var(--surface)
+  border-bottom:1px solid var(--border);background:var(--surface);
+  /* The theme popover hangs out of this bar. Cards carry a backdrop-filter under the
+     "glass" skin, which makes each one its own stacking context painted after the bar,
+     so without a stacking order here the popover disappears behind them. */
+  position:relative;z-index:500
 }
 .logo{display:inline-flex;align-items:center;gap:var(--s2);font-weight:var(--w-semi);color:var(--accent);font-size:var(--md)}
 .logo-mark{
@@ -253,7 +257,7 @@ button,input,select{font-family:var(--font)}
 }
 /* the colour list, hung off the third button */
 .pop{
-  position:absolute;top:40px;right:var(--s4);z-index:60;background:var(--surface);
+  position:absolute;top:40px;right:var(--s4);z-index:600;background:var(--surface);
   border:1px solid var(--border);border-radius:var(--r);box-shadow:var(--sh-lg);
   padding:var(--s2);min-width:206px
 }
@@ -358,6 +362,8 @@ button,input,select{font-family:var(--font)}
 .btn--ghost:hover:not(:disabled){background:var(--n100);color:var(--text)}
 .btn--block{width:100%}
 .btn--stop{background:#fff;border-color:var(--border-strong);color:var(--text)}
+.btn--danger{background:var(--danger-bg);border-color:var(--danger-edge);color:var(--danger)}
+.btn--danger:hover:not(:disabled){background:var(--danger-edge);border-color:var(--danger-edge);color:#fff}
 .chip{
   display:inline-flex;align-items:center;gap:var(--s1);padding:3px var(--s3);border-radius:999px;
   border:1px solid var(--border);background:var(--surface);color:var(--text-muted);
@@ -535,14 +541,17 @@ td.r,th.r{text-align:right}
 .crumb{display:flex;align-items:center;gap:var(--s2);font-size:var(--sm);color:var(--text-muted)}
 .crumb button{border:0;background:none;color:var(--accent);cursor:pointer;font-size:var(--sm);font-weight:var(--w-med);padding:0}
 .toast{
-  position:fixed;right:var(--s5);bottom:var(--s5);z-index:800;display:flex;align-items:center;gap:var(--s3);
+  /* Above `.modal-back` (1000): a toast raised while a dialog is still mounted must be
+     visible, and the portalled modal overlay would otherwise cover it. */
+  position:fixed;right:var(--s5);bottom:var(--s5);z-index:1100;display:flex;align-items:center;gap:var(--s3);
   padding:9px var(--s4);border-radius:var(--r);background:var(--toast-bg);color:var(--toast-fg);font-size:var(--sm);
   box-shadow:var(--sh-lg);opacity:0;transform:translateY(8px);transition:opacity .18s,transform .18s;pointer-events:none;max-width:340px
 }
 .toast.on{opacity:1;transform:translateY(0)}
 .modal-back{
-  position:fixed;inset:0;background:rgba(31,37,51,.45);z-index:600;display:none;
-  align-items:center;justify-content:center;padding:var(--s5)
+  position:fixed;inset:0;background:rgba(31,37,51,.45);z-index:1000;display:none;
+  align-items:center;justify-content:center;padding:var(--s5);
+  -webkit-backdrop-filter:blur(6px);backdrop-filter:blur(6px)
 }
 .modal-back.on{display:flex}
 .modal{background:var(--surface);border-radius:var(--r-lg);box-shadow:var(--sh-lg);width:100%;max-width:420px}

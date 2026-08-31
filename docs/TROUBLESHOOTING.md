@@ -27,6 +27,22 @@ sacks and some only watching. Nothing here assumes one camera.
 
 This document does not repeat those. It links.
 
+> **2026-08-31 — sentences the owner had taken off the screens.** On this date the owner
+> asked for the explanatory sentences to be removed from the cameras grid, the camera's own
+> page, the load detail and the correct-count box, and for the `Check this camera now`
+> button to go with them. This guide has been corrected where it quoted words that are no
+> longer printed. **Two things changed for you:**
+>
+> * a camera tile now carries only its name, its loading point and a `Live`/`Offline` tag —
+>   the server's per-camera diagnosis sentences reach no screen at all at present, so §3's
+>   "find your sentence" route has to be replaced by the health endpoint in §4.4, whose
+>   `banners` field carries the same server wording verbatim;
+> * the probe is still there, as `POST /api/cameras/<id>/test` (§4.4) — only the button that
+>   called it is gone.
+>
+> Everywhere below that sends you to a sentence on a tile or to that button, use those two
+> instead. The removals were a deliberate product decision, not a fault.
+
 ---
 
 ## Contents
@@ -80,19 +96,19 @@ minute before concluding it did not work.
 |---|---|
 | a moving picture | the worker is decoding this camera and publishing frames |
 | a **`Live`** tag with a dot, top-right of the picture | `frontend/src/components/CameraTile.tsx:54` |
-| the camera's name, then one pill: **`Counting`**, **`Waiting for a truck`**, or **`Watching`** | `CameraTile.tsx:70`, `:73`, `:67` |
-| `<loading point> · this camera counts the sacks here` | `CameraTile.tsx:80` |
-| `Counts: …` — what it is looking for | `CameraTile.tsx:84` |
-| **no sentences underneath** | this is the important one. See below |
+| the camera's name, then one pill: **`Counting`**, **`Waiting for a truck`**, or **`Watching`** | `CameraTile.tsx` |
+| the loading point it belongs to, on the line under the name | `CameraTile.tsx` |
+| **nothing else** | since 2026-08-31. See below |
 
-**A healthy tile carries no sentence under the `Counts:` line.** Every sentence that can
-appear there is a fault or a caveat. If there is nothing there, the server has nothing to
-report about this camera. If there is something there, read it — that is the diagnosis,
-and §3 is organised around them.
+**The tile no longer carries any sentence about the camera's health** (2026-08-31, at the
+owner's request). Before that date a fault or a caveat printed under the tile and §3 was
+organised around reading it. That route is closed: the server still works the diagnosis out
+and still sends it, but nothing on the grid prints it. **Read it from
+`curl -s http://localhost/api/health` instead (§4.4) — the `banners` field per camera is the
+same server wording, unchanged.**
 
 A camera that is a **second view** rather than a counting camera reads `Watching` and
-`a second view of the same place — it does not count` (`CameraTile.tsx:67`, `:81`). That
-is correct and healthy — it is not a broken camera.
+nothing more. That is correct and healthy — it is not a broken camera.
 
 A camera with **no picture** shows the words `No picture` and an `Offline` pill
 (`CameraTile.tsx:47`, `:63`). Never an empty black box: "no picture" and "nothing is
@@ -116,17 +132,20 @@ happening in the bay" must not look the same.
   the one screen you must not photograph, screen-share or paste. Filed as
   [SAC-96](https://sharpmindlabs.atlassian.net/browse/SAC-96);
 - three buttons: `Stop counting on this camera` / `Count sacks on this camera`,
-  **`Check this camera now`** (`CameraDetail.tsx:499`), and `Remove camera`.
+  and `Remove camera` (red). The `Check this camera now` button was removed on
+  2026-08-31; the probe behind it is still there as `POST /api/cameras/<id>/test`.
 
 Where there is no picture this page says `No picture from this camera`
 (`CameraDetail.tsx:223`) — the longer form of the tile's `No picture`. On its own that
 sentence is true and points nowhere, which is why the notes strip underneath it exists:
 **read what is under the words, not the words.**
 
-**`Check this camera now` is the single most useful control in the product.** It probes
-the camera *now* and prints what happened. On success: `The camera answered.` followed by
-the server's sentence and the frame size in brackets (`CameraDetail.tsx:508-510`). Press
-it before you believe anything else on this page.
+**Probing the camera *now* is the single most useful thing you can do**, and since
+2026-08-31 it is a request rather than a button: `POST /api/cameras/<id>/test`
+(`backend/app/api/routers/system.py`). It opens the camera at that moment and answers with
+whether it replied, the server's own sentence about it, and the frame size. Do that before
+you believe anything else on this page — everything else on the page is up to 30 seconds
+old (§1.1c), and the probe is the only thing that is now.
 
 ### 1.4 The Dashboard
 
@@ -292,7 +311,7 @@ either. Encryption settings that make a correct address fail are
 [`ops/first-camera.md`](../ops/first-camera.md) §3c.
 
 **The fix.** Correct the port in the address, or switch RTSP on, or untick the encryption
-setting. Then press `Check this camera now`.
+setting. Then probe it again with `POST /api/cameras/<id>/test`.
 
 ---
 
@@ -587,8 +606,8 @@ is a usable shape.
 
 - **`Counts: …` on the tile does not include sacks.** A camera set to watch only people and
   vehicles counts no sacks and is behaving correctly. Open the camera and tick Sacks.
-- **This camera is not a counting camera.** The tile says `Watching` and `a second view of
-  the same place — it does not count` (`CameraTile.tsx:67`, `:81`). Check Settings → *Where
+- **This camera is not a counting camera.** The tile says `Watching` and, since 2026-08-31,
+  nothing more. Check Settings → *Where
   the count is cross-checked*: a loading point reading `nothing counting` has no camera
   counting there, and `A load started here would count nothing.`
   (`frontend/src/pages/Settings.tsx:351`).
@@ -675,8 +694,8 @@ The stream has stopped arriving and nothing more specific is known.
 **What it can be:** power or cable; the camera has moved to a new address; a network change
 between the camera and the server.
 
-**How to tell them apart.** Open the camera and press **`Check this camera now`**
-(`CameraDetail.tsx:499`). The answer is the whole of §3.1 — it will say *nothing answered* /
+**How to tell them apart.** Probe the camera: **`POST /api/cameras/<id>/test`**
+(`backend/app/api/routers/system.py`). The answer is the whole of §3.1 — it will say *nothing answered* /
 *refused* / *something is listening and would not give up a picture*, each with its own fix.
 If it says the camera answered and the tile still says Offline, the fault is between the
 two: go to (b).
@@ -749,7 +768,7 @@ render path.
 | What was happening when Redis went down | What the counts do | What you see |
 |---|---|---|
 | **a load already open** | **counted, and durable.** The worker read this load's id from the *database* when it started (`AssignmentListener.current`, `camera_worker.py:554-584`) and still holds it. Counts go straight to Postgres and do not pass through Redis | the load's figure keeps climbing when you reload the page, and the pill beside it reads `Last count N ago` rather than a beating `Counting`. The live card still says `No picture — the count is still being kept`, and here that is **true**. Every camera tile says Offline anyway — that part is the liveness read, not the counting |
-| **a truck arrives, and the load starts automatically** | **not counted.** The session manager decides a load has started from camera observations, and those travel over Redis too — so no load is opened at all. Run: with Redis stopped, `session_manager_main` opened no session row in either of the two failure modes above | **the bay's row does not say `waiting for a truck`.** It says `The camera that counts here is not sending. Open it and press “Check this camera now” to see why.`, the pill beside it reads `Offline`, and `Start a load` is **greyed out** with that same sentence as its hover text. `waiting for a truck` is what the row says when Redis is **up** and no truck is there. So the sentence you actually get is §3.7's third row — and here it is about Redis, with a camera that is perfectly fine |
+| **a truck arrives, and the load starts automatically** | **not counted.** The session manager decides a load has started from camera observations, and those travel over Redis too — so no load is opened at all. Run: with Redis stopped, `session_manager_main` opened no session row in either of the two failure modes above | **the bay's row does not say `waiting for a truck`.** It says `The camera that counts here is not sending. Open it to see what it says.`, the pill beside it reads `Offline`, and `Start a load` is **greyed out** with that same sentence as its hover text. `waiting for a truck` is what the row says when Redis is **up** and no truck is there. So the sentence you actually get is §3.7's third row — and here it is about Redis, with a camera that is perfectly fine |
 | **a truck arrives and somebody presses `Start a load`** (reachable only as described under the table) | **not counted.** The load row is written to the database and reads ACTIVE — run through the real API with Redis stopped: `HTTP 201`, `status ACTIVE`, `loaded_count 0` — but the message telling the workers about it is lost, and `_announce_assignment` swallows the failure by design (`sessions.py:440-454`). Every sack is computed and discarded | the load appears and **stays at `0 sacks so far`** (`0 sacks on the truck` on the live card). This is the dangerous one: the screen shows a running load and a plausible-looking zero. The pill reads `No count yet` **while Redis is down** and something else entirely once it is back — see the two tells below |
 | **a load ends during the outage** | **nothing wrong is recorded.** The worker keeps the closed load's id, and the commit choke point refuses a finalised session (`refused`, `backend/app/services/events.py:210-246`). The counts are lost, not misfiled — and each one raises an alert row | the finished load keeps the figure it had. The alert rows are internal only (§5) |
 | **a load that started before and ends after** | **counted throughout** | nothing unusual once Redis is back |
@@ -988,10 +1007,11 @@ different fixes and often three different people.
 |---|---|
 | `No camera is attached to this loading point yet. Add one in Settings.` | add a camera to that loading point |
 | `No camera here is set to count sacks. Open a camera and press “Count sacks on this camera”.` | a camera is there and is only watching. Turn counting on |
-| `The camera that counts here is not sending. Open it and press “Check this camera now” to see why.` | §3.5 — **and read §3.5(b) before you touch the camera** |
+| `The camera that counts here is not sending. Open it to see what it says.` | §3.5 — **and read §3.5(b) before you touch the camera** |
 
-On a camera's own page the equivalent is `This camera is not connected, so a load cannot be
-started on it.` (`frontend/src/pages/CameraDetail.tsx:404`).
+On a camera's own page there is no equivalent sentence any more (2026-08-31): the page
+simply offers no way to start a load while the camera is not connected. Probe it
+(`POST /api/cameras/<id>/test`) to find out why.
 
 **The third sentence has a second cause, and the sentence cannot tell you which.** A Redis
 outage makes **every** camera read Offline while the cameras and their workers are perfectly
@@ -1135,8 +1155,8 @@ separate.
 
 | What moved | How it shows | How to confirm | The fix |
 |---|---|---|---|
-| **the camera's address** (its DHCP lease changed) | `Camera Offline`; `Check this camera now` says *nothing answered* | find the camera again by its hardware address (§3.8) and compare against the address shown on its page (`CameraDetail.tsx:423-428`) — **that field prints the password too, so read it, do not share it** (§1.3, [SAC-96](https://sharpmindlabs.atlassian.net/browse/SAC-96)) | correct the address, then **set a static address in the camera** so it cannot happen again |
-| **the camera's password** (rotated) | `Check this camera now` says *something is listening and would not give up a picture* | `ffprobe` the URL (§4.1) — a `401` names it | update the address with the new password, percent-encoded (§3.1c) |
+| **the camera's address** (its DHCP lease changed) | `Camera Offline`; the probe says *nothing answered* | find the camera again by its hardware address (§3.8) and compare against the address shown on its page (`CameraDetail.tsx:423-428`) — **that field prints the password too, so read it, do not share it** (§1.3, [SAC-96](https://sharpmindlabs.atlassian.net/browse/SAC-96)) | correct the address, then **set a static address in the camera** so it cannot happen again |
+| **the camera's password** (rotated) | the probe says *something is listening and would not give up a picture* | `ffprobe` the URL (§4.1) — a `401` names it | update the address with the new password, percent-encoded (§3.1c) |
 | **a service stopped** | every camera Offline, or `No worker is processing this camera` | §4.3 | start it |
 | **the configuration, or the images** | every screen says it could not be read | §3.5(c) | rebuild — or revert the config key, with the caveat below |
 | **the camera was knocked** | a picture, and `Poor Camera View — Counting Accuracy May Be Affected` | compare the picture with where it used to point | re-aim it **and re-trace the truck bed**. This is the case that quietly invalidates every count until the bed is redone |
@@ -1544,10 +1564,10 @@ question that otherwise gets asked back at you and costs another day.
 1. **The sentence off the screen, word for word.** Not "it says offline" — the whole
    sentence, including anything underneath it. The sentences are the diagnosis, and they are
    different from each other.
-2. **`Check this camera now`, on each camera that is failing.** `/cameras/<id>` →
-   `Check this camera now` (`frontend/src/pages/CameraDetail.tsx:499`). Copy the whole
-   answer, which begins `The camera answered.` or `The camera did not answer.`
-   (`CameraDetail.tsx:508`). This is the highest-value single item on the list.
+2. **A probe of each camera that is failing.** `POST /api/cameras/<id>/test` (§4.4). Copy
+   the whole reply, including whether the camera answered, the server's sentence and the
+   frame size. This is the highest-value single item on the list, and it is the one thing
+   here that reports the present moment rather than the last 30 seconds.
 3. **What the system says about itself:** `curl -s http://localhost/api/health` (§4.4).
    Include all of it — `db`, `redis`, `workers`, and every camera's `banners`.
 4. **Service status and logs:** `docker compose ps` and
@@ -1692,10 +1712,11 @@ step in §3.1, §3.5 or §3.10 was performed against real hardware. The failure 
 the real output of the real classifier, driven with each failure it can produce.
 
 **BLOCKED CAPABILITY: `POST /api/cameras/{id}/test` was never exercised against hardware.**
-`Check this camera now` is the highest-value control in the product (§6 item 2) and the only
-thing established about it here is that the button and its sentences exist in the source and
-that the classifier behind it produces them. What it prints for a real unreachable camera
-comes from running that classifier directly, not from pressing the button.
+The probe is the highest-value thing you can do in the product (§6 item 2) and the only
+thing established about it here is that the endpoint and its sentences exist in the source
+and that the classifier behind it produces them. What it reports for a real unreachable
+camera comes from running that classifier directly, not from calling the endpoint. Since
+2026-08-31 there is no button in front of it, which does not change what is unverified.
 
 **BLOCKED CAPABILITY: `ping`, `arp` and `ip` are not installed on this host.** None of the
 commands in §4.2 was run, and no output of any of them is quoted anywhere in this document.

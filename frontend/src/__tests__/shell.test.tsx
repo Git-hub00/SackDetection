@@ -221,9 +221,7 @@ describe('getting about', () => {
     await userEvent.click(await screen.findByText('Main gate — loading side'))
     expect(await screen.findByText('This camera')).toBeInTheDocument()
     await userEvent.click(screen.getByRole('button', { name: '← All cameras' }))
-    expect(
-      await screen.findByText('Click a camera to open it, choose what to count, and start a load'),
-    ).toBeInTheDocument()
+    expect(await screen.findByRole('button', { name: /Add a camera/ })).toBeInTheDocument()
   })
 
   it('says a screen does not exist rather than showing an empty one', async () => {

@@ -1185,10 +1185,16 @@ class TestEverySentenceTheGuideQuotesStillExists:
         ("App.tsx", "That screen does not exist."),
         (
             "yard.ts",
-            "The camera that counts here is not sending. Open it and press “Check this "
-            "camera now” to see why.",
+            # Reworded 2026-08-31 with the removal of the button it used to name.
+            "The camera that counts here is not sending. Open it to see what it says.",
         ),
-        ("pages/CameraDetail.tsx", "This camera is not connected, so a load cannot be started"),
+        # **2026-08-31: the camera page's not-connected refusal was pinned here and is gone.**
+        # The owner asked for that sentence off the screen; the page now simply offers no way
+        # to start a load on a camera that is not connected, so there is no wording left for
+        # the guide to agree with. Deliberately deleted rather than reworded: a pin against a
+        # sentence nothing prints passes only because both sides are empty. §1.3 of the guide
+        # now sends the operator to `POST /api/cameras/<id>/test` instead. If the refusal is
+        # ever given words again, pin it here again.
     )
 
     @pytest.mark.parametrize(("relative_path", "sentence"), FRONTEND_SENTENCES)
