@@ -877,16 +877,26 @@ class TestTheRecoveryTheGuideRecommendsIsTheOneThatWorks:
         )
 
     def test_a_worker_started_during_the_outage_never_picks_anything_up(self) -> None:
-        """Step 4's claim, and the reason a restart is unavoidable for exactly that worker.
+        """Step 4's claim about PUB/SUB, which still holds — but no longer means a restart.
 
         A real closed port, so the failure is a real `ConnectionError` out of `subscribe`.
+
+        **What changed on 1 September 2026 (SAC-92):** this worker's subscription is still
+        dead for ever, and `poll()` still returns nothing for ever — that is what the
+        assertions below pin, and the fix did not touch `__init__`. What it added is a
+        second path: `reconcile()` re-reads the open load from the DATABASE on a timer, so
+        the worker recovers within seconds without its subscription ever working. Step 4's
+        remedy is therefore obsolete even though step 4's diagnosis is still correct, and
+        `TestAMissedAssignmentSelfHealsFromTheDatabase` in test_camera_worker.py pins the
+        recovery.
         """
         from app.core.redisbus import make_redis
 
         listener = AssignmentListener(make_redis("redis://127.0.0.1:1/0"), self.AREA)
         assert listener._pubsub is None, (  # noqa: SLF001
-            "AssignmentListener has gained a retry path; if it now recovers on its own, "
-            "§3.5(b) step 4 no longer needs to recommend a restart for any case"
+            "the subscription itself must still be dead - SAC-92's recovery is the database "
+            "re-read in `reconcile`, NOT a pub/sub retry, and if __init__ has gained one then "
+            "§3.5(b) step 4's diagnosis (not just its remedy) needs rewriting too"
         )
         assert [listener.poll() for _ in range(5)] == [None] * 5
 
@@ -911,13 +921,19 @@ class TestTheRecoveryTheGuideRecommendsIsTheOneThatWorks:
             f"§3.5(b) step 2 must be framed as the thing not to reach for first:\n{step2}"
         )
 
-    def test_a_lost_assignment_is_never_re_published(self) -> None:
+    def test_a_lost_assignment_IS_re_offered_once_redis_returns(self) -> None:
         """§3.5(b)'s "no replay", in the manager rather than in Redis.
 
-        `_after` records the assignment as published before trying to publish it, and
-        `_publish` swallows the failure — so the transition that never went out is
-        remembered as sent and the early return keeps it from being offered again. This is
-        why waiting is not a recovery.
+        **FIXED 1 September 2026 (SAC-92); this test now pins the fix.** It used to assert
+        the defect: `_after` recorded the assignment as published *before* trying to
+        publish it, and `_publish` swallowed the failure, so a transition that never left
+        the process was remembered as sent and the early return kept it from being offered
+        again — which is why waiting was not a recovery.
+
+        `_published` is now written only when the publish succeeds, so the manager
+        re-offers the assignment on its next tick. What this asserts is therefore the
+        opposite of what it asserted before: nothing is cached while the publisher is
+        down, and the assignment goes out on the tick after it recovers.
         """
         sent: list[tuple[str, str]] = []
 
@@ -944,20 +960,37 @@ class TestTheRecoveryTheGuideRecommendsIsTheOneThatWorks:
         manager._coordinators[4] = Coordinator()  # type: ignore[assignment]  # noqa: SLF001
         opened = TickResult(session_id=99, status="ACTIVE", opened=True)
         manager._after(4, opened)  # noqa: SLF001
-        assert sent == []
+        assert sent == [], "the outage means nothing went out"
+        assert 4 not in manager._published, (  # noqa: SLF001
+            "an assignment that never left the process must NOT be cached as published — "
+            "the early return in _after keys off this cache, so caching it here is what "
+            "made the loss permanent and cost a whole load's counts (SAC-92)"
+        )
+
+        # Redis comes back, and no new lifecycle transition happens: the load simply
+        # continues. The only thing that can deliver the assignment now is the manager
+        # re-offering the one it failed to send.
+        publisher.down = False
+        manager._after(4, opened)  # noqa: SLF001
+        assert [channel for channel, _ in sent].count(ASSIGNMENT_CHANNEL) == 1, (
+            "the missed assignment must be re-offered on the next tick"
+        )
         assert manager._published[4] == Assignment(  # noqa: SLF001
             area_id=4,
             session_id=99,
             vehicle_label="T1",
             status="ACTIVE",
             primary_camera_id=None,
-        )
+        ), "and once delivered it is cached, so it is not re-sent for ever"
 
-        publisher.down = False
-        manager._after(4, TickResult(session_id=99, status="ACTIVE", opened=True))  # noqa: SLF001
-        assert sent == [], (
-            "the manager re-published a transition it had already recorded as sent — if this "
-            "is now the intended behaviour, §3.5(b) and SAC-92 both need rewriting"
+        # And the fix must not become "re-broadcast every tick", which is its own bug: an
+        # unchanged assignment re-sent continuously re-runs adoption and re-seeds counters
+        # on every worker. Once delivered, the cache suppresses it again.
+        before = len(sent)
+        for _ in range(3):
+            manager._after(4, TickResult(session_id=99, status="ACTIVE", opened=True))  # noqa: SLF001
+        assert len(sent) == before, (
+            "a delivered assignment must not be re-published on later ticks"
         )
 
 

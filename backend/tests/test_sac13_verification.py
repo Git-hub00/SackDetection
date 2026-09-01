@@ -905,6 +905,10 @@ class TestFix3Fs404IsReachedFromProduction:
                 value, self._value = self._value, None
                 return value
 
+            def reconcile(self, _factory: object, _now: float) -> int | None:
+                """SAC-92 seam; None because this test scripts pub/sub."""
+                return None
+
         class _CoverageThatRecords:
             def __init__(self) -> None:
                 self.followed: list[int] = []

@@ -1,0 +1,20 @@
+{
+ "train": {
+  "images": 21006,
+  "kept": 14404,
+  "dropped": 6602,
+  "label_boxes": 14403,
+  "model_detections": 10184,
+  "detections_with_no_label": 8436,
+  "dropped_pct": 31.4
+ },
+ "valid": {
+  "images": 2001,
+  "kept": 1346,
+  "dropped": 655,
+  "label_boxes": 1324,
+  "model_detections": 885,
+  "detections_with_no_label": 760,
+  "dropped_pct": 32.7
+ }
+}

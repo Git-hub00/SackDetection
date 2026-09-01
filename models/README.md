@@ -240,6 +240,120 @@ floor, and **no off-the-shelf model crosses it** — which is the same conclusio
 hand tally reached from the other direction. The file is kept with its `.eval.json` so the
 measurement is on the record; it must not be made active.
 
+### Fine-tuning the shipping model on 23k supplied images made it blind (1 September, SAC-128)
+
+The owner supplied a Roboflow export via Drive and asked for **the shipping model** — not a
+generic backbone — to be fine-tuned on it. That was done: base `m6405Ri.pt` (the same weights
+`sack-detector-cuval-v1.onnx` was imported from), 25 epochs, 640px. The trainer reports
+**mAP50 0.989, precision 0.949, recall 0.964** on its own test split. On this site's footage
+the result is **worse than the model it started from**.
+
+| | boxes per frame | frames seeing no sack | gaps > 1 frame | longest gap |
+|---|---|---|---|---|
+| `sack-detector-cuval-v1` | **2.11** | **0.3%** | 104 | 25 |
+| the fine-tune | **0.20** | **79.9%** | 37 | 19 |
+
+**Read that table carefully, because the obvious reading is wrong.** The fine-tune's gap
+counts are 64% *lower*, which looks like the exact improvement the work was commissioned to
+produce. It is not: there are fewer gaps because there are barely any tracks to have gaps in.
+**A dropout count is only meaningful beside a detection count** — that pairing is now the
+rule for judging any counting model in this repository.
+
+Two explanations were ruled out before the model was:
+
+* **Not the threshold.** 40 frames through raw ONNX with no pipeline, no `min_confidence` and
+  no `max_aspect`: v1's median best-score-per-frame is **0.760** and its *worst* frame still
+  scores 0.449; the fine-tune's median is **0.039**, and at conf > **0.05** it returns nothing
+  at all in **23 of 40 frames**. Nothing a sidecar can set recovers a model that emits no
+  candidate.
+* **Not the leaky metric alone.** The 0.989 *is* inflated — the export names frames
+  `frame0-HH-MM-SS-FF_jpg.rf.<hash>` with several augmentation copies per source frame and
+  splits randomly *by image*, so test frames are near-twins of train frames. But an inflated
+  score would predict a mediocre model, not a blind one. Something in the data actively
+  taught suppression.
+
+**What did:** the audit written to protect against exactly this dropped an image only when
+*the incumbent detector* found a confident box no label matched — so the incumbent's blind
+spots were inherited as ground truth. It removed 7,257 of 23,007 images (31.5%), and the
+14,404 surviving training images carry **14,403 label boxes — 1.0 per image**, in footage
+where a dozen sacks are visible at once. Every unlabelled sack that survived is a hard
+negative. Twenty-five epochs of that is a suppression lesson.
+
+The lesson generalises past this dataset: **an audit rule keyed on the incumbent model cannot
+find the labels the incumbent also misses.** A useful rule has to flag any plausible unlabelled
+region, and the split has to be **by clip, not by frame**.
+
+Unlike `sack-detector-roboflow-v1`, the weights are **not kept**. That file is a third-party
+reference worth 12 MB; this one is an 84 MB local regression, and keeping it in git would
+mainly serve to invite someone to try it. `sack-detector-cuval-v2.audit.json` (the kernel's
+own counts) and `sack-detector-cuval-v2.rejected.json` (the measurements above, the root cause
+and what to do instead) carry the record without the binary.
+
+### And the tool that should have replaced it only works on one of the four clips
+
+With the fine-tune rejected, `training/site_dataset.py` was the obvious next instrument — it
+is **detector-free** (temporal-median differencing), so unlike the audit above it cannot
+inherit the incumbent's blind spots, and it is the tool that produced `north-out-v1`. It was
+run on all four of the owner's clips.
+
+**On clip 1 it works.** 47 candidate tracks from 3,699 frames; all five proposal sheets
+reviewed by eye; **27 accepted, 20 rejected** — every rejection a box sitting on the fixed
+wooden railing or a worker's white head-cloth rather than a carried sack, which is the same
+confusion the 19 August hand tally had to resolve. Built: 495 train / 158 val / 123 test
+frames, 861 boxes, with 1,236 frames skipped for holding only rejected boxes.
+
+**Clip 1 still should not be trained on**, but the first version of this section gave the
+wrong reason and the correction matters. It said clip 1 carries the 8-sack hand tally. **It
+does not.** That tally was taken on a 23-minute 478×268 phone clip; clip 1 is 148 s at
+352×288 and clips 2–4 are 478×850 at 4.9/5.2/13.3 minutes. The tally clip is a **fifth
+video, not one of these four** — so *none of the four demo clips has a counted ground truth
+at all*, which is a wider gap than the original text admitted.
+
+The reason to hold clip 1 out is therefore narrower but still real: clip 1 is one of the four
+clips the detection-and-dropout comparison is measured on, so training on it and then quoting
+its own detection metrics is train-on-test — the same objection that voids the 0.989, applied
+to a different number.
+
+**What this costs:** the plan of "judge the next model against the tally instead of against
+mAP" cannot be run on these four clips. Judging a candidate here needs either the 23-minute
+tally clip or a fresh count on one of the four.
+
+**On clips 2 and 3 the heuristic does not work at all:**
+
+| | frames | candidate tracks | frames per track | median displacement ÷ own size |
+|---|---|---|---|---|
+| clip 1 | 3,699 @ 25 fps | 47 | **78.7** | **1.37** |
+| clip 2 | 8,876 @ 30 fps | 1,176 | **7.5** | **0.35** |
+| clip 3 | 9,350 @ 30 fps | 1,735 | **5.4** | **0.27** |
+
+A candidate every 5–8 frames instead of every 79, each moving 4–5× less relative to its own
+size. Those are fragments of a
+background the temporal median failed to model, not carrying events. A hypothesis worth
+testing next — **stated as a hypothesis because it was not tested** — is camera motion from a
+handheld phone breaking the background model, or a polarity mismatch (`--polarity dark`).
+
+**An automatic filter was tried against clip 1's 27/20 review as ground truth, and rejected.**
+The tool's own premise is that a sack *translates* while the background does not, so
+displacement ought to separate them. Raw pixels: best threshold ≥36.6 px, 8 errors of 47
+(precision 0.952, recall 0.741) — but pixels do not transfer across framings. Normalised by
+the sack's own size, threshold ≥3.0: **precision 1.000, recall 0.296** on clip 1. It **does
+not transfer**: the same threshold keeps 12 of 1,176 tracks on clip 2 and 3 of 1,735 on clip
+3. Written down so the next person does not re-derive it.
+
+**And clip 4 cannot be processed at all.** `propose` decodes the whole video into a list of
+frames and holds it in RAM; on the 193 MB clip 4 that reached 13.9 GB and was OOM-killed, with
+no error on stdout — it simply produced nothing. The fix is to stream frames for the
+temporal-median and box-extraction passes, or to subsample to the analysis fps before
+buffering; it is **not** done here, because it is a change to a shipping tool rather than
+something to slip in while measuring. Until it is, the assisted-label path is bounded to short
+clips, which is a second and independent reason it cannot supply a training set from these
+four videos.
+
+**Bottom line: no validated accuracy improvement is available from these four clips with the
+current tooling**, and `sack-detector-cuval-v1` stays configured. The blocker is dense labels
+on this site's footage — which needs the proposal heuristic diagnosed on clips 2–4 first, or a
+human annotation pass.
+
 ### What each file has actually been measured at
 
 | File | Role | Labels | Precision | Recall | Clears NFR-204 (0.97)? |

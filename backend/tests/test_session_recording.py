@@ -269,6 +269,13 @@ class _FakeAssignments:
     def poll(self) -> int | None:
         return self._script.pop(0) if self._script else None
 
+    def reconcile(self, _factory: object, _now: float) -> int | None:
+        """SAC-92's database re-read seam. None here: these tests script the pub/sub path,
+        and the durable row is defined to agree with it, so there is nothing to correct.
+        Implemented rather than left to `getattr` so that deleting `reconcile` from the
+        real listener breaks this suite instead of silently disconnecting the fix."""
+        return None
+
 
 class _NoCoverage:
     """`LoadCoverage`'s seam, stubbed. Coverage notes have their own suite
@@ -281,9 +288,17 @@ class _NoCoverage:
 
 def _fake_pipeline() -> SimpleNamespace:
     # FrameHandler reads `session_id` (and writes it), `calibration` and
-    # `uses_provisional_region`; nothing else on the transition path this test drives.
+    # `uses_provisional_region` on the transition path this test drives, and calls
+    # `seed_counters` when it adopts a load (SAC-92: a load recovered mid-life must not
+    # draw NET 0 over the evidence video). Recorded rather than ignored so a caller that
+    # stops seeding is visible here, and so this fake keeps the real pipeline's shape.
+    seeded: list[tuple[int, int]] = []
     return SimpleNamespace(
-        session_id=NO_SESSION, calibration=object(), uses_provisional_region=False
+        session_id=NO_SESSION,
+        calibration=object(),
+        uses_provisional_region=False,
+        seeded=seeded,
+        seed_counters=lambda *counts: seeded.append(tuple(counts)),
     )
 
 

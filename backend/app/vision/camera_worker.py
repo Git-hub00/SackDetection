@@ -223,6 +223,25 @@ def _seed_track_ids(pipeline, factory, session_id: int, camera_id: int) -> None:
         )
 
 
+def _seed_overlay_counters(pipeline, factory, session_id: int) -> None:  # noqa: ANN001
+    """Start the burned-in NET/IN/OUT figures from this load's durable counts.
+
+    `run()` does this for the load adopted at START-UP, for a reason it states: without it
+    a worker joining a load mid-life draws NET 0 over the video, and that video is the
+    evidence an operator shows at the gate. SAC-92's `reconcile` recovery joins a load
+    mid-life by definition, so it needs the same seeding.
+
+    Guarded exactly as `_seed_track_ids` above is, and for the same reason spelled out
+    there: this is a two-link attribute chain on the session-adoption path, and a pipeline
+    that composes differently must degrade to "the overlay starts at zero" rather than to
+    "this camera has stopped counting". The count itself never passes through here.
+    """
+    try:
+        pipeline.seed_counters(*_durable_counters(factory, session_id))
+    except Exception as exc:  # noqa: BLE001 - see the docstring: never stop a camera
+        log.warning("overlay_counter_seed_failed", session_id=session_id, error=str(exc))
+
+
 def _max_stored_track_id(factory, session_id: int, camera_id: int) -> int:  # noqa: ANN001
     """The highest track id this camera already stored on this load (SAC-95).
 
@@ -661,9 +680,28 @@ class AssignmentListener:
     kind of race that produces a count on the wrong session.
     """
 
-    def __init__(self, client, area_id: int | None) -> None:  # noqa: ANN001
+    #: How often `reconcile` may re-read the database, in seconds. SAC-92: this bounds
+    #: how long a worker can keep counting into nowhere after a missed assignment, so it
+    #: is the difference between losing seconds and losing a whole load. Not a config key
+    #: because it tunes a safety net's cadence, not anything about the plant; it is a
+    #: constructor argument so a test can drive it without waiting.
+    RECONCILE_EVERY_S = 5.0
+
+    def __init__(
+        self,
+        client,  # noqa: ANN001
+        area_id: int | None,
+        reconcile_every_s: float | None = None,
+    ) -> None:
         self._area_id = area_id
         self._pubsub = None
+        #: The id this listener last handed out, from `current` or `poll` or `reconcile`.
+        #: `reconcile` compares against it, so it must be kept current by all three.
+        self._last: int | None = None
+        self._reconcile_every_s = (
+            self.RECONCILE_EVERY_S if reconcile_every_s is None else reconcile_every_s
+        )
+        self._next_reconcile = 0.0
         if area_id is None:
             return
         try:
@@ -681,6 +719,33 @@ class AssignmentListener:
         counting nothing for the rest of that truck while its FSM advanced, spending
         those tracks forever. Supervisor restarts are routine, so this is the normal
         case rather than an edge one.
+        """
+        session_id = self._read_open_session(factory)
+        if session_id is None:
+            # Unknown means decline, which is safe HERE: this runs before the first frame
+            # and the caller adopts whatever comes back, so NO_SESSION means "commit
+            # nothing until told otherwise". `reconcile` must NOT collapse the two, and
+            # that is why the raw read below is separate — see its docstring.
+            session_id = NO_SESSION
+        # Set unconditionally, INCLUDING on a failed read. `_last` means "what this
+        # listener last handed out and the worker therefore holds", not "what the database
+        # last said". Returning before this assignment left `_last` at None after a failed
+        # start-up read, and `reconcile` then swallowed the first real session it saw.
+        self._last = session_id
+        return session_id
+
+    def _read_open_session(self, factory) -> int | None:  # noqa: ANN001
+        """The open session for this area, or **None if the row could not be read**.
+
+        The distinction is the whole point, and collapsing it caused a silent wrong count.
+        `NO_SESSION` is a FACT — the manager has no load open here. A failed query is the
+        ABSENCE of a fact. `current` may treat them alike because it runs once, before the
+        first frame, with nothing yet to lose. `reconcile` may not: it feeds the worker's
+        session-boundary handling, and a transient database error reported as `NO_SESSION`
+        is executed as "the load closed" — writing a coverage note, cutting the final
+        stills, finishing the video, archiving a load that is still running, and dropping
+        every subsequent commit to `shadow` for the rest of that truck. Which is SAC-92's
+        own symptom, re-created by this fix and reachable from one Postgres blip.
         """
         if self._area_id is None:
             return NO_SESSION
@@ -700,9 +765,9 @@ class AssignmentListener:
                     .order_by(SessionRow.started_at.desc())
                     .limit(1)
                 ).scalar_one_or_none()
-        except Exception as exc:  # noqa: BLE001 - unknown means decline, which is safe
+        except Exception as exc:  # noqa: BLE001 - the caller decides what no answer means
             log.error("assignment_read_failed", area_id=self._area_id, error=str(exc))
-            return NO_SESSION
+            return None
         return int(found) if found else NO_SESSION
 
     def poll(self) -> int | None:
@@ -725,7 +790,71 @@ class AssignmentListener:
                 newest = int(payload.get("session_id") or NO_SESSION)
         except Exception as exc:  # noqa: BLE001 - a bad frame must not stop counting
             log.warning("assignment_poll_failed", error=str(exc))
+        if newest is not None:
+            self._last = newest
         return newest
+
+    def reconcile(self, factory, now: float) -> int | None:  # noqa: ANN001
+        """The open session read from the DATABASE, if it disagrees with pub/sub. Else None.
+
+        **SAC-92: without this, one missed message cost a whole load.** `session:assign` is
+        the only thing that tells a running worker which load to commit against, it is
+        Redis pub/sub, and pub/sub has no replay. A load that OPENED while Redis was
+        unreachable never reached the worker, so `SessionGatedSink.session_id` stayed at
+        `NO_SESSION` and every commit for that entire load returned `shadow` — computed by
+        the FSM and thrown away. Nothing surfaced it: `shadow` is the status a non-primary
+        camera returns when declining *by design*, so it raises no alert, and the
+        "count not durable" overlay is suppressed while commits are disabled. The load read
+        ACTIVE on the dashboard at `0 sacks so far`, which is also what a truck that has
+        genuinely not been loaded yet reads.
+
+        `current()` already knew how to read the durable row, but it was called once, at
+        start-up. So restarting the worker process was the only recovery.
+
+        The database row is the truth and pub/sub is only the fast path. This re-reads that
+        truth on a timer and reports a disagreement through the same return contract as
+        `poll`, so the caller's transition handling is unchanged.
+
+        Rate-limited to `RECONCILE_EVERY_S`, because it is called from the frame loop and a
+        query per analysed frame would put the database on the counting path.
+        """
+        if self._area_id is None:
+            return None
+        if now < self._next_reconcile:
+            return None
+        self._next_reconcile = now + self._reconcile_every_s
+        session_id = self._read_open_session(factory)
+        if session_id is None:
+            # The read FAILED. That is no information, not a change, and reporting it as
+            # `NO_SESSION` would close a running load on the worker and strand it there --
+            # `_last` would still hold the real id, so the next healthy read would agree
+            # with itself and never correct anything. `_last` is deliberately left alone.
+            log.warning(
+                "assignment_reconcile_unreadable",
+                area_id=self._area_id,
+                holding=self._last,
+                detail="database unreadable; keeping the session the worker already holds",
+            )
+            return None
+        # A missing baseline means the start-up read failed, and the worker adopted
+        # NO_SESSION in that case -- so NO_SESSION, not None, is what it is holding. Using
+        # None here made the first correct discovery return nothing while still moving the
+        # baseline, so a worker that booted with the database down never found its load.
+        previous = self._last if self._last is not None else NO_SESSION
+        self._last = session_id
+        if session_id == previous:
+            return None
+        log.warning(
+            "assignment_reconciled_from_database",
+            area_id=self._area_id,
+            was=previous,
+            now=session_id,
+            detail=(
+                "a session:assign message never arrived - commits since the change went "
+                "to the wrong session or were declined"
+            ),
+        )
+        return session_id
 
 
 #: FS-601 message text per counting-uncertainty code. Written out rather than
@@ -1755,6 +1884,15 @@ class FrameHandler:
 
     def __call__(self, observation, image) -> None:  # noqa: ANN001
         assigned = self._assignments.poll()
+        if assigned is None:
+            # SAC-92. Pub/sub is the fast path; the database row is the truth. A missed
+            # `session:assign` used to be permanent, and cost every count of that load.
+            # Only consulted when pub/sub had nothing to say, so a live message always
+            # wins over a periodic re-read and the query stays off the hot path.
+            # MONOTONIC, not wall clock: a backward NTP step on a mill VM would push
+            # `_next_reconcile` minutes into the future and switch the safety net off
+            # for exactly as long as the step.
+            assigned = self._assignments.reconcile(self._factory, time.monotonic())
         if assigned is not None:
             previous = self._pipeline.session_id
             self._pipeline.session_id = assigned
@@ -1775,6 +1913,14 @@ class FrameHandler:
                 # replaced on this camera, or a catch-up replay. Seeding only at startup
                 # would leave exactly that case colliding.
                 _seed_track_ids(self._pipeline, self._factory, assigned, self._camera_id)
+                # SAC-92 review follow-up. `run()` seeds the OVERLAY counters for the load
+                # adopted at start-up, for a stated reason: without it a worker that joined
+                # a load mid-life drew NET 0 over the video, "and that video is the evidence
+                # an operator shows at the gate". A load recovered by `reconcile` is joined
+                # mid-life by definition, so it needs the same seeding — and until this line
+                # it did not get it, because the only other way to be handed a load
+                # mid-flight was an assignment for a load that had just opened at zero.
+                _seed_overlay_counters(self._pipeline, self._factory, assigned)
             if self._images is not None and assigned != previous:
                 # The transition IS the trigger. A session that closes writes its
                 # stills now, because the frames they are cut from are in memory and

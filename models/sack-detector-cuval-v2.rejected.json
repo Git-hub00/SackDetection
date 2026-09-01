@@ -1,0 +1,106 @@
+{
+  "verdict": "REJECTED - DO NOT SHIP. Regression, not an improvement.",
+  "date": "2026-09-01",
+  "jira": "SAC-128",
+  "what_was_trained": {
+    "base": "models/sack-detector-cuval-v1.onnx (m6405Ri.pt, YOLOv5m) - the model this project ships",
+    "epochs": 25,
+    "imgsz": 640,
+    "batch": 16,
+    "data": "Roboflow export from the owner's Drive folder, audited (see dataset_audit below)",
+    "kernel": "gowtham2701/sack-cuval-finetune"
+  },
+  "dataset_audit": {
+    "rule": "drop an image if the shipping detector finds a confident box (conf >= 0.50) that no label box matches (IoU < 0.30)",
+    "train": {
+      "images": 21006,
+      "kept": 14404,
+      "dropped": 6602,
+      "dropped_pct": 31.4
+    },
+    "valid": {
+      "images": 2001,
+      "kept": 1346,
+      "dropped": 655,
+      "dropped_pct": 32.7
+    },
+    "total_dropped": 7257,
+    "total_images": 23007,
+    "total_dropped_pct": 31.5
+  },
+  "why_the_headline_metric_lied": {
+    "test_split_map50": 0.989,
+    "test_split_precision": 0.949,
+    "test_split_recall": 0.964,
+    "explanation": "The export names frames 'frame0-HH-MM-SS-FF_jpg.rf.<hash>' with several augmentation copies per source frame, and splits randomly BY IMAGE. Test frames are therefore near-twins of train frames, so 0.989 measures memorisation. ANY FUTURE SPLIT MUST BE BY CLIP, NOT BY FRAME."
+  },
+  "what_the_real_measurement_showed": {
+    "clip": "sack detection demo video.mp4, 1850 analysed frames at 12fps",
+    "v1_boxes_per_frame": 2.11,
+    "v2_boxes_per_frame": 0.2,
+    "v1_frames_with_no_sack_pct": 0.3,
+    "v2_frames_with_no_sack_pct": 79.9,
+    "trap_to_avoid": "v2's gap counts LOOK better (37 gaps vs 104, longest 19 vs 25) purely because it detects almost nothing, so there are fewer tracks to have gaps. Gap count alone is NOT a valid ship criterion - it must be read beside boxes-per-frame and frames-with-no-sack."
+  },
+  "raw_onnx_confidence_probe": {
+    "method": "40 frames sampled across the clip, raw ONNX output, no pipeline, no threshold, no max_aspect - so the two models are compared on raw scores alone",
+    "v1_best_score_per_frame": {
+      "mean": 0.776,
+      "median": 0.76,
+      "min": 0.449
+    },
+    "v2_best_score_per_frame": {
+      "mean": 0.198,
+      "median": 0.039,
+      "min": 0.009
+    },
+    "v2_frames_with_nothing_above_conf_0.05": "23 of 40",
+    "v1_frames_with_nothing_above_conf_0.05": "0 of 40",
+    "conclusion": "NOT a threshold problem. v2 emits no candidate at all in most frames even at conf > 0.05. The fine-tune taught the model that sacks are background. No sidecar min_confidence recovers it."
+  },
+  "root_cause": "The audit rule was the wrong instrument. It only drops an image when the SHIPPING model finds an unlabelled sack - but the shipping model has limited recall, so most under-labelled frames survived it. The 14,404 surviving train images carry 14,403 label boxes: exactly 1.0 box per image, while a mill frame holds a dozen visible sacks. Every unlabelled sack in a surviving image is a hard negative, so 25 epochs of this data explicitly teaches suppression.",
+  "what_would_actually_work": [
+    "Label THIS SITE's footage - the sparsity, not the volume, is the blocker. 23k images averaging 1 box each cannot beat 1 clip labelled densely.",
+    "Split by clip, never by frame, so the metric stops measuring memorisation.",
+    "An audit that drops an image when ANY plausible sack region is unlabelled, not only ones the incumbent model is already confident about - the incumbent's blind spots are inherited as ground truth.",
+    "Before any of that: models/sack-detector-north-out-v1.onnx is already in this repository and measured BETTER than v1 on the owner's clip 1 (59 dropouts vs 104, longest 13 vs 26, and it recovers 131 upright boxes v1's max_aspect filter discards). Measuring that across all four clips costs no training at all."
+  ],
+  "artifact_disposition": "The 84MB best.onnx is NOT committed. It is a regression; shipping it or storing it in git would only invite someone to try it. The audit record and this rejection note are the deliverable.",
+  "then_what_was_tried_instead": {
+    "summary": "training/site_dataset.py - the repo's own detector-free assisted-labeller, the tool that produced sack-detector-north-out-v1 - was run on all four of the owner's clips. It is the right instrument (temporal-median differencing, so it cannot inherit the incumbent detector's blind spots) and it does NOT yield a usable training set from these four clips as configured.",
+    "clip1": {
+      "candidate_tracks": 47,
+      "reviewed": "all 5 proposal sheets reviewed by eye",
+      "accepted": 27,
+      "rejected": 20,
+      "why_rejected": "the box sat on the fixed wooden railing or a worker's white head-cloth, not a carried sack - the same confusion the 19 August hand tally (SAC-62/63) had to resolve by eye",
+      "dataset_built": {
+        "train": 495,
+        "val": 158,
+        "test": 123,
+        "boxes": 861,
+        "frames_skipped_holding_only_rejected_boxes": 1236
+      }
+    },
+    "why_clip1_alone_cannot_be_trained_on": "CORRECTED. An earlier version of this record said clip 1 carries the 8-sack hand tally. It does NOT: that tally was taken on a 23-minute 478x268 phone clip, while clip 1 is 148s at 352x288 and clips 2-4 are 478x850 at 4.9/5.2/13.3 min. The tally clip is a fifth video, not one of these four - so NONE of the four demo clips has a counted ground truth. The reason to hold clip 1 out is narrower but still real: it is one of the four clips the detection and dropout comparison is measured on, so training on it and quoting its own metrics is train-on-test.",
+    "why_clips_2_3_4_did_not_work": {
+      "measurement": "clip1 47 tracks from 3699 frames, median normalised displacement 1.37. clip2 1176 tracks, median 0.35. clip3 1735 tracks, median 0.27.",
+      "reading": "The proposal heuristic behaves completely differently on clips 2 and 3: 25-37x more tracks, each with 4-5x less motion relative to its own size. Those are fragments of a background the temporal median failed to model, not carrying events. Reviewing 1176-1735 tracks by eye is a human-scale annotation task, and the review quality is what decides whether the fine-tune works - a rushed review reproduces exactly the suppression failure diagnosed above.",
+      "likely_cause_NOT_yet_verified": "camera motion (handheld phone) breaking the temporal-median background, or a polarity mismatch (--polarity dark). Stated as a hypothesis because it was not tested."
+    },
+    "automated_filter_tried_and_rejected": {
+      "idea": "the tool's own premise is that a sack TRANSLATES while the background does not, so displacement should separate real tracks from railing fragments - and clip 1's 47 hand-reviewed tracks are ground truth to validate it against.",
+      "raw_displacement_px": "best in-sample threshold >=36.6 gives 8 errors of 47 (precision 0.952, recall 0.741) - but pixels do not transfer across framings.",
+      "scale_invariant_displacement_over_own_size": "at a round threshold of 3.0: precision 1.000, recall 0.296 on clip 1 (8 of 27 tracks kept).",
+      "why_rejected": "IT DOES NOT TRANSFER. The same threshold keeps 12 of 1176 tracks on clip 2 (1.0%) and 3 of 1735 on clip 3 (0.2%) - far too few to train on. Precision 1.000 was also measured on only 8 samples, which is a weak estimate. Recorded so the next person does not spend the time re-deriving it."
+    },
+    "honest_bottom_line": "No validated accuracy improvement is deliverable from these four clips with the current tooling. sack-detector-cuval-v1 remains the best available model and stays configured. The blocker is dense labels on this site's footage, and producing them needs either a working proposal heuristic on clips 2-4 (diagnose the temporal-median failure first) or a human annotation pass.",
+    "clip4_could_not_be_processed_at_all": {
+      "symptom": "training/site_dataset.py propose produced no proposals.json, no review sheets and no error on stdout",
+      "cause": "OOM-killed. dmesg: 'Memory cgroup out of memory: Killed process (python3) total-vm:14653184kB, anon-rss:13899452kB'. propose() decodes the whole video into a list of frames and holds it in RAM; clip 4 is 193 MB and does not fit in 16 GB.",
+      "fix_not_implemented_here": "stream frames for the temporal-median pass and for the box-extraction pass instead of holding them, or subsample to the analysis fps before buffering. Left as a change to a shipping tool rather than made in passing.",
+      "consequence": "the assisted-label path is bounded to short clips until that is fixed - which is a second, independent reason it cannot supply a training set from the owner's four videos today."
+    },
+    "no_ground_truth_on_these_four_clips": "Consequence of the correction above, and the largest single gap in this work: a candidate model cannot be judged against a count on any of the owner's four clips, because no count exists for them. Detection rate and dropout length are proxies, and the 19 August record is explicit that where a proxy and a count disagree, the count wins. Closing this needs either the 23-minute tally clip or a fresh hand count on one of the four."
+  }
+}

@@ -1,0 +1,8 @@
+{
+  "video": "sack detection demo video 3.mp4",
+  "frames": 9350,
+  "fps": 30.031,
+  "polarity": "light",
+  "candidate_tracks": 1735,
+  "frames_per_candidate_track": 5.4
+}

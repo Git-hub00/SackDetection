@@ -1529,6 +1529,15 @@ fsm.exit_continuity_iou
   Extra inputs are not permitted [type=extra_forbidden, input_value=0.01, input_type=float]
 ```
 
+**Since 1 September 2026 (SAC-97) a current build prints
+`config has keys this build does not know (...)` as its first line instead**, followed by the
+three possibilities and the action each needs; the block above is what an older build prints,
+which is the build you will be looking at when this happens. And an unknown-key error
+(pydantic's `extra_forbidden`) is **not** on its own proof the image is the stale half — a key
+removed by an upgrade gives the identical error with the *config* stale, and there deleting it
+is the fix. Check the named keys against the config that ships with the build you
+mean to run.
+
 **A stale image against a fresh config.** `config/` is bind-mounted read-only and live,
 so it updates the moment you `git pull`; the code that validates it is baked into the
 image and does not. Pull new config keys, skip the rebuild, and the running api rejects

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import tempfile
 from pathlib import Path
+from typing import Any
 
 import pytest
 import yaml
@@ -241,3 +243,143 @@ def test_health_quality_thresholds_are_required_keys(tmp_path: Path) -> None:
     path.write_text(yaml.safe_dump(raw), encoding="utf-8")
     with pytest.raises(SettingsError, match="scene_change_max"):
         load_settings(path)
+
+
+class TestAConfigCodeMismatchNamesBothDirections:
+    """SAC-97: `config invalid` sent an operator to edit a file that was correct.
+
+    The pilot's `api` and `session-manager` crash-looped behind a healthy dashboard. The
+    only diagnostic was::
+
+        SettingsError: config invalid (/srv/config/config.yaml):
+        pipeline.max_sack_bed_width_frac   Extra inputs are not permitted
+        fsm.exit_continuity_iou            Extra inputs are not permitted
+
+    The file was not invalid — the image was four days stale and its model predated two
+    keys the shipped config carried. But the message named a file and a path, and the
+    action it invites would have deleted two keys the current code needs.
+
+    **The first fix for that was wrong the other way, and an independent review caught
+    it.** It read `extra_forbidden` as "the config is newer than the code" and told the
+    operator to REDEPLOY and DO NOT EDIT. `extra_forbidden` does not mean that. It fires
+    the same way for a key REMOVED by an upgrade — the ordinary direction, where the config
+    is the stale one and deleting the key is exactly right, and which this very file
+    already tests for `clips.store` (SAC-57). That operator was being told, in capitals,
+    not to do the one thing that fixes it.
+
+    So what is asserted here is that the message names **every** direction with the action
+    each needs, and issues no imperative it cannot justify.
+    """
+
+    @staticmethod
+    def _message(tmp_path: Path, mutate: Any) -> str:
+        data = _repo_config_dict()
+        mutate(data)
+        with pytest.raises(SettingsError) as caught:
+            load_settings(_write(tmp_path, data))
+        return str(caught.value)
+
+    @staticmethod
+    def _two_unknown_keys(data: dict) -> None:
+        """The shipped config as a build that does not know two of its keys sees it — the
+        incident's own shape. Keys no release declares, so the condition is reproduced
+        without depending on which keys this build happens to have."""
+        data["pipeline"]["max_sack_bed_width_frac_v2"] = 0.8
+        data["fsm"]["exit_continuity_iou_v2"] = 0.01
+
+    def test_the_keys_are_named_so_they_can_be_looked_up(self, tmp_path: Path) -> None:
+        message = self._message(tmp_path, self._two_unknown_keys)
+        assert "pipeline.max_sack_bed_width_frac_v2" in message
+        assert "fsm.exit_continuity_iou_v2" in message
+
+    def test_it_does_not_open_by_blaming_the_file(self, tmp_path: Path) -> None:
+        """The original defect: an operator acts on the first line."""
+        message = self._message(tmp_path, self._two_unknown_keys)
+        assert not message.startswith("config invalid")
+        assert "do not edit the file until you know which" in message.lower()
+
+    def test_BOTH_stale_directions_are_offered_with_their_own_remedy(
+        self, tmp_path: Path
+    ) -> None:
+        """The second defect. A message that names only "redeploy" is as wrong as one that
+        names only "edit the file" — it is just wrong for a different operator."""
+        message = self._message(tmp_path, self._two_unknown_keys)
+        assert "THE BUILD IS STALE" in message and "Redeploy" in message
+        assert "THE CONFIG IS STALE" in message and "Delete it" in message
+        # ...and the third possibility, which is neither.
+        assert "typo" in message
+
+    def test_a_removed_key_is_not_told_to_redeploy_and_keep_it(self, tmp_path: Path) -> None:
+        """The concrete case the review found: SAC-57 removed `clips`, so a config still
+        carrying it is the STALE one. The previous wording told this operator `config is
+        NEWER THAN THIS CODE`, `DO NOT EDIT THE CONFIG FILE`, `the fix is to REDEPLOY` —
+        every clause false, and the imperative the opposite of the fix."""
+        message = self._message(tmp_path, lambda d: d.__setitem__("clips", {"store": True}))
+        assert "clips" in message
+        assert "DO NOT EDIT THE CONFIG FILE" not in message
+        assert "config is NEWER THAN THIS CODE" not in message
+        # Deleting the key must be present as a remedy, because here it is the right one.
+        assert "THE CONFIG IS STALE" in message and "Delete it" in message
+
+    def test_a_genuinely_bad_value_still_blames_the_file(self, tmp_path: Path) -> None:
+        """The other half of the distinction, unchanged: a real mistake in the file keeps
+        the original wording. Any error that is not an unknown key really is the file."""
+        message = self._message(tmp_path, lambda d: d["pipeline"].__setitem__("fps", "nope"))
+        assert message.startswith("config invalid")
+        assert "STALE" not in message
+        assert "Redeploy" not in message
+
+    def test_a_mismatch_AND_a_real_mistake_reports_both(self, tmp_path: Path) -> None:
+        """A stale build can coincide with a genuine error, and silence about either
+        restarts the whole investigation."""
+        def mutate(d: dict) -> None:
+            d["pipeline"]["fps"] = "nope"
+            d["fsm"]["exit_continuity_iou_v2"] = 0.01
+        message = self._message(tmp_path, mutate)
+        assert message.startswith("config invalid")
+        assert "fsm.exit_continuity_iou_v2" in message
+        assert "THE BUILD IS STALE" in message and "THE CONFIG IS STALE" in message
+
+    def test_the_mixed_message_warns_that_a_RENAME_reports_as_two_errors(
+        self, tmp_path: Path
+    ) -> None:
+        """A renamed key raises `missing` for the old name and `extra_forbidden` for the
+        new one — both from the same staleness. The earlier wording asserted the remaining
+        errors were "genuine problems with the file", which is wrong in exactly the
+        scenario SAC-97 describes."""
+        def mutate(d: dict) -> None:
+            d["fsm"]["renamed_key_v2"] = 0.5
+            del d["pipeline"]["fps"]  # a required key gone: reports as `missing`
+        message = self._message(tmp_path, mutate)
+        assert "rename" in message.lower()
+
+    def test_the_message_reads_correctly_for_ONE_key_and_for_MANY(self) -> None:
+        """A defect the first fix shipped and substring assertions could not see.
+
+        The message used to splice a plural noun into singular verbs, so the multi-key case
+        rendered as "these keys belongs to a NEWER release", "was REMOVED", "Delete it",
+        "the setting it controlled". Multi-key is the shape of the SAC-97 incident ITSELF
+        (two keys), so the broken form was the one an operator would actually meet -- and
+        every assertion in this class passed, because they check for substrings that sit
+        either side of the agreement.
+
+        Phrasing the bullets per key removes the agreement problem instead of hiding it, so
+        this asserts the ungrammatical pairs are absent for BOTH counts rather than pinning
+        one wording.
+        """
+        broken = ("these keys belongs", "these keys was", "these keys is",
+                  "this keys", "these key ")
+        for mutate in (
+            lambda d: d["fsm"].__setitem__("only_one_v2", 0.1),
+            self._two_unknown_keys,
+        ):
+            message = self._message(Path(tempfile.mkdtemp()), mutate)
+            for phrase in broken:
+                assert phrase not in message, f"ungrammatical: {phrase!r} in\n{message}"
+            # And the substance still has to be there for both counts.
+            assert "THE BUILD IS STALE" in message
+            assert "THE CONFIG IS STALE" in message
+
+    def test_the_shipped_config_still_loads(self) -> None:
+        """Guard against a fix that makes every load noisy."""
+        assert isinstance(load_settings(REPO_CONFIG), Settings)

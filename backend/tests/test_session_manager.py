@@ -364,3 +364,99 @@ class TestLoop:
     def test_the_coordinator_is_reused_per_area(self, manager: Any) -> None:
         instance, _, _ = manager
         assert instance.coordinator(5) is instance.coordinator(5)
+
+
+class TestAMissedAssignmentIsReOfferedNotLost:
+    """SAC-92: one failed publish cost every count of a whole load.
+
+    `session:assign` is the only thing that tells a running camera worker which load to
+    commit against, it is Redis pub/sub, and pub/sub has no replay. The manager recorded
+    the assignment in `_published` BEFORE attempting to send it, and `_publish` swallows
+    its failure — so a transition that never left the process was cached as delivered.
+    Because `_after` returns early on an unchanged assignment, it was then never
+    re-offered: not on the next tick, and not when Redis came back.
+
+    Downstream, `SessionGatedSink.session_id` stayed at `NO_SESSION` and every commit for
+    that load returned `shadow` — computed by the FSM and thrown away. `shadow` is the
+    status a non-primary camera returns when declining *by design*, so it raises no alert,
+    and the "count not durable" overlay is suppressed while commits are disabled. The load
+    read ACTIVE at `0 sacks so far`, which is exactly what an unloaded truck reads.
+
+    A wrong count for a whole load with nothing anywhere saying so.
+    """
+
+    class Flaky:
+        """A publisher that fails until told to work — a Redis outage that then ends."""
+
+        def __init__(self) -> None:
+            self.up = False
+            self.published: list[tuple[str, dict]] = []
+
+        def publish(self, channel: str, message: bytes | str) -> object:
+            if not self.up:
+                raise RuntimeError("redis down")
+            text = message if isinstance(message, str) else message.decode()
+            self.published.append((channel, json.loads(text)))
+            return None
+
+        def assigns(self) -> list[dict]:
+            return [p for name, p in self.published if name == ASSIGNMENT_CHANNEL]
+
+    def test_the_assignment_is_re_sent_once_redis_returns(self) -> None:
+        store = MemoryStore()
+        publisher = self.Flaky()
+        instance = SessionManager(
+            params=SessionParams(), store_factory=lambda _area: store, publisher=publisher
+        )
+
+        opened = instance.observe(1, report(ts=T0, vehicles=True, load=True))
+        assert opened.session_id is not None
+        assert publisher.assigns() == [], "the outage means nothing went out"
+
+        # Redis comes back. No new lifecycle transition happens — the load simply
+        # continues — so the ONLY thing that can deliver the assignment now is the
+        # manager re-offering the one it failed to send.
+        publisher.up = True
+        instance.observe(1, report(ts=T0 + 1.0, vehicles=True, load=True))
+
+        assigns = publisher.assigns()
+        assert assigns, "the missed assignment must be re-offered, not cached as sent"
+        assert assigns[-1]["session_id"] == opened.session_id
+        assert assigns[-1]["area_id"] == 1
+
+    def test_a_failed_publish_is_not_recorded_as_published(self) -> None:
+        """The precise defect, asserted on the cache itself: `_published` must not hold a
+        transition that never went out, because the early return keys off it."""
+        store = MemoryStore()
+        publisher = self.Flaky()
+        instance = SessionManager(
+            params=SessionParams(), store_factory=lambda _area: store, publisher=publisher
+        )
+        instance.observe(1, report(ts=T0, vehicles=True, load=True))
+        assert instance._published.get(1) is None
+
+    def test_a_delivered_assignment_is_still_only_sent_once(self) -> None:
+        """The guard against fixing this by simply re-broadcasting every tick. An
+        unchanged assignment re-sent on every tick is its own bug — the module docstring
+        names it."""
+        store = MemoryStore()
+        publisher = self.Flaky()
+        publisher.up = True
+        instance = SessionManager(
+            params=SessionParams(), store_factory=lambda _area: store, publisher=publisher
+        )
+        instance.observe(1, report(ts=T0, vehicles=True, load=True))
+        first = len(publisher.assigns())
+        assert first == 1
+        for step in range(1, 4):
+            instance.observe(1, report(ts=T0 + step, vehicles=True, load=True))
+        assert len(publisher.assigns()) == first, "an unchanged assignment must not repeat"
+
+    def test_no_publisher_configured_does_not_retry_for_ever(self) -> None:
+        """A build with no publisher publishes nothing by design, so there is nothing to
+        retry — it must still record the assignment or it would re-attempt every tick."""
+        store = MemoryStore()
+        instance = SessionManager(params=SessionParams(), store_factory=lambda _area: store)
+        opened = instance.observe(1, report(ts=T0, vehicles=True, load=True))
+        assert instance._published.get(1) is not None
+        assert instance._published[1].session_id == opened.session_id

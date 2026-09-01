@@ -217,6 +217,13 @@ class FakeAssignments:
         self.calls += 1
         return self._at.pop(self.calls - 1, None)
 
+    def reconcile(self, _factory: object, _now: float) -> int | None:
+        """SAC-92's database re-read seam. None here: these tests script the pub/sub path,
+        and the durable row is defined to agree with it, so there is nothing to correct.
+        Implemented rather than left to `getattr` so that deleting `reconcile` from the
+        real listener breaks this suite instead of silently disconnecting the fix."""
+        return None
+
 
 class LiveWorker:
     """One live camera worker: one pipeline, one result, many loads.

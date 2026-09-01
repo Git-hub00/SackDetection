@@ -216,8 +216,17 @@ class SessionManager:
         )
         if self._published.get(area_id) == assignment:
             return
-        self._published[area_id] = assignment
-        self._publish(
+        # SAC-92. Recorded as published ONLY IF THE PUBLISH SUCCEEDED. It used to be
+        # recorded first, and `_publish` swallows its failure, so an assignment that
+        # never left the process was cached as delivered — and because the check above
+        # returns early on an unchanged assignment, it was never re-offered. Not on the
+        # next tick, not when Redis came back. `session:assign` is the only thing that
+        # tells a camera worker which load to commit against and pub/sub has no replay,
+        # so one failed publish meant every commit for that whole load returned `shadow`:
+        # counted by the FSM, thrown away, and nothing on any screen saying so.
+        # Leaving it uncached costs a re-publish attempt per tick (once a second) while
+        # Redis is down, and buys automatic recovery the moment it returns.
+        delivered = self._publish(
             ASSIGNMENT_CHANNEL,
             {
                 "t": "assign",
@@ -228,6 +237,8 @@ class SessionManager:
                 "primary_camera_id": assignment.primary_camera_id,
             },
         )
+        if delivered:
+            self._published[area_id] = assignment
         if result.session_id is not None and (
             result.opened or result.completed or result.departing or result.reopened
         ):
@@ -251,10 +262,23 @@ class SessionManager:
                 reopened=result.reopened,
             )
 
-    def _publish(self, channel: str, payload: dict) -> None:
+    def _publish(self, channel: str, payload: dict) -> bool:
+        """Send one message. True if it went out, so a caller can retry.
+
+        SAC-92: this used to return None and its one caller cached the message as
+        delivered before calling it, which turned a transient Redis outage into a whole
+        load counted into nowhere. The failure is still swallowed — a publish failure
+        must not stop the tick, because the lifecycle decision itself is already durable
+        in Postgres — but it is no longer invisible to the caller.
+
+        No publisher configured is NOT a failure: publishing is a no-op by design in that
+        build, so there is nothing to retry and reporting False would re-attempt for ever.
+        """
         if self._publisher is None:
-            return
+            return True
         try:
             self._publisher.publish(channel, json.dumps(payload))
         except Exception as exc:  # noqa: BLE001 - the decision is already durable
             log.warning("publish_failed", channel=channel, error=str(exc))
+            return False
+        return True

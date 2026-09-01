@@ -757,6 +757,43 @@ that never hears about a load holds `NO_SESSION` and every count for that load i
 away, which the code calls a `shadow` commit
 (`backend/app/vision/camera_worker.py:294-304`).
 
+> **FIXED, 1 September 2026 ([SAC-92](https://sharpmindlabs.atlassian.net/browse/SAC-92)).**
+> Everything above and below is what the code did until this date and is left standing,
+> because it is the evidence the fix was aimed at and the measurements are still the record
+> of what an unfixed build does. **What changed:** a lost `session:assign` is no longer
+> permanent, so the row *"a truck arrives and somebody presses `Start a load`"* now recovers
+> on its own within seconds instead of losing the whole load.
+>
+> Two paths, and **which of them covers a given row differs** — the first draft of this
+> block said "two independent paths" for every row and a review showed that is not true:
+>
+> * the session manager records an assignment as published **only if the publish
+>   succeeded**, so it re-offers a missed one on its next tick — once a second — instead of
+>   caching a message that never left the process. This covers loads the **session manager**
+>   opens by itself;
+> * a camera worker **re-reads the open load from the database every few seconds**
+>   (`AssignmentListener.reconcile`), so it recovers even if the message never arrives at
+>   all — including the step-4 case below, where its subscription is dead for good.
+>
+> **The row below that matters most — somebody pressed `Start a load` — is covered by the
+> SECOND path only.** That announcement is published from the API request handler
+> (`_announce_assignment`, `backend/app/api/routers/sessions.py`), which is best-effort by
+> design and deliberately so: an operator pressing a button must not get a 500 because
+> Redis blinked, and there is no tick loop there to retry from. So for that row the
+> recovery is the worker's database re-read, and its window is the re-read interval.
+>
+> **What this changes about the advice below.** *Step 4 is obsolete.* Its diagnosis is still
+> correct — a worker started during the outage never receives another `session:assign`, for
+> ever — but that worker now picks the load up out of the database anyway, so **the restart
+> it demands is no longer needed for any case**. Step 3 remains the gentler move when you
+> want a clean record boundary, but neither step is protecting a count any more.
+>
+> **What is NOT fixed, and is unchanged above.** The row *"a truck arrives, and the load
+> starts automatically"* still counts nothing: the camera observations the session manager
+> decides from travel over Redis too, so no load is opened at all and there is nothing for a
+> worker to adopt. Nothing on screen says so, and the pill still inverts to `Counting` when
+> Redis returns. The recovery bounds the loss to seconds; it does not make a screen honest.
+
 **Every row below was run, both columns.** The counts column: a real Redis stopped and
 restarted under the shipped `SessionGatedSink`, `AssignmentListener`, `EventCommitter` and
 `SessionManager`, against a real migrated Postgres, plus a real
@@ -840,9 +877,12 @@ count.
    Do this first, because the figure is the only tell left now that the pill has flipped.
 
 2. **`docker compose restart camera-workers` loses counts. It is not the first thing to
-   reach for.** It does make a worker adopt a load it never heard about — a worker reads the
-   open load out of the database *at start-up* and never again (`camera_worker.py:1238`) —
-   and it costs this — pinned by a test in this repository, which runs the real pipeline, the
+   reach for.** It does make a worker adopt a load it never heard about — and
+   **since 1 September 2026 that is no longer the only way**: a worker re-reads the open
+   load from the database every few seconds on its own (`AssignmentListener.reconcile`),
+   so the sentence that used to be here, *"a worker reads the open load out of the database
+   at start-up and never again"*, is no longer true and was the reason this step looked
+   unavoidable. It costs this — pinned by a test in this repository, which runs the real pipeline, the
    real tracker, the real counting engine and the real committer against a real database, so
    it fails if the cost ever changes (§7):
 
@@ -888,7 +928,10 @@ count.
    Redis returns, before that reconnect completes, is still lost. If the new load also sits
    at zero, wait a few seconds and end-and-restart it once more before concluding anything.
 
-4. **A restart *is* required for one case: a worker that was started while Redis was down.**
+4. **~~A restart *is* required for one case: a worker that was started while Redis was down.~~
+   OBSOLETE since 1 September 2026 — see the SAC-92 note above. The diagnosis below is still
+   right and the tell is still worth knowing, but the worker now recovers from the database
+   on its own and does not need the restart.**
    `AssignmentListener.__init__` subscribes once and, on failure, gives up permanently
    (`camera_worker.py:546-552`) — measured: such a worker's `poll()` returns nothing for ever,
    even hours after Redis is healthy. Step 3 will not reach it. Tell them apart with
@@ -896,8 +939,9 @@ count.
    `camera_worker_started` timestamp inside the outage window is a worker that needs the
    restart.
 
-   When you do restart, do it **while no other bay is loading** if you possibly can, and then
-   **check for the loss** rather than assuming there was none:
+   **If you restart anyway** — and after the SAC-92 fix there is no case that requires it,
+   so this is now only for an unrelated reason — do it **while no other bay is loading** if
+   you possibly can, and then **check for the loss** rather than assuming there was none:
 
    ```
    docker compose logs --tail=200 camera-workers | grep "count not stored"
@@ -952,8 +996,26 @@ fsm.exit_continuity_iou
   Extra inputs are not permitted [type=extra_forbidden, ...]
 ```
 
+**Since 1 September 2026 ([SAC-97](https://sharpmindlabs.atlassian.net/browse/SAC-97)) the
+first line reads differently** — the wording above is what an older build prints, and it is
+kept because that is the build you are most likely to be looking at when this happens. A
+current build says:
+
+```
+config has keys this build does not know (/srv/config/config.yaml).
+Unknown to this build: pipeline.max_sack_bed_width_frac, fsm.exit_continuity_iou
+```
+
+…followed by the three possibilities and the action each needs. The old wording named a file
+and a path and nothing else, so the action it invited was editing that file — which in the
+case below would have deleted two keys the code needs.
+
 Both keys are valid in the current source. The **running images were older than the
-configuration file** — somebody updated the config and did not rebuild. If every camera is
+configuration file** — somebody updated the config and did not rebuild. **Note that an
+unknown-key error (pydantic's `extra_forbidden`) does not by itself mean the image is the
+stale one:** a key REMOVED by an upgrade produces the identical error with the config as the
+stale half, and then deleting it is right. The message now spells out both; check the list against the config
+that ships with the build you mean to run. If every camera is
 Offline *and* every screen says it could not be read, this is a strong candidate: §4.3, and
 [`docs/LOCAL-SETUP.md`](LOCAL-SETUP.md) §10 under `SettingsError: config invalid`.
 
@@ -1318,7 +1380,9 @@ not the first move.** That is §3.5(b): the remedy there is to finish the load a
 one, which a running worker picks up without a restart. A camera-worker restart is measured
 to lose counts on every load that *was* counting — 8 physical sacks recorded as 4, silently
 ([SAC-95](https://sharpmindlabs.atlassian.net/browse/SAC-95)) — so it belongs in the one case
-§3.5(b) step 4 names, with the check it gives, and not here
+§3.5(b) step 4 names, with the check it gives, and not here — noting that step 4's restart
+itself became obsolete on 1 September 2026 (SAC-92), so what survives there is the check, not
+the remedy
 ([SAC-92](https://sharpmindlabs.atlassian.net/browse/SAC-92)).
 
 ---
@@ -1509,7 +1573,14 @@ in [`docs/failure-messages.md`](failure-messages.md).
   truth for this load. §3.5(b) has the detail, both tells in both states, and the recovery;
   the defect is [SAC-92](https://sharpmindlabs.atlassian.net/browse/SAC-92). This is the most
   serious entry on this list: every other one is a number wrong by one, and this one is a
-  whole truck.
+  whole truck. **PARTLY FIXED, 1 September 2026 (SAC-92).** A lost `session:assign` now
+  recovers on its own within seconds — the manager re-offers one it failed to send, and a
+  worker re-reads the open load from the database — so a load that started during the outage
+  is no longer lost for its whole duration. What is NOT fixed is the row where the outage
+  stops the load being *opened* at all (the session manager's own observations travel over
+  the same bus), and none of the screen tells above changed: the pill still inverts to
+  `Counting`, and the live card still says the count is being kept. Read §3.5(b)'s FIXED
+  block before acting on this entry.
 - **Restarting the camera workers over an open load loses counts, silently.** A restarted
   worker adopts the load correctly and then re-issues track ids from 1, which the
   deduplication key reads as repeats. Measured: **8 physical sacks, `loaded_count` 4, zero

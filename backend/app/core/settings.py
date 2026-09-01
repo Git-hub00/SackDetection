@@ -335,6 +335,105 @@ def _required_env(name: str) -> str:
     return value
 
 
+#: Pydantic's error type for a key the model does not declare. It is the ONE validation
+#: failure that points at the code rather than at the file, so it gets its own branch
+#: below.
+_UNKNOWN_KEY = "extra_forbidden"
+
+
+def _unknown_keys(exc: ValidationError) -> list[str]:
+    """The dotted paths of keys the model does not know about."""
+    return [
+        ".".join(str(part) for part in err["loc"])
+        for err in exc.errors()
+        if err.get("type") == _UNKNOWN_KEY
+    ]
+
+
+def _validation_message(cfg_path: Path, exc: ValidationError) -> str:
+    """The text an operator acts on — which must not name the wrong thing to change.
+
+    **SAC-97: the old message sent operators to edit a file that was correct.** The pilot
+    ran a four-day-stale image whose settings model predated two keys the shipped config
+    carried, and every service crash-looped with `config invalid
+    (/srv/config/config.yaml)` and two `extra_forbidden` errors. The config was not
+    invalid. But the message named a file and a path, so the next step it invites is
+    editing that file — and deleting those keys to satisfy the old image would then break
+    the current code.
+
+    **And the first fix for that was wrong in the opposite direction, which an independent
+    review caught.** It read `extra_forbidden` as meaning "the config is newer than the
+    code" and told the operator, in capitals, to redeploy and not to edit the file.
+    `extra_forbidden` does not mean that. It fires identically for at least four
+    conditions, and they need opposite actions:
+
+    * a key from a NEWER release, read by a stale build — redeploy, do not edit;
+    * a key from an OLDER release that has since been REMOVED — the config is the stale
+      one and deleting the key is exactly right. This is the ordinary direction after an
+      upgrade, and this repository already has a test for a case of it
+      (`test_settings.py`: SAC-57 removed `clips`, and a config still setting `clips.store`
+      must not start silently);
+    * a typo, or a real key indented under the wrong section;
+    * a renamed key, which raises `missing` for the old name AND `extra_forbidden` for the
+      new one — both from the same staleness, so calling the `missing` half "a genuine
+      problem with the file" is also wrong.
+
+    Nothing available at this point distinguishes them: the loader can see that the config
+    and the model disagree, and cannot see which is older. So this states the observation,
+    names the possibilities with the action each one needs, and gives the one comparison
+    that settles it — rather than issuing an imperative it cannot justify. A message that
+    confidently says the wrong thing is the defect SAC-97 is about, in whichever direction
+    it points.
+
+    Any error that is NOT an unknown key really is the file's problem, and for those the
+    original wording was right and is kept.
+    """
+    unknown = _unknown_keys(exc)
+    if not unknown:
+        return f"config invalid ({cfg_path}):\n{exc}"
+
+    listed = ", ".join(unknown)
+    one = len(unknown) == 1
+    # Phrased PER KEY, not with a plural noun spliced into singular verbs. The first
+    # attempt substituted "these keys" into "... belongs to a NEWER release" and "Delete
+    # it", which rendered as "these keys belongs" and "Delete it" for the multi-key case --
+    # and multi-key is exactly the shape of the SAC-97 incident itself (two keys). A
+    # per-key subject reads correctly for one key and for many, so there is no agreement to
+    # get wrong.
+    mismatch = (
+        f"The config and this build DISAGREE about {'this key' if one else 'these keys'}. "
+        "Which one to change depends on which is older, and this message cannot tell -- so "
+        "do not edit the file until you know which. For each key listed above:\n"
+        "  * if it belongs to a NEWER release than this build -> THE BUILD IS STALE. "
+        "Redeploy. Deleting it from the file would silence this and then break the code "
+        "that expects it.\n"
+        "  * if it belonged to an OLDER release and was REMOVED -> THE CONFIG IS STALE. "
+        "Delete it, and check whether the setting it controlled still applies.\n"
+        "  * if it is in no release at all -> a typo, or a real key under the wrong "
+        "section. Fix the file.\n"
+        "To tell them apart, compare the list above against the config that ships with the "
+        "build you intend to run."
+    )
+    if len(unknown) == len(exc.errors()):
+        return (
+            f"config has {'a key' if one else 'keys'} this build does not know "
+            f"({cfg_path}).\n"
+            f"Unknown to this build: {listed}\n"
+            f"\n{mismatch}\n"
+            f"\n{exc}"
+        )
+    return (
+        f"config invalid ({cfg_path}):\n{exc}\n"
+        f"\nNOTE: {len(unknown)} of the errors above "
+        f"{'is a key' if one else 'are keys'} this build does not know ({listed}).\n"
+        f"{mismatch}\n"
+        "Treat the remaining errors separately — but note that a RENAMED key reports as "
+        "both a missing old name and an unknown new one, so if any name above looks like a "
+        "rename of another error's key, both halves are the same mismatch and not a "
+        "mistake in the file."
+    )
+
+
 def load_settings(path: str | os.PathLike[str] | None = None) -> Settings:
     """Load, validate, and env-resolve the configuration. Fails loudly."""
     if path is None:
@@ -352,7 +451,7 @@ def load_settings(path: str | os.PathLike[str] | None = None) -> Settings:
     try:
         file_cfg = FileConfig.model_validate(raw)
     except ValidationError as exc:
-        raise SettingsError(f"config invalid ({cfg_path}):\n{exc}") from exc
+        raise SettingsError(_validation_message(cfg_path, exc)) from exc
 
     return Settings(
         **{name: getattr(file_cfg, name) for name in FileConfig.model_fields},
