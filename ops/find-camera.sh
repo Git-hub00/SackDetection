@@ -29,8 +29,8 @@
 #     * MAC normalisation (0a-1b-2c-3d-4e-5f, 0a:1b:2c:3d:4e:5f, 0A1B2C3D4E5F all equal);
 #     * IPv4 validation (999.999.1.1 and 256.1.1.1 rejected, not just pattern-matched);
 #     * the table parser below, against captured real output of all three formats --
-#       `ip neigh` (Linux), `arp -an` (macOS, including its abbreviated `0:15:5d:...`
-#       octets and `(incomplete)` rows) and `arp -a` (Windows dashes). It found the right
+#       `ip neigh` (Linux), `arp -an` (macOS, including its abbreviated octets and
+#       `(incomplete)` rows) and `arp -a` (Windows dashes). It found the right
 #       address in each and returned empty rather than a wrong answer when absent;
 #     * `bash -n` and `shellcheck` clean.
 #
@@ -180,11 +180,11 @@ have() { command -v "$1" >/dev/null 2>&1; }
 # and Linux print colons, and people write down whichever they saw.
 #
 # ZERO-PADS EACH OCTET, and that is the part that matters. BSD `arp` -- so macOS -- drops
-# leading zeros per octet: a Hyper-V address prints as `0:15:5d:1:2:3`, not
-# `00:15:5d:01:02:03`. Stripping the separators and nothing else turns that into the eight
-# digits `0155d123`, which then never equals any real twelve-digit MAC. The old version did
+# leading zeros per octet: `00:00:5e:00:53:01` prints as `0:0:5e:0:53:1`. Stripping the
+# separators and nothing else turns that into the eight digits `005e0531`, which then never
+# equals any real twelve-digit MAC. The old version did
 # exactly that. In select mode it merely failed to match; the moment this script also LISTS
-# what it found, the same eight digits get printed back as `01:55:d1:23` -- a MAC that does
+# what it found, the same eight digits get printed back as `00:5e:05:31` -- a MAC that does
 # not exist, shown as fact. So each octet is padded before the digits are joined.
 #
 # A run of hex with no separators is passed through unchanged: that is the form people
@@ -610,10 +610,13 @@ OTHER_SUBNETS=""
 while IFS= read -r line; do
     [ -n "$line" ] || continue
     # GREEDY, then counted. `([0-9a-fA-F]{1,2}[:-]){5}[0-9a-fA-F]{1,2}` matches the first
-    # SIX octets of a longer link address, so an InfiniBand interface --
-    # `lladdr 80:00:00:48:fe:80:00:00:...:10:39` in `ip neigh` -- came out as
-    # `80:00:00:48:fe:80`, a hardware address that does not exist, printed as fact beside a
-    # real IP. `+` takes the whole run instead, and the octet count below rejects it.
+    # SIX octets of a longer link address, so an InfiniBand interface -- whose `ip neigh`
+    # lladdr is TWENTY octets -- came out as its first six, a hardware address that does
+    # not exist, printed as fact beside a real IP. `+` takes the whole run instead, and the
+    # octet count below rejects it. The captured twenty-octet address is in
+    # backend/tests/test_find_camera_twins.py, which is where a value that has to be
+    # reproduced belongs; a six-octet slice of it must not be quoted here, because a
+    # reader cannot tell a real hardware address in a comment from one in a default.
     line_macs="$(printf '%s' "$line" | grep -oE '([0-9a-fA-F]{1,2}[:-])+[0-9a-fA-F]{1,2}' || true)"
     [ -n "$line_macs" ] || continue
     row_ip="$(printf '%s' "$line" | grep -oE '([0-9]{1,3}\.){3}[0-9]{1,3}' | head -1 || true)"

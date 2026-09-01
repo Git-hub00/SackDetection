@@ -62,7 +62,7 @@
 
   The MAC normaliser zero-pads each octet. Windows `arp -a` does not abbreviate, but the
   MAC a person types might -- and the .sh twin has to handle macOS `arp`, which prints
-  `0:15:5d:1:2:3`. Stripping separators alone turns that into eight digits, which matches
+  `0:0:5e:0:53:1`. Stripping separators alone turns that into eight digits, which matches
   nothing and, in a listing, prints back as a MAC that does not exist.
 
   WHAT IS VERIFIED BY RUNNING, AND WHAT IS NOT. This block said "NOT VERIFIED BY RUNNING"
@@ -122,7 +122,7 @@ function Bad($t)  {
 }
 
 # Twelve lowercase hex digits, or "" if it is not a MAC. Each octet is zero-padded before
-# the digits are joined, so 0:15:5d:1:2:3 and 00-15-5D-01-02-03 and 00155D010203 are one
+# the digits are joined, so 0:0:5e:0:53:1 and 00-00-5E-00-53-01 and 00005E005301 are one
 # address. Returning "" rather than a short string means the caller cannot accidentally
 # compare two different-length things and call them unequal for the wrong reason.
 function NormMac($value) {
@@ -185,7 +185,7 @@ function ReadArpTable {
 }
 
 function PrettyMac($norm) {
-  # 00155d010203 -> 00:15:5d:01:02:03, the spelling printed on labels. A colon after every
+  # 00005e005301 -> 00:00:5e:00:53:01, the spelling printed on labels. A colon after every
   # pair except the last; `-replace` is regex here, which is what is wanted, and `(?!$)`
   # is what stops it appending a trailing colon.
   return ($norm -replace '(.{2})(?!$)', '$1:')

@@ -73,7 +73,7 @@
 
 .EXAMPLE
   .\push-camera.ps1
-  .\push-camera.ps1 -CameraIp 192.168.137.3 -VmHost 20.219.133.103
+  .\push-camera.ps1 -CameraIp 192.168.137.3 -VmHost 203.0.113.10
 #>
 
 param(

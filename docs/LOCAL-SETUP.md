@@ -1244,7 +1244,7 @@ router answer ARP too, so the way to tell is to open each `http://` page:
 ```
   OK 3 device(s) answered on 192.168.1
 
-  OK 192.168.1.1   (3c:84:6a:11:22:33)
+  OK 192.168.1.1   (00:00:5e:00:53:11)
   Web page   http://192.168.1.1
   RTSP       rtsp://admin:<password>@192.168.1.1:554/video/live?channel=1&subtype=1
   Relay it   ./ops/push-camera.sh --camera-ip 192.168.1.1

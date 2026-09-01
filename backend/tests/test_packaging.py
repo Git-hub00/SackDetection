@@ -169,13 +169,24 @@ EXPECTED_UNRESOLVABLE = {
     "ops/mediamtx.yml",
 }
 
-#: The one site-specific literal still shipping, named so it is visible in CI rather than
-#: quietly true. `20.219.133.103` is the pilot Azure VM's public address and it appears
-#: twice in `docs/release-notes.md`, which is a dated historical record of what ran where —
-#: editing it would falsify the record, and that call belongs to whoever owns the release
-#: notes, not to the packaging step. Every *script* default was fixed instead. If this
-#: entry is ever emptied, delete it; the assertion is on the exact set, so leaving a stale
-#: exemption behind fails too.
+#: The site-specific literals still shipping, named so they are visible in CI rather than
+#: quietly true. `docs/release-notes.md` holds TWO, not one — an earlier version of this
+#: comment said "the one" and was wrong about its own subject:
+#:
+#:   * `20.219.133.103`, the pilot Azure VM's public address, at :8 and :1560;
+#:   * `80:00:00:48:fe:80`, the six-octet slice of an InfiniBand link address, at :399.
+#:
+#: Both are in a dated historical record of what ran where and what was measured. Editing
+#: it would falsify the record, and that call belongs to whoever owns the release notes,
+#: not to the packaging step. Every *script* default and example was fixed instead.
+#:
+#: `GATES.md` carries the same address at :1423 for the same reason — it quotes a page an
+#: acceptance run actually opened. It is on MUST_NOT_SHIP, so it never reaches a bundle and
+#: this rule never sees it; it is named here so nobody concludes from a green run that the
+#: repository is clean of the address. It is not. The bundle is.
+#:
+#: If this entry is ever emptied, delete it; the assertion is on the exact set, so leaving
+#: a stale exemption behind fails too.
 SITE_SPECIFIC_EXEMPTIONS = {"docs/release-notes.md"}
 
 #: What the site-specific sweep reads. Text the far end could copy a literal out of;
@@ -1734,10 +1745,31 @@ class TestNothingSiteSpecificShips:
         working. Both twins must now have an empty default and refuse."""
         sh = (bundle / "ops" / "push-camera.sh").read_text(encoding="utf-8")
         ps1 = (bundle / "ops" / "push-camera.ps1").read_text(encoding="utf-8")
+        # The property, which is what the defect was about: neither twin has a default.
         assert 'VM_HOST=""' in sh
         assert '[string]$VmHost = "",' in ps1
+        # And each says so in its own words. These are TEXT assertions and nothing more:
+        # they prove the sentence is in the file, NOT that the script stops. The refusal
+        # path was read by hand — `ops/push-camera.ps1:211-221` is top-level, in no
+        # function and no try, and `$VmHost` is untouched between the param block and it,
+        # so ffmpeg at :402 is unreachable with an empty value — but reading is not a test,
+        # and there is no behavioural coverage of either twin's empty-host path. Naming the
+        # gap rather than implying it is closed: a `.ps1` that printed this sentence as a
+        # warning and fell through would pass every assertion here.
+        #
+        # This test used to demand the `.sh`'s sentence from BOTH twins, so it failed on a
+        # `.ps1` that was behaving as SAC-84/SAC-85 asked.
+        #
+        # 2026-09-01: the `.sh` refuses outright; the `.ps1` PROMPTS first and refuses only
+        # if the prompt comes back empty, which is what SAC-84/SAC-85 asked for -- a Windows
+        # operator runs it by double-click, where a flag is not on offer. Pinning the
+        # `.sh`'s wording on the `.ps1` was pinning a design the ticket had rejected.
         assert "No --vm-host given" in sh
-        assert "No -VmHost given" in ps1
+        assert "No ingest host given" in ps1
+        # The `.ps1` also states why there is no default. Kept because it is the sentence a
+        # reader hits when they go looking for the default they expected to find, and the
+        # next person to add one back would have to delete it first.
+        assert "There is deliberately no" in ps1
 
 
 class TestTheDocumentAndTheScriptDoNotDrift:
