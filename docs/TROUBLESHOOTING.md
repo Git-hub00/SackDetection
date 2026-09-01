@@ -1155,7 +1155,7 @@ separate.
 
 | What moved | How it shows | How to confirm | The fix |
 |---|---|---|---|
-| **the camera's address** (its DHCP lease changed) | `Camera Offline`; the probe says *nothing answered* | find the camera again by its hardware address (§3.8) and compare against the address shown on its page (`CameraDetail.tsx:423-428`) — **that field prints the password too, so read it, do not share it** (§1.3, [SAC-96](https://sharpmindlabs.atlassian.net/browse/SAC-96)) | correct the address, then **set a static address in the camera** so it cannot happen again |
+| **the camera's address** (its DHCP lease changed) | `Camera Offline`; the probe says *nothing answered* | find the camera again by its hardware address (§3.8) and compare against the address shown on its page — since 2026-09-01 that field shows the address with the **credential redacted** — usually host, port and path intact (`rtsp://…@10.0.0.5:554/ch1`), so it is safe to read out and to paste into a ticket ([SAC-96](https://sharpmindlabs.atlassian.net/browse/SAC-96)). The stored address still carries the password; only the response does not | correct the address, then **set a static address in the camera** so it cannot happen again |
 | **the camera's password** (rotated) | the probe says *something is listening and would not give up a picture* | `ffprobe` the URL (§4.1) — a `401` names it | update the address with the new password, percent-encoded (§3.1c) |
 | **a service stopped** | every camera Offline, or `No worker is processing this camera` | §4.3 | start it |
 | **the configuration, or the images** | every screen says it could not be read | §3.5(c) | rebuild — or revert the config key, with the caveat below |

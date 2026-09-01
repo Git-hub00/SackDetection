@@ -263,19 +263,68 @@ def set_area_mode(area_id: int, body: AreaModeIn, db: Session = DbSession) -> Ar
 # ── Cameras ────────────────────────────────────────────────────────────────
 
 
+def _camera_row_out(row: Camera) -> CameraOut:
+    """`CameraOut` from a row, with the credential already taken out of it.
+
+    SAC-96. THE ONE PLACE a `CameraOut` is built, and the reason it exists rather than the
+    redaction living in `_camera_out`: `_camera_out`'s docstring says "every endpoint that
+    returns a camera goes through here", and that was not true — `list_cameras` builds its
+    own, because it has to override `status` BEFORE banners are derived from it. So a
+    redaction applied in `_camera_out` alone left `GET /api/cameras` — the endpoint the
+    ticket names — still publishing every camera's password. Found by the invariant test,
+    not by reading.
+
+    A CCTV camera's RTSP URL legitimately carries `user:pass@`: that is the shape
+    `ops/find-camera.*` prints and `ops/first-camera.md` tells an operator to paste, so it is
+    the shape most rows hold. R-06 records that this stack has no authentication of its own,
+    and the pilot answers port 80 to the internet, so this response was every camera's
+    password readable without logging in, because there is no logging in.
+
+    `redacted()` rebuilds from the parse rather than editing the string, so a password
+    containing `@` or `:` cannot survive it, and a URL with no userinfo comes back unchanged
+    — most phone rows — so there is no second path deciding whether to apply it. The host,
+    port and path stay readable: an operator diagnosing one of four cameras has to see WHICH
+    address this row holds, and dropping the field would push them to the database to answer
+    a question the page used to answer.
+
+    The STORED row is untouched. A worker opens `row.stream_url`, and every write path takes
+    the URL from the request body, never from a response, so nothing round-trips the redacted
+    form back into the database. Verified before the change: the browser reads this field
+    only to display it.
+    """
+    camera = CameraOut.model_validate(row)
+    camera.stream_url = redacted(row.stream_url)
+    return camera
+
+
 def _camera_out(
     row: Camera, settings: Settings, *, waiting: bool = False, fault: str | None = None
 ) -> CameraOut:
     """One camera, with the warnings that belong to it.
 
-    Every endpoint that returns a camera goes through here. Four of them used to build
-    the response directly, so `banners` came back empty — the operator's own
+    One of the three places `_banners_for` is called, and NOT the only one — see below. Four
+    endpoints used to build the response directly, so `banners` came back empty — the operator's own
     `below_floor` camera reported no warning right after they created it, and the
     Cameras screen filled the same field in from the list endpoint a moment later. A
     field that is populated on one response and empty on another for the same row is
     worse than one that is always absent: it reads as "this camera is fine now".
+
+    **This docstring has now been wrong twice, and the second time was while correcting the
+    first.** It said "every endpoint that returns a camera goes through here", full stop.
+    That was false: `list_cameras` builds its own, because it has to correct `status` before
+    banners are derived from it. The claim mattered — SAC-96's redaction was placed here on
+    the strength of it, and therefore did not cover `GET /api/cameras`, the endpoint the
+    ticket names. The correction said "every endpoint that returns a camera WITH BANNERS",
+    and review measured that too: `_banners_for` has three call sites — here, `list_cameras`
+    and `health` — so a camera comes back from `GET /api/cameras` with banners populated
+    without passing through this function.
+
+    What every camera response really shares is `_camera_row_out`, which is where the
+    credential comes out, and a test pins that there is exactly one construction site. This
+    function adds banners for the single-row callers; it is not a funnel and no future change
+    should be reasoned about as though it were.
     """
-    camera = CameraOut.model_validate(row)
+    camera = _camera_row_out(row)
     camera.banners = _banners_for(camera, settings, waiting=waiting, fault=fault)
     return camera
 
@@ -310,7 +359,7 @@ def list_cameras(db: Session = DbSession, settings: Settings = AppSettings) -> l
     faults = _camera_faults(db, [row.id for row in rows])
     out = []
     for row in rows:
-        camera = CameraOut.model_validate(row)
+        camera = _camera_row_out(row)
         if not workers.get(f"camera-worker:{row.id}", False):
             camera.status = "OFFLINE"
             # A camera nobody is decoding has no current rate. Leaving the last one it
@@ -873,6 +922,32 @@ def _resolve_or_422(kind: str, address: str) -> Resolution:
     that drifted would be the one an operator meets while a phone is switched off.
     """
     from app.vision.sources import AddressError, resolve_source
+    from app.vision.urlsafe import MARKER, looks_redacted
+
+    # SAC-96, and the loop this closes was opened by SAC-96's own fix. The camera page now
+    # shows the address with the credential replaced by a marker, and the troubleshooting
+    # guide tells the operator that is safe to read out and paste into a ticket. But
+    # `redacted()`'s output is a PARSEABLE URL — `urlsplit` reads the marker as a username —
+    # so an operator who pastes it back into the address box would store `…@host` as the
+    # camera's real address, and against a camera that does not enforce authentication the
+    # probe would SUCCEED and the row would be saved with a credential nobody can recover.
+    # Caught by review before it shipped. Refusing it is one comparison.
+    if looks_redacted(address):
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "error": "that address has had its password taken out",
+                "detail": (
+                    f"The address contains {MARKER!r}, which is what this product shows in "
+                    "place of a camera's password. It is safe to read and to paste into a "
+                    "ticket, but it is not the camera's address — pasting it back would "
+                    "store an address with no password in it. Type the real address, "
+                    f"password included. If the password itself contains {MARKER!r}, "
+                    "percent-encode that character so it cannot be mistaken for the marker."
+                ),
+                "attempts": [],
+            },
+        )
 
     try:
         resolution = resolve_source(kind, address)

@@ -26,12 +26,13 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Protocol
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import urlsplit
 
 import numpy as np
 import structlog
 
 from app.core.timebase import Clock, SystemClock
+from app.vision.urlsafe import redacted
 
 log = structlog.get_logger("stream")
 
@@ -432,14 +433,24 @@ def _timed_capture(target: str, timeout_s: float) -> Any:
 
 
 def _mask(url: str) -> str:
-    """Strip credentials from a stream URL before it reaches a log line."""
-    parsed = urlsplit(url)
-    if parsed.username or parsed.password:
-        host = parsed.hostname or ""
-        if parsed.port:
-            host = f"{host}:{parsed.port}"
-        return urlunsplit((parsed.scheme, f"***@{host}", parsed.path, "", ""))
-    return url
+    """Strip credentials from a stream URL before it reaches a log line.
+
+    Delegates. This used to be a third implementation of the same redaction, and it carried
+    both of the bugs the other two had already been fixed for (SAC-96's review found it):
+
+    * it read `parsed.port`, which RAISES for a port that is not a number. Measured:
+      `_mask('rtsp://admin:s3cretpw@10.0.0.5:abc/ch1')` raised `ValueError`. The call at the
+      log line below sits inside the `except Exception` whose own comment says "a transient
+      capture-construction failure must take the backoff path, not kill the worker (AC1)" —
+      so a raise from the redaction helper defeated AC1 exactly, and the worker died instead
+      of backing off.
+    * it keyed on `parsed.username or parsed.password`, which a password containing `/`, `?`
+      or `#` defeats: the netloc ends at that character, the `@` falls outside it, both come
+      back `None`, and the credential was written to the log verbatim.
+
+    It exists as a name rather than being deleted because three call sites use it.
+    """
+    return redacted(url)
 
 
 class _Drainer:

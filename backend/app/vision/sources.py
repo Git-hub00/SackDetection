@@ -72,6 +72,8 @@ from urllib.parse import SplitResult, urlsplit
 import structlog
 
 from app.vision.stream import IPWEBCAM_MJPEG_PATHS, IPWEBCAM_RTSP_PATH
+from app.vision.urlsafe import MARKER, redacted
+from app.vision.urlsafe import authority as _authority
 
 log = structlog.get_logger("camera-sources")
 
@@ -407,26 +409,14 @@ def parse_endpoint(address: str, *, default_port: int = DEFAULT_IPWEBCAM_PORT) -
     return Endpoint(host=host, port=port or default_port)
 
 
-def _authority(parsed: SplitResult) -> str:
-    """The host and port of a parse, with any userinfo gone, and **without raising**.
-
-    `SplitResult.port` raises `ValueError` for a port that is not a number — and that is
-    precisely the address SAC-96 turns on: `rtsp://admin:s3cretpw@10.0.0.5:abc/ch1`, a port
-    typo alongside a real password. Both redaction helpers read `.port` outside their own
-    `try`, so **both raised on the one input class they exist to make safe**, and the
-    unredacted string went out through the handler above them instead. A redaction helper
-    that throws on the address it is handed is not a redaction helper.
-
-    So the port is taken as the **text** it was written as. That cannot be a credential:
-    userinfo ends at the `@` and this reads only what follows it — the bracket case first,
-    because a `:` inside `[2001:db8::1]` is not a port separator.
-    """
-    host = parsed.hostname or ""
-    authority = f"[{host}]" if ":" in host else host
-    after_userinfo = parsed.netloc.rpartition("@")[2]
-    tail = after_userinfo.rpartition("]")[2] if "]" in after_userinfo else after_userinfo
-    port = tail.rpartition(":")[2] if ":" in tail else ""
-    return f"{authority}:{port}" if port else authority
+# `_authority` and `redacted` now live in `app/vision/urlsafe.py`, imported above.
+#
+# THREE copies of this redaction existed, not two. SAC-96's review found a third in
+# `stream.py` carrying both of the bugs the other two had already been fixed for: it read
+# `.port` outside its own `try`, and it keyed on `parsed.username or parsed.password`, which
+# a password containing `/`, `?` or `#` defeats entirely. `sources.py` imports `stream.py`,
+# so `stream.py` could not import the helper back — that cycle is why the copy existed, and
+# a module importing nothing from the package is the fix rather than a fourth copy.
 
 
 def _without_credentials(parsed: SplitResult) -> str:
@@ -437,44 +427,12 @@ def _without_credentials(parsed: SplitResult) -> str:
     exactly the shape of redaction bug that leaks the thing it was written to hide.
     """
     scheme = f"{parsed.scheme}://" if parsed.scheme else ""
-    return f"{scheme}\u2026@{_authority(parsed)}"
-
-
-def redacted(url: str) -> str:
-    """A URL safe to put in a response body or a log line.
-
-    RTSP is the case that matters. A CCTV camera's URL *legitimately* carries
-    `user:pass@` — `resolve_source` accepts one and deliberately never inspects RTSP first,
-    because a server that answers an unauthenticated DESCRIBE with 401 would otherwise get
-    a working camera rejected with "clear the password". So the addresses most likely to
-    hold a credential are exactly the ones this product is designed to accept, and every
-    failure message quoting one back was publishing it: to an HTTP body on a stack with no
-    authentication of its own (R-06), and to structlog.
-
-    Rebuilt from the parse, never edited out of the string: a password containing `@` or `:`
-    survives a substring removal, which is the shape of redaction bug that leaks the thing
-    it was written to hide.
-
-    A URL with no userinfo comes back unchanged, so this is safe to apply everywhere and
-    there is no second code path deciding whether to call it.
-    """
-    try:
-        parsed = urlsplit(url)
-    except ValueError:
-        # Unparseable: return nothing rather than the raw string. A caller that cannot be
-        # told which address failed is a worse outcome than a leak only in the sense that
-        # nobody is harmed by it.
-        return "<unreadable address>"
-    if not (parsed.username or parsed.password):
-        return url
-    # `_authority` and not a `.port` read of its own: `.port` raises for a port that is not
-    # a number, and that raise escaped this function — past its own `except ValueError`,
-    # which only wraps `urlsplit` — on `rtsp://admin:s3cretpw@10.0.0.5:abc/ch1`. The caller
-    # then reported the address unredacted. See `_authority` (SAC-96).
-    authority = _authority(parsed)
-    rest = url.split(f"@{authority}", 1)[-1] if f"@{authority}" in url else ""
-    scheme = f"{parsed.scheme}://" if parsed.scheme else ""
-    return f"{scheme}\u2026@{authority}{rest}"
+    # MARKER, not a literal. This function builds the same output as `redacted()` for the
+    # subset of addresses `parse_endpoint` reaches, and it carried its own copy of the
+    # character — so changing the shared one would have drifted this out of
+    # `looks_redacted`'s reach silently. Found by review, which counted four partial copies
+    # where this module's comment claimed three.
+    return f"{scheme}{MARKER}@{_authority(parsed)}"
 
 
 def without_credentials(text: str, url: str) -> str:

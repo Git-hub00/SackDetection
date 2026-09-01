@@ -11,6 +11,8 @@ which a response echoing its input can never reveal.
 
 from __future__ import annotations
 
+import re
+from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
@@ -1148,3 +1150,184 @@ class TestTheDiagnosisReachesTheResponseBody:
             },
         )
         assert len(client.get("/api/cameras").json()) == before
+
+
+class TestNoCameraPasswordReachesAResponse:
+    """SAC-96. A CCTV camera's RTSP URL legitimately carries `user:pass@`, and the camera
+    endpoints were handing it back verbatim.
+
+    That is the shape `ops/find-camera.*` prints and `ops/first-camera.md` tells an operator
+    to paste, so it is the shape most rows hold. R-06 records that this stack has no
+    authentication of its own, and the pilot answers port 80 to the internet — so every
+    camera's password was readable by anyone who reached the dashboard, without logging in,
+    because there is no logging in.
+
+    **These assert on the PAYLOAD, not that a helper was called.** The ticket names the
+    reason: this project's recurring defect is a check that inspects a description of the
+    thing instead of the thing. A test that asserts `redacted()` is invoked passes just as
+    happily when its result is thrown away.
+
+    The row is inserted directly rather than through `POST /api/cameras`, because that route
+    probes the address and a documentation-range host cannot answer. What is under test is
+    the response, not the creation.
+    """
+
+    URL = "rtsp://admin:s3cretpw@192.0.2.50:554/video/live?channel=1"
+    PASSWORD = "s3cretpw"
+
+    def _camera(self, factory: Any, area_id: int, url: str | None = None) -> int:
+        with factory() as db:
+            row = Camera(
+                name="Gate CCTV",
+                area_id=area_id,
+                stream_url=url if url is not None else self.URL,
+                kind="RTSP",
+                is_primary=True,
+                counts_sacks=True,
+                status="OK",
+                below_floor=False,
+                recording_policy="ALWAYS",
+                recording_retention_days=7,
+            )
+            db.add(row)
+            db.commit()
+            return int(row.id)
+
+    def test_the_camera_list_does_not_publish_the_password(self, client: Any, factory: Any) -> None:
+        area = _area(client)
+        self._camera(factory, area["id"])
+        response = client.get("/api/cameras")
+        assert response.status_code == 200, response.text
+        assert self.PASSWORD not in response.text, "the password reached the response body"
+        assert "admin" not in response.text, "the account name reached the response body"
+
+    def _from_list(self, client: Any, camera_id: int) -> dict[str, Any]:
+        """The list is the only read route for a camera — there is no GET /api/cameras/{id},
+        which is why every assertion here goes through the list the browser actually calls."""
+        rows = client.get("/api/cameras").json()
+        return next(row for row in rows if row["id"] == camera_id)
+
+    def test_the_host_port_and_path_survive_so_an_operator_can_tell_which_camera(
+        self, client: Any, factory: Any
+    ) -> None:
+        """Redacting the whole field would be safer and useless. An operator diagnosing one
+        of four cameras has to see WHICH address this row holds; taking that away pushes
+        them to the database to answer a question the page used to answer."""
+        area = _area(client)
+        camera_id = self._camera(factory, area["id"])
+        body = self._from_list(client, camera_id)
+        assert "192.0.2.50:554/video/live" in body["stream_url"], body["stream_url"]
+
+    def test_a_url_with_no_credential_is_returned_unchanged(
+        self, client: Any, factory: Any
+    ) -> None:
+        """Most phone rows have no userinfo. If redaction mangled those, the field would be
+        wrong on every camera that was never at risk."""
+        plain = "rtsp://192.0.2.51:554/ch1"
+        area = _area(client)
+        camera_id = self._camera(factory, area["id"], url=plain)
+        assert self._from_list(client, camera_id)["stream_url"] == plain
+
+    @pytest.mark.parametrize(
+        "password",
+        [
+            "Mill@North",  # a RAW `@`: userinfo ends at the LAST one, so a substring
+            #                removal keyed on the first leaves half the password printed
+            "pa/ss",  # `/`, `?` and `#` END THE NETLOC, so `urlsplit` reports NO
+            "pa?ss",  # userinfo at all and a helper keying on `parsed.password`
+            "pa#ss",  # returns the string untouched. This was a live leak, measured
+            #           out of GET /api/cameras, a 422 body and a structlog line.
+            "s3:cret",  # a `:` inside the password
+            "päss",  # non-ASCII
+        ],
+    )
+    def test_no_shape_of_password_survives(self, client: Any, factory: Any, password: str) -> None:
+        """The shapes that defeat a naive redaction, each one measured rather than reasoned.
+
+        The `/`, `?` and `#` rows are a REGRESSION TEST FOR A LEAK THAT SHIPPED on this
+        branch and was caught by review. RFC 3986 says to percent-encode those in a
+        password; operators do not always, and this product accepts what they type. An
+        earlier version of this test used `Mill%40North` — a percent-encoded `@`, which is
+        an ordinary character to `urlsplit` and therefore proves nothing.
+        """
+        area = _area(client)
+        camera_id = self._camera(
+            factory, area["id"], url=f"rtsp://admin:{password}@192.0.2.52:554/ch1"
+        )
+        url = self._from_list(client, camera_id)["stream_url"]
+        assert password not in url, f"{password!r} survived redaction: {url!r}"
+        assert "admin" not in url, url
+        assert "192.0.2.52:554/ch1" in url, url
+
+    def test_a_redacted_address_is_refused_on_the_way_back_in(self, client: Any) -> None:
+        """The loop SAC-96's own fix opened, closed.
+
+        The page now shows `rtsp://…@host:554/ch1` and the guide says that is safe to paste
+        into a ticket. That string is a PARSEABLE URL — the marker reads as a username — so
+        pasting it into the address box would store an address with no password in it, and
+        against a camera not enforcing authentication the probe would succeed and the row
+        would be saved. Refused with a sentence that says why.
+        """
+        area = _area(client)
+        response = client.post(
+            "/api/cameras",
+            json={
+                "name": "Pasted back",
+                "area_id": area["id"],
+                "kind": "RTSP",
+                "stream_url": "rtsp://\u2026@192.0.2.53:554/ch1",
+            },
+        )
+        assert response.status_code == 422, response.text
+        assert "password taken out" in response.text, response.text
+
+    def test_the_stored_row_keeps_the_credential_because_the_worker_opens_it(
+        self, client: Any, factory: Any
+    ) -> None:
+        """The fix must not reach the database. A worker opens `row.stream_url`, so a
+        redaction that persisted would stop every camera from streaming — which is the way
+        this change could break the product rather than protect it."""
+        area = _area(client)
+        camera_id = self._camera(factory, area["id"])
+        client.get("/api/cameras")
+        with factory() as db:
+            row = db.get(Camera, camera_id)
+            assert row is not None
+            assert row.stream_url == self.URL
+
+    def test_only_the_one_funnel_builds_a_camera_response(self) -> None:
+        """The invariant that keeps this fixed, rather than fixed once.
+
+        `_camera_row_out` — NOT `_camera_out`, which an earlier version of this docstring
+        said and which is a different function — is where the credential comes out. Four
+        endpoints once built the response directly and shipped an empty `banners` as a
+        result; the same bypass now leaks a password, so it is worth a rule rather than a
+        comment. This is a SOURCE-TEXT rule and not a payload test, and it is listed as
+        such: deleting the redaction line leaves it green, which is what the six payload
+        cases above are for.
+        """
+        source = (
+            Path(__file__).resolve().parents[1] / "app" / "api" / "routers" / "system.py"
+        ).read_text(encoding="utf-8")
+        # Three spellings, because review defeated the first version with two of them:
+        # `CameraOut(**row)` and `CameraOut.model_construct(...)` both build one without
+        # going anywhere near `model_validate`.
+        # `\b` so `PerCameraOut(` does not count as a `CameraOut(` — it lives in
+        # sessions.py today, but a false failure here would be blamed on the wrong thing.
+        forms = (
+            r"\bCameraOut\.model_validate",
+            r"\bCameraOut\.model_construct",
+            r"\bCameraOut\(",
+        )
+        sites = [
+            (lineno, form)
+            for lineno, line in enumerate(source.splitlines(), 1)
+            for form in forms
+            if re.search(form, line) and not line.strip().startswith("#")
+        ]
+        assert len(sites) == 1, (
+            f"a CameraOut is built at {sites}; it must be built only inside "
+            "`_camera_row_out`, which is where SAC-96's redaction is applied. A second "
+            "construction site returns a camera with the password in it."
+        )
+        assert sites[0][1] == r"\bCameraOut\.model_validate", sites

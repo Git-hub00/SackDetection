@@ -313,10 +313,48 @@ class TestStreamSecurity:
         RtspSource("rtsps://cam/1", sampler=Sampler(pipeline_fps=12))
 
     def test_credentials_are_masked_for_logs(self) -> None:
+        """The credential is gone, the address is still readable.
+
+        **The marker changed from `***` to the shared one and the assertion moved with it,
+        which is a strengthening rather than a weakening** — SAC-96's review found `_mask`
+        was a THIRD copy of this redaction carrying both bugs the other two had been fixed
+        for: it raised on a non-numeric port (killing the worker inside a handler whose whole
+        job is to take the backoff path) and it returned a password containing `/`, `?` or
+        `#` verbatim. `_mask` now delegates to `app.vision.urlsafe.redacted`, so there is one
+        implementation and one marker.
+
+        The property is asserted rather than one spelling of the output, and the marker is
+        pinned to the shared constant instead of a literal, so the two cannot drift again.
+        """
+        from app.vision.stream import _mask
+        from app.vision.urlsafe import MARKER
+
+        masked = _mask("rtsp://admin:secret@10.0.0.5:554/ch1")
+        assert "secret" not in masked and "admin" not in masked, masked
+        assert masked == f"rtsp://{MARKER}@10.0.0.5:554/ch1"
+        # No userinfo: unchanged, so every phone row that was never at risk is untouched.
+        assert _mask("rtsp://10.0.0.5/ch1") == "rtsp://10.0.0.5/ch1"
+
+    def test_masking_neither_raises_nor_leaks_on_the_shapes_that_defeated_it(self) -> None:
+        """The two live bugs, as regression tests.
+
+        A non-numeric port beside a real password raised `ValueError` out of `_mask` — and
+        the call site is inside `except Exception` whose comment says a transient failure
+        "must take the backoff path, not kill the worker (AC1)". A password holding `/`, `?`
+        or `#` ends the netloc before the `@`, so `urlsplit` reported no userinfo at all and
+        the credential went to the log in full.
+        """
         from app.vision.stream import _mask
 
-        assert _mask("rtsp://admin:secret@10.0.0.5:554/ch1") == "rtsp://***@10.0.0.5:554/ch1"
-        assert _mask("rtsp://10.0.0.5/ch1") == "rtsp://10.0.0.5/ch1"
+        for url, secret in (
+            ("rtsp://admin:s3cretpw@10.0.0.5:abc/ch1", "s3cretpw"),
+            ("rtsp://admin:pa/ss@10.0.0.5:554/ch1", "pa/ss"),
+            ("rtsp://admin:pa?ss@10.0.0.5:554/ch1", "pa?ss"),
+            ("rtsp://admin:pa#ss@10.0.0.5:554/ch1", "pa#ss"),
+        ):
+            out = _mask(url)  # must not raise
+            assert secret not in out, f"{secret!r} reached a log line: {out!r}"
+            assert "10.0.0.5" in out, out
 
 
 class TestSourceCleanup:
