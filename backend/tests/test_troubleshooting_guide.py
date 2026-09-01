@@ -716,7 +716,33 @@ class TestTheRestartTheGuideMentionsCostsWhatTheGuideSaysItCosts:
             session_id=sink.session_id,
             vehicle_label="Vehicle 1",
             source=Frames(),
-            detector=ScriptedDetector([[det(x) for x in xs]], loop_last=True),
+            # The sacks ARRIVE rather than materialise, and they have to: the moving-only
+            # rule (`fsm.min_load_travel_frac`, ships at 0.5) holds a sack that was never seen
+            # outside the zone and has not travelled at least half its own width in
+            # INSIDE_PENDING WITHOUT a count — "at rest, not a load being placed"
+            # (`counting_fsm.py`, the gate above `COUNTED_INSIDE`).
+            #
+            # This was `[[det(x) for x in xs]]` with `loop_last=True`: one frame of content
+            # repeated forever, so `max_travel` stayed at 0 and NOTHING committed. It passed
+            # until the moving-only rule landed, then failed unseen because CI was dying at
+            # `ruff format --check` before pytest ran (SAC-131).
+            #
+            # `det`'s box is 24 px wide, so the threshold is 12 px at the shipped 0.5. These
+            # frames give **32 px**, which is 0.5 to 1.33x of the box — deliberately more than
+            # double the current threshold. An earlier version gave 16 px and cleared it by
+            # only 4: measured against the real FSM, raising `min_load_travel_frac` past 0.667
+            # put this test straight back into SAC-131's condition, committing nothing and
+            # failing for a reason nobody reads. 32 px survives any fraction up to 1.33.
+            #
+            # 4 px steps rather than one jump because `max_travel` is fed only where
+            # `min_travel_continuity_iou` holds. That constant ships at 0.01 — "the boxes must
+            # overlap at all" — so a ~20 px step on a 24 px box would in fact still credit
+            # travel; small steps are simply well clear of the edge rather than required by it.
+            # The last frame then repeats under `loop_last`, which lets the dwell accrue.
+            detector=ScriptedDetector(
+                [[det(x - offset) for x in xs] for offset in (32, 28, 24, 20, 16, 12, 8, 4, 0)],
+                loop_last=True,
+            ),
             tracker=TrackerBundle(),
             fsm=CountingFsm(FsmParams()),
             calibration=Calibration(
@@ -818,13 +844,20 @@ class TestTheRestartTheGuideMentionsCostsWhatTheGuideSaysItCosts:
                 f"'no counts were lost'."
             )
 
-    def test_a_dropped_count_raises_no_alert_row_which_is_why_the_grep_exists(
+    def test_a_dropped_count_now_raises_an_alert_row_and_the_guide_says_so(
         self, factory: Any
     ) -> None:
-        """The reason the check has to be a log grep and not a screen.
+        """REPLACES `test_a_dropped_count_raises_no_alert_row_which_is_why_the_grep_exists`.
 
-        If `duplicate` ever starts raising an alert row, the guide can stop asking for a grep
-        — and this test failing is how that gets noticed.
+        That marker existed to notice if `duplicate` ever started raising an alert row. It did,
+        and it fired — *"a suppressed-duplicate count now raises an alert row: SAC-95's
+        invisibility has changed and 3.5(b) step 4 and 5 both need rewriting"*. So it is
+        retired, not weakened: the fact it watched for has happened, both sections are
+        rewritten, and this asserts the NEW truth in its place.
+
+        Two lost counts, two SYSTEM rows. The count is still wrong by half — nothing about the
+        loss changed — but it is no longer invisible, so the guide can stop presenting the log
+        grep as the only trace.
         """
         from app.models import Alert
 
@@ -836,11 +869,17 @@ class TestTheRestartTheGuideMentionsCostsWhatTheGuideSaysItCosts:
             factory, session_id=session_id, camera_id=camera_id, xs=[70.0, 120.0], start=1000
         )
         with factory() as db:
-            alerts = db.query(Alert).filter(Alert.session_id == session_id).count()
-        assert alerts == 0, (
-            "a suppressed-duplicate count now raises an alert row — SAC-95's invisibility has "
-            "changed and §3.5(b) step 4 and §5 both need rewriting"
+            rows = db.query(Alert).filter(Alert.session_id == session_id).all()
+            codes = sorted({row.code for row in rows})
+            count = len(rows)
+
+        assert count == 2, f"one row per lost count, got {count}"
+        assert codes == ["SYSTEM"], codes
+        flat = _flat(GUIDE.read_text(encoding="utf-8"))
+        assert "zero alert rows were raised" not in flat, (
+            "the guide still tells an operator no alert row is raised. It is."
         )
+        assert "SYSTEM alert row" in flat, "3.5(b) and 5 must both say a lost count now raises one"
 
 
 class TestTheRecoveryTheGuideRecommendsIsTheOneThatWorks:
@@ -989,9 +1028,7 @@ class TestTheRecoveryTheGuideRecommendsIsTheOneThatWorks:
         before = len(sent)
         for _ in range(3):
             manager._after(4, TickResult(session_id=99, status="ACTIVE", opened=True))  # noqa: SLF001
-        assert len(sent) == before, (
-            "a delivered assignment must not be re-published on later ticks"
-        )
+        assert len(sent) == before, "a delivered assignment must not be re-published on later ticks"
 
 
 class TestTheTellsAreTheWordsTheScreenReallyShows:
@@ -1929,16 +1966,112 @@ class TestTheMarkersThatGoStaleWhenSomethingElseMerges:
         )
         assert "no screen in frontend/src/ reads GET /api/storage" in guide_flat
 
-    def test_the_alert_rows_still_reach_no_screen(self, guide_flat: str) -> None:
-        callers = self._callers_of("alerts")
-        assert not callers, (
-            f"{callers} now read GET /api/alerts. §5's entry on a count that failed to be "
-            "written is the most load-bearing NOT VERIFIED in the document; if the alerts "
-            "surface has landed, that entry is now wrong and must be rewritten."
+    def test_a_failed_count_write_still_reaches_no_alert_screen(self, guide_flat: str) -> None:
+        """REINSTATED the same day it was retired, and the reason is the point of it.
+
+        The original marker asserted `not self._callers_of("alerts")` — nothing fetches the
+        endpoint. That went stale when `hooks/useAlerts.ts` landed, the marker fired, and I
+        rewrote 5 to say a screen reads it and to send an operator to a "review queue".
+
+        There is no review queue. `useUnreviewedAlerts` is exported and called by nothing, the
+        only consumer is `useActiveAlerts` in `Dashboard.tsx`, and a failed count write is
+        written CLOSED so it can never appear in that strip. So the retired claim was TRUE and
+        the replacement was FALSE — a fetch existing is not a surface existing.
+
+        This version asserts what the earlier one could not: that a PAGE consumes the hook.
+        Mirrors `test_upload_alerts.py::test_the_load_page_actually_calls_the_renderer`, which
+        is the pattern this repository already uses for exactly this distinction.
+        """
+        hook = (FRONTEND / "hooks" / "useAlerts.ts").read_text(encoding="utf-8")
+        assert "useUnreviewedAlerts" in hook, (
+            "the hook is gone; 5 and 7 both describe it and must be rewritten with it"
         )
-        assert ".alerts" not in self._frontend_text().replace("Alert[]", ""), (
-            "something now reads SessionDetail.alerts"
+        # The WHOLE tree, not just `pages/`. The first version of this scanned `pages/` only,
+        # and review defeated it by putting the hook in a component — which is the likelier
+        # shape of a real queue UI, since that is exactly how `AlertBanners` reaches the
+        # Dashboard today. Narrowing it to pages was over-fitting to the two mutations that had
+        # already been found.
+        sources = [
+            path
+            # `.ts` as well as `.tsx`, and not for symmetry: `src/hooks/` is eleven `.ts` files
+            # and a selector wrapping the queue would live there. Measured — a `.ts` hook
+            # consuming it got through the `*.tsx`-only version of this scan.
+            for path in [*FRONTEND.rglob("*.tsx"), *FRONTEND.rglob("*.ts")]
+            if "__tests__" not in path.parts
+        ]
+        consumers = [
+            path.name
+            for path in sources
+            if path.name != "useAlerts.ts"  # the declaration itself, not a consumer
+            and "useUnreviewedAlerts" in path.read_text(encoding="utf-8")
+        ]
+        assert not consumers, (
+            f"{consumers} now consume useUnreviewedAlerts — the FS-604 review queue has a "
+            f"screen. 5's entry on a count that failed to be written, 3.5(b)'s UPDATED block "
+            f"and 7's row here all say it has none, and all three must be rewritten in the "
+            f"commit that gives it one."
         )
+        # Excluding `useAlerts.ts` above opens a hole, and this closes it. Review demonstrated
+        # it: a thin wrapper around `useUnreviewedAlerts` added INSIDE the excluded file, and
+        # consumed by a component that never spells the original name, left the scan silent —
+        # a false negative on the guard's whole purpose. So the declaring file's own
+        # occurrences are pinned: the declaration, and the doc comment describing it.
+        hook_src = (FRONTEND / "hooks" / "useAlerts.ts").read_text(encoding="utf-8")
+        assert hook_src.count("useUnreviewedAlerts") == 2, (
+            f"useAlerts.ts mentions useUnreviewedAlerts "
+            f"{hook_src.count('useUnreviewedAlerts')} times, not 2 (the declaration and the "
+            f"doc comment). A wrapper around it inside this file is a consumer the scan above "
+            f"cannot see, and 5 and 7 both claim the queue has no screen."
+        )
+        # The other half of the ORIGINAL marker, restored. It asserted that nothing read
+        # `SessionDetail.alerts`; my replacement dropped it while `PerCameraBuildUp.tsx` was
+        # already violating it, which is how the third surface went unnamed. Pinned as an
+        # exact SET rather than a bare "nothing", because the honest state is one reader with
+        # 5 describing what it shows.
+        #
+        # COMMENTS ARE STRIPPED FIRST. Review found the previous version pinning
+        # `Caveats.tsx`, whose only match was a prose aside — so rewording a comment broke
+        # the pin and the failure message blamed a new surface. A guard that cries wolf on a
+        # comment edit is a guard the next person deletes.
+        #
+        # The pattern excludes the SPREAD operator (`[...alerts]`, which matched on the third
+        # dot of `...`) and a props type (`{ alerts: Alert[] }`, where `alerts` is followed by
+        # `:`), while still catching `load.alerts`, `detail?.alerts`, and a destructure on one
+        # line or several. Verified against all six spellings review landed.
+        comment_line = re.compile(r"(?m)^[ \t]*(?://|\*|/\*).*$")
+        reads = re.compile(r"(?<!\.)\.alerts\b|\{[ \t]*alerts\s*[,}]|^[ \t]*alerts\s*[,}]", re.M)
+        readers = sorted(
+            path.name
+            for path in sources
+            if reads.search(comment_line.sub("", path.read_text(encoding="utf-8")))
+        )
+        assert readers == [
+            # Binds `alerts` as a prop and passes it down to `cameraFault`.
+            "AlertBanners.tsx",
+            # THE reader. 5 names the per-camera fault line it renders.
+            "PerCameraBuildUp.tsx",
+            # Fetches `/api/alerts`; the hook itself, not a surface.
+            "useAlerts.ts",
+        ], (
+            f"the code touching a session's alerts is now {readers}. 5 names the per-camera "
+            f"fault line as the one place a SYSTEM row surfaces on a load; a new reader may "
+            f"be a new surface, and 5 and 7 must then say what it shows."
+        )
+        assert "per-camera" in guide_flat, (
+            "5 must name the per-camera fault line, because a SYSTEM row with a camera id "
+            "reaches it today"
+        )
+        assert "no alert screen" in guide_flat, (
+            "5 and 3.5(b) must both say the rows reach no alert screen"
+        )
+        # The two promises I actually wrote and had to withdraw, forbidden by name rather than
+        # by the words "review queue" — the correction itself has to be able to say what it is
+        # correcting, and a blanket check on those two words catches the correction.
+        for promise in ("review queue renders them", "the place that says so is the review"):
+            assert promise not in guide_flat, (
+                f"the guide promises a surface that does not exist: {promise!r}. "
+                f"useUnreviewedAlerts has no consumer."
+            )
 
     def test_nothing_calls_the_health_endpoint(self, guide_flat: str) -> None:
         """Stated as 'nothing calls it', not 'nothing fetches it'.
@@ -1962,36 +2095,36 @@ class TestTheMarkersThatGoStaleWhenSomethingElseMerges:
             )
         assert "hard-coded default MAC" in guide_flat
 
-    def test_the_add_camera_form_still_cannot_add_a_phone(self, guide_flat: str) -> None:
-        """§3.1's one stated limitation, held from both ends.
+    def test_the_add_camera_form_can_now_add_a_phone_and_the_guide_says_so(
+        self, guide_flat: str
+    ) -> None:
+        """REPLACES `test_the_add_camera_form_still_cannot_add_a_phone`.
 
-        The most merge-exposed claim in the document: PR #22 changes exactly this surface,
-        so of the five here this is the one with a named open change already touching it.
-        Both halves are asserted because either one landing alone makes the sentence false —
-        a form that sends `kind` stops the claim being true even if the default never moves,
-        and a default that stops being `RTSP` makes "the API defaults it to RTSP" wrong even
-        if the form never changes.
+        That marker's own row in 7 predicted its death — *"PR #22 changes this surface, so of
+        the five this is the one most likely to go stale on a merge"* — and it was right. The
+        merge landed, the marker fired, and nothing was listening because CI was dying at
+        `ruff format --check` before pytest ran (SAC-131).
 
-        The backend half runs the shipped model rather than reading the line the guide cites,
-        so a default moved to a different line still passes and a default *changed* still
-        fails. Line numbers drift for reasons that are nobody's defect.
+        The replacement asserts the new truth from both ends, as the old one did: the form must
+        send a `kind`, AND the API must still default to `RTSP` for a caller that omits it,
+        because 3.1 explains what an omitted kind does and that explanation goes stale
+        independently of the form.
         """
         from app.schemas.api import CameraIn
 
         assert CameraIn.model_fields["kind"].default == "RTSP", (
-            "CameraIn.kind no longer defaults to RTSP, so §3.1's 'the API defaults it to "
-            "RTSP' is wrong and the limitation it explains may no longer exist"
+            "CameraIn.kind no longer defaults to RTSP, so 3.1's explanation of what an omitted "
+            "kind does is wrong"
         )
         form = (FRONTEND / "pages" / "Cameras.tsx").read_text(encoding="utf-8")
-        assert "kind" not in form, (
-            "frontend/src/pages/Cameras.tsx now mentions `kind`. §3.1 says the Add a camera "
-            "form always creates an RTSP camera and that a phone cannot be added from the "
-            "dashboard. If the form can now send a kind, that limitation has been lifted and "
-            "§3.1 and §7's staleness table must both be rewritten in this commit."
+        assert "kind" in form, (
+            "the Add a camera form no longer sends `kind`, so a phone cannot be added from the "
+            "dashboard again and 3.1 and 7 must both go back to saying so"
         )
-        assert "cannot be added from the dashboard" in guide_flat, (
-            "§3.1 no longer states the limitation this test exists to keep honest"
+        assert "cannot be added from the dashboard" not in guide_flat, (
+            "3.1 still states a limitation that has been lifted"
         )
+        assert "CAN now add a phone" in guide_flat, "3.1 must say what the form actually does now"
 
 
 class TestTheGuideIsGenericRatherThanThisSitesCopy:
@@ -2216,3 +2349,54 @@ class TestTheRevertAdviceInSection310IsSafeInTheDirectionItClaims:
                 "refusal names both keys, which is what makes it actionable after a deploy "
                 f"fails; the message was {message!r}"
             )
+
+
+class TestTheDoubledCountSectionSaysWhatTheCodeDoes:
+    """§3.14 (SAC-118/SAC-130). The one section in §3 that had no test at all.
+
+    Review found its operator threshold arithmetically wrong — "offsets differing by more
+    than about 0.25 s" cannot produce the symptom, because the cliff is at the reconcile
+    window and 0.25 s is inside it. The number an operator chases has to be the number that
+    causes the fault, so both halves are pinned here against the real `reconcile`.
+    """
+
+    @staticmethod
+    def _section(guide: str) -> str:
+        block = guide[guide.index('### 3.14 "The count reads about double') :]
+        return block[: block.index("\n---\n")]
+
+    def test_the_cliff_the_section_quotes_is_the_cliff_reconcile_produces(self) -> None:
+        """The two rows in §3.14's table, re-measured rather than trusted."""
+        from app.services.reconcile import CrossingEvent, reconcile
+
+        def net(skew_s: float) -> int:
+            events = []
+            for i in range(40):
+                at = 3.0 * i
+                events.append(CrossingEvent(camera_id=1, type="LOAD", ts=at, confidence=0.9))
+                events.append(
+                    CrossingEvent(camera_id=2, type="LOAD", ts=at + skew_s, confidence=0.9)
+                )
+            return reconcile(events, window_s=0.5).loaded
+
+        assert net(0.5) == 40, "§3.14's first row: a 0.5 s skew is absorbed"
+        assert net(0.6) == 80, "§3.14's second row: a 0.6 s skew reports exactly double"
+
+    def test_the_offset_difference_the_section_tells_an_operator_to_look_for_is_the_one_that_bites(
+        self,
+    ) -> None:
+        """A 0.25 s offset difference provably cannot cause this, so §3.14 must not name it.
+
+        The earlier wording did, and it would have sent an operator to fix a clock that was
+        already fine while the real skew went on doubling the count.
+        """
+        guide = GUIDE.read_text(encoding="utf-8")
+        section = self._section(guide)
+        assert "more than about 0.25 s" not in section, (
+            "0.25 s is INSIDE the 0.5 s window; a difference that small reconciles correctly, "
+            "measured. §3.14 must name the window itself."
+        )
+        assert "more than 0.5 s" in _flat(section), (
+            "§3.14 has to give the operator the threshold that actually produces the cliff"
+        )
+        assert "chronyc tracking" in section, "and the command that reads it"

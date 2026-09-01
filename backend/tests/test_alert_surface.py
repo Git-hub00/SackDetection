@@ -701,6 +701,67 @@ class TestTheDeliberateSilenceOverAGenuineZeroIsUntouched:
         flagged = source[source.index("export const FLAGGED_EVENT_NOTE_KINDS = [") :]
         flagged = flagged[: flagged.index("]")]
         assert re.findall(r"'([A-Z_]+)'", flagged) == ["COUNTS_FLAGGED_AS_DOUBTFUL"]
+        # SAC-130. The third list, pinned the same way and for the same reason.
+        placement = source[source.index("export const LINE_PLACEMENT_NOTE_KINDS = [") :]
+        placement = placement[: placement.index("]")]
+        assert sorted(re.findall(r"'([A-Z_]+)'", placement)) == [
+            "LINE_ALONG_PATH",
+            "LINE_COUNT_WENT_BACKWARDS",
+        ]
+
+    def test_every_note_kind_the_server_writes_is_rendered_by_something(self) -> None:
+        """No kind may be written to `sessions.notes` that no component matches.
+
+        The general guard the three exact-set assertions above do not give. Each of those
+        pins ONE list against ONE writer, so a NEW writer with a NEW kind and no list passes
+        all of them — which is exactly what the first version of SAC-130 did: it wrote
+        `LINE_COUNT_WENT_BACKWARDS` and `LINE_ALONG_PATH` to the record, added them to no
+        list, and `Caveats.tsx:408` calls that case out by name — "A note kind nothing on
+        screen matches is a note nobody sees."
+
+        Read out of the two sources rather than imported, because the point is the
+        correspondence between two files that cannot import each other.
+        """
+        source = (
+            Path(__file__).resolve().parents[2] / "frontend" / "src" / "components" / "Caveats.tsx"
+        ).read_text()
+        rendered = set()
+        for declaration in (
+            "export const COUNT_NOTE_KINDS = [",
+            "export const FLAGGED_EVENT_NOTE_KINDS = [",
+            "export const LINE_PLACEMENT_NOTE_KINDS = [",
+        ):
+            block = source[source.index(declaration) :]
+            rendered.update(re.findall(r"'([A-Z_]+)'", block[: block.index("]")]))
+
+        from app.services.line_placement import FAULT_KINDS
+
+        written = set(FAULT_KINDS)
+        assert written, "the fault constants must be discoverable, or this test proves nothing"
+        assert written <= rendered, (
+            f"{sorted(written - rendered)} is written to sessions.notes and matched by no "
+            f"list in Caveats.tsx, so the server says the count is wrong and the page shows "
+            f"nothing. Add it to a rendered kind list."
+        )
+
+    def test_the_load_page_actually_calls_the_line_placement_renderer(self) -> None:
+        """A third declaration nothing renders would satisfy the test above and show the
+        operator nothing — which is precisely what SAC-130's first version shipped.
+
+        Copied from `test_upload_alerts.py::test_the_load_page_actually_calls_the_renderer`,
+        which the project had already written for the note kind before this one and which was
+        not copied the first time. It is the MINIMUM: a grep proves a string is in a file, and
+        `frontend/src/__tests__/alerts.test.tsx` records why that is not enough — "a reviewer
+        neutered the prop on five components while leaving the tag in place, and all five
+        survived vitest and tsc, both exit 0". The real render lives there.
+        """
+        source = (
+            Path(__file__).resolve().parents[2] / "frontend" / "src" / "pages" / "LoadDetail.tsx"
+        ).read_text(encoding="utf-8")
+        assert "<LinePlacementNotes load={detail} />" in source
+        assert "LinePlacementNotes" in source.split("from '../components/Caveats'", 1)[0], (
+            "the component is rendered but never imported"
+        )
 
 
 # ── FS-602 and FS-604 are different questions ──────────────────────────────

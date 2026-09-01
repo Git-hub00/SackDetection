@@ -291,6 +291,96 @@ describe("a load whose total is short says so on its own page", () => {
   })
 })
 
+// ── SAC-130: the counting line is in the wrong place ──────────────────────
+
+const WENT_BACKWARDS =
+  "This load's count ran BACKWARDS: 2 sacks were recorded leaving the truck and only 1 " +
+  'arriving, so the figure reads -1 on a truck that started empty.'
+const ALONG_PATH =
+  "This camera's counting line looks to be drawn ALONG the path sacks travel rather than " +
+  'across it: 2 of 3 crossings are the same sack going over the line and straight back.'
+
+describe('a load whose counting line is misplaced says so on its own page', () => {
+  // This describe block exists because of a measured defect, not for symmetry. The first
+  // version of SAC-130 wrote both note kinds to `sessions.notes` and added them to no
+  // rendered kind list, so the server said the count was wrong and the page showed NOTHING.
+  // A backend parity test on the two declarations passed the whole time — it proves the
+  // lists agree, not that anything consumes them. This file's own header says why a grep
+  // is not enough either: a reviewer once neutered a prop on five components while leaving
+  // the tag in place and vitest and tsc both stayed at exit 0.
+
+  it('renders the server sentence for an inverted line', async () => {
+    fakeApi({
+      '/api/sessions/1042': detail({
+        id: 1042,
+        notes: [{ kind: 'LINE_COUNT_WENT_BACKWARDS', message: WENT_BACKWARDS, at: '2026-09-01T14:00:00+00:00' }],
+      }),
+    })
+    mount(<LoadDetail />, { route: '/loads/1042', path: '/loads/:id' })
+    const said = await screen.findByText(WENT_BACKWARDS)
+    expect(said).toBeInTheDocument()
+    expect(said).toHaveClass('stat-note')
+    // The figure is not softened, hidden or recomputed — the standard every caveat on this
+    // page is held to. The count stays the count and the fact sits beside it.
+    expect(document.querySelector('.stat-value')).toHaveTextContent('412')
+  })
+
+  it('renders the server sentence for a line drawn along the path', async () => {
+    fakeApi({
+      '/api/sessions/1042': detail({
+        id: 1042,
+        notes: [{ kind: 'LINE_ALONG_PATH', message: ALONG_PATH, at: '2026-09-01T14:00:00+00:00' }],
+      }),
+    })
+    mount(<LoadDetail />, { route: '/loads/1042', path: '/loads/:id' })
+    expect(await screen.findByText(ALONG_PATH)).toHaveClass('stat-note')
+  })
+
+  it('renders both, in the order the server returns them', async () => {
+    // Both can be true at once — the owner's own camera has both — and the backwards count
+    // comes first because it is the one that makes the figure point the wrong way.
+    fakeApi({
+      '/api/sessions/1042': detail({
+        id: 1042,
+        notes: [
+          { kind: 'LINE_COUNT_WENT_BACKWARDS', message: WENT_BACKWARDS, at: '2026-09-01T14:00:00+00:00' },
+          { kind: 'LINE_ALONG_PATH', message: ALONG_PATH, at: '2026-09-01T14:00:00+00:00' },
+        ],
+      }),
+    })
+    const { view } = mount(<LoadDetail />, { route: '/loads/1042', path: '/loads/:id' })
+    await screen.findByText(WENT_BACKWARDS)
+    const notes = [...view.container.querySelectorAll('.stat-note')].map((n) => n.textContent)
+    expect(notes.indexOf(WENT_BACKWARDS)).toBeLessThan(notes.indexOf(ALONG_PATH))
+  })
+
+  it('leaves a load whose line is fine completely unmarked', async () => {
+    // The half most likely to be broken by an over-eager fix, and the half that makes the
+    // other three worth anything: a page that marks every load is worth what a page that
+    // marks none is worth.
+    fakeApi({ '/api/sessions/1042': detail({ id: 1042 }) })
+    const { view } = mount(<LoadDetail />, { route: '/loads/1042', path: '/loads/:id' })
+    await screen.findByText('Sacks loaded on this truck')
+    expect(view.container.textContent).not.toContain('ran BACKWARDS')
+    expect(view.container.textContent).not.toContain('ALONG the path')
+  })
+
+  it('shows nothing for a note kind no list matches, which is the defect being guarded', async () => {
+    // The failure this whole block is about, made executable from the other side: an
+    // unknown kind renders as nothing. That is correct behaviour for a kind the page does
+    // not know — and it is exactly what the two kinds above did before they were listed.
+    fakeApi({
+      '/api/sessions/1042': detail({
+        id: 1042,
+        notes: [{ kind: 'LINE_WENT_SIDEWAYS', message: 'a kind nothing renders', at: '2026-09-01T14:00:00+00:00' }],
+      }),
+    })
+    const { view } = mount(<LoadDetail />, { route: '/loads/1042', path: '/loads/:id' })
+    await screen.findByText('Sacks loaded on this truck')
+    expect(view.container.textContent).not.toContain('a kind nothing renders')
+  })
+})
+
 describe('the loads table', () => {
   it('marks a row whose total is short', () => {
     mount(

@@ -1,0 +1,85 @@
+{
+  "verdict": "REJECTED - REVERTED. Precision collapsed. Sliced inference does not ship.",
+  "date": "2026-09-01",
+  "jira": "SAC-129",
+  "what_was_tried": "Cut each frame into a 2x2 grid of overlapping tiles, letterbox each tile to the model's full 640px input, run the SAME shipping detector per tile, merge with the same NMS the single pass uses. No training, no new weights. The aim was the measured root cause of the misses: a sack is about 20px across in a 352x288 frame, and one whole-frame pass at 640 is at the edge of what the detector can resolve. Tiling raised the sack to 3.18x its previous size in the model's input.",
+  "measured_against": "training/sites/owner-clips/clip1.handcount.json - 8 carries counted by eye over 45s, matched event-by-event in time with a 2.5s tolerance, through the real detector, the real tracker and the real LineCrossingCounter on SAC-125's line.",
+  "result": {
+    "baseline": {
+      "correct": 3,
+      "spurious": 0,
+      "missed": 5,
+      "precision": 1.0,
+      "recall": 0.375,
+      "f1": 0.545,
+      "fps": 5.96
+    },
+    "tiles_2": {
+      "correct": 5,
+      "spurious": 4,
+      "missed": 3,
+      "precision": 0.556,
+      "recall": 0.625,
+      "f1": 0.588,
+      "fps": 1.42
+    },
+    "per_window_truth_counted_correct_spurious_missed": {
+      "baseline": {
+        "0-30s": "3/0/0/0/3",
+        "33-48s": "5/3/3/0/2"
+      },
+      "tiles_2": {
+        "0-30s": "3/4/1/3/2",
+        "33-48s": "5/5/4/1/1"
+      }
+    }
+  },
+  "why_rejected": [
+    "PRECISION DROPPED 1.000 -> 0.556. The ticket's acceptance said a drop in precision OR recall, even slight, means revert. This is not slight.",
+    "It bought 2 extra correct counts by inventing 4 false ones. On a product that bills by the sack, an invented sack is worse than a missed one: an undercount is a dispute the mill can win with a manual tally, an overcount is an overcharge nobody notices.",
+    "The quiet window is where it broke. 0-30s holds 3 real carries and no others; tiling counted 4, of which 3 were spurious. Upscaling each tile 3.18x made the static sack wall and the worker's white head-cloth resolvable enough to be mistaken for carried sacks - which is the same confusion the 19 August hand tally had to resolve by eye and the reason 20 of 47 assisted-label tracks were rejected on this clip.",
+    "COST: 5.96 -> 1.42 fps, against the 4.0 reliable-counting floor SAC-87 measured. It fails the cost test independently of the accuracy test."
+  ],
+  "what_the_totals_would_have_said": "tiles=2 counted 9 against a truth of 8, where the baseline counted 3. Judged on the TOTAL alone this looks like a near-perfect fix. It is the same trap as SAC-128's '-64% dropouts': a total near the truth can be the right events or a different number of wrong ones. Only the event-by-event match separates them, and it is the reason this was caught rather than shipped.",
+  "what_is_KEPT_from_this_work": [
+    "training/sites/owner-clips/clip1.handcount.json - the ruler. The first counted ground truth on any of the owner's four clips, and the reason any of the above is a measurement rather than an opinion.",
+    "The baseline itself: the shipping product counts 3 of 8 carries on this camera, precision 1.000 / recall 0.375. That number did not exist before this ticket."
+  ],
+  "the_finding_that_outlived_the_experiment": "In window 0-30s the BASELINE detector saw 2.06 boxes per frame with ZERO empty frames - sacks in view throughout - and counted NONE of the 3 carries. On that window the loss is not detection at all; it is the counting logic or the line placement. No detector change can move it, and tiling did not: it added 3 false counts there and still missed 2 of 3. This is where the next accuracy work belongs.",
+  "not_retried_and_why": {
+    "tiles_3": "Not measured. 9 tiles would be ~0.63 fps, six times under the counting floor, so no accuracy result could make it shippable on this hardware. Measuring it would have been spending an hour to decorate a foregone conclusion.",
+    "raising_min_confidence_to_offset": "Tempting - the 4 spurious counts might be suppressed by a higher threshold. Not done, because tuning the threshold against the same 8 events that judge the result is fitting to the ruler. It needs a second hand-counted window to be honest, and that is a separate piece of work."
+  },
+  "recommended_instead": "The higher-resolution camera stream. It attacks the identical root cause - a 20px sack - with REAL pixels rather than upscaled ones, so it does not manufacture texture for the detector to mistake for a sack, and it costs nothing per frame. That is a camera setting, not code.",
+  "CORRECTION_2026-09-01_SAC-130": {
+    "what_was_wrong": "The `result.baseline` row in this file reads correct 3 / precision 1.000 / recall 0.375. That matched ANY line crossing to a hand-counted carry, ignoring its direction. The figure the product actually reports is loaded_count - removed_count, a GENERATED column. On an UPLOAD that figure is sessions.net_count: uploads write camera_id = NULL and events.py skips record_camera_count for those, so there are no per-camera rows and nothing for counts.resolve_load_count to rank. An earlier version of this correction named the per-camera route (SessionCameraCount.net_count) - same expression, wrong scope for this measurement.",
+    "the_figure_the_product_reports": {
+      "0-30s": {
+        "truth": 3,
+        "LOAD": 0,
+        "REMOVE": 0,
+        "NET": 0
+      },
+      "33-48s": {
+        "truth": 5,
+        "LOAD": 1,
+        "REMOVE": 2,
+        "NET": -1
+      },
+      "whole_clip": {
+        "truth": 8,
+        "LOAD": 1,
+        "REMOVE": 2,
+        "NET": -1
+      }
+    },
+    "so_the_real_baseline_accuracy_on_this_camera": "NET -1 against a hand count of 8. Not 3 of 8. Two of the three crossings are one cancelling pair (REMOVE@36.66 then LOAD@37.14 on the same track, 0.48 s apart), and the third is a REMOVE because the line's loaded side was marked on the ramp instead of the truck bed.",
+    "root_causes_found": [
+      "LINE_INVERTED - inside=(0.5,0.85) is the ramp; the truck bed is at the TOP of the frame. Re-running with inside=(0.5,0.10) turns LOAD 1 / REMOVE 2 into LOAD 2 / REMOVE 1. The signs invert exactly.",
+      "LINE_ALONG_PATH - the line sits at 32% frame height, the height a sack rides at on a worker's head, so carries travel ALONG it and cross back and forth. Net is 0 in window 0-30s at EVERY hysteresis margin from the shipped 4.55 px down to 0.0 px, so it is not a threshold to loosen."
+    ],
+    "also_corrected": "This record and SAC-130 both said window 0-30s had '2.06 boxes per frame with zero empty frames - sacks in view throughout'. True but misleading: two of those boxes are two STATIC detections on the already-stacked sacks, present in all 376 frames and moving 0.01 of frame width in 30 s. Of 3 hand-counted carries the detector tracked ONE. The conclusion that detection was not the binding constraint still holds; the stated reason was flattering.",
+    "why_this_matters_for_SAC-129s_verdict": "It does not change it. Sliced inference is still rejected: it added 4 spurious counts and cost 5.96 -> 1.42 fps. But the baseline it was judged against was better than the product really is, which means the gap sliced inference had to close was larger than reported, and a fourth instance of a metric of mine looking like partial success when it was not.",
+    "fixed_by": "SAC-130 - app/services/line_placement.py names both faults on the load's record. Neither changes a count."
+  }
+}

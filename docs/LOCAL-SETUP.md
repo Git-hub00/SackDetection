@@ -1616,6 +1616,67 @@ Database contention. §6.
 
 ---
 
+## 10a. How many cameras this host can actually count on (SAC-87)
+
+**Analysis throughput does not add as cameras are added — it FALLS.** That is the sizing
+fact, it is counter-intuitive, and it is why this section exists. Every row below is a
+measurement from `docs/release-notes.md`; nothing here is interpolated.
+
+| Cameras | Categories | per-camera fps | aggregate |
+|---|---|---|---|
+| 1 | sacks only, native 352×288 | 4.07 – 5.31 | **~4.7** |
+| 3 | sacks only | 0.93 / 1.00 / 0.93 | **~2.9** |
+| 2 | all four (historical) | 0.55 / 0.60 | ~1.15 |
+| 3 | all four (historical) | 0.55 / **0.09** / 0.50 | ~1.14 |
+
+Read the first two rows together: going from one camera to three took the **aggregate**
+from ~4.7 to ~2.9. The cameras do not merely divide a fixed budget, they contend for it and
+lose some of it to the contention, so **per-camera rate falls faster than 1/N**. Do not
+compute a per-camera estimate by dividing a single-camera figure — it will be optimistic.
+
+**There is NO two-camera, sacks-only measurement.** The two "all four" rows predate the
+removal of the category checkboxes and the context model, so they describe a configuration
+this build cannot be put into and are kept only to show the shape. That means the two-camera
+case — the most likely first expansion a site will attempt — is **unmeasured**, and this
+document will not guess it. Measure it on the host before committing to it.
+
+**The floor is `pipeline.min_analysis_fps`, 4.0 fps.** Only the one-camera row clears it.
+
+**Measured consequence, and the reason to take this seriously:** with three cameras
+attached, three loads over about forty minutes counted **0 sacks each** against roughly
+forty carried, and `session_camera_counts` held no rows. The detector was drawing boxes the
+whole time.
+
+### The working envelope on four cores
+
+**One camera, at the camera's native resolution.** Native beat 720p in the same measurement
+— 4.7 fps at 352×288 against 3.1 at 1280×720 — because analysis is the bottleneck and
+bandwidth is not, so a bigger picture costs rate and buys nothing.
+
+The single biggest cost in the historical rows is **gone**: the four-category checkboxes
+loaded a 99 MB context model beside the sack detector at +319 ms per frame, and unticking
+them was worth 2.5× aggregate (1.14 → 2.86 on three cameras). Both the checkboxes and the
+context model have since been removed, so today's build starts from the sacks-only rows. Do
+not reintroduce a per-camera second model without re-measuring this table.
+
+### Before attaching a second camera
+
+Read the per-camera analysis rate off each camera's page and compare it to 4.0. If
+attaching camera N pushes the others below the floor, **they are all now counting badly and
+nothing says which camera caused it** — the banners fire per camera and are silent about the
+shared cause.
+
+A site that needs several cameras counting needs more cores, a GPU, or more hosts, and that
+should be decided from a measurement on the intended hardware rather than from this table.
+
+**Provenance.** Measured on a 4 vCPU host with no GPU that was also running Vite, two
+mediamtx instances, two ffmpeg processes and an MJPEG server, so the absolute numbers are
+**pessimistic**. Later work reduced thread contention between camera workers, which improves
+these figures; the improved numbers are recorded on SAC-87 in Jira and are deliberately not
+reproduced here, because this document quotes only what is in the repository. The *shape* —
+throughput falling as cameras are added — is what the sizing rule depends on, and it is
+reliable. No real camera, GPU, macOS or Windows host was involved.
+
 ## 11. What is not verified here, and why
 
 Stated so nothing in this document is mistaken for something it is not:

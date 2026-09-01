@@ -1,0 +1,41 @@
+{
+  "_what": "A counted ground truth for clip 1, so a detector change can be judged on whether it COUNTS right and not only on whether it SEES more. SAC-129.",
+  "_why_this_exists": "None of the owner's four clips had a counted ground truth. The 19 August tally (8 sacks, as-shipped counted 6) was taken on a FIFTH clip, 23 min at 478x268, which is not among them. Without a count, every accuracy claim on these clips is unfalsifiable - and this session twice produced a metric that looked like success and was not: mAP50 0.989 on a frame-adjacent split, and '-64% dropouts' from a model that detected nothing.",
+  "video": "sack detection demo video.mp4",
+  "resolution": "352x288",
+  "src_fps": 25.01,
+  "duration_s": 147.9,
+  "provenance": "agent-reviewed, NOT human-verified",
+  "_provenance_note": "Counted by eye from contact sheets rendered at 0.6 s intervals and upscaled 2x. 0.6 s is well under the time a carried sack stays visible (the shortest carry below spans 1.2 s over three consecutive tiles), so no carry can fall between two tiles unseen. This is the same method and the same order of magnitude as the 19 August hand tally. It is NOT human-verified: training/evaluate.py must not certify NFR-204 against it.",
+  "_method": "A carry is counted when a sack is visibly held/carried and moves across consecutive tiles. A sack resting on the stack, the static sack wall, and a worker's white head-cloth are NOT carries - the head-cloth is the specific confusion the 19 August tally had to resolve by eye, and the same one that made 20 of 47 assisted-label tracks rejected on this clip.",
+  "windows": [
+    {
+      "from_s": 0.0,
+      "to_s": 30.0,
+      "carries": 3,
+      "events": [
+        {"from_s": 0.0, "to_s": 2.4, "note": "sack moving right and up the ramp"},
+        {"from_s": 3.0, "to_s": 5.4, "note": "carried on the shoulder/head, left to right"},
+        {"from_s": 6.0, "to_s": 8.4, "note": "left to right, person visible beneath"}
+      ],
+      "_quiet": "9.0-30.0 s has NO carries at all: a worker stands on the stack and a second person waits at the bottom. Verified across 35 consecutive tiles. This quiet stretch is deliberately included - it is where a false positive would show up, and a window with only activity would measure recall while hiding precision."
+    },
+    {
+      "from_s": 33.0,
+      "to_s": 48.0,
+      "carries": 5,
+      "events": [
+        {"from_s": 33.0, "to_s": 35.4, "note": "right side, moving up"},
+        {"from_s": 36.0, "to_s": 38.4, "note": "middle, moving up"},
+        {"from_s": 39.0, "to_s": 40.2, "note": "shortest carry in the set, 3 tiles"},
+        {"from_s": 41.4, "to_s": 44.4, "note": "enters at the right edge, moves up"},
+        {"from_s": 45.0, "to_s": 47.4, "note": "middle, moving up"}
+      ]
+    }
+  ],
+  "total_carries": 8,
+  "total_sampled_s": 45.0,
+  "_not_sampled": "30.0-33.0 s was not rendered. The assisted-label proposals place no accepted track starting in it, so it is assumed quiet, and it is EXCLUDED from the windows above rather than assumed to be zero.",
+  "_precision_of_this_ruler": "8 events means one event is 12.5 percent of the total, so this ruler cannot resolve a change finer than that. It is enough to tell a real improvement from a real regression; it is NOT enough to certify a 0.97 floor, and NFR-204 still has no measurement on this camera.",
+  "reference": "https://sharpmindlabs.atlassian.net/browse/SAC-129"
+}

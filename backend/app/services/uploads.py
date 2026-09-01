@@ -52,9 +52,10 @@ from typing import Any, Protocol
 
 import structlog
 from sqlalchemy import func, select, update
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
-from app.models import MediaAsset, SessionRow, Upload
+from app.models import CountEvent, MediaAsset, SessionRow, Upload
 from app.services.annotated_output import AnnotatedWriter
 from app.services.model_stamp import active_model_id
 from app.services.upload_preview import UploadPreview
@@ -469,6 +470,11 @@ class UploadRunner:
         # sentence that decides whether the number above it means anything, so a reader
         # scanning the record must not have to get past a list of per-track notes to
         # reach it.
+        # SAC-130. Whether the counting LINE is where the count needs it — inserted BEFORE
+        # the region note below so the region note still ends up first: "could this have
+        # been counted at all" is a wider question than "is this the right line".
+        for note in reversed(self._line_notes(pipeline, session_id)):
+            added.insert(0, note)
         region = self._region_note(pipeline, result, camera_id)
         if region is not None:
             added.insert(0, region)
@@ -543,6 +549,83 @@ class UploadRunner:
         source = getattr(pipeline, "source", None)
         read = getattr(source, "frames_decoded", None)
         return int(read) if isinstance(read, int) and read >= analysed else analysed
+
+    def _line_notes(self, pipeline: Any, session_id: int) -> list[dict[str, str]]:  # noqa: ANN401
+        """Say whether this camera's counting LINE is where the count needs it (SAC-130).
+
+        Measured on the owner's own clip: eight carries carried on, and the figure this
+        camera reports is **-1** — because the loaded side was marked on the ramp instead of
+        the truck bed, and because the line sits at the height sacks ride at so carries cross
+        it and cross straight back. Neither showed up anywhere. See
+        `app/services/line_placement.py` for both measurements and both thresholds.
+
+        **Only for a camera that actually counts on a line.** Read off the calibration the
+        analysis RAN WITH, for the same reason `_region_note` reads `bed_traced` there: the
+        camera row can be edited mid-analysis, and a note derived from a line drawn after
+        this run started would describe a different run. A zone-counted camera returns
+        nothing — its LOAD/REMOVE pattern means something else entirely, and a sentence
+        naming a line it has no line for would be worse than silence.
+
+        **Media time, from `extra.video_ts`, never the `ts` column.** The column is the
+        system clock (DR-104) and an upload analysed faster than real time has its
+        wall-clock gaps compressed by that factor, which would make every crossing on
+        every upload look instantaneous and fire `LINE_ALONG_PATH` on all of them. A row
+        with no media time is passed through with `ts=None` rather than dropped: it still
+        counts toward direction, which needs no clock.
+
+        **A failed read returns no note, and that is NOT SAC-92 one layer over.** SAC-92 was
+        raised because a failed query was collapsed into an affirmative fact — "nothing is
+        open" — which was then acted on. Here the channel's default state is already "no
+        note", `counting_region` establishes as doctrine that a clean load must produce
+        nothing, and so an unreadable `count_events` degrades to exactly the output a clean
+        load produces without asserting anything. Nothing positive is fabricated. Losing the
+        count itself to a note that could not be composed would be strictly worse, which is
+        the argument `_flag_uncertainties` makes for the same shape.
+        """
+        from app.services.line_placement import Crossing, messages, report
+
+        calibration = getattr(pipeline, "calibration", None)
+        if getattr(calibration, "counting_line", None) is None:
+            return []
+        try:
+            with self._factory() as db:
+                session = db.get(SessionRow, session_id)
+                # `is False`, not `not …`: a row that cannot be read leaves this None, and
+                # None must not become "the truck was empty" — that is the value that buys
+                # the direction verdict, and buying it with an unknown is SAC-92's mistake.
+                arrived_empty = getattr(session, "preexisting_sacks", None) is False
+                rows = db.execute(
+                    select(CountEvent.type, CountEvent.track_id, CountEvent.extra).where(
+                        CountEvent.session_id == session_id,
+                        CountEvent.type.in_(("LOAD", "REMOVE")),
+                    )
+                ).all()
+        except SQLAlchemyError:
+            log.warning("line_placement_unreadable", session_id=session_id)
+            return []
+        crossings = []
+        for kind, track_id, extra in rows:
+            media_ts = (extra or {}).get("video_ts")
+            crossings.append(
+                Crossing(
+                    kind=kind,
+                    track_id=int(track_id),
+                    ts=float(media_ts) if isinstance(media_ts, int | float) else None,
+                )
+            )
+        placement = report(crossings, truck_arrived_empty=arrived_empty)
+        return [
+            # A real ISO timestamp, exactly as `counting_region.note()` writes — the module
+            # this one is modelled on — and not the `None` an earlier version used. Every
+            # other writer in `services/` puts a timestamp here; `_analyse`'s per-track notes
+            # are the lone exception and copying them made these the second. `Caveats.tsx`
+            # keys each rendered note on `note.at`, the archive JSON carries it, and the
+            # frontend type is `at?: string`, so a null was a payload the type does not
+            # describe. The moment is the moment the verdict was composed, which is what
+            # `counting_region` means by it too.
+            {"kind": fault, "message": said, "at": datetime.now(UTC).isoformat()}
+            for fault, said in zip(placement.faults, messages(placement), strict=True)
+        ]
 
     @staticmethod
     def _region_note(pipeline: Any, result: Any, camera_id: int | None) -> dict[str, str] | None:  # noqa: ANN401

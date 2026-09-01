@@ -298,9 +298,7 @@ class TestAConfigCodeMismatchNamesBothDirections:
         assert not message.startswith("config invalid")
         assert "do not edit the file until you know which" in message.lower()
 
-    def test_BOTH_stale_directions_are_offered_with_their_own_remedy(
-        self, tmp_path: Path
-    ) -> None:
+    def test_BOTH_stale_directions_are_offered_with_their_own_remedy(self, tmp_path: Path) -> None:
         """The second defect. A message that names only "redeploy" is as wrong as one that
         names only "edit the file" — it is just wrong for a different operator."""
         message = self._message(tmp_path, self._two_unknown_keys)
@@ -332,9 +330,11 @@ class TestAConfigCodeMismatchNamesBothDirections:
     def test_a_mismatch_AND_a_real_mistake_reports_both(self, tmp_path: Path) -> None:
         """A stale build can coincide with a genuine error, and silence about either
         restarts the whole investigation."""
+
         def mutate(d: dict) -> None:
             d["pipeline"]["fps"] = "nope"
             d["fsm"]["exit_continuity_iou_v2"] = 0.01
+
         message = self._message(tmp_path, mutate)
         assert message.startswith("config invalid")
         assert "fsm.exit_continuity_iou_v2" in message
@@ -347,9 +347,11 @@ class TestAConfigCodeMismatchNamesBothDirections:
         new one — both from the same staleness. The earlier wording asserted the remaining
         errors were "genuine problems with the file", which is wrong in exactly the
         scenario SAC-97 describes."""
+
         def mutate(d: dict) -> None:
             d["fsm"]["renamed_key_v2"] = 0.5
             del d["pipeline"]["fps"]  # a required key gone: reports as `missing`
+
         message = self._message(tmp_path, mutate)
         assert "rename" in message.lower()
 
@@ -367,8 +369,13 @@ class TestAConfigCodeMismatchNamesBothDirections:
         this asserts the ungrammatical pairs are absent for BOTH counts rather than pinning
         one wording.
         """
-        broken = ("these keys belongs", "these keys was", "these keys is",
-                  "this keys", "these key ")
+        broken = (
+            "these keys belongs",
+            "these keys was",
+            "these keys is",
+            "this keys",
+            "these key ",
+        )
         for mutate in (
             lambda d: d["fsm"].__setitem__("only_one_v2", 0.1),
             self._two_unknown_keys,

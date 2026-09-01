@@ -14,7 +14,13 @@ import { useState, type ReactNode } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
 import { api, mediaUrl, type SessionDetail } from '../api/client'
 import { BarChart } from '../components/BarChart'
-import { CountIntegrity, CountNotes, FlaggedCountNotes, LoadCaveats } from '../components/Caveats'
+import {
+  CountIntegrity,
+  CountNotes,
+  FlaggedCountNotes,
+  LinePlacementNotes,
+  LoadCaveats,
+} from '../components/Caveats'
 import { CorrectCountDialog } from '../components/LoadDialogs'
 import { PerCameraBuildUp } from '../components/PerCameraBuildUp'
 import { useToast } from '../components/Toast'
@@ -330,6 +336,10 @@ export function LoadDetail() {
                   upload path the flag used to be computed and discarded, so a disputed
                   count came back looking settled. */}
               <FlaggedCountNotes load={detail} />
+              {/* SAC-130. Last of the three note groups: the two above qualify the
+                  figure, this one asks the operator to change a setting, and an
+                  instruction reads better after the facts that justify it. */}
+              <LinePlacementNotes load={detail} />
               {/* What this count covers, where that is not the whole load. */}
               <LoadCaveats load={detail} />
             </div>

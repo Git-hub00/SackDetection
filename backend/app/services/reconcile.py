@@ -95,7 +95,44 @@ EventType = Literal["LOAD", "REMOVE"]
 #: poor recall is that the lag is constant and sharp: cross-correlating the two cameras'
 #: event streams shows a clear peak outside the window, which no amount of independent
 #: missing produces. That measurement, and an alert on the camera pair rather than a
-#: silently changed count, is the fix. Tracked as **SAC-118**; NOT in this change.
+#: silently changed count, is the fix. Tracked as **SAC-118**.
+#:
+#: **SAC-118 UPDATE, 1 September 2026: the cross-correlation detector was BUILT, MEASURED
+#: and WITHDRAWN — for the same reason as the guard before it.** It is recorded here so it
+#: is not built a third time. `estimate_lag` cross-correlated the two cameras' crossing
+#: times, capped the search below the observed sack spacing to kill the one-sack alias, and
+#: raised a fault only when the peak was sharp and outside this window. On the trials it was
+#: written against it looked clean: 0 false positives over 3,600 ordinary loads spanning
+#: this project's own recall figures. Then it was run against the case named four paragraphs
+#: up — two cameras with genuinely complementary coverage, 20 sacks each, none shared:
+#:
+#:     interleaved coverage, no lag, truth exact:  597 false faults / 600 loads  (99.5%)
+#:
+#: Six variants were measured on the same trials. Tightening the alias cap to 0.45x the
+#: observed spacing left 83.8%; 0.40x left 28.3%; deriving the cap from the union of both
+#: streams left 100%; the best rule found — vetoing a lag close to the union's median gap —
+#: still left 6.8%, and paid for it by dropping real-lag detection from 72.6% to 53.8%.
+#: Nothing reached zero.
+#:
+#: That is not a tuning failure, it is an identifiability limit, which is why no further
+#: work here will help. Two cameras that share NO crossings carry no information about WHY
+#: they share none. "B lags A by one sack interval" and "B sees the sacks A missed" produce
+#: the identical pair of event streams — same times, same pairing curve, same sharp peak,
+#: same zero at zero lag. Nor is the skew measurable from the frames: for a live source
+#: `video_ts = ts - _started_ts` off ONE host clock (`vision/stream.py:852`, where the
+#: expression is `ts - (self._started_ts if self._started_ts is not None else ts)`), so
+#: `ts - video_ts` is a per-camera START constant and carries no cross-camera skew at all.
+#:
+#: The true-positive claim the withdrawn version made is corrected here too: not "every
+#: constant lag from 0.6 to 1.2 s detected and measured to within one search step" but
+#: 72.6% of 576 such trials, and 43 of the detections reported the WRONG SIGN — naming the
+#: early camera as the late one, which sends an operator to the wrong host.
+#:
+#: So the cliff stays an OPEN RISK, named rather than defended, and the check moves OUTSIDE
+#: the counting path where it is unambiguous: compare the two hosts' clock offsets directly
+#: (`chronyc tracking` on each), which measures the skew instead of inferring it from
+#: sacks. See `docs/TROUBLESHOOTING.md`. This module still does not alter a count or
+#: withhold one.
 #:
 #: **On frame quantisation, and the ~1.8 fps in `config.yaml`'s `fsm` block.** One frame at
 #: 1.8 fps is 0.556 s, wider than this window — so at that rate two cameras cannot reliably

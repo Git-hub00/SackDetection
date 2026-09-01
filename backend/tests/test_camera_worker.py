@@ -269,9 +269,7 @@ class TestAMissedAssignmentSelfHealsFromTheDatabase:
             if self.raise_on_query:
                 raise RuntimeError("database down")
             open_session = self.open_session
-            return type(
-                "Result", (), {"scalar_one_or_none": staticmethod(lambda: open_session)}
-            )()
+            return type("Result", (), {"scalar_one_or_none": staticmethod(lambda: open_session)})()
 
     @staticmethod
     def _listener(messages: list[dict]) -> AssignmentListener:
@@ -466,9 +464,7 @@ class TestTheReconcileIsWIREDIntoTheFrameLOOP:
                     if listener.raise_on_query:
                         raise RuntimeError("connection to server failed")
                     value = listener.open_session
-                    return type(
-                        "R", (), {"scalar_one_or_none": staticmethod(lambda: value)}
-                    )()
+                    return type("R", (), {"scalar_one_or_none": staticmethod(lambda: value)})()
 
             return Factory()
 
@@ -512,8 +508,10 @@ class TestTheReconcileIsWIREDIntoTheFrameLOOP:
 
     @staticmethod
     def _spies() -> dict[str, Any]:
-        return {k: TestTheReconcileIsWIREDIntoTheFrameLOOP.Spy() for k in
-                ("images", "recorder", "archiver", "coverage")}
+        return {
+            k: TestTheReconcileIsWIREDIntoTheFrameLOOP.Spy()
+            for k in ("images", "recorder", "archiver", "coverage")
+        }
 
     @staticmethod
     def _obs(ts: float) -> Any:

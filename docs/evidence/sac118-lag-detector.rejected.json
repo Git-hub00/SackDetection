@@ -1,0 +1,77 @@
+{
+  "ticket": "SAC-118",
+  "date": "2026-09-01",
+  "verdict": "REJECTED - the detector was built, measured, and withdrawn. Reverted.",
+  "what_was_built": "backend/app/services/camera_lag.py - cross-correlation of two cameras' crossing times, search capped below the observed sack spacing to suppress the one-sack alias, fault raised only when the pairing peak was both sharp (peak_share >= 0.5, advantage over zero-lag >= 0.25) and outside pipeline.reconcile_window_s.",
+  "the_real_finding_that_stands": {
+    "claim": "A constant skew between two cameras on one bay doubles that bay's figure, in a cliff at the reconcile window.",
+    "measured": [
+      {
+        "skew_s": 0.5,
+        "reported": 40,
+        "truth": 40,
+        "corroborated": 40,
+        "single": 0
+      },
+      {
+        "skew_s": 0.6,
+        "reported": 80,
+        "truth": 40,
+        "corroborated": 0,
+        "single": 80
+      }
+    ],
+    "status": "documented as an open risk in reconcile.py, docs/TROUBLESHOOTING.md 3.14 and 5"
+  },
+  "why_rejected": {
+    "test": "interleaved coverage: camera A sees the odd-numbered sacks, camera B the even-numbered ones. No skew at all. The reconciled total is exactly correct. Any fault raised here is a false one, and it is the third of the four reasons the previous guard was withdrawn.",
+    "trials": "5 sack spacings (1.0/1.5/2.0/2.5/3.0 s) x 3 dropout rates (0/15/30%) x 40 seeds = 600 loads, 80 sacks each, +/-15% inter-sack jitter, times quantised to 0.25 s (the 4.0 fps floor)",
+    "variants_measured": [
+      {
+        "rule": "as shipped in 287ecd8: cap = 0.50 x per-stream 10th-percentile gap",
+        "false_faults": "597/600 = 99.5%",
+        "real_lags_detected": "418/576 = 72.6%"
+      },
+      {
+        "rule": "cap = 0.45 x per-stream",
+        "false_faults": "503/600 = 83.8%",
+        "real_lags_detected": "417/576 = 72.4%"
+      },
+      {
+        "rule": "cap = 0.40 x per-stream",
+        "false_faults": "170/600 = 28.3%",
+        "real_lags_detected": "417/576 = 72.4%"
+      },
+      {
+        "rule": "cap = 0.90 x median gap of the UNION of both streams",
+        "false_faults": "600/600 = 100.0%",
+        "real_lags_detected": "419/576 = 72.7%"
+      },
+      {
+        "rule": "veto a lag >= 0.90 x the union's median gap",
+        "false_faults": "218/600 = 36.3%",
+        "real_lags_detected": "329/576 = 57.1%"
+      },
+      {
+        "rule": "veto a lag >= 0.80 x the union's median gap (best found)",
+        "false_faults": "41/600 = 6.8%",
+        "real_lags_detected": "310/576 = 53.8%"
+      }
+    ],
+    "root_cause": "An identifiability limit, not a tuning failure. Two cameras that share NO crossings carry no information about WHY they share none: 'B lags A by one sack interval' and 'B sees the sacks A missed' produce the identical pair of event streams - same times, same pairing curve, same sharp peak, same zero pairing at zero lag. No statistic over those two streams can separate them because the two situations ARE the same data.",
+    "frame_timestamp_route_also_dead": "Checked before rejecting, not assumed. For a live source backend/app/vision/stream.py:852 sets video_ts = ts - (self._started_ts if self._started_ts is not None else ts) - both off the same host wall clock - so ts - video_ts is a per-camera START constant and carries no cross-camera skew. There is no independent lag signal in the frame record."
+  },
+  "second_false_claim_corrected": {
+    "withdrawn_docstring_said": "every constant lag from 0.6 to 1.2 s detected and measured to within one search step",
+    "actually_measured": "418 of 576 trials detected (72.6%), across lags 0.6/0.8/1.0/1.2 s x spacings 2/3/5 s x recall 1.0/0.85/0.676/0.5",
+    "worse": "43 of the 418 detections reported the WRONG SIGN - they named the early camera as the late one, which sends an operator to the wrong host"
+  },
+  "what_shipped_instead": [
+    "backend/app/services/reconcile.py - the SAC-118 block rewritten to record the withdrawal, the 99.5% measurement, the identifiability argument and the corrected true-positive rate, so the detector is not built a third time",
+    "docs/TROUBLESHOOTING.md 3.14 - the operator-facing symptom (a bay reading roughly double, load after load) and the check that does work: compare the two hosts' chronyc tracking offsets, which measures the skew instead of inferring it from sacks",
+    "docs/TROUBLESHOOTING.md 5 - the open risk stated plainly, with the false-fault measurement"
+  ],
+  "acceptance_criteria_not_met": "SAC-118 asked for the skew to be DETECTED. It is not detected. It is now named, measured, documented, and given an operator check outside the counting path. That is a partial delivery and is recorded as such.",
+  "reproduce": "python3 docs/evidence/sac118-lag-detector.probe.py - self-contained, no imports from the tree. The withdrawn module's internals are inlined verbatim from commit 287ecd8, which is the commit these figures were measured against.",
+  "provenance": "agent-measured on synthetic event streams, NOT on real footage. The synthetic model is stated above so its assumptions can be attacked."
+}

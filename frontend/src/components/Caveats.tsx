@@ -163,6 +163,34 @@ export const FLAGGED_EVENT_NOTE_KINDS = [
 ]
 
 /**
+ * The sixth fact, and the first about the SHAPE OF THE CALIBRATION rather than the footage —
+ * SAC-130.
+ *
+ * The lists above say what a count does or does not cover. These say the count is wrong
+ * because of where the operator drew the counting line, and the fix is on the calibration
+ * screen rather than at the camera. Measured on the owner's own footage: eight sacks carried
+ * onto a truck, reported figure **-1**, because the loaded side was marked on the ramp
+ * instead of the truck bed and because the line runs along the height sacks are carried at.
+ *
+ * **A third list rather than an addition to `COUNT_NOTE_KINDS`**, for the reason that list's
+ * own comment gives: its parity test asserts an exact set against `counting_region`, the
+ * module that writes coverage notes, and widening it would break that correspondence to carry
+ * an unrelated meaning. It is also a different voice — a coverage note says "this may not be
+ * a measurement"; this says "go and change something".
+ *
+ * Kept as bare strings for the same reason as the lists above:
+ * `backend/tests/test_alert_surface.py` reads this declaration out of this file to prove the
+ * page renders every kind the server writes. That test is why this list exists at all — the
+ * first version of SAC-130 wrote both kinds to `sessions.notes` and added them to no list, so
+ * the server said the count was wrong and the page rendered nothing, which is the exact
+ * silence the ticket was raised to end.
+ */
+export const LINE_PLACEMENT_NOTE_KINDS = [
+  'LINE_COUNT_WENT_BACKWARDS',
+  'LINE_ALONG_PATH',
+]
+
+/**
  * The fifth fact, and the only one that says the number is WRONG rather than saying what it
  * does not cover — FS-305.
  *
@@ -279,6 +307,11 @@ export const flaggedCountNotes = (load: SessionDetail): SessionNote[] =>
     (note) => FLAGGED_EVENT_NOTE_KINDS.includes(note.kind) && note.message.trim() !== '',
   )
 
+export const linePlacementNotes = (load: SessionDetail): SessionNote[] =>
+  (load.notes ?? []).filter(
+    (note) => LINE_PLACEMENT_NOTE_KINDS.includes(note.kind) && note.message.trim() !== '',
+  )
+
 /** Full sentences, for a load's own page. */
 export function LoadCaveats({ load }: { load: SessionSummary }) {
   if (!hasCaveats(load)) return null
@@ -328,6 +361,32 @@ export function CountNotes({ load }: { load: SessionDetail }) {
  */
 export function FlaggedCountNotes({ load }: { load: SessionDetail }) {
   const notes = flaggedCountNotes(load)
+  if (notes.length === 0) return null
+  return (
+    <>
+      {notes.map((note, index) => (
+        <span className="stat-note" key={`${note.kind}-${note.at ?? index}`}>
+          {note.message}
+        </span>
+      ))}
+    </>
+  )
+}
+
+/**
+ * Why this count is wrong because of where the line was drawn — SAC-130.
+ *
+ * Rendered LAST of the three note groups, and deliberately so: the two above qualify the
+ * figure, while this one asks the operator to go and change a setting, and an instruction
+ * reads better after the facts that justify it than before them.
+ *
+ * Same `stat-note` furniture and no red, for the reason the two above give: the product owner
+ * banned the accuracy badge, not the plain statement of a fact. The server's sentence
+ * verbatim — it already names the screen, the action and the consequence, and re-wording it
+ * here would give the mill two versions of one instruction.
+ */
+export function LinePlacementNotes({ load }: { load: SessionDetail }) {
+  const notes = linePlacementNotes(load)
   if (notes.length === 0) return null
   return (
     <>

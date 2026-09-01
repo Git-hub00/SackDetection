@@ -384,14 +384,19 @@ the camera (**Setting → Network → TCP/IP → Mode Static**), which is also t
 camera of the third make takes exactly the same path as the first — there is no per-make
 branch. What differs by make is only the stream path and the port.
 
-**One limitation, stated plainly.** The **Add a camera** form always creates an `RTSP`
-camera: `frontend/src/pages/Cameras.tsx:41-51` sends no `kind`, and the API defaults it to
-`RTSP` (`backend/app/schemas/api.py:126`). **A phone running the IP Webcam app cannot be
-added from the dashboard** — it needs `POST /api/cameras` with `"kind": "IPWEBCAM"`. If
-you typed a phone's address into the form and got a refusal naming one address rather than
-three, this is why.
+**A limitation that has been LIFTED, and it used to be stated here.** The **Add a camera**
+form **CAN now add a phone**: `frontend/src/pages/Cameras.tsx` sends `kind` explicitly
+(SAC-65/SAC-68), so choosing the phone kind in the form works and no API call is needed. This
+section used to tell you the opposite — that the form always creates an `RTSP` camera and a
+phone had to go through `POST /api/cameras` with `"kind": "IPWEBCAM"` — and that was true
+until PR #22 merged.
 
-Both halves of that are pinned (§7): PR #22 changes this surface, and when it lands the test
+What has NOT changed is what an omitted `kind` does: the API still defaults it to `RTSP`
+(`backend/app/schemas/api.py`). So a request that leaves it out still gets an RTSP camera, and
+if you sent a phone's address that way you still get a refusal naming one address rather than
+three. That is why the default is worth knowing even though the form now sets it for you.
+
+Both halves of that are pinned (§7): PR #22 changed this surface, and when it landed the test
 fails and this paragraph has to be rewritten rather than quietly becoming untrue.
 
 ---
@@ -888,8 +893,23 @@ count.
 
    > Eight physical sacks over one load, one worker restart in the middle. Four counted
    > before, four different sacks after. `loaded_count` afterwards: **4**. The four
-   > post-restart commits all came back `duplicate`, **zero alert rows were raised**, and no
-   > screen showed anything.
+   > post-restart commits all came back `duplicate`, and each raised a **SYSTEM alert row**.
+
+   **UPDATED, 1 September 2026.** That block used to end by saying no alert rows were raised
+   and no screen showed anything. The first half is now false and the second is still true.
+
+   **Rows: yes.** Each lost count raises one SYSTEM alert row, written by
+   `EventCommitter._raise_system_alert` (`backend/app/services/events.py`) with the message
+   *"suppressed as a duplicate of another sack on the same track (vehicle …, crossing …) — this
+   count was not stored"*. One row per lost count, with no rate limit — measured at 2 rows for
+   2 lost counts. (`pipeline.py` also raises its own `unexpected-duplicate` alert on this path,
+   but that one goes to the worker's `on_alert` callback, which logs and returns without
+   writing a row, and it is rate-limited to one per 30 s. The rows you can count are the
+   committer's.)
+
+   **Screen: still no.** Those rows reach no alert screen — see §5 — so step 4's grep is still
+   the check, and it works with no browser. What the load's own page does show is
+   `count_integrity`: the total is marked short there and on the loads table.
 
    The cause is not the adoption: it is that a fresh worker's tracker starts its track ids at
    1 again (`tracker.py:74`) while the deduplication key is
@@ -1416,6 +1436,56 @@ own `+1` for one physical sack, and the resolution to a single figure happens wh
 figure is *read*. Every screen shows the resolved figure; the raw event total is not the
 number of sacks on the truck.
 
+### 3.14 "The count reads about double, on a bay with two cameras"
+
+**What it means.** Two cameras on one bay have their counts *reconciled*: a crossing both
+cameras saw inside `pipeline.reconcile_window_s` (ships at **0.5 s**) is one sack, and a
+crossing only one camera saw is still one sack. That works while the two cameras stamp the
+same physical sack within that half-second of each other. Past it, nothing pairs, every
+crossing counts separately, and the figure is **exactly twice** the truth.
+
+Measured, 40 sacks both cameras saw, camera 2 running a constant amount behind:
+
+| constant skew | reported | what happened |
+|---|---|---|
+| 0.5 s | 40 | 40 corroborated, 0 single — exactly right |
+| 0.6 s | 80 | 0 corroborated, 80 single — exactly double |
+
+It is a cliff, not a slope: there is no "slightly out of step" reading between those two
+rows. So a bay whose figure reads roughly double, consistently, load after load, is the
+symptom to match here — not a bay whose figure is 5% high.
+
+**Nothing in the product detects this, and §5 records that.** It cannot be inferred from
+the counts themselves: two cameras that share no crossings look identical whether one is
+running late or each is simply seeing the sacks the other missed
+(`backend/app/services/reconcile.py`, the SAC-118 block, has the measurement that proves
+it). The skew is measurable directly instead, from outside the counting path.
+
+**The check, on each host running a camera worker:**
+
+```
+chronyc tracking | grep -i 'system time'
+```
+
+Read the **offset**, on both hosts, and compare them to each other rather than to zero.
+Two hosts each within ~0.1 s of true time are at most 0.2 s apart, which is inside the
+window and cannot cause this. For the cliff you need the two offsets to differ by **more
+than the window itself — more than 0.5 s.** Measured, 40 sacks both cameras saw: a 0.25 s
+and a 0.30 s skew both reconcile to 40 of 40 correctly, and 0.51 s reports 80. An earlier
+version of this section named a quarter of a second instead, which would send you chasing a
+clock difference that provably cannot produce the symptom — measured above.
+
+If the offsets are fine, the skew is downstream of the clock — check stream buffering
+(`ops/mediamtx.template.yml`, rendered to `mediamtx.yml` on the host) and then host load, since a host that cannot keep up delivers frames
+late and the analysis rate falls with it. `Analysing at …` on each camera card is the
+second reading to take: a pair where one camera reads 5 fps and the other 1.5 fps is a
+pair whose crossings cannot land in the same half-second window.
+
+**While it is happening, the load's figure is wrong and there is no safe correction to
+apply on the screen.** Halving it by hand is not right either — the doubling is only exact
+when both cameras saw every sack, and neither does. Fix the skew, then re-run the affected
+period from the NVR if the footage is still in retention.
+
 ---
 
 ## 4. Commands, in all three forms
@@ -1583,16 +1653,71 @@ in [`docs/failure-messages.md`](failure-messages.md).
   block before acting on this entry.
 - **Restarting the camera workers over an open load loses counts, silently.** A restarted
   worker adopts the load correctly and then re-issues track ids from 1, which the
-  deduplication key reads as repeats. Measured: **8 physical sacks, `loaded_count` 4, zero
-  alert rows, nothing on any screen.** The only trace is `count not stored` in the
-  `camera-workers` log. §3.5(b) step 2 has the numbers and step 4 the check;
+  deduplication key reads as repeats. Measured: **8 physical sacks, `loaded_count` 4.**
+  **UPDATED, 1 September 2026 — it is no longer silent, and both halves of that changed.**
+  Each lost count now raises a **SYSTEM alert row**, written by
+  `EventCommitter._raise_system_alert` (`backend/app/services/events.py`): *"suppressed as a
+  duplicate of another sack on the same track (vehicle …, crossing …) — this count was not
+  stored"*. One per lost count, measured at 2 rows for 2. **Those rows reach no alert screen** —
+  see the entry below on a count that failed to be written — so the figure is still wrong by
+  half and the `count not stored` line in the `camera-workers` log is still the fastest
+  confirmation. What the load's own page does show is `count_integrity`, marking the total
+  short. §3.5(b) step 2 has the numbers and step 4 the check;
   [SAC-95](https://sharpmindlabs.atlassian.net/browse/SAC-95). It is on this list because the
   action that causes it is an action this document has to keep recommending for one case.
-- **A count that failed to be written** raises an internal alert row and **no screen reads
-  it**. `NOT VERIFIED: nothing in frontend/src/ reads GET /api/alerts or
-  SessionDetail.alerts` — confirmed by grep. The sack was counted, the write failed, the
-  total is low by one, and no screen says so. Rare, and there is no operator action; it is
-  here so that a total low by one is not a mystery.
+- **A count that failed to be written** raises an internal alert row, and **no alert screen
+  shows it.** The load's own page does say the total is short, and that is where to look.
+
+  This entry has now been wrong in both directions and the second was mine, so it is written
+  out carefully. It used to carry a NOT VERIFIED marker saying nothing in `frontend/src/`
+  fetched `GET /api/alerts`. That went stale — the endpoint does have a reader now
+  (`frontend/src/hooks/useAlerts.ts`) — and on 1 September 2026 I rewrote this entry to say a
+  screen reads it and to send an operator to FS-604's unreviewed queue. **That queue has no
+  screen.**
+  `useUnreviewedAlerts` is exported and called by nothing; the only consumer of the endpoint is
+  `useActiveAlerts` in `Dashboard.tsx`, feeding the FS-602 banner strip, which
+  `AlertBanners.tsx` says is *deliberately* driven off `active` and not `unreviewed`. And a
+  failed count write is written **closed** (`ended_at = started_at`, because the write failed at
+  an instant rather than being an ongoing condition), so it can never appear in that strip. FS-604's
+  unreviewed set is a database index and an API filter with no screen in front of it.
+
+  **What DOES say so, and there are three places:** the load's own page carries
+  `count_integrity` — the server's sentence, verbatim, in red; the loads table carries a
+  `total may be short` pill on that row (`Caveats.tsx`); and on a LIVE load the row's raw
+  server message is printed beside the camera it belongs to, in the per-camera build-up on the
+  same page (`PerCameraBuildUp.tsx`, whose `cameraFault` ranks `CAMERA_OFFLINE` then
+  `POOR_VIEW`/`BELOW_FLOOR` and then falls through to *any* remaining code, `SYSTEM`
+  included). That third one is worth knowing because it is unformatted — you will see
+  *"Event write failed — count unchanged: suppressed as a duplicate…"* verbatim rather than an
+  operator sentence — and because it only appears when the row carries a camera id, which an
+  upload's rows do not. So the sack was counted, the write failed, the total is low by one, and the
+  place that says so is the load, not the Dashboard. Still no operator action beyond a manual
+  tally; it is here so a total low by one is not a mystery, and so the next person to find a
+  reader for `/api/alerts` does not mistake that for a screen.
+- **On a LIVE load, a counting line in the wrong place gives a figure of the wrong sign and
+  nothing says so.** Measured on the product owner's own footage: eight sacks carried onto a
+  truck and the reported figure is **−1**, because the line's loaded side was marked on the
+  ramp the sacks come up rather than on the truck bed, and because the line sits at the height
+  a sack rides at on a worker's shoulder so carries cross it and cross straight back and the
+  pairs cancel. §3.14 has the symptom and the check. **An UPLOADED video now explains itself**
+  — the load's page carries the sentence and names the calibration screen — and the live path
+  does not: it uses the same note mechanism (`counting_region.LiveLoadReport` →
+  `SqlSessionStore.append_note`) and this is not wired into it. So a mill watching a load
+  happen sees the wrong figure with no caveat, and only learns why if somebody re-runs the
+  footage as an upload. This is the same shape as the entry above it — a number that is wrong
+  for a reason the system knows and does not say — and it is on this list because the live path
+  is the one a mill meets first. [SAC-130](https://sharpmindlabs.atlassian.net/browse/SAC-130).
+- **A constant skew between two cameras on one bay doubles that bay's figure, and nothing
+  detects it.** Measured: a 0.5 s skew reports 40 of 40 correctly, a 0.6 s skew reports 80 —
+  a cliff at `pipeline.reconcile_window_s`, with no gradual reading in between. A detector
+  for it was built twice and withdrawn twice, and the second time it was measured before
+  shipping: on two cameras with genuinely complementary coverage and no skew at all it
+  raised a false fault on **597 of 600 loads**, because "B is one sack behind" and "B sees
+  the sacks A missed" produce the identical pair of event streams. Six variants were tried;
+  the best still raised 6.8% false faults while catching only 53.8% of real skews. The
+  reference and the full measurement are in `backend/app/services/reconcile.py`, and the
+  operator check that *does* work — comparing the two hosts' clock offsets directly — is
+  §3.14. [SAC-118](https://sharpmindlabs.atlassian.net/browse/SAC-118).
 - **A suppressed duplicate count**, and **a person seen but not recorded**, are the same
   shape: honest internally, silent on screen.
 - **The database or the message bus being down** is reported on `/api/health`, which no
@@ -1620,7 +1745,7 @@ in [`docs/failure-messages.md`](failure-messages.md).
   store a placeholder rectangle (§3.3a). A new one can no longer be created — the API refuses
   95% or more of the watched area and the screen disables **Save** — but a camera that already
   holds one still has it, and the camera page reports that as *bed covers everything*.
-- **There is no upload screen** (§3.11), and the **Add a camera** form cannot add a phone
+- **There is no upload screen** (§3.11). The **Add a camera** form CAN now add a phone
   (§3.1). Those are missing surfaces, not faults — but looking for them wastes an afternoon.
   The bed-tracing screen that used to head this line now exists: **What this camera
   watches**, on the camera's own page.
@@ -1819,10 +1944,10 @@ edited in the same commit rather than quietly going wrong.
 | The claim | True of `main` at `2d96fc7` because | What makes it fail loudly |
 |---|---|---|
 | no screen reads `GET /api/storage` (§3.10, §5) | `client.ts` defines `api.storage()` and nothing calls it | `test_the_storage_meter_still_has_no_screen` |
-| no screen reads `GET /api/alerts` or `SessionDetail.alerts` (§5) | defined in `client.ts`, no consumer | `test_the_alert_rows_still_reach_no_screen` |
+| the alert rows reach no alerts LIST, QUEUE or BANNER. A failed count write cannot reach the banner strip even in principle — it is written closed (`ended_at = started_at`) and the strip is driven off `active` deliberately — and FS-604's unreviewed set has no UI at all. What it DOES reach on a live load is the per-camera fault line on the load's own page, unformatted (§5, §3.5(b)) | `hooks/useAlerts.ts` exports `useUnreviewedAlerts` and **nothing calls it**; `Dashboard.tsx:54` calls `useActiveAlerts` only; `PerCameraBuildUp.tsx:150` reads `SessionDetail.alerts` and its `cameraFault` falls through to any code | `test_a_failed_count_write_still_reaches_no_alert_screen`. **This marker was retired on 1 September 2026 and REINSTATED the same day**: the endpoint gaining a reader was mistaken for the surface existing, and §5 was rewritten to send an operator to a "review queue" that has no UI. The marker now asserts a *page* consumes the hook, not that a caller exists somewhere |
 | nothing *calls* `/api/health` (§4.4) | `client.ts` defines the fetch; no caller. Stated as "nothing calls it", not "nothing fetches it" — the client function is itself in `frontend/src/` | `test_nothing_calls_the_health_endpoint` |
 | `ops/find-camera.*` report one camera rather than listing a subnet, and ship one site's defaults (§3.8) | both twins carry a hard-coded default MAC and a hard-coded `SUBNET` | `test_find_camera_still_reports_one_camera` |
-| the **Add a camera** form always creates an `RTSP` camera, so a phone cannot be added from the dashboard (§3.1) | `Cameras.tsx:41-51` sends no `kind`, and `CameraIn.kind` defaults to `RTSP` (`api.py:126`) | `test_the_add_camera_form_still_cannot_add_a_phone`, which runs the shipped model for the default rather than reading the line cited above, and fails if the form so much as mentions `kind`. **PR #22 changes this surface**, so of the five this is the one most likely to go stale on a merge |
+| ~~the **Add a camera** form always creates an `RTSP` camera, so only an RTSP camera could be added from the dashboard~~ — **RETIRED 1 September 2026: this went stale exactly as predicted.** `Cameras.tsx` now sends `kind: draft.kind` (SAC-65/SAC-68), so the form can add a phone, and §3.1 no longer claims otherwise | `Cameras.tsx:48` sends `kind` explicitly; its own comment says omitting it "silently put an IP Webcam phone through the single-fixed-URL probe and refused it" | `test_the_add_camera_form_can_now_add_a_phone` replaces the marker. The prediction in this row — *"PR #22 changes this surface, so of the five this is the one most likely to go stale on a merge"* — was right, and the marker fired on the merge. Nobody saw it for four weeks because CI was dying at `ruff format --check` before pytest ran (SAC-131) |
 
 **One document-to-document conflict, named rather than left for a reader to trip over.** The
 low-analysis-rate sentence appears in three documents with three different sets of numbers:

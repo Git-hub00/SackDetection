@@ -44,14 +44,26 @@ jobs:
         run: pip install --upgrade pip setuptools && pip install -e "./backend[dev,onnx]"
       - name: Lint (ruff)
         run: ruff check backend
-      - name: Format check (ruff)
-        run: ruff format --check backend
       - name: Typecheck (mypy)
         working-directory: backend
         run: mypy app
       - name: Tests (unit + integration, coverage)
         working-directory: backend
         run: pytest -q -m "not slow" --cov=app --cov-branch --cov-report=term-missing
+      # SAC-131. The format check runs AFTER the tests, and that ordering is the fix rather
+      # than a preference. It used to run before them, and because a failing step ends the
+      # job, three unformatted TEST files meant `pytest` never ran at all — for four weeks,
+      # across every push and every pull request, while the job reported failure for a
+      # reason nobody reads past. It was hiding four real failures: two documented claims in
+      # docs/TROUBLESHOOTING.md that had gone false, and a counting fixture that had stopped
+      # committing anything.
+      #
+      # Still a hard gate, not `continue-on-error`: unformatted code should fail the build.
+      # What must not happen is a formatting nit having the same blast radius as a broken
+      # suite, and ordering is the whole difference — after this step the job's failure is
+      # always the most serious thing that failed, not the earliest.
+      - name: Format check (ruff)
+        run: ruff format --check backend
       # The file list is the counting engine's own test suite, named explicitly so the
       # gate measures coverage earned by tests that target the engine, not incidental
       # coverage from integration tests elsewhere. Adding an engine test file means
