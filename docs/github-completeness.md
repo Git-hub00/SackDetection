@@ -69,19 +69,30 @@ link is still dangling, so the finding stands for `main` and closes when that br
 The unqualified "no output on any branch" does not, and is corrected here rather than left to
 read as current.
 
-### Four references examined — three are not defects, and the fourth was this audit's own mistake
+### Four references examined — TWO are not defects, and two were this audit's own mistakes
 
-Recorded so nobody re-investigates them. The count of *non-defects* here is **three**; the
-fourth row is the second real finding above.
+Recorded so nobody repeats the reasoning. **This heading said "three are not defects, and the
+fourth was this audit's own mistake" until SAC-135, and the count moved because a second row was
+struck.** Two rows below are now struck through: `ops/mediamtx.yml` (the original mistake, SAC-93)
+and `ops/make-ingest-config`, which this table called a comment when it was a live instruction
+Compose prints to the operator. So: **two** non-defects, `ops/env.example` and `ops/bin`, and two
+rows that were reasoned about rather than run.
+
+The lesson is the one this section keeps re-teaching, and it now has two instances instead of one:
+a row asserting that something is *not* a defect, written from reading rather than running, is
+worth less than no row at all — because "recorded so nobody re-investigates" is an instruction to
+stop looking.
 
 | Reference | Why it is fine |
 |---|---|
 | `ops/mediamtx.yml` — from `docker-compose.yml` | ~~Guarded by `${MTX_PUBLISH_USER:?}` / `${MTX_PUBLISH_PASS:?}`, so a clone that has not run the generator fails before any mount happens.~~ **WRONG. It is this table's own defect — the row was reasoned about rather than run — and is the second real finding; see the correction below (SAC-93).** |
 | `ops/env.example` — from `.github/workflows/ci.yml` | CI asserts this file does **not** exist. There is one env template and it is `.env.example`, because that is the path `README.md`, `ops/install.md` and `ops/DEPLOY.md` all tell an operator to copy. The reference is a guard against the wrong one coming back. |
-| `ops/make-ingest-config` — from `docker-compose.yml` | A comment naming the script pair without an extension. Both `.sh` and `.ps1` are committed. |
+| `ops/make-ingest-config` — from `docker-compose.yml` | ~~A comment naming the script pair without an extension. Both `.sh` and `.ps1` are committed.~~ **WRONG, and wrong the same way as the row above it — reasoned about rather than run.** It was not a comment. `docker-compose.yml:277-278` carried it inside `${MTX_PUBLISH_USER:?run ops/make-ingest-config first; ...}`, and Compose **prints that message to the operator** when the variable is unset — the first ingest deploy — so it was a live instruction naming a command that exists only as `.sh` / `.ps1`. Fixed in SAC-135; the message now names both twins. The token is still discussed by its bare stem **here and in `docs/release-notes.md`**, which is what this document is for, so it stays unresolvable and stays on `EXPECTED_UNRESOLVABLE` — for that reason, not the one this row used to give. |
 | `ops/bin` — from `ops/get-mediamtx.sh` | That script's own second line says the directory is untracked, and the script creates it. |
 
-### The one row in the table above that was reasoned about rather than run — and it was wrong
+### The TWO rows in the table above that were reasoned about rather than run
+
+*(This heading said "the one row" until SAC-135 round 4. The section below still describes the first — `ops/mediamtx.yml`, SAC-93 — because that is the one with a correction worth reading. The second is `ops/make-ingest-config`, struck in the table above, and its story is there.)*
 
 **This is the most serious thing in this document, and this audit filed it as a PASS.**
 

@@ -32,7 +32,7 @@ dist/sackcount-<version>.tar.gz    the same thing, as one file to move
 ### Measured, on this repository, at the tip of this branch
 
 Re-measured every round, and the checkout row does move: it was 9,122 files at `778e37e`,
-9,123 at `9307504`, and is 9,160 here. **The heading names the tree rather than a commit
+9,123 at `9307504`, and is 9,185 here. **The heading names the tree rather than a commit
 hash, because the hash was stale by construction:** every round labelled the table with the
 commit it was measured at, and the very act of editing this document moved the bundle figure
 off that commit. That row describes the tree the script is packaging,
@@ -52,19 +52,22 @@ dated; figures are to a tenth of a MiB.
 > document, and treat the test failure as the reminder rather than as a fault.
 
 The bundle row counts **everything in the bundle**, `MANIFEST.txt` included. The script's
-own run prints `196 files, 203.8 MB` a line earlier, which is the same bundle measured
-without the manifest — see §3.1 for why that count is always one short of the total. (The
-manifest is the only file the script leaves out of its own count. `VERSION` is generated
-too and IS counted, which is why the bundle holds 197 files but only 195 of them come from
-the checkout — the number that makes `Left out` add up.)
+own run prints `MANIFEST.txt: 205 files, 204.0 MB` a line earlier, which is the same bundle
+measured without the manifest — see §3.1 for why that count is always one short of the total.
+(The manifest is the only file the script leaves out of its own count. `VERSION` is generated
+too and IS counted, which is why the bundle holds 206 files but only 204 of them come from the
+checkout — 9,185 tracked less 8,981 left out, which is what makes `Left out` add up.)
 
-**So the two figures now differ in BOTH columns: 196 files / 203.8 MB from the script,
-197 / 203.9 MB in the table.** This paragraph said the opposite for two rounds — that the
-manifest "is a few kilobytes, which does not move a figure rounded to a tenth of a MiB, so
-both lines print the same size". That was true when it was written and stopped being true
-here: the bundle sits a shade over 203.85 MiB and the manifest is ~19 KiB, which is enough to
-carry it across the rounding boundary. A claim that two numbers agree is only ever true of the
-two numbers it was checked against.
+**So the two figures differ in the file count and agree on the size: 205 files / 204.0 MB from
+the script, 206 / 204.0 MB in the table.** The size columns have not always agreed, and this
+paragraph has now been wrong in both directions. For two rounds it claimed the manifest "is a
+few kilobytes, which does not move a figure rounded to a tenth of a MiB, so both lines print
+the same size"; that stopped being true when the bundle sat a shade over 203.85 MiB and the
+manifest's ~19 KiB carried it across the rounding boundary. It then claimed they differ in
+BOTH columns, and on this run they do not — 204.0 MiB has enough room either side of it that
+the manifest no longer moves the tenth. Which is the point the earlier correction was reaching
+for and stated too narrowly: a claim that two numbers agree, or that they differ, is only ever
+true of the two numbers it was checked against.
 
 *No byte count is quoted in this paragraph, and that is deliberate. The first version gave
 one — 213,757,350 — and it was already stale when it was written, because the edit that added
@@ -74,19 +77,32 @@ above, and `ops/package.sh` prints the exact bytes on every run.*
 
 | | files | size |
 |---|---:|---:|
-| The git checkout | 9,160 | 553.4 MB |
-| **The bundle** | **197** | **203.9 MB** |
-| — as `.tar.gz` | 1 | 169.2 MB |
-| Left out | 8,965 | 349.5 MB |
-| — of which `training/` | 8,817 | 346.1 MB |
+| The git checkout | 9,185 | ~554 MB |
+| **The bundle** | **206** | **204.0 MB** |
+| — as `.tar.gz` | 1 | 169.5 MB |
+| Left out | 8,981 | 349.8 MB |
+| — of which `training/` | 8,826 | 346.1 MB |
 
-> **Every row except the `.tar.gz` one was re-measured on 27 Aug** against a real
-> `ops/package.sh --no-archive` run and `git ls-files` — see the note under the table for why
-> three of them needed it. The `.tar.gz` row is the one figure NOT re-measured — building the
-> archive was not worth the disk in this sandbox — so treat 169.2 MB as dating from the run
-> that produced it.
+> **Every row except the `.tar.gz` one was re-measured on 1 September** against one real
+> `ops/package.sh --no-archive` run and `git ls-files` — every figure below comes from that
+> single run, because a table assembled from several is a table whose rows were never true at
+> the same moment. **Including the `.tar.gz` row**, which now reads 169.5 MB: a real
+> `ops/package.sh` run measured 177,681,210 bytes = 169.45 MiB against a stated 169.2.
+>
+> Two earlier rounds of this note said that row was "the one figure NOT re-measured — building
+> the archive was not worth the disk in this sandbox". That reason was false the whole time.
+> `TestTheTarballIsBuiltAndIsNotLeftHalfWritten` builds the real archive on every suite run and
+> carries no `slow` marker, so the disk was already being spent — including by the very run
+> used to re-measure everything else. The archive's exact bytes move with the tree, so treat
+> 169.5 as the figure for a clean build of this commit rather than a constant.
+>
+> **It had drifted by nine files, and the test that exists to catch that had not run in CI for
+> weeks.** `ruff format --check` was failing ahead of `pytest` (SAC-131) and then `mypy` was
+> (SAC-133), so the suite never ran and this table went stale exactly the way its own note
+> below predicts. The lesson is not about the numbers: a guard nobody executes is not a guard,
+> and this one was reporting nothing while four separate merges moved the bundle.
 
-`training/` is 63% of the bytes and 96% of the files, and a deployment never touches it.
+`training/` is 62% of the bytes and 96% of the files, and a deployment never touches it.
 Nothing under `backend/app/` imports it; the detector the stack loads is an `.onnx` file in
 `models/`, and `training/` is how that file was produced, not what runs it. The numbers in
 that table are **printed by `ops/package.sh` on every run**, measured from the tree in
@@ -97,11 +113,12 @@ BUNDLE row is asserted by a test (`test_the_doc_names_the_real_sizes_and_they_ar
 The other three were printed on every run for months and went stale anyway: they said 9,123
 checkout files against a real 9,160, and 8,935 + 195 did not add up to 9,123 either. A number
 printed beside a reader is not a number anybody compares. All four are re-measured as of
-27 Aug; only the bundle row will tell you if it drifts again.
+1 September; only the bundle row will tell you if it drifts again — and SAC-133 showed that
+even that one only tells you when the suite it lives in actually runs.
 
-**The row that adds up is `Left out` + the bundle's CHECKOUT files, which is 195 and not 197.**
+**The row that adds up is `Left out` + the bundle's CHECKOUT files, which is 204 and not 206.**
 Two of the bundle's files exist nowhere in the tree — `MANIFEST.txt` and `VERSION`, both
-written by the script — so 8,965 + 195 = 9,160 while 8,965 + 197 does not. This paragraph is
+written by the script — so 8,981 + 204 = 9,185 while 8,981 + 206 does not. This paragraph is
 here because the round-5 edit "corrected" `Left out` to 8,963 by subtracting 197 from 9,160
 rather than by measuring, and was wrong: the arithmetic that looks obvious is off by exactly
 the number of generated files. Measure it (`git ls-files` against the built bundle); do not
@@ -118,7 +135,7 @@ derive it.
 | `frontend/` — `Dockerfile`, `package.json`, `package-lock.json`, `src/`, the build config | the dashboard. The image builds it (`frontend/Dockerfile`); with `--with-images` the **built** image ships instead and nothing is compiled on the target |
 | `models/` — 4 × `.onnx` plus each one's `.meta.json` / `.eval.json`, and `README.md` | **the sidecar JSON is not optional.** `app/vision/model_meta.py` reads `<weights>.meta.json` for the class map and `model_catalog.py` reads `<weights>.eval.json` for the measured accuracy. A bundle of bare `.onnx` files starts and then mislabels every box |
 | `ops/` — all of it | `deploy.sh`, `backup.sh`, `nginx.conf`, the ingest generator, the camera scripts, and every runbook. Every file in `ops/` is a deployment part |
-| `docs/` — all of it | 388 KB, 0.2% of the bundle. Shipped whole so that every relative link between the runbooks resolves; a subset saves nothing and produces a manual full of dead links |
+| `docs/` — all of it | 664 KiB across 16 files — **0.32% of the 204.0 MB default bundle**, the only denominator this table measures. A `--with-images` bundle's size is not measured anywhere in this repository, so no percentage is given against one (re-measured 1 September; it said 388 KB / 0.2%, wrong by 70%, with no date and no test — and then said 662 KiB, which was this file's size at the PARENT commit, stale before it was even committed, exactly as the note above §1 warns). Shipped whole so that every relative link between the runbooks resolves; a subset saves nothing and produces a manual full of dead links |
 | `README.md` | the entry point |
 | `VERSION`, `MANIFEST.txt` | what this is, and proof it arrived intact |
 
@@ -299,16 +316,19 @@ One line per file — `sha256`, two spaces, path — sorted bytewise, LF line en
 total:
 
 ```
-TOTAL 196 files <total bytes> bytes sha256=<64 hex characters>
+TOTAL <n> files <total bytes> bytes sha256=<64 hex characters>
 ```
 
-The byte total is written out in full by the script; it is a placeholder here for the same
-reason the digest is. A literal was printed in this document twice and was wrong both times
+The file count is a placeholder here too, as of SAC-135. It was the literal `196` and had gone
+stale to a real 205 — in a format example three lines below a paragraph explaining why literals
+do not belong in one. The byte total is written out in full by the script; it is a placeholder
+here for the same reason the digest is. A literal was printed in this document twice and was
+wrong both times
 — it moves whenever any shipped file changes, including whenever this document is edited —
 so it is not a number worth remembering, and pinning it would only produce a third wrong
 one. What is worth remembering is the count.
 
-**One less than the file count.** The bundle holds 197 files; `MANIFEST.txt` lists 196 of
+**One less than the file count.** The bundle holds 206 files; `MANIFEST.txt` lists 205 of
 them, because it cannot contain its own digest. That is the one number in the bundle that is
 deliberately one less than the other, and it is spelled out here so nobody spends ten minutes
 looking for the missing file.
@@ -318,7 +338,7 @@ looking for the missing file.
 > failing that test rather than passing unnoticed. SAC-117 added three more shipped files
 > (the migration, `services/reconcile.py`, `components/NavIcon.tsx`), which would have
 > widened the same failure; the count is corrected here rather than inherited. The
-> **historical** table in §9 keeps its 190/189 figures, because that is a record of what one
+> **historical** table in §8 keeps its 190/189 figures, because that is a record of what one
 > comparison run measured on the day it ran and not a claim about today's bundle.
 
 The `TOTAL` digest is taken over the *lines*, not over a concatenation of the files. That
@@ -353,7 +373,7 @@ extracted directory and no repository.
 
 ```
 == Verifying /opt/sackcount/sackcount-38e8316 ==
-  189 files verified against MANIFEST.txt, the manifest against itself, and the bundle against the manifest
+  205 files verified against MANIFEST.txt, the manifest against itself, and the bundle against the manifest
 ```
 
 Exit status is 0 on success and 1 on any mismatch, so a script can branch on it.

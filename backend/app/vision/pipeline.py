@@ -111,8 +111,9 @@ def counting_engine_for(calibration: Calibration, params: FsmParams):  # noqa: A
     the zone FSM. One place makes the choice so the live worker and the upload worker
     cannot pick differently and break FS-804's "identical analysis pipeline" promise.
     """
-    if calibration.counts_on_a_line:
-        return LineCrossingCounter(calibration.counting_line, params)
+    line = calibration.counting_line_in_use
+    if line is not None:
+        return LineCrossingCounter(line, params)
     return CountingFsm(params)
 
 
@@ -193,9 +194,29 @@ class Calibration:
         return bool(self.fixed_bed_zone) and len(self.fixed_bed_zone or []) >= 3
 
     @property
+    def counting_line_in_use(self) -> CountingLine | None:
+        """The line this camera counts on, or None if it does not count on one.
+
+        Returns the line rather than a yes/no so a caller can use it without restating the
+        test. Restating it was the alternative and it is worse two ways: the condition then
+        has two homes that can drift apart, and a caller that leans on `counts_on_a_line`
+        instead reads `counting_line` as `CountingLine | None` on the very next line — a
+        checker cannot see that a boolean property already excluded the None, so the use
+        either fails the type gate or gets a redundant second guard bolted on to satisfy it.
+        """
+        line = self.counting_line
+        if line is None or line.is_degenerate():
+            return None
+        return line
+
+    @property
     def counts_on_a_line(self) -> bool:
-        """Whether this camera counts by line crossing rather than the zone FSM."""
-        return self.counting_line is not None and not self.counting_line.is_degenerate()
+        """Whether this camera counts by line crossing rather than the zone FSM.
+
+        Defined FROM `counting_line_in_use`, so the two can never disagree about which
+        cameras count on a line.
+        """
+        return self.counting_line_in_use is not None
 
     def __post_init__(self) -> None:
         # On the dataclass itself, so `Calibration(...)` and `replace(...)` are
@@ -955,6 +976,7 @@ class CameraPipeline:
         self._counters = (loaded, removed)
 
         if self.on_frame is not None or self.on_overlay is not None:
+            drawn_line = self.calibration.counting_line_in_use
             overlay_input = OverlayInput(
                 frame=frame.image,
                 ts=frame.video_ts,  # same base as the flash timestamps
@@ -970,11 +992,7 @@ class CameraPipeline:
                 vehicle_labels={v.track_id: self.vehicle_label for v in vehicles},
                 session_status=self.session_status,
                 commits_enabled=self.sink.commits_events,
-                counting_line=(
-                    (self.calibration.counting_line.p1, self.calibration.counting_line.p2)
-                    if self.calibration.counts_on_a_line
-                    else None
-                ),
+                counting_line=((drawn_line.p1, drawn_line.p2) if drawn_line is not None else None),
             )
             if self.on_frame is not None:
                 annotated = render(overlay_input, self.overlay_style)

@@ -453,11 +453,11 @@ sentence below is checked against a real builder run.*
 #### (a) No truck bed has been marked out, and no truck was ever in shot
 
 **Only on a camera whose model can recognise a truck** —
-`models/sack-detector-north-out-v1`, which has a `vehicle` class. The model that ships as
-the default (`models/sack-detector-cuval-v1`) has only `sack`, so it can never produce a
-truck to work the bed out from, and a camera running it lands in **(f)** below instead: it
-counts, against a guessed strip. This state is a camera that *could* have seen a truck and
-did not.
+`models/sack-detector-north-out-v1.onnx`, which has a `vehicle` class. The model that
+ships as the default (`models/sack-detector-cuval-v1.onnx`) has only `sack`, so it can
+never produce a truck to work the bed out from, and a camera running it lands in **(f)**
+below instead: it counts, against a guessed strip. This state is a camera that *could*
+have seen a truck and did not.
 
 > `No sacks were counted on this load: the truck bed has not been marked out for this
 > camera, and no whole truck was ever in shot for the system to work it out on its own, so

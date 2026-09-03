@@ -155,17 +155,86 @@ EXPECTED_DEAD_LINKS = {
 }
 
 #: Bare paths that READ like a bundle-relative path, resolve nowhere at all, and are
-#: nonetheless correct. Both are files that must NOT exist:
-#:   * `ops/mediamtx.yml` is the rendered ingest config. It is gitignored, the packagers
-#:     refuse to put it in a bundle, and `ops/deploy.sh` renders it on the target — so
-#:     every document naming it is telling the reader about a file they will create.
+#: nonetheless correct. Two are files that must NOT exist:
+#:   * `ops/mediamtx.yml` is the rendered ingest config. It is gitignored and the packagers
+#:     refuse to put it in a bundle, so every document naming it is telling the reader about a
+#:     file they will create.
+#:
+#:     This bullet used to end "and `ops/deploy.sh` renders it on the target". **That was
+#:     false**, and round 4 of review caught the correction being written under the WRONG
+#:     bullet — attached to `backend/.env.production` below, six lines from the sentence it was
+#:     about, while the falsehood stayed where a reader meets it first. It is struck here now.
+#:
+#:     `grep -n mediamtx ops/deploy.sh` returns ONE line, and it is a comment recording that a
+#:     grep for it found nothing. `deploy.sh` runs `ops/preflight-ingest.sh`, which REFUSES
+#:     when the file is absent; the renderers are `ops/make-ingest-config.sh` and `.ps1`. A
+#:     reader who believed deploy.sh rendered it would skip the generator — SAC-93's exact
+#:     failure, port 1935 public with no publish password — and SAC-93 is the finding this very
+#:     comment block exists to record. `ops/package.sh` carried a second copy of the same
+#:     claim, never swept until round 4; it is corrected there too.
 #:   * `backend/.env.production` appears only inside the two packagers' own comments, as
 #:     the example of the credential file that must never be tracked. It is the defect
 #:     those comments describe, not a reference to something the reader should find.
+#:
+#: SAC-135 added four more, and how they got here is worth keeping. This rule had never
+#: run in CI — `ruff format --check` and then `mypy` were failing ahead of the suite for
+#: weeks (SAC-131, SAC-133) — so when the suite finally ran it reported six at once. Three
+#: of the six are described, correctly and in detail, by `docs/github-completeness.md`,
+#: whose whole purpose is to explain references that do not resolve. Describing them is
+#: what puts them in a shipped document and therefore in front of this sweep, so that
+#: document can never be silent about them and this set can never be empty of them:
+#:   * `ops/env.example` — `github-completeness.md:89`: CI asserts this file does NOT
+#:     exist. There is one env template, `.env.example`, because that is the path README,
+#:     `ops/install.md` and `ops/DEPLOY.md` all tell an operator to copy. The reference is
+#:     a guard against the wrong one coming back.
+#:   * `ops/bin` — `:91`: `ops/get-mediamtx.sh`'s own second line says the directory is
+#:     untracked, and the script creates it.
+#:   * `ops/make-ingest-config` — `:90`: `github-completeness.md` and `docs/release-notes.md`
+#:     DISCUSS the script pair by its extensionless stem. Both twins are committed (`.sh`,
+#:     `.ps1`), and naming the pair is what those two documents are for, so the token has to
+#:     stay unresolvable there.
+#:
+#:     Review round 2 corrected the reason this entry originally carried, which said the bare
+#:     form appears only as `docker-compose.yml`'s comment and never as an instruction. Both
+#:     halves were false. `docker-compose.yml:277-278` had it in a `${VAR:?message}` default
+#:     — not a comment, and Compose PRINTS that message to the operator when the variable is
+#:     unset, which is the first ingest deploy. So there were TWO live instructions naming a
+#:     command that does not exist, not the one at `ops/phone-over-internet.md:519`; both are
+#:     now fixed. This sweep never saw either, because it reads backticked tokens out of
+#:     shipped documents and neither was backticked — which is worth knowing about its reach
+#:     rather than treating a green run as proof no such instruction exists.
+#: And one is a dated historical record:
+#:   * `backend/app/vision/categories.py` — `docs/release-notes.md:1510` records what SAC-41
+#:     built. The module was deliberately deleted when the four-category feature was
+#:     removed. Editing the entry to quieten this sweep would falsify the record, which is
+#:     the same call already made for the pilot VM's address further down this file.
+#:
 #: Anything else appearing here is a document pointing at nothing, which is the reference
-#: most likely to strand a stranger — nothing anywhere will resolve it.
+#: most likely to strand a stranger — nothing anywhere will resolve it. A model named
+#: `models/<id>` with no extension is NOT in that class and must not be added: the file is
+#: there under a real filename, so the fix is to name it (`...onnx`), which is what
+#: Every `<document>:<line>` citation the comments in this file make, paired with a token
+#: that must appear on that line. Round 8's reason for this existing is exact: four of these
+#: citations were wrong when written (off by 9, 9, 9 and 7), a fifth rotted DURING this pull
+#: request because the change added eleven lines above it — and the round-7 commit message
+#: claimed "each corrected citation was then checked by reading that line". Nothing asserted
+#: them, so nothing stopped the next one rotting. Now something does.
+CITED_LINES = (
+    ("docs/github-completeness.md", 89, "ops/env.example"),
+    ("docs/github-completeness.md", 90, "ops/make-ingest-config"),
+    ("docs/github-completeness.md", 91, "ops/bin"),
+    ("docs/release-notes.md", 1510, "categories.py"),
+    ("docs/release-notes.md", 8, "20.219.133.103"),
+    ("docs/release-notes.md", 1567, "20.219.133.103"),
+)
+
+#: `docs/TROUBLESHOOTING.md` now does.
 EXPECTED_UNRESOLVABLE = {
     "backend/.env.production",
+    "backend/app/vision/categories.py",
+    "ops/bin",
+    "ops/env.example",
+    "ops/make-ingest-config",
     "ops/mediamtx.yml",
 }
 
@@ -173,7 +242,7 @@ EXPECTED_UNRESOLVABLE = {
 #: quietly true. `docs/release-notes.md` holds TWO, not one — an earlier version of this
 #: comment said "the one" and was wrong about its own subject:
 #:
-#:   * `20.219.133.103`, the pilot Azure VM's public address, at :8 and :1560;
+#:   * `20.219.133.103`, the pilot Azure VM's public address, at :8 and :1567;
 #:   * `80:00:00:48:fe:80`, the six-octet slice of an InfiniBand link address, at :399.
 #:
 #: Both are in a dated historical record of what ran where and what was measured. Editing
@@ -1821,13 +1890,65 @@ class TestTheDocumentAndTheScriptDoNotDrift:
         missing = {flag for flag in advertised if flag not in doc}
         assert missing == set(), f"undocumented flags: {sorted(missing)}"
 
+    def test_every_line_number_this_file_cites_still_points_at_what_it_claims(self) -> None:
+        """A citation nobody checks is a citation that rots, and five of ours did.
+
+        Four were wrong the day they were written — `github-completeness.md:80/81/82` were
+        really 89/90/91, and `release-notes.md:1503` was 1510, off by 9, 9, 9 and 7 — in a
+        comment block whose whole subject is claims "reasoned about rather than run". The
+        fifth, `release-notes.md:1560`, was correct on `main` and rotted inside this very
+        pull request, which added eleven lines above it.
+
+        The commit that fixed the first four said each one "was then checked by reading that
+        line". That was true and it was not enough: a one-off check does not survive the next
+        edit. This asserts them, so the next edit that moves a line fails here instead of
+        shipping a comment that points at the wrong thing.
+        """
+        for document, line_number, token in CITED_LINES:
+            path = REPO_ROOT / document
+            assert path.exists(), f"{document} is cited by this file and does not exist"
+            lines = path.read_text(encoding="utf-8").splitlines()
+            assert line_number <= len(lines), (
+                f"this file cites `{document}:{line_number}` and that document has only "
+                f"{len(lines)} lines."
+            )
+            actual = lines[line_number - 1]
+            assert token in actual, (
+                f"this file cites `{document}:{line_number}` for {token!r}, but that line "
+                f"reads:\n    {actual[:180]}\nThe line has moved. Find where {token!r} is "
+                f"now, update both CITED_LINES and the comment that quotes the number, and "
+                f"do not delete this assertion — it exists because five citations in this "
+                f"file went stale, one of them during the change that fixed the other four."
+            )
+
     def test_every_relative_link_in_the_bundle_resolves_or_is_a_documented_casualty(
         self, bundle: Path
     ) -> None:
-        """`docs/` ships entire because of this: a subset saves 388 KB — 0.2% of the bundle
-        — and produces a manual full of dead links. The exact casualty set is in
-        `docs/PACKAGING.md` §1 and is asserted here, so dropping a doc from the bundle fails
-        a test instead of reaching a customer."""
+        """`docs/` ships entire because of this: a subset saves 664 KiB and produces a manual
+        full of dead links. The exact casualty set is in `docs/PACKAGING.md` §1 and is
+        asserted here, so dropping a doc from the bundle fails a test instead of reaching a
+        customer.
+
+        664 KiB is the 16 tracked files under `docs/`, and it is **0.32% of the 204.0 MB
+        default bundle** — the only denominator this tree actually measures.
+
+        Two corrections live in this paragraph, both found by review rather than by me.
+        Round 6: it said 662 KiB, which was `docs/`'s size at the PARENT commit, stale before
+        it was committed, and `docs/PACKAGING.md` §1 had already been fixed while this copy
+        had not. Round 7: the fix itself then added a *second* false figure — "0.12% of the
+        553.8 MB `--with-images` one". That was never a bundle size at all: it was the **git
+        checkout** (`ops/package.sh:14`, `docs/PACKAGING.md:80`), so 0.12% was the checkout's
+        share wearing a bundle's label, in the very sentence claiming to name its denominator.
+
+        Round 8 then found that the round-7 "fix" had deleted the claim from THIS docstring
+        and simultaneously published it into `docs/PACKAGING.md:138` — a file that ships in
+        every bundle — while the same document said at line 80 that the figure was the
+        checkout. Removed from both. The checkout row now reads `~554 MB` rather than a
+        tenth-of-a-megabyte figure, because the exact number moves with every commit and had
+        already drifted from 553.8 to 553.9 inside this pull request.
+        No `--with-images` size is measured anywhere in this tree — `ops/package.sh:6` says
+        only that the flag "adds `docker save`, ~+1 GB" — so no percentage is stated against
+        it here. Naming a denominator is worth nothing if the name is wrong."""
         link = re.compile(r"\[[^\]]*\]\(([^)\s]+)\)")
         dead: dict[str, set[str]] = {}
         for md in sorted(bundle.rglob("*.md")):
@@ -1950,8 +2071,15 @@ class TestTheDocumentAndTheScriptDoNotDrift:
         That predicate found three, of which one was a real break on its first run:
         `ops/phone-over-internet.md`'s troubleshooting table said *"Run `ops/make-ingest-config`
         and start again"* and no such file exists — the twins are `.sh` and `.ps1`. It had been
-        invisible for the whole life of the sweep. The remaining two are in
-        `EXPECTED_UNRESOLVABLE` with a reason each.
+        invisible for the whole life of the sweep. The remaining entries are in
+        `EXPECTED_UNRESOLVABLE` with a reason each — SIX of them as of SAC-135, not the two this
+        docstring named for months. That is not drift in the predicate: this rule had never once
+        run in CI, because `ruff format --check` and then `mypy` were failing ahead of the suite
+        (SAC-131, SAC-133). The first run reported six at once, and one of them was a second
+        live instruction naming a command that does not exist — `docker-compose.yml`'s
+        `${MTX_PUBLISH_USER:?run ops/make-ingest-config first}`, which Compose prints to the
+        operator. So "invisible for the whole life of the sweep" understated it: the sweep
+        itself was invisible.
         """
         tracked = {
             q

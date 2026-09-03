@@ -545,10 +545,17 @@ respectively. "A broader match" was never defined, so three sweeps give three an
 the `git archive` extraction of `origin/main` at `2d96fc7`, and it agrees with
 `docs/github-completeness.md`, which carries the same statement. **Two** real findings: SAC-86
 above, and **SAC-93 — see the correction
-below.** Three others examined and recorded as *not* defects so nobody re-investigates them:
-`ops/env.example` is a CI assertion that the file does *not* exist; `ops/make-ingest-config` is a
-comment naming a script pair without an extension; `ops/bin` is documented as untracked by the
-script that creates it.
+below.** ~~Three others~~ **TWO others** examined and recorded as *not* defects so nobody re-investigates them — **the count moved when the third was struck below, and SAC-135 round 4 caught it having stayed at three for a round after that**:
+`ops/env.example` is a CI assertion that the file does *not* exist; ~~`ops/make-ingest-config` is a
+comment naming a script pair without an extension~~ — **WRONG, corrected by SAC-135. It was not a
+comment.** `docker-compose.yml` carried it inside `${MTX_PUBLISH_USER:?run ops/make-ingest-config
+first; …}`, and Compose **prints that message to the operator** when the variable is unset, which
+is the first ingest deploy — so it was a live instruction naming a command that exists only as
+`.sh` / `.ps1`. Fixed; the message names both twins. The bare stem is still discussed by this
+document and by `docs/github-completeness.md`, which is why it stays on the packaging sweep's
+allowlist — for that reason, not this one. **The "so nobody re-investigates them" above does not
+apply to this row: it was worth re-investigating, and re-investigating it is what found the
+break.** `ops/bin` is documented as untracked by the script that creates it.
 
 **Method B**, the tree exercised: every committed `.py` compiles; `docker compose config -q`
 validates for the base profile, the `ingest` profile and the GPU file used as an overlay, from

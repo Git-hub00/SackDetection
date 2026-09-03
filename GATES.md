@@ -212,7 +212,7 @@ tracked work items before the next gate.
 
 **What shipped.** `d69feb5` — a line-crossing counting engine (`LineCrossingCounter`, a peer of the
 zone FSM), a line-only calibration screen, and an IN/OUT counter burned into the annotated/downloaded
-clip. Chosen per camera by `Calibration.counts_on_a_line`; a camera without a line keeps the existing
+clip. Chosen per camera by `pipeline.counting_engine_for`, reading `Calibration.counting_line_in_use`; a camera without a line keeps the existing
 bed-zone / whole-frame counting unchanged (held by a pinned overlay reference-render test). PR #51,
 squash-merged after re-review returned MERGE. Real-video proof on the owner's demo clip at the
 production 12 fps: **IN 9 / OUT 4** vs a hand count of 8.

@@ -42,26 +42,61 @@ jobs:
         run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
       - name: Install backend
         run: pip install --upgrade pip setuptools && pip install -e "./backend[dev,onnx]"
+      # SAC-135. The backend suite contains ONE cross-language test:
+      # test_per_camera_calibration.py's `test_the_python_and_the_typescript_agree_on_every_
+      # shape_here` shells out to `npx tsx` and imports `bedCoverage` from BedTracer.tsx, to
+      # pin that the screen and the server compute a camera's bed coverage identically. It is
+      # a real guard over genuinely duplicated logic, and it had been failing in CI with
+      # `Cannot find module 'react/jsx-runtime'` because this job never installed the frontend.
+      #
+      # Nobody saw it, because `ruff format --check` and then `mypy` were failing ahead of the
+      # suite (SAC-131, SAC-133) and the suite never ran.
+      #
+      # A test that needs two runtimes belongs in a job that HAS two runtimes, so the job now
+      # provides both rather than the test being weakened, skipped or marked to make the tick
+      # green. The better long-term fix is to lift `bedCoverage` and its geometry helpers out
+      # of a React component file into a plain `.ts` module, which would let `npx tsx` import
+      # it with no React at all — but that is a frontend refactor and does not belong in a
+      # change about CI step order.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install frontend (for the one cross-language parity test)
+        working-directory: frontend
+        run: npm ci
+      - name: Tests (unit + integration, coverage)
+        working-directory: backend
+        run: pytest -q -m "not slow" --cov=app --cov-branch --cov-report=term-missing
+      # SAC-131, then SAC-133. Every static gate runs after the tests, and the ordering is
+      # the fix rather than a preference. A failing step ends the job, so any check standing
+      # in front of `pytest` can stop the suite from running at all, and the job then reports
+      # failure for the earliest reason instead of the most serious one.
+      #
+      # `ruff check` is behind the suite too, and it did not start that way. Review round 1 of
+      # SAC-133 found this comment claiming EVERY static gate had moved while `ruff check` was
+      # still in front — an overstatement in the very file whose previous overstatement is why
+      # SAC-133 exists. The choice was to reword the claim or make it true; making it true is
+      # the one that also removes the last way a lint nit can hide the suite.
+      #
+      # SAC-131 found `ruff format --check` doing exactly that: three unformatted TEST files
+      # meant `pytest` had not run for four weeks, across every push and pull request, hiding
+      # four real failures — two claims in docs/TROUBLESHOOTING.md that had gone false and a
+      # counting fixture that had stopped committing anything. It moved that one step and
+      # argued the general principle while leaving `mypy` where it was.
+      #
+      # SAC-133 is the same bug one step earlier. `mypy app` had been failing on main with 6
+      # errors, so the merge that fixed SAC-131 STILL did not run pytest in CI — run
+      # 33537000157 died at the typecheck, 14 errors, suite untouched. Moving the check that
+      # happened to be in front does not fix the class; putting the suite first does.
+      #
+      # All three stay hard gates, not `continue-on-error`: unformatted code and type errors
+      # should fail the build. What must not happen is a lint nit or a narrowing the checker
+      # cannot see having the same blast radius as a broken suite.
       - name: Lint (ruff)
         run: ruff check backend
       - name: Typecheck (mypy)
         working-directory: backend
         run: mypy app
-      - name: Tests (unit + integration, coverage)
-        working-directory: backend
-        run: pytest -q -m "not slow" --cov=app --cov-branch --cov-report=term-missing
-      # SAC-131. The format check runs AFTER the tests, and that ordering is the fix rather
-      # than a preference. It used to run before them, and because a failing step ends the
-      # job, three unformatted TEST files meant `pytest` never ran at all — for four weeks,
-      # across every push and every pull request, while the job reported failure for a
-      # reason nobody reads past. It was hiding four real failures: two documented claims in
-      # docs/TROUBLESHOOTING.md that had gone false, and a counting fixture that had stopped
-      # committing anything.
-      #
-      # Still a hard gate, not `continue-on-error`: unformatted code should fail the build.
-      # What must not happen is a formatting nit having the same blast radius as a broken
-      # suite, and ordering is the whole difference — after this step the job's failure is
-      # always the most serious thing that failed, not the earliest.
       - name: Format check (ruff)
         run: ruff format --check backend
       # The file list is the counting engine's own test suite, named explicitly so the

@@ -48,7 +48,29 @@ dev = [
     "httpx>=0.27",
     "fakeredis>=2.23",
     "ruff>=0.5",
-    "mypy>=1.10",
+    # SAC-133. Pinned exactly, because `[tool.mypy] warn_unused_ignores = true` makes every
+    # `# type: ignore` comment in `app/` specific to the checker that judged it. A floor lets
+    # CI and a developer resolve different versions and get different answers from one tree,
+    # and the fix for one then re-breaks the other.
+    #
+    # Honest scope: today `mypy>=1.10` already resolves to 2.3.1, because that is the latest
+    # on the index. So this pin changes nothing about the answer CI gives right now — it stops
+    # the answer moving under us when the next mypy ships, which for a gate whose whole value
+    # is reproducibility is worth a pin rather than a floor.
+    #
+    # It is NOT the reason this gate gave two answers during SAC-133, and the first version of
+    # this comment said it was. Review measured it: the divergence was an ENVIRONMENT
+    # difference, not a version one. `mypy` on PATH in that sandbox was a `uv tool` install
+    # running on its own interpreter, which cannot import the project's typed dependencies
+    # (`yaml`, `sqlalchemy`, `pydantic`); with `ignore_missing_imports = true` those
+    # expressions collapse to `Any`, nothing errors, and the ignores guarding them read as
+    # unused. On this tree that install reports 4 unused-ignore errors and the project
+    # interpreter reports 0.
+    #
+    # So: run the gate as `python3 -m mypy app`, from `backend/`. A bare `mypy app` may be a
+    # different install that cannot see this project's dependencies, and it will tell you to
+    # delete ignores that CI needs.
+    "mypy==2.3.1",
     "types-PyYAML",
     "bandit>=1.7",
     "pip-audit>=2.7",

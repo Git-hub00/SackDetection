@@ -86,7 +86,7 @@ $RepoRoot  = (Resolve-Path (Join-Path $ScriptDir "..")).Path
 #
 # Directory prefixes. Order is fixed and asserted against ops/package.sh.
 $ExcludeDirs = @(
-    "training/"                  # 346.1 MB / 8,817 files. The whole point. Nothing under
+    "training/"                  # 346.1 MB / 8,826 files. The whole point. Nothing under
                                  # backend/app imports it; models/*.onnx is its output.
     "backend/tests/"             # the test suite runs in the repository, not on the VM
     "frontend/src/__tests__/"    # same
@@ -99,7 +99,7 @@ $ExcludeDirs = @(
 $ExcludeFiles = @(
     ".gitattributes"             # repository metadata; there is no repository at the far end
     ".gitignore"                 # same
-    "GATES.md"                   # 94 KB gate ledger; a governance record, not an instruction
+    "GATES.md"                   # 134 KB gate ledger; a governance record, not an instruction
     "frontend/src/test-setup.ts" # loaded by vitest only, never by `vite build`
 )
 

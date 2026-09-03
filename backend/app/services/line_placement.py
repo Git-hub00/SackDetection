@@ -337,6 +337,34 @@ class LinePlacementReport:
         return tuple(kind for kind in FAULT_KINDS if by_kind[kind])
 
 
+def _media_time(crossing: Crossing) -> float:
+    """`crossing.ts`, proved present rather than assumed.
+
+    Every crossing in `LinePlacementReport.pairs` has a media time, because `cancelling_pairs`
+    only ever pairs crossings it has already filtered on `ts is not None`. That guarantee is
+    held by nothing but the order of two functions, and `along_path_message` reads the pairs
+    off a public field — so a report built by hand with an untimed pair reaches the same
+    subtraction and raises `TypeError: unsupported operand type(s) for -: 'NoneType' and
+    'float'`, naming neither the field nor the reason.
+
+    So it is checked, and checked three ways deliberately:
+
+    * not `assert`, which `python -O` compiles out — the invariant would then hold in the
+      test run and not in the deployment;
+    * not `typing.cast`, which tells the checker to stop looking and leaves the runtime
+      exactly as exposed as it was;
+    * not a default of `0.0`, which turns a missing time into a real-looking gap of zero
+      seconds and reports a cancelling pair that the ruler never measured.
+    """
+    if crossing.ts is None:
+        raise ValueError(
+            f"crossing on track {crossing.track_id} has no media time; "
+            f"LinePlacementReport.pairs may hold only crossings with one "
+            f"(see Crossing.ts and cancelling_pairs)"
+        )
+    return crossing.ts
+
+
 def cancelling_pairs(
     crossings: Sequence[Crossing], *, within_s: float = CANCELLING_PAIR_S
 ) -> list[tuple[Crossing, Crossing]]:
@@ -360,17 +388,23 @@ def cancelling_pairs(
     `Crossing.ts`. They still count toward direction, which is why they are dropped here and
     not by the caller.
     """
-    timed = [c for c in crossings if c.ts is not None]
-    by_track: dict[int, list[Crossing]] = {}
-    for crossing in sorted(timed, key=lambda c: (c.ts, c.track_id)):
-        by_track.setdefault(crossing.track_id, []).append(crossing)
+    # Each crossing is carried with its media time alongside it, narrowed to `float` once,
+    # in the comprehension that does the filtering. `[c for c in crossings if c.ts is not
+    # None]` narrows nothing: the elements are still `Crossing`, `.ts` is `float | None`
+    # again on the next line, and subtracting two of them is a type error a checker is right
+    # to raise. Reading `c.ts` in the element expression, under that same guard, is what
+    # makes the filter and the arithmetic provably about one value.
+    timed: list[tuple[Crossing, float]] = [(c, c.ts) for c in crossings if c.ts is not None]
+    by_track: dict[int, list[tuple[Crossing, float]]] = {}
+    for crossing, crossing_ts in sorted(timed, key=lambda item: (item[1], item[0].track_id)):
+        by_track.setdefault(crossing.track_id, []).append((crossing, crossing_ts))
 
     pairs: list[tuple[Crossing, Crossing]] = []
     for events in by_track.values():
         i = 0
         while i < len(events) - 1:
-            first, second = events[i], events[i + 1]
-            gap = second.ts - first.ts
+            (first, first_ts), (second, second_ts) = events[i], events[i + 1]
+            gap = second_ts - first_ts
             # No lower bound on `gap`, and that is deliberate rather than an omission: the
             # `sorted()` above is what guarantees it is never negative, and it is the single
             # guarantee rather than one of two. An earlier version added `0 <= gap` as well;
@@ -382,7 +416,7 @@ def cancelling_pairs(
                 i += 2  # both consumed; the next pair starts after them
             else:
                 i += 1
-    return sorted(pairs, key=lambda pair: pair[0].ts)
+    return sorted(pairs, key=lambda pair: _media_time(pair[0]))
 
 
 def report(
@@ -440,7 +474,7 @@ def along_path_message(placement: LinePlacementReport) -> str:
     rather than being a bare number.
     """
     first, second = placement.pairs[0]
-    gap = second.ts - first.ts
+    gap = _media_time(second) - _media_time(first)
     times = "s" if len(placement.pairs) != 1 else ""
     return (
         f"This camera's counting line looks to be drawn ALONG the path sacks travel rather "

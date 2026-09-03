@@ -18,6 +18,7 @@ from app.services.line_placement import (
     MIN_CANCELLING_SHARE,
     MIN_CROSSINGS_TO_JUDGE_DIRECTION,
     Crossing,
+    LinePlacementReport,
     along_path_message,
     cancelling_pairs,
     messages,
@@ -575,3 +576,69 @@ class TestTheSentencesAreFitForAScreen:
         """And the other direction, or the helper could be gutted to `return False`."""
         for internal in ("a LOAD event", "REMOVE was emitted", "LOAD/REMOVE pairs"):
             assert self._names_an_event_type(internal), internal
+
+
+class TestAMissingMediaTimeIsRefusedRatherThanImprovised:
+    """SAC-133. The pairs all carry times — held up by the order of two functions and nothing else.
+
+    `cancelling_pairs` filters on `ts is not None` before it pairs anything, so every crossing
+    in a report built by `report()` has a media time and `along_path_message` can subtract two
+    of them. `pairs` is a public field, though, and a report assembled by hand can carry an
+    untimed crossing straight into that subtraction. Before this it raised
+    `TypeError: unsupported operand type(s) for -: 'NoneType' and 'float'` — an error that
+    names neither the field nor the rule it broke.
+
+    The three wrong ways to make a checker happy here are each worse than the bug:
+    `assert` disappears under `python -O`, `cast` changes nothing at runtime, and a default of
+    `0.0` reports a cancelling pair 0.00 s apart that no ruler ever measured. So it raises,
+    and these pin that it does.
+    """
+
+    @staticmethod
+    def _report_with_an_untimed_pair() -> LinePlacementReport:
+        return LinePlacementReport(
+            loads=1,
+            removes=1,
+            cancelling=2,
+            pairs=((Crossing("LOAD", 7, None), Crossing("REMOVE", 7, 12.5)),),
+            timed=2,
+        )
+
+    def test_the_error_names_the_track_and_the_field(self) -> None:
+        with pytest.raises(ValueError, match=r"track 7 has no media time") as caught:
+            along_path_message(self._report_with_an_untimed_pair())
+        assert "LinePlacementReport.pairs" in str(caught.value)
+
+    def test_it_is_not_a_typeerror_about_nonetype(self) -> None:
+        """The whole point: a named refusal, not the arithmetic falling over downstream."""
+        with pytest.raises(ValueError):
+            along_path_message(self._report_with_an_untimed_pair())
+
+    def test_the_gap_is_never_improvised_to_zero(self) -> None:
+        """A default would print a real-looking `0.00 s apart` and be believed."""
+        try:
+            said = along_path_message(self._report_with_an_untimed_pair())
+        except ValueError:
+            return
+        raise AssertionError(f"an untimed pair produced a sentence instead of raising: {said}")
+
+    def test_an_untimed_crossing_still_reaches_a_report_without_raising(self) -> None:
+        """It must not become an error on the ORDINARY path — absent times are expected.
+
+        `Crossing.ts` is optional precisely because a stored row may carry no media time, and
+        such a crossing still counts toward direction. Turning that into an exception is the
+        obvious over-correction, so it is pinned shut here.
+        """
+        placement = report(
+            (
+                Crossing("LOAD", 1, None),
+                Crossing("LOAD", 2, None),
+                Crossing("REMOVE", 3, None),
+            ),
+            truck_arrived_empty=True,
+        )
+        assert placement.crossings == 3
+        assert placement.pairs == ()
+        assert placement.along_path is False
+        # And the sentences it does earn still render.
+        assert messages(placement) == messages(placement)

@@ -1298,6 +1298,12 @@ def health(db: Session = DbSession, settings: Settings = AppSettings) -> HealthO
     # never written back. When no worker has reported
     # (a fresh stack, or Redis down) fall back to the configured name so this still answers.
     loaded = _loaded_model(settings)
+    # Annotated because the else branch is the one that can be None — no worker has
+    # reported AND no model is configured — and inferring the type from the first
+    # assignment alone would make that the branch the checker rejects. `HealthOut`
+    # declares the field optional for exactly this case.
+    loaded_name: str | None
+    fallback_active: bool
     if loaded is not None:
         loaded_name, fallback_active = loaded
     else:

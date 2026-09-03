@@ -224,6 +224,26 @@ def phone() -> Iterator[Phone]:
     yield from _serve({"/video": "mjpeg", "/videofeed": "mjpeg"})
 
 
+def without_the_port(detail: str, port: int) -> str:
+    """`detail` with the ephemeral port's digits blanked, so an assertion about a STATUS
+    CODE cannot be answered by the digits of a randomly-chosen port.
+
+    SAC-136, raised as latent on 1 September and fired for real in CI on the 2nd: the
+    assertion `"401" not in resolution.detail` failed because the port drawn was **40183**,
+    and the detail quotes the URL. Measured: **158 of the 28,232 ports** in Linux's default
+    ephemeral range (32768-60999, read from `/proc/sys/net/ipv4/ip_local_port_range`)
+    contain `401` — 0.56%, about 1 run in 179.
+
+    The mirror image is the same arithmetic and worse consequences, because it is silent:
+    `assert "404" in detail` PASSES on a port containing `404` even if the product stopped
+    saying 404 at all. A flaky red test gets investigated; a flaky green one does not.
+
+    Blanking the port rather than the whole URL keeps the rest of the message under
+    assertion — the tests still check what the operator is actually told.
+    """
+    return detail.replace(str(port), "<port>")
+
+
 @pytest.fixture
 def old_build_phone() -> Iterator[Phone]:
     """An older build: no `/video`, only `/videofeed` (`ops/usb-to-cloud.md`)."""
@@ -851,7 +871,7 @@ class TestTheFallbackOrder:
             (old_build_phone.url("/video"), False, NOT_VIDEO),
             (old_build_phone.url("/videofeed"), True, None),
         ]
-        assert "404" in resolution.attempts[0].detail
+        assert "404" in without_the_port(resolution.attempts[0].detail, old_build_phone.port)
         assert old_build_phone.url("/video") in resolution.detail
 
     def test_the_working_endpoint_wins_and_the_rtsp_one_is_never_dialled(
@@ -1528,6 +1548,36 @@ class TestNoUnauthenticatedDescribeIsEverSent:
             "a status can only come from a protocol conversation, and there was none"
         )
 
+    def test_a_status_code_assertion_cannot_be_answered_by_the_ports_digits(self) -> None:
+        """SAC-136, pinned with the exact port that broke CI.
+
+        Run 33694449149 drew port **40183** and `assert "401" not in resolution.detail`
+        failed on the `401` inside those digits — the suite went red, and every static gate
+        behind it was skipped. The behavioural half of that test had passed: the failure was
+        correctly classified `not_decodable`, and the message said the port "accepted a
+        connection, but no frame could be decoded".
+
+        Both directions are pinned here, because the silent one is the dangerous one.
+        """
+        detail = (
+            "rtsp://…@127.0.0.1:40183/ch1 could not be opened: 127.0.0.1:40183 accepted a "
+            "connection, but no frame could be decoded from it."
+        )
+        assert "401" in detail, "the raw message really does contain the digits"
+        assert "401" not in without_the_port(detail, 40183), (
+            "a NEGATIVE status-code assertion must not be tripped by the port — this is the "
+            "failure that turned CI red"
+        )
+
+        # The mirror image: a POSITIVE assertion must not be satisfied by the port either,
+        # which is worse because a spuriously green test is never investigated.
+        missing = "http://127.0.0.1:40412/video could not be opened: nothing was served"
+        assert "404" in missing, "the port supplies the digits and the product does not"
+        assert "404" not in without_the_port(missing, 40412), (
+            "a POSITIVE status-code assertion must fail when the product stops saying it, "
+            "even if the port happens to contain the digits"
+        )
+
     def test_a_camera_that_401s_everything_is_not_refused_for_its_password(
         self, rtsp_camera: Cctv
     ) -> None:
@@ -1542,10 +1592,11 @@ class TestNoUnauthenticatedDescribeIsEverSent:
         )
 
         assert AUTH_REQUIRED not in [attempt.failure for attempt in resolution.attempts]
-        assert "401" not in resolution.detail
-        assert "Unauthorized" not in resolution.detail
+        detail = without_the_port(resolution.detail, rtsp_camera.port)
+        assert "401" not in detail
+        assert "Unauthorized" not in detail
         # The exact misdirection the docstring's reasoning was written to prevent.
-        assert "clear" not in resolution.detail.lower()
+        assert "clear" not in detail.lower()
 
     def test_a_401_has_no_rtsp_fix_to_be_selected_by(self) -> None:
         """Belt to the byte count's braces: even if an `auth_required` verdict were somehow

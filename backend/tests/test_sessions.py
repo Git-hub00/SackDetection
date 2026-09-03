@@ -32,6 +32,7 @@ from app.services.sessions import (
     CameraReport,
     SessionCoordinator,
     SessionParams,
+    TickResult,
     VehicleSighting,
     VehicleSignature,
     _Completed,  # noqa: PLC2701 — see seed_completed()
@@ -1297,3 +1298,77 @@ def test_tick_alone_advances_the_lifecycle() -> None:
     coord.observe(report(107.0, camera_id=1, healthy=True))
     assert coord.status == DEPARTING
     assert coord.tick(122.0).completed
+
+
+def test_a_confirmed_presence_still_opens_a_session() -> None:
+    """SAC-133 regression guard. The narrowing at the confirm test must change nothing.
+
+    `_step_monitoring` used to read `self._vehicle_last_seen - self._vehicle_present_since`
+    directly. That is a type error — `_vehicle_last_seen` is `float | None` — and it was one
+    of the six that had `mypy app` failing on main, which in turn stopped `pytest` from
+    running in CI at all. Rewriting it to narrow the value first must leave BR-11's
+    confirmed-presence auto-start exactly where it was, so this pins the positive case.
+    """
+    coord, store = coordinator(t_vehicle_confirm_s=3.0)
+    for step in range(25):  # continuously present, well past the 3 s window
+        coord.observe(report(100.0 + step * 0.5, vehicle=RED))
+    assert coord.status == ACTIVE
+    assert len(store.opened) == 1
+
+
+def test_a_missing_last_sighting_declines_to_confirm_instead_of_raising() -> None:
+    """The guard itself, and the reason it is a guard rather than an assumption.
+
+    Through `observe()` this state cannot arise: `tick()` sets `_vehicle_last_seen` under the
+    same `vehicles` truthiness that gets execution past `_step_monitoring`'s own
+    `if not vehicles: return`. That is exactly what makes it worth checking — the invariant
+    lives in two methods and is enforced by nothing but reading both, so `_step_monitoring`
+    is called directly here with the state the invariant forbids.
+
+    A missing sighting must confirm NOTHING. Not raise (a `TypeError` inside the area's tick
+    loop is the session manager falling over on a frame) and not confirm (a presence
+    auto-start with no evidence of presence). Declining is the safe direction, and the
+    load-activity trigger is untouched, which the second half asserts.
+    """
+    coord, store = coordinator(t_vehicle_confirm_s=3.0, mode=AUTO)
+    sighting = report(100.0, vehicle=RED)
+    coord.observe(sighting)
+
+    coord._vehicle_last_seen = None  # noqa: SLF001 — the point of the test
+    coord._vehicle_present_since = 100.0  # noqa: SLF001
+    result = TickResult(status=coord.status)
+    coord._step_monitoring(  # noqa: SLF001
+        200.0, [sighting], list(sighting.vehicles), result
+    )
+
+    assert coord.status == MONITORING, "an unknown last sighting must not confirm a presence"
+    assert store.opened == []
+    assert result.opened is False
+
+
+def test_load_activity_still_opens_a_session_when_the_last_sighting_is_unknown() -> None:
+    """The other half: declining to confirm must not disable the OTHER start trigger.
+
+    BR-11 opens on either confirmed presence or load activity. The narrowing sits on the
+    presence branch only, so a sack that has already reached INSIDE_PENDING must still open
+    the session even with no last-sighting time recorded — otherwise the safe direction has
+    quietly become a second way to lose a load.
+    """
+    coord, store = coordinator(t_vehicle_confirm_s=3.0, mode=AUTO)
+    # Presence only, so nothing has opened yet and the direct call below is the only
+    # thing that decides. A first report carrying load activity would open the session
+    # here and the assertions would pass on the setup rather than on the branch.
+    coord.observe(report(100.0, vehicle=RED))
+    assert coord.status == MONITORING
+    assert store.opened == []
+
+    carrying = report(100.0, vehicle=RED, load=True)
+    coord._vehicle_last_seen = None  # noqa: SLF001
+    coord._vehicle_present_since = 100.0  # noqa: SLF001
+    result = TickResult(status=coord.status)
+    coord._step_monitoring(  # noqa: SLF001
+        200.0, [carrying], list(carrying.vehicles), result
+    )
+
+    assert coord.status == ACTIVE
+    assert len(store.opened) == 1

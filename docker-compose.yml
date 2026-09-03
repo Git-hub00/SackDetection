@@ -274,8 +274,8 @@ services:
       # was the defect. Placeholder refusal is ops/preflight-ingest.sh and
       # ops/deploy.sh's scan; file existence is ops/preflight-ingest.sh and the
       # `command:` above. Three independent failure modes, three separate checks.
-      MTX_PUBLISH_USER: ${MTX_PUBLISH_USER:?run ops/make-ingest-config first; set this in .env}
-      MTX_PUBLISH_PASS: ${MTX_PUBLISH_PASS:?run ops/make-ingest-config first; set this in .env}
+      MTX_PUBLISH_USER: ${MTX_PUBLISH_USER:?run ops/make-ingest-config.sh or .ps1 first; set this in .env}
+      MTX_PUBLISH_PASS: ${MTX_PUBLISH_PASS:?run ops/make-ingest-config.sh or .ps1 first; set this in .env}
       TZ: ${TZ:-Asia/Kolkata}
     volumes:
       # The DIRECTORY, read-only. ops/mediamtx.yml inside it is rendered from

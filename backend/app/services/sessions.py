@@ -552,8 +552,16 @@ class SessionCoordinator:
         # confirms) while a genuinely continuous presence advances last_seen and confirms
         # after t_vehicle_confirm_s of REAL sightings — robust to adaptive sampling, and
         # tied to the same "latest sighting" quantity BR-15 uses for departure.
+        # `_vehicle_last_seen` is set by `tick()` under the same `vehicles` truthiness that
+        # got us past this method's own `if not vehicles: return`, so on this path it always
+        # holds a real time. That invariant lives across two methods and nothing but reading
+        # both enforces it, so it is checked here rather than assumed. A missing time
+        # confirms nothing, which is the safe direction: presence auto-start is declined and
+        # the load-activity trigger below is untouched.
+        last_seen = self._vehicle_last_seen
         confirmed = (
-            self._vehicle_last_seen - self._vehicle_present_since >= self.params.t_vehicle_confirm_s
+            last_seen is not None
+            and last_seen - self._vehicle_present_since >= self.params.t_vehicle_confirm_s
         )
         if not confirmed and not any(r.load_activity for r in fresh):
             return

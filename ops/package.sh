@@ -11,8 +11,8 @@
 #
 # Somebody who has never seen this repository has to take ONE file to ONE machine,
 # follow ONE document, and end up with a stack they can paste an RTSP URL into. A
-# `git clone` is not that: it is 553.4 MB across 9,160 files, and 346.1 MB of it —
-# 8,817 files, 63% of the bytes — is `training/`, the model training pipeline. A
+# `git clone` is not that: it is ~554 MB across 9,185 files, and 346.1 MB of it —
+# 8,826 files, 62% of the bytes — is `training/`, the model training pipeline. A
 # deployer never runs it. Nothing under `backend/app/` imports it; the detector the
 # stack loads is the `.onnx` file in `models/`, and `training/` is how that file was
 # produced, not what runs it. So it is excluded.
@@ -147,7 +147,7 @@ fi
 #
 # Directory prefixes. Order is fixed and asserted against ops/package.ps1.
 EXCLUDE_DIRS=(
-    "training/"                 # 346.1 MB / 8,817 files. The whole point. Nothing under
+    "training/"                 # 346.1 MB / 8,826 files. The whole point. Nothing under
                                 # backend/app imports it; models/*.onnx is its output.
     "backend/tests/"            # the test suite runs in the repository, not on the VM
     "frontend/src/__tests__/"   # same
@@ -160,7 +160,7 @@ EXCLUDE_DIRS=(
 EXCLUDE_FILES=(
     ".gitattributes"            # repository metadata; there is no repository at the far end
     ".gitignore"                # same
-    "GATES.md"                  # 94 KB gate ledger; a governance record, not an instruction
+    "GATES.md"                  # 134 KB gate ledger; a governance record, not an instruction
     "frontend/src/test-setup.ts"  # loaded by vitest only, never by `vite build`
 )
 
@@ -290,7 +290,10 @@ trap 'cleanup; exit 143' TERM
 #   * `is_local_edit`, on the --verify side, reads one as a file that cannot have arrived
 #     inside a bundle, so finding it is a local edit rather than a damaged transfer:
 #     `cp .env.example .env` is step 4.3 of docs/PACKAGING.md, and ops/mediamtx.yml is
-#     rendered on the target by ops/deploy.sh.
+#     rendered on the target by ops/make-ingest-config.sh (or .ps1). It said "by
+#     ops/deploy.sh" until SAC-135 round 4: deploy.sh only RUNS preflight-ingest.sh, which
+#     refuses when the file is absent. ops/package.ps1's twin comment was already correct,
+#     so the two disagreed.
 #
 # Matched on the LAST SEGMENT rather than with a path glob. `.env.*` as a glob also
 # swallows `.env.d/anything`, because a `case` `*` crosses `/`, while the PowerShell twin

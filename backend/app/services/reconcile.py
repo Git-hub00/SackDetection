@@ -299,7 +299,7 @@ def cluster_crossings(
             camera_ids = tuple(sorted(claimed_cameras))
             clusters.append(
                 SackCluster(
-                    type=kind,  # type: ignore[arg-type]
+                    type=kind,
                     camera_ids=camera_ids,
                     # The seed's time, not the members' mean: the seed is a real moment a
                     # real camera recorded, and an average is a timestamp no camera saw.
