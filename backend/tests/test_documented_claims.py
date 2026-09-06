@@ -502,3 +502,362 @@ class TestARefusalAndARetryAreDistinguishableByWording:
         assert "commit failed for" in PIPELINE_SRC
         assert "still unwritten" in PIPELINE_SRC
         assert REFUSED_TEXT not in PIPELINE_SRC
+
+
+# ---------------------------------------------------------------------------------------
+# SAC-100 AC2/AC3 — the audit's own citations, re-executed on every run.
+#
+# `docs/github-completeness.md` is measured against `origin/main` at `2d96fc7`. Every figure
+# and line citation in it was re-derived against that tree and holds. Six of them had
+# nevertheless gone stale against `main`, because `main` moved: SAC-86 landed the file the
+# first finding says is missing, SAC-93 landed the check the second finding says nothing
+# performs, four migrations were added, SAC-106 took the context model out of
+# `config/config.yaml`, and two `settings.py` line numbers slid.
+#
+# A hand-written retirement rots exactly the way the claim did. These pin the corrections
+# to the code, in both directions: the numbers are read *out of the document*, so the tests
+# fail when the code moves under a correct citation AND when a citation is edited to a
+# number the code is not at.
+# ---------------------------------------------------------------------------------------
+
+AUDIT = "docs/github-completeness.md"
+
+#: ``(label, pattern over the audit capturing `N` or `N-M`, target file, tokens)``. The
+#: tokens are what the sentence around the citation says is there: ``tokens[0]`` must be on
+#: the **first** cited line and ``tokens[-1]`` on the **last**. A span asserted as one
+#: window is not a pin. Measured: insert one line at the top of `settings.py` and the MinIO
+#: pair moves to `463-464`, which makes the documented `settings.py:462-463` false — and a
+#: window test still passed, because lines 462-463 then held the *old* 461/462 pair and
+#: `MINIO_ACCESS_KEY` was still somewhere inside them. Anchoring each end kills that.
+AUDIT_CITATIONS: list[tuple[str, str, str, tuple[str, ...]]] = [
+    (
+        "MinIO pair",
+        r"on `53d2fef` the MinIO pair is `backend/app/core/settings\.py:([\d-]+)`",
+        "backend/app/core/settings.py",
+        ("MINIO_ACCESS_KEY", "MINIO_SECRET_KEY"),
+    ),
+    (
+        "MinIO absent-message",
+        r"`backend/app/services/object_store\.py:([\d-]+)` has not moved",
+        "backend/app/services/object_store.py",
+        ("MINIO_ACCESS_KEY",),
+    ),
+    (
+        "config-not-found raise",
+        r"the raise is `backend/app/core/settings\.py:([\d-]+)` on `53d2fef`",
+        "backend/app/core/settings.py",
+        ("config file not found",),
+    ),
+    (
+        "training/ sys.path reach",
+        r"still `backend/tests/test_export_parity\.py:([\d-]+)`",
+        "backend/tests/test_export_parity.py",
+        ("sys.path.insert",),
+    ),
+]
+
+ALEMBIC_VERSIONS = REPO_ROOT / "backend" / "alembic" / "versions"
+
+#: The audit's re-run figures for the migration chain, read back out of the row.
+_ALEMBIC_ROW = re.compile(r"on `53d2fef` it is (\d+) migrations, one root, one head `([0-9a-f]+)`")
+_REVISION = re.compile(r'^revision(?:\s*:[^=]+)?\s*=\s*"([0-9a-z_]+)"', re.M)
+_DOWN_REVISION = re.compile(r'^down_revision(?:\s*:[^=]+)?\s*=\s*(?:"([0-9a-z_]+)"|None)', re.M)
+
+#: Any `models/<name>.onnx` path.
+_MODEL_PATH = re.compile(r"models/[A-Za-z0-9._-]+\.onnx")
+
+#: `ops/deploy.sh`'s SAC-93 ingest gate: the markers `backend/tests/test_deploy_preflight.py`
+#: extracts and RUNS, and the invocation inside them. Deliberately not the string
+#: `mediamtx.yml` — that token is in `ops/deploy.sh` exactly once, on :295, inside the comment
+#: that records the finding, so a test matching it asserts the *description* of the check.
+#: Measured: deleting the whole marker block left such a test green; deleting the comment line
+#: alone turned it red.
+GATE_START = "# >>> preflight-ingest-gate"
+GATE_END = "# <<< preflight-ingest-gate"
+PREFLIGHT_CALL = '"${REPO_ROOT}/ops/preflight-ingest.sh"'
+
+
+def _cited_span(text: str, span: str) -> tuple[int, int, list[str]]:
+    """`(first line, last line, the file's lines)` for a `path:N` or `path:N-M` citation.
+
+    The bounds are returned rather than the text between them so each END of a span can be
+    asserted on its own line. Joining the span and searching the join is what let a stale
+    citation pass: the window still contained the token, one line further down.
+    """
+    parts = span.split("-")
+    start = int(parts[0])
+    end = int(parts[-1])
+    lines = text.splitlines()
+    assert 1 <= start <= end <= len(lines), (
+        f"the citation names lines {span}, but the file has {len(lines)}"
+    )
+    return start, end, lines
+
+
+def _read_repo_file(relative: str) -> str:
+    """Like `_read`, but for a file inside `backend/` that must be there."""
+    return (REPO_ROOT / relative).read_text(encoding="utf-8")
+
+
+def _alembic_chain() -> tuple[int, list[str], list[str]]:
+    """`(migration count, roots, heads)` read from the versions directory itself."""
+    revisions: list[str] = []
+    parents: set[str] = set()
+    roots: list[str] = []
+    for path in sorted(ALEMBIC_VERSIONS.glob("*.py")):
+        source = path.read_text(encoding="utf-8")
+        revision = _REVISION.search(source)
+        assert revision is not None, f"{path.name} declares no revision"
+        revisions.append(revision.group(1))
+        down = _DOWN_REVISION.search(source)
+        assert down is not None, f"{path.name} declares no down_revision"
+        if down.group(1) is None:
+            roots.append(revision.group(1))
+        else:
+            parents.add(down.group(1))
+    heads = [rev for rev in revisions if rev not in parents]
+    return len(revisions), sorted(roots), sorted(heads)
+
+
+class TestTheAuditsCitationsStillResolve:
+    """Every `path:line` the audit states for `53d2fef` points at what it names."""
+
+    @pytest.mark.parametrize("citation", AUDIT_CITATIONS, ids=lambda c: c[0])
+    def test_the_cited_lines_contain_what_the_sentence_says(
+        self, citation: tuple[str, str, str, tuple[str, ...]]
+    ) -> None:
+        label, pattern, relative, tokens = citation
+        audit = _read(AUDIT)
+        found = re.search(pattern, audit)
+        assert found is not None, (
+            f"{AUDIT}: the {label} citation was reworded or removed, so nothing in this "
+            "tree re-runs it any more. Keep the citation or delete the claim."
+        )
+        span = found.group(1)
+        start, end, lines = _cited_span(_read_repo_file(relative), span)
+        # Both ENDS, not the window: a span citation is a claim about where it starts and
+        # where it stops, and only an assertion on each boundary line can go false when the
+        # span slides. See AUDIT_CITATIONS for the mutation that made the point.
+        for line_number, token in ((start, tokens[0]), (end, tokens[-1])):
+            assert token in lines[line_number - 1], (
+                f"{AUDIT} cites {relative}:{span} for {label}, which puts {token!r} on "
+                f"{relative}:{line_number}. That line reads:\n"
+                f"    {lines[line_number - 1].strip()[:180]}\n"
+                "The code moved under the citation; correct the document in the same commit."
+            )
+
+
+class TestTheAlembicRowMatchesTheVersionsDirectory:
+    """The row's shape claim and its two figures, re-derived from the migrations."""
+
+    def test_the_chain_still_has_one_root_and_one_head(self) -> None:
+        count, roots, heads = _alembic_chain()
+        assert count > 0, "no migrations found — the versions directory moved"
+        assert len(roots) == 1, f"the audit says one root; the chain has {roots}"
+        assert len(heads) == 1, f"the audit says one head; the chain has {heads}"
+
+    def test_the_rows_figures_are_the_chains_figures(self) -> None:
+        audit = _read(AUDIT)
+        row = _ALEMBIC_ROW.search(audit)
+        assert row is not None, (
+            f"{AUDIT}: the Alembic row no longer states a re-run count and head for "
+            "`53d2fef`, so the figures in it are unpinned again"
+        )
+        count, _roots, heads = _alembic_chain()
+        assert int(row.group(1)) == count, (
+            f"{AUDIT} says {row.group(1)} migrations; there are {count}"
+        )
+        assert row.group(2) == heads[0], f"{AUDIT} says head {row.group(2)}; it is {heads[0]}"
+
+
+class TestTheDetectorRowNamesWhatTheConfigNames:
+    """The audit's model-path row against `config/config.yaml`, both sides derived.
+
+    Neither side is a literal in this file, so nothing here depends on *which* detector
+    ships. Swap the model in `config/config.yaml` and this fails until the audit row is
+    corrected — which is the staleness it exists to catch, not a dependency on a name.
+    """
+
+    def test_the_row_lists_exactly_the_model_paths_the_config_lists(self) -> None:
+        audit = _read(AUDIT)
+        rows = [line for line in audit.splitlines() if "Both detectors" in line]
+        assert len(rows) == 1, f"{AUDIT}: expected one detector row, found {len(rows)}"
+        rerun = rows[0].split("Re-run 6 Sep 2026:", 1)
+        assert len(rerun) == 2, (
+            f"{AUDIT}: the detector row states no re-run against `53d2fef`, so the model "
+            "paths it names are unpinned again"
+        )
+        documented = set(_MODEL_PATH.findall(rerun[1]))
+        actual = set(_MODEL_PATH.findall(_read("config/config.yaml")))
+        assert documented == actual, (
+            f"{AUDIT} says config/config.yaml names {sorted(documented)}; it names {sorted(actual)}"
+        )
+
+    def test_every_model_path_the_config_names_is_a_committed_file(self) -> None:
+        """The row's actual check: a name in the config resolves to a blob in the tree."""
+        if not (REPO_ROOT / "models").is_dir():
+            pytest.skip("models/ is not in this tree; the committed-blob claim needs it")
+        for relative in sorted(_MODEL_PATH.findall(_read("config/config.yaml"))):
+            assert (REPO_ROOT / relative).is_file(), (
+                f"config/config.yaml names {relative}, which is not committed — a fresh "
+                "clone starts a stack whose detector has nothing to load"
+            )
+
+
+class TestAClosedFindingIsNotStillStatedAsOpen:
+    """The two findings that have since been fixed must read as fixed.
+
+    Both are stated in the present tense in the original text. Once the fix lands, that
+    text is false, and "recorded so nobody re-investigates" is an instruction to stop
+    looking — which is the lesson the audit's own not-a-defect table keeps re-teaching.
+    """
+
+    def test_the_sac13_finding_is_retired_now_that_the_file_is_in_the_tree(self) -> None:
+        verification = REPO_ROOT / "programs/sack-detection/reviews/SAC-13-verification.md"
+        if not verification.exists():
+            pytest.skip("the SAC-13 verification pass is not in this tree; the finding stands")
+        audit = _read(AUDIT)
+        anchor = re.search(r"`GATES.md`'s link was still dangling", audit)
+        assert anchor is not None, f"{AUDIT}: the SAC-13 finding's block was reworded"
+        block = _block(audit, anchor)
+        assert "RETIRED" in block, (
+            f"{AUDIT}: {verification.name} is in the tree, so the finding that says it is "
+            "not must carry a retirement"
+        )
+        stale = "It is **not** on `origin/main`"
+        if stale in block:
+            assert block.index("RETIRED") < block.index(stale), (
+                f"{AUDIT}: the present-tense claim is stated before the retirement, so a "
+                "reader meets it as current"
+            )
+
+    def test_the_deploy_sh_finding_is_retired_now_that_the_grep_returns_a_line(self) -> None:
+        deploy = REPO_ROOT / "ops/deploy.sh"
+        if not deploy.exists():
+            pytest.skip("ops/ is not in this tree; the deploy.sh claim cannot be re-run")
+        deploy_text = deploy.read_text(encoding="utf-8")
+        # The check, then the claim about it. This half is the code side: SAC-93 was the
+        # finding that nothing verified ops/mediamtx.yml exists, and the gate below is what
+        # closed it. It is asserted by its markers and by the invocation between them, not
+        # by the string `mediamtx.yml` — see GATE_START for why, and
+        # backend/tests/test_deploy_preflight.py for the coverage that EXTRACTS this block
+        # and runs it against prepared trees, which is the only test that can tell the
+        # invocation from a `true ||` standing in for it.
+        assert GATE_START in deploy_text and GATE_END in deploy_text, (
+            "ops/deploy.sh has lost the preflight-ingest-gate markers, so the SAC-93 check "
+            "is gone (and backend/tests/test_deploy_preflight.py has nothing to extract). "
+            "Without it port 1935 goes up with MediaMTX's built-in defaults again — "
+            "anonymous publish, any IP"
+        )
+        gate = deploy_text.split(GATE_START, 1)[1].split(GATE_END, 1)[0]
+        assert PREFLIGHT_CALL in gate, (
+            f"ops/deploy.sh's ingest gate no longer runs {PREFLIGHT_CALL}, so a deploy that "
+            "selects the ingest profile never checks the rendered config exists"
+        )
+        # And this half is the claim side: the audit retires the finding on the ground that
+        # the grep now returns a line, so the grep is re-run here rather than believed.
+        hits = [
+            f"{n}:{line}"
+            for n, line in enumerate(deploy_text.splitlines(), 1)
+            if "mediamtx.yml" in line
+        ]
+        audit = _read(AUDIT)
+        anchor = re.search(r"grep -n mediamtx\.yml", audit)
+        assert anchor is not None, f"{AUDIT}: the deploy.sh finding's block was reworded"
+        block = _block(audit, anchor)
+        assert hits, (
+            f"{AUDIT} retires the SAC-93 finding on the ground that "
+            "`grep -n mediamtx.yml ops/deploy.sh` no longer returns nothing. It returns "
+            "nothing again, so the retirement states something untrue"
+        )
+        assert "RETIRED" in block, (
+            f"{AUDIT}: `grep -n mediamtx.yml ops/deploy.sh` returns {len(hits)} line(s) now, "
+            "so the finding that says it returns nothing must carry a retirement"
+        )
+        assert "returns nothing" not in block, (
+            f"{AUDIT}: the block still states in the present tense that the grep returns "
+            "nothing, and it does not"
+        )
+
+
+#: The superseded SAC-91 figure. `docs/release-notes.md` retracts it in terms; `GATES.md`
+#: carried it as a *correction* until SAC-100's re-review, which is worse than carrying it as
+#: a claim. Wherever it still appears it must appear inside a retraction.
+SAC91_RANGE = "between 2 and 7"
+#: Any wording that tells a reader the range is not the answer.
+_RETRACTED = re.compile(r"(?i)RETIRED|it is seven|the change was\s+\n?\s*wrong|figure is \*\*7\*\*")
+#: Wording that actually names the figure as the corrected value, as opposed to only
+#: disowning the range. A bare ``\bseven\b`` is NOT one of these, and that is the whole
+#: point: `GATES.md`'s block opens on the quoted false claim's own headline — `* **"Seven
+#: lost sacks"** in the pilot.` — so a word match anywhere in the block matched the headline
+#: whatever the retraction underneath it said. Measured: with the bare alternative in place,
+#: rewriting the retraction to disown the range and name no figure left all five green, and
+#: only editing the headline as well turned it red. That is the same borrowed-from-neighbours
+#: defect `_block` was written to kill, one scope further in — inside the block, not across
+#: the document. Each alternative below is a *statement of the figure*.
+_STATES_SEVEN = re.compile(r"(?i)\bit is seven\b|\bfigure is \*{0,2}(?:7|seven)\*{0,2}|\bis 7\b")
+#: Every shipped document that has ever stated the pilot's SYSTEM-alert figure.
+SAC91_DOCUMENTS = ["GATES.md", "docs/release-notes.md"]
+
+
+class TestTheSac91FigureIsNotStatedAsARangeAnywhere:
+    """Seven, not a range — at every site, not just the one that was corrected.
+
+    SAC-100's fix commit corrected this figure in the audit and the release note and left
+    `GATES.md` stating the range as the *corrected* value, under a heading about claims that
+    were false. A figure corrected at one site and not another is the same defect as a figure
+    never corrected: the reader who lands on the other site is told the wrong thing.
+    """
+
+    @pytest.mark.parametrize("relative", SAC91_DOCUMENTS)
+    def test_the_range_only_ever_appears_inside_a_retraction(self, relative: str) -> None:
+        text = _read(relative)
+        for match in re.finditer(re.escape(SAC91_RANGE), text):
+            block = _block(text, match)
+            assert _RETRACTED.search(block), (
+                f"{relative} states the SAC-91 figure as {SAC91_RANGE!r} with nothing in the "
+                "same block saying it is seven. The range was the flattering answer and it "
+                "was measured wrong; see docs/release-notes.md for the derivation."
+            )
+
+    @pytest.mark.parametrize("relative", SAC91_DOCUMENTS)
+    def test_the_retraction_names_the_number_rather_than_only_disowning_the_range(
+        self, relative: str
+    ) -> None:
+        """A block that says "wrong" and stops leaves the reader with no figure at all.
+
+        Scoped to the block, not the document: `docs/release-notes.md` is 1,900 lines and
+        matches `\\bseven\\b` 15 times, so a document-wide search here would pass whatever
+        the retraction said.
+
+        Scoped to the *wording* too, not just the block — see `_STATES_SEVEN`. Narrowing
+        the search to one block was not enough for `GATES.md`, where the block is a bullet
+        quoting the false claim in its own headline, so `seven` was in scope before the
+        retraction started. Two rounds of the same defect: a match borrowed from
+        neighbouring text, first across the document, then inside the block.
+        """
+        text = _read(relative)
+        for match in re.finditer(re.escape(SAC91_RANGE), text):
+            block = _block(text, match)
+            assert _STATES_SEVEN.search(block), (
+                f"{relative}: the block retracting {SAC91_RANGE!r} does not say what the "
+                "figure is. Disowning a number is not correcting it."
+            )
+
+    def test_every_document_in_the_sweep_still_names_the_range(self) -> None:
+        """The two tests above are `for` loops, so a document that stops naming the range
+        silently stops being checked — per parameter, not just in bulk. `assert present`
+        was not enough: removing the whole retraction from `docs/release-notes.md` left the
+        `GATES.md` mention carrying the sweep and all five tests green. Measured.
+
+        Reads through `_read` like every sibling, so a tree without the shipped documents
+        skips. Reading them inside the comprehension and skipping afterwards raised
+        `FileNotFoundError` instead — a tripwire that fails where it means to stand aside.
+        """
+        present = [relative for relative in SAC91_DOCUMENTS if SAC91_RANGE in _read(relative)]
+        assert present == SAC91_DOCUMENTS, (
+            f"{sorted(set(SAC91_DOCUMENTS) - set(present))} no longer name "
+            f"{SAC91_RANGE!r}, so the checks above are loops over nothing for them. Either "
+            "the range is genuinely gone from those documents — narrow SAC91_DOCUMENTS and "
+            "say why — or the wording moved and the constant needs updating."
+        )

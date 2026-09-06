@@ -64,10 +64,10 @@ $ git ls-tree -r --name-only origin/sac86-verification | grep SAC-13-verificatio
 programs/sack-detection/reviews/SAC-13-verification.md
 ```
 
-It is **not** on `origin/main`, which is the tree this audit is about and where `GATES.md`'s
-link is still dangling, so the finding stands for `main` and closes when that branch merges.
-The unqualified "no output on any branch" does not, and is corrected here rather than left to
-read as current.
+It was **not** on `origin/main` when this was written, and `GATES.md`'s link was still dangling
+there; the unqualified "no output on any branch" was corrected above. **RETIRED 6 September 2026,
+on `53d2fef`:** SAC-86 has merged, `programs/sack-detection/reviews/SAC-13-verification.md` is in
+the tree, `GATES.md`'s link resolves, and the finding is closed — quoted and evidenced below.
 
 ### Four references examined — TWO are not defects, and two were this audit's own mistakes
 
@@ -117,11 +117,13 @@ built-in defaults: **an RTMP ingest server with no publish password**, on the po
 release records as internet-facing and probed by five hosts in 24 hours, with the publish
 password named as the only thing stopping them.
 
-`ops/deploy.sh` does not close it either. Its `REPLACE_ME` scan catches the placeholder case,
-but **nothing anywhere checks that `ops/mediamtx.yml` exists** — `grep -n mediamtx.yml
-ops/deploy.sh` returns nothing. An operator who sets a real, long, random password and forgets
-the generator gets no password at all, and every check in the repository says they did it
-right.
+`ops/deploy.sh` did not close it either. Its `REPLACE_ME` scan catches the placeholder case,
+but **nothing anywhere checked that `ops/mediamtx.yml` exists** — `grep -n mediamtx.yml
+ops/deploy.sh` returned nothing. An operator who set a real, long, random password and forgot
+the generator got no password at all, and every check in the repository said they had done it
+right. **RETIRED 6 September 2026, on `53d2fef`:** SAC-93 has merged. That same grep now
+returns a line, `ops/deploy.sh` gates the `ingest` profile on `ops/preflight-ingest.sh`, and
+that script is the check which tests the host rather than the file.
 
 Filed as **SAC-93**. Two things worth naming about how it got here:
 
@@ -129,7 +131,11 @@ Filed as **SAC-93**. Two things worth naming about how it got here:
   from the presence of the `:?` syntax** — the exact check-a-description-of-the-thing shape
   this document was written to look for, committed inside the document looking for it.
 * `docs/LOCAL-SETUP.md` shows `docker compose --profile ingest config --quiet  # exit 0` as
-  the expected result. That is the inert guard presented as a passing check.
+  the expected result. That is the inert guard presented as a passing check. **RETIRED
+  6 September 2026, on `53d2fef`:** the line is still there — it is a true statement about what
+  `docker compose config` returns — but it now carries a SAC-93 blockquote directly under it
+  saying in terms that it is *not* evidence the ingest profile is ready to start, and naming
+  `ops/preflight-ingest.sh` as the check that is.
 
 ## Method B — the committed tree, exercised
 
@@ -146,9 +152,9 @@ document pointing nowhere.
 | `docker-compose.gpu.yml` **alone** | **fails, correctly** — `service "camera-workers" has neither an image nor a build context specified`. It is an overlay. Every document that names it uses both `-f` flags; checked. |
 | `frontend/package-lock.json` committed | **PASS** — lockfileVersion 3, **239 packages** plus the root entry (240 objects in `packages`) |
 | `npm ci` resolves that lockfile | **PASS** — `npm ci --dry-run --no-audit --no-fund` in `frontend/` exits 0 and prints `added 239 packages` (239 `add` lines, no `node_modules` written). Row restored after being deleted for being unrun; the measurement is attached because "works" without one is what got it deleted. Two scope notes: **`--dry-run` resolves the lockfile, it does not install**, and this one row was run in a clean `git worktree` checkout rather than a `git archive` extraction. `frontend/` is untouched by this branch and `.gitattributes` declares no `export-ignore`, so the two carry the same bytes — but the procedure differs from every other row here and is named rather than glossed. |
-| Alembic chain | **PASS** — 11 migrations, one root, exactly one head (`f1b3d76c8e59`), no forks, every `down_revision` naming a migration that exists |
-| Both detectors `config/config.yaml` names are committed | **PASS** — `models/coco-context-yolov8m.onnx`, `models/sack-detector-cuval-v1.onnx` |
-| No secret in the committed `config/config.yaml` | **PASS** — no secret-shaped key at all. MinIO credentials come only from `MINIO_ACCESS_KEY` / `MINIO_SECRET_KEY`; `backend/app/core/settings.py:333-334` reads them from the environment and `object_store.py:222` names both variables when they are absent |
+| Alembic chain | **PASS** — 11 migrations, one root, exactly one head (`f1b3d76c8e59`), no forks, every `down_revision` naming a migration that exists. **Re-run 6 Sep 2026: on `53d2fef` it is 15 migrations, one root, one head `f8c1a4b7e2d9`** — still no forks, so the shape holds and only the figures moved |
+| Both detectors `config/config.yaml` names are committed | **PASS** on `2d96fc7`, where the file named two — `models/coco-context-yolov8m.onnx` and `models/sack-detector-cuval-v1.onnx` — and both blobs are tracked. **Re-run 6 Sep 2026: `config/config.yaml` names one model file on `53d2fef`, `models/sack-detector-cuval-v1.onnx`, and it is committed.** SAC-106 removed multi-category detection and took the context model's line out of the config with it, so "both detectors" is no longer the shape of the row; what it checks — every model path the config names is a committed blob — still passes |
+| No secret in the committed `config/config.yaml` | **PASS** — no secret-shaped key at all. MinIO credentials come only from `MINIO_ACCESS_KEY` / `MINIO_SECRET_KEY`; `backend/app/core/settings.py:333-334` reads them from the environment and `object_store.py:222` names both variables when they are absent. **Both citations are `2d96fc7`'s and were re-checked 6 Sep 2026: on `53d2fef` the MinIO pair is `backend/app/core/settings.py:462-463`, and `backend/app/services/object_store.py:222` has not moved** |
 | Every third-party import **that `backend/` uses** is a declared dependency | **PASS** — all declared (root *count* removed; see below) |
 | Every third-party import **in the whole tree** | **FAIL** — see below |
 
@@ -191,8 +197,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "training"))
 from export import MIN_AGREEMENT, MIN_IOU, _agreement, _iou, two_leg_parity
 ```
 
-It collects 26 tests and the import resolves. Without `training/`, **pytest does not lose 26
-tests — it aborts**:
+It collects 26 tests and the import resolves. **That citation is still `backend/tests/test_export_parity.py:20`
+on `53d2fef`; the 26 is `2d96fc7`'s count and was deliberately not re-run — counting it needs a
+tree that has `training/`, and a tree that has `training/` cannot demonstrate the abort below.
+It is recorded as unexecuted rather than restated.** Without `training/`, **pytest does not lose
+26 tests — it aborts**:
 
 ```
 $ python3 -m pytest backend/tests/test_export_parity.py -q --co     # training/ absent
@@ -221,7 +230,8 @@ The per-directory **failure counts** this section used to tabulate — `ops/ +53
 Every one of them was wrong, and nothing in this repository enforces any of them:
 
 * `config/` does not cost 3 failures. With `SACKCOUNT_CONFIG` unset the suite raises
-  `SettingsError: config file not found` (`backend/app/core/settings.py:311-314`) across hundreds
+  `SettingsError: config file not found` (`backend/app/core/settings.py:311-314` on `2d96fc7`;
+  the raise is `backend/app/core/settings.py:443` on `53d2fef`) across hundreds
   of tests, so the "delta from parking `config/`" is not +3, it is undefined — a figure quoted
   without the precondition that decides it is not a figure.
 * `ops/` costs far more than 53 (it misses whole files such as `test_ingest_paths` and
@@ -232,6 +242,114 @@ These numbers depend on preconditions and an environment the table never stated,
 measured-once count with no test behind it is precisely the shape this audit was written to
 distrust. The load-bearing *fact* survives because tests enforce it; the counts do not, and are
 gone rather than restated a fourth time.
+
+## Re-review on `53d2fef`, 6 September 2026 (SAC-100 AC2 and AC3)
+
+Everything above is measured on `origin/main` at `2d96fc7`. SAC-100 asks for two further things:
+an independent re-review of `a588886`, and that **any claim this document only described gets
+executed or gets marked unexecuted.** This section is both. Two results, and they point in
+opposite directions, so they are kept apart.
+
+### Every figure this document states about `2d96fc7` was re-derived, and every one holds
+
+Re-derived from `git ls-tree -r -l 2d96fc7` and `git show 2d96fc7:<path>`, by somebody who did
+not write the rows.
+
+| Claim as written | Re-derived | Verdict |
+|---|---|---|
+| the size table's four rows and its total | 346.37 / 200.89 / 2.44 / 1.88 MiB and 8,818 / 12 / 153 / 135 files, summing to 551.58 MiB and 9,118 files | holds, to the digit |
+| the tracked total is 578.4 decimal MB | 578.4 | holds |
+| the branch is 9,120 files / 551.64 MiB, `backend/` 154, everything else 136 | measured at `2e0557b`, this PR's last commit: 9,120 files, 551.64 MiB, 154, 136 | holds |
+| 8,802 files under `training/dataset/` | 8,802 | holds |
+| `training/dataset/synth/` is 4,400 JPEGs and 4,400 label files | 4,400 `.jpg` and 4,400 `.txt` — 8,800 of the 8,802 in the row above, the whole of `training/dataset/` bar its `data.yaml` and one stale `test.cache` | holds |
+| `frontend/package-lock.json` — lockfileVersion 3, 239 packages plus the root entry, 240 objects in `packages` | 3, 239 non-root keys, 240 objects — on `53d2fef` as well | holds |
+| 11 migrations, one root, one head `f1b3d76c8e59` | 11 revision files, one `down_revision = None`, one revision that nothing names as a parent: `f1b3d76c8e59` | holds |
+| `settings.py:333-334`, `settings.py:311-314`, `object_store.py:222`, `test_export_parity.py:20` | all four point at exactly what the sentence around them says | holds |
+
+The one figure this document refuses to give — the Method A reference count — is still refused,
+and this pass did not try to revive it.
+
+### Seven claims have gone stale against `main`, and each is marked where it stands
+
+**None of them was wrong when written.** Every one is pinned to `2d96fc7` and `main` has moved
+under it:
+
+1. **The SAC-13 finding is closed.** SAC-86 merged and
+   `programs/sack-detection/reviews/SAC-13-verification.md` is in the tree.
+2. **`grep -n mediamtx.yml ops/deploy.sh` no longer returns nothing.** SAC-93 merged.
+3. **`docs/LOCAL-SETUP.md` no longer presents that `exit 0` uncaveated.** This is the only one
+   of the seven whose sentence is still literally true — the line is still in that document —
+   and only its implication has gone stale, because a SAC-93 blockquote now sits under it.
+4. **The chain is 15 migrations with head `f8c1a4b7e2d9`, not 11 with `f1b3d76c8e59`.**
+5. **`config/config.yaml` names one model path, not two.** SAC-106 removed multi-category
+   detection and took the context model's line with it.
+6. **The MinIO pair is `settings.py:462-463`, not `:333-334`.**
+7. **The `config file not found` raise is `settings.py:443`, not `:311-314`.**
+
+`object_store.py:222` and `test_export_parity.py:20` have not moved.
+
+**That is the failure mode this document was written about, happening to this document** — which
+is why the corrections carry four classes in
+`backend/tests/test_documented_claims.py` — `TestTheAuditsCitationsStillResolve`,
+`TestTheAlembicRowMatchesTheVersionsDirectory`, `TestTheDetectorRowNamesWhatTheConfigNames`
+and `TestAClosedFindingIsNotStillStatedAsOpen`. They read the numbers *out of this file*, re-run
+them against the tree on every test run, and fail in both directions: when the code moves under
+a correct citation, and when a citation is edited to a number the code is not at. A *span* is
+asserted at both ends — the first token on the first cited line, the last one on the last —
+because a span checked as one window is only half a pin, and that half was the one missing:
+measured 6 Sep 2026, one line inserted at the top of the settings module moves the MinIO pair
+to `463-464`, which makes the documented `settings.py:462-463` false, and the two-line window
+still held `MINIO_ACCESS_KEY` because it had slid onto the old 461/462 pair — so the citation
+went stale and stayed green. It does not any more. A retirement written by hand rots the way
+the claim did; a retirement with a test under it does not.
+
+The SAC-13 retirement is quoted here rather than at its own paragraph because
+`backend/tests/test_packaging.py` pins `github-completeness.md:89/90/91` for the three
+not-a-defect rows below it, and a retirement written in place would have moved them — so that
+paragraph was replaced line for line. The sentence it replaces read:
+
+> It is **not** on `origin/main`, which is the tree this audit is about and where `GATES.md`'s
+> link is still dangling, so the finding stands for `main` and closes when that branch merges.
+
+```
+$ git ls-tree -r --name-only HEAD | grep SAC-13-verification      # 53d2fef
+programs/sack-detection/reviews/SAC-13-verification.md
+```
+
+### Rows re-executed on `53d2fef`, and rows deliberately not
+
+Re-executed, in a `git worktree` checkout rather than a `git archive` extraction — the same
+procedure difference the `npm ci` row above names, and named here for the same reason:
+
+```
+$ python3 -m compileall -q backend tools ; echo $?
+0
+$ cp .env.example .env
+$ docker compose -f docker-compose.yml config -q ; echo $?
+0
+$ docker compose -f docker-compose.yml --profile ingest config -q ; echo $?
+0
+$ docker compose -f docker-compose.yml -f docker-compose.gpu.yml config -q ; echo $?
+0
+$ docker compose -f docker-compose.gpu.yml config -q
+service "camera-workers" has neither an image nor a build context specified: invalid compose project
+$ echo $?
+1
+```
+
+The ingest row still exits 0 with `ops/mediamtx.yml` absent, which is the SAC-93 finding
+reproduced rather than merely re-read; what changed is that `ops/deploy.sh` no longer treats
+that exit 0 as sufficient.
+
+**Not re-executed, and recorded as such rather than restated:**
+
+* **`compileall` over `training/`.** The checkout used for this pass has no `training/`, so a
+  third of that row was not exercised. The `backend`/`tools` two-thirds exit 0.
+* **`npm ci --dry-run`.** Not re-run. The row above carries its own measurement and its own
+  scope note; this pass adds nothing to it and does not pretend to.
+* **"It collects 26 tests."** Not re-run, for the reason given at that paragraph: the count
+  needs `training/` present and the abort it introduces needs `training/` absent.
+* **CI.** Still nothing to read; see the first bullet below.
 
 ## What this does not cover
 

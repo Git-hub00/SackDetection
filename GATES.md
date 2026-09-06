@@ -89,6 +89,18 @@ Every verdict below was reached by an agent that did not write the code under re
 | #28 | `sac86-verification` | `da5a0eb` | 1 | **not yet reviewed** | — |
 | #29 | `sac93-ingest-guard` | `5f70d29` | 1 | **REQUEST CHANGES** | The preflight checks that the mediamtx config *exists* rather than that it *carries credentials*, so a config with no `authInternalUsers` passes at exit 0 while the script prints that credentials are in force. |
 
+> **The table above is the state on 2026-08-23 and is kept as that record, not updated in
+> place.** One row has since been resolved and is corrected here rather than edited there:
+> **#27 is merged and re-reviewed.** It merged as `9d70292` on 2026-08-24, four rounds in
+> rather than the two the row records, and the round-2 head `a588886` the row names is an
+> ancestor of `main`. The independent re-review the row was waiting for was performed on
+> `53d2fef` on 2026-09-06 (SAC-100) and is written up in `docs/github-completeness.md` under
+> *"Re-review on `53d2fef`"*: every figure the audit states about `2d96fc7` was re-derived and
+> holds; seven of its claims had gone stale against `main` and are now marked, with
+> `backend/tests/test_documented_claims.py` re-running the citations so they cannot rot
+> silently again. **The other rows are not re-checked here** — several have also moved, and
+> saying so without measuring each is the mistake this ledger exists to catch.
+
 Four of those five verdicts share one shape, and it is worth naming because it has now
 appeared in four different subsystems in a single day: **a check that inspects a
 description of a thing rather than the thing itself.** PR #29 checks a file's existence
@@ -1102,7 +1114,13 @@ be satisfied by deleting it.
   Round three confirmed three still survived.
 * **"Seven lost sacks"** in the pilot. They are retry rows — six inside 69 seconds on one
   session, `extra=null` on all — so the true figure is **between 2 and 7, and the stored
-  data cannot say which** (SAC-91).
+  data cannot say which** (SAC-91). **RETIRED 6 September 2026: the correction was itself
+  wrong and the figure is 7.** Those rows read *"session is not open"*, which is the
+  `refused` path, and a `refused` commit is worded differently from every `failed` one — so
+  seven rows are seven refusals. `docs/release-notes.md` carries the full derivation and the
+  reason the range was the flattering answer; `backend/tests/test_documented_claims.py`
+  asserts the wording split it rests on. The range is left standing above because this
+  section is a record of claims that were false, and it is now a record of two.
 
 ### Tickets raised this round
 
