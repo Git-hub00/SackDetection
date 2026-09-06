@@ -41,12 +41,17 @@ remains source-inspection is named there, with the reason it cannot be executed 
 
 WHAT IS NOT IN HERE
 
-No secret, and no default for one. `.env` is gitignored so `git ls-files` cannot reach
-it, and this script refuses to build a bundle containing one anyway (Deny-Secrets). What
-ships is `.env.example`, whose every credential is a REPLACE_ME. The stack has no login
-of its own (BRD C6, risk R-06); the credentials in `.env` are the only ones that exist
-anywhere in it, and a bundle that arrived with working ones would be a breach in a
-tarball.
+No secret, and no default for one. `.env` and `.env.*` are gitignored at every depth so
+`git ls-files` cannot reach them, and this script refuses to build a bundle that contains
+one anyway (see Get-SecretKind, which is the whole of that list and is read by both the
+build side, Deny-Secrets, and the -Verify side, Test-LocalEdit). Both halves of that
+sentence were needed: until SAC-99 `.gitignore` said only `.env`, so
+`backend/.env.production` was not ignored, and the shell twin's build-side list lacked
+`*/.env.*`, so that twin packaged it, wrote it into MANIFEST.txt and blessed it with
+--verify while this script refused — one tree, two verdicts. What ships is `.env.example`,
+whose every credential is a REPLACE_ME. The stack has no login of its own (BRD C6, risk
+R-06); the credentials in `.env` are the only ones that exist anywhere in it, and a bundle
+that arrived with working ones would be a breach in a tarball.
 #>
 
 [CmdletBinding()]

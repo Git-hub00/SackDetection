@@ -198,10 +198,18 @@ customer — which is the whole reason `docs/` ships entire rather than as a cho
 
 ### And no secret, with no default
 
-`.env` never ships. It is gitignored, the file list comes from `git ls-files`, and
-`ops/package.sh` refuses outright to package anything matching `.env`, or a rendered
-`ops/mediamtx.yml` (which holds the ingest publish password). What ships is `.env.example`,
-in which every credential is `REPLACE_ME_…`.
+`.env` never ships, and neither does any `.env.*` (`.env.production`, `.env.staging`) at any
+depth. Both patterns are gitignored — `.env`, `.env.*`, then `!.env.example` — the file list
+comes from `git ls-files`, and both packagers refuse outright to package a tracked path whose
+last segment is `.env` or begins `.env.` (the top-level `.env.example` excepted), or a rendered
+`ops/mediamtx.yml` (which holds the ingest publish password). `backend/tests/test_packaging.py`
+runs both twins against those shapes (`test_both_refuse_an_env_file_at_any_depth`). The rule is
+one function per twin — `secret_kind` in `ops/package.sh`, `Get-SecretKind` in `ops/package.ps1`
+— read by both the build side and the verify side, because until SAC-99 (PR #26, round three,
+2026-08-23) the shell twin kept two copies that had drifted apart and `.gitignore` said only
+`.env`, so a nested `.env.production` was neither ignored nor refused by it, while the
+PowerShell twin refused it. What ships is `.env.example`, in which every credential is
+`REPLACE_ME_…`.
 
 This is not tidiness. **The stack has no login of its own** (BRD C6, risk R-06). The
 credentials in `.env` are the only ones that exist anywhere in it, so every secret in
