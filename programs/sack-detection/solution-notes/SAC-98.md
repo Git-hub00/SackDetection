@@ -314,6 +314,18 @@ test.
 Still open on SAC-96 and **not** this PR's doing: `CameraDetail.tsx` renders
 `camera.stream_url` raw in its Address row. `git show origin/main:…` has the identical line.
 
+> **RETIRED 2026-09-06, on `main` at `53d2fef`** — the half of that sentence reading *"Still
+> open on SAC-96"*. The render itself is unchanged: `frontend/src/pages/CameraDetail.tsx:601`
+> still emits `{camera.stream_url}`. What changed is what reaches it. `ea9b7ac` *("SAC-96: the
+> camera password out of every API response, a log line and the screen (#55)")* added
+> `camera.stream_url = redacted(row.stream_url)` at `backend/app/api/routers/system.py:296`,
+> and `test_only_the_one_funnel_builds_a_camera_response` in `test_site_api.py` asserts there
+> is exactly **one** site in that module where a `CameraOut` is built — `_camera_row_out`,
+> the function holding that line. That line is absent from
+> `git show origin/verify-packaging:backend/app/api/routers/system.py`, which is why round
+> four could not have seen it. So the Address row renders an already-redacted string, and no
+> password reaches it. The raw render is a style point now, not an open credential leak.
+
 ---
 
 ## 8 · Mutation testing
@@ -406,3 +418,91 @@ own `mutate.py` had the same name and a different schema. It failed loudly (a `K
 my mutation id) rather than silently mutating the wrong tree — its target was a different
 worktree — but a same-named script with a *compatible* schema would not have. Mutation
 harnesses should live under a per-branch path; mine moved to `/tmp/pr22r4-private/`.
+
+---
+
+## 11 · Re-verified on `main` at `53d2fef` — 2026-09-06
+
+SAC-98 was raised as a To Do ticket after this note was written, so the first question was
+whether its seven acceptance criteria still describe an open defect. They do not: PR #22
+merged at `a7126fb` — *"Merge PR #22: camera-kind selector + credential redaction
+(independently reviewed: SOUND)"* — and `git merge-base --is-ancestor origin/verify-packaging
+53d2fef` exits 0, so the whole branch, round four included, is in `main`. Nothing was
+re-implemented here.
+
+Everything below was measured in a worktree of `53d2fef` with `app.__file__` asserted to be
+inside it (`/home/user/wt/sac-98/backend/app/__init__.py`) before any figure was read, because
+the editable install otherwise resolves `app` to the main checkout — the same provenance
+defence §2 describes.
+
+### The seven criteria, each against the thing that pins it
+
+| # | Criterion | Measured on `53d2fef` | Pinned by |
+|---|---|---|---|
+| 1 | `well_formed` can fail an RTSP address | `well_formed(RTSP, ·)` is `False` for **8 of 8** probes that `accepts(RTSP, ·)` accepts | `test_well_formed_can_actually_fail_an_rtsp_address` |
+| 2 | the four regressed rows honest, `rtsp:/` still fixed | the table below | `test_the_refusal_blames_the_address_and_not_the_dropdown` |
+| 3 | `MISTYPED` parametrised across every kind | both assertions carry `@pytest.mark.parametrize("kind", KINDS)`, and the eight failures are reproduced below | `test_no_kind_is_offered_one_of_these_as_its_own_address` |
+| 4 | the residual documented as a class | `wrong_kind_advice.__doc__` carries *"a class rather than a case"* and names all five `KNOWN_RESIDUAL` words | `test_the_residual_is_documented_where_a_maintainer_will_meet_it` |
+| 5 | `EXAMPLE_ADDRESS` / `KIND_HELP` pinned by value | swapping the two values fails; each help sentence must interpolate its own kind's example | `test_each_kinds_example_address_is_a_real_address_for_that_kind`, `test_each_help_sentence_quotes_its_own_kinds_example` |
+| 6 | a password produces a message with no password in it | asserted on the absence of `s3cretpw`, never on the presence of a marker | `test_a_port_typo_beside_a_password_does_not_publish_the_password` |
+| 7 | `origin/main` merged in | `412f6d4`, and the branch itself is in `main` at `a7126fb` | — |
+
+### The three-column table, measured again
+
+Both columns below are this tree. The left one is `53d2fef` with the scheme gate and the
+port-0 gate cut out of `well_formed`, which leaves that function's executable text
+**byte-identical** to the body `git show a53dc84:backend/app/vision/sources.py` holds —
+compared as raw text rather than by eye. So it is round three's rule running against round
+four's fixture, which is what makes that column measurable at all without a second checkout.
+
+| chosen as *phone*, typed | round three's rule, restored | **`53d2fef` as it ships** |
+|---|---|---|
+| `rtp://10.0.0.5:554/ch1` | **"does not need changing"** | honest |
+| `http://10.0.0.5:8080?x=1` | **"does not need changing"** | honest |
+| `rstp://10.0.0.5:554/ch1` | **"does not need changing"** | honest |
+| `rtsp://10.0.0.5:0/ch1` | **"does not need changing"** | honest |
+| `rtsp:/10.0.0.5:554/ch1` (as RTSP) | honest | honest |
+| `10.0.0.5` (as RTSP) | advice — dispute 1, kept | advice |
+
+Round three's own fix (row 5) survives in both columns, and no row regressed.
+
+### Mutations run in this pass
+
+Each was applied to a clean tree, reverted with `git checkout --`, and confirmed
+byte-identical by `cmp` against a copy taken before the edit, with `git status --porcelain`
+empty afterwards.
+
+| Mutation | Result | Killing test |
+|---|---|---|
+| cut the scheme gate **and** the port-0 gate from `well_formed` (= `a53dc84`'s body) | **24 failed, 224 passed** | `test_no_kind_is_offered_one_of_these_as_its_own_address` ×**8**, `test_the_refusal_blames_the_address_and_not_the_dropdown` ×**4**, `test_well_formed_can_actually_fail_an_rtsp_address` ×8, four singles ×1 |
+| put the raw address back in `parse_endpoint`'s port error | **1 failed** | `test_a_port_typo_beside_a_password_does_not_publish_the_password`, on `the password survived: "'rtsp://admin:s3cretpw@10.0.0.5:abc/ch1' does not have a usable port: Port could not be cast to integer value as 'abc'"` |
+| swap the two `EXAMPLE_ADDRESS` values in `SetupDialogs.tsx` | **1 failed** | `test_each_kinds_example_address_is_a_real_address_for_that_kind` |
+| delete *"class rather than a case"* from the residual paragraph | **1 failed** | `test_the_residual_is_documented_where_a_maintainer_will_meet_it` |
+
+The **8** and the **4** in the first row are exactly the split §4 records, and the 8 is the
+figure the ticket's criterion 3 asks to see fail. The other twelve failures come from five
+tests round four added — `test_well_formed_can_actually_fail_an_rtsp_address`,
+`test_the_phones_own_url_typed_as_rtsp_now_names_the_dropdown`,
+`test_a_scheme_neither_list_holds_is_refused_by_both`,
+`test_a_port_of_zero_is_not_the_port_it_gets_dialled_at` and
+`test_a_phone_address_written_with_a_scheme_no_phone_serves_is_refused`, none of which
+`git show a53dc84:backend/tests/test_camera_sources.py` defines. So the **24** is not
+comparable to a checkout of `a53dc84`; only the two named counts are.
+
+### Gates at `53d2fef`, run from `backend/`
+
+    python3 -m pytest -q tests/test_camera_sources.py tests/test_site_api.py
+        301 passed, 103 warnings in 78.23s
+    python3 -m ruff check .          All checks passed!                       exit 0
+    python3 -m ruff format --check . 172 files already formatted              exit 0
+    python3 -m mypy app              Success: no issues found in 69 source files   exit 0
+
+**Two figures in §9 no longer describe `main`, and neither is §9's error.** §9 records
+`ruff format` over **147** files and `mypy` over **67** source files, true of
+`verify-packaging` on 2026-08-23. On `53d2fef` they are **172** and **69**. Counted rather
+than assumed: `git ls-tree -r --name-only` finds 147 tracked `.py` files under `backend/` at
+`origin/verify-packaging` and 172 at `53d2fef` (32 added and 7 removed by work that merged
+after PR #22), and 67 versus 69 under `backend/app/`, which is `mypy`'s argument. §9 is a
+dated record of round four's own tree and stands as one; this paragraph exists so nobody
+reads those two numbers as current. The full suite was **not** run in this pass, so §9's
+`2084 passed / 8 skipped` is neither confirmed nor contradicted here.
