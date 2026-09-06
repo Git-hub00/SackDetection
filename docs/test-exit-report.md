@@ -73,13 +73,13 @@ cannot honestly be verified on this host, **none measured and failed.**
 
 | Req | What was measured |
 |---|---|
-| NFR-101 | Commit→publish median **3.9 ms**, worst **8.8 ms** over 20 events. The user-facing budget is 1–2 s; the browser hop is not included and is stated as such. |
+| NFR-101 | Commit→publish median **3.9 ms**, worst **8.8 ms** over 20 events. The user-facing budget is 1–2 s; the browser hop is not included and is stated as such. *Since SAC-137 (5 Sep 2026) the verdict is decided on the median against the 250 ms server-side budget; the worst sample is reported but no longer decides it, because on the shared development host it ranged 7.4–1845.9 ms across thirty runs of one tree while the median stayed 7.0–141.0 ms.* |
 | NFR-103 | The FSM has 13 parameters and none is rate-based — a sacks-per-minute assumption cannot be present. Burst and slow-loading scenarios covered separately. |
 | NFR-301 | A session whose counter cache was lost recovered all five events from the durable log on restart. |
 | NFR-302 | With one camera OFFLINE, the healthy camera committed normally and the outage surfaced as a red `CAMERA_OFFLINE` alert. |
 | NFR-401 | Purge removed the expired asset and freed its bytes; the guard classified the volume and would refuse new media at 95%. |
 | NFR-701 | Poor view, offline, below-floor and missing-video each have a catalogue code, a severity and an operator-facing banner, rendered on every screen. |
-| NFR-702 | Ten alert banners and every upload refusal string are module constants asserted against the FSD verbatim, so a Tamil pass is a translation table. |
+| NFR-702 | Eleven alert banners and every upload refusal string are module constants asserted against the FSD verbatim, so a Tamil pass is a translation table. *Corrected 6 Sep 2026 (SAC-137 review round 1): this row said “Ten”, which was right until `f54c440` (26 Aug 2026) took the catalogue from ten codes to eleven. SAC-137 corrected the machine-readable copy in `docs/acceptance-report.json` and left this one, so the two disagreed for a commit. Both are now pinned to `len(CATALOGUE)` by `test_both_tracked_copies_of_the_nfr702_figure_track_the_catalogue`.* |
 | NFR-801 | Seven cameras in one area accepted as data; one worker process per camera. |
 
 ### Cannot be verified on this host

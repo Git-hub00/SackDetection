@@ -12,8 +12,8 @@
       "requirement": "NFR-101",
       "title": "Count latency \u2014 dashboard updates within 1\u20132 s",
       "status": "MET",
-      "measured": "commit+publish median 7.2 ms, worst 17.1 ms over 20 events (budget 250 ms)",
-      "reason": "the browser hop is not measured here; only the server half is",
+      "measured": "commit+publish median 7.1 ms, p90 7.3 ms, worst 7.6 ms over 20 events; verdict on the median against the 250 ms budget",
+      "reason": "the browser hop is not measured here; only the server half is. The verdict is the median because one slow sample on a shared host measures the host, not the commit (SAC-137)",
       "needs": ""
     },
     {
@@ -140,7 +140,7 @@
       "requirement": "NFR-702",
       "title": "Language & clarity \u2014 English at MVP, Tamil as a fast-follow",
       "status": "MET",
-      "measured": "10 alert banners defined as module constants; upload refusal strings likewise, asserted against the FSD verbatim",
+      "measured": "11 alert banners defined as module constants; upload refusal strings likewise, asserted against the FSD verbatim",
       "reason": "centralised so a Tamil pass is a translation table rather than a search through templates",
       "needs": ""
     },
@@ -161,6 +161,6 @@
       "needs": "a design review when a second site is actually scoped"
     }
   ],
-  "generated_at": "2026-08-20T05:40:30.338325+00:00",
-  "commit": "877bc2c"
+  "generated_at": "2026-09-05T22:59:45.350308+00:00",
+  "commit": "53d2fef"
 }

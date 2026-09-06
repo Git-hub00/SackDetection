@@ -258,8 +258,12 @@ real RTSP publisher (`ops/get-mediamtx.sh`), and two need site footage that is
 deliberately not committed. All eight are statements about the machine, not the code —
 [`docs/LOCAL-SETUP.md`](docs/LOCAL-SETUP.md) §6 lists them with their own skip reasons.
 
-Two pytest markers gate the slow paths: `slow` (near-2 GiB uploads, soak
-simulations — nightly only) and `postgres` (needs a live PostgreSQL). ONNX Runtime
+Two pytest markers gate the slow paths: `slow` (the real-RTSP soak in
+`test_live_stream_lag.py` and the NFR-101 tail check in `test_acceptance.py` — each
+measures a real server or this host rather than the code) and `postgres` (needs a live
+PostgreSQL). Nothing runs the `slow` ones on a schedule: CI deselects them (`-m "not
+slow"`, `ci.yml` line 69) and `.github/workflows/` holds only `ci.yml`, so they are
+evidence only when somebody runs them. ONNX Runtime
 is an optional extra (`./backend[onnx]`), deliberately: the counting path stays
 provable with no inference runtime installed at all.
 

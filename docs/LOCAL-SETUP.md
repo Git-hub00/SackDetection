@@ -1068,8 +1068,11 @@ The RTSP one needs `ops/get-mediamtx.sh` run first; that was **not executed here
 #### Markers
 
 Two markers gate slow paths and are not in the figures above unless you ask for them:
-`slow` (near-2 GiB uploads, soak simulations — nightly only) and `postgres` (needs a
-live PostgreSQL).
+`slow` (the real-RTSP soak in `test_live_stream_lag.py`, the NFR-101 tail check in
+`test_acceptance.py`) and `postgres` (needs a live PostgreSQL). "Unless you ask" is the
+whole story for `slow`: CI runs `-m "not slow"` and `.github/workflows/` holds only
+`ci.yml`, so no schedule runs them — if you want that evidence, run it yourself, and run
+the NFR-101 one on an uncontended box, because it measures the host as much as the code.
 
 ### Frontend
 

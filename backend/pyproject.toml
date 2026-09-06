@@ -102,7 +102,11 @@ exclude = ["alembic/"]
 testpaths = ["tests"]
 asyncio_mode = "auto"
 markers = [
-    "slow: long-running tests (near-2GiB uploads, soak simulations) — nightly only",
+    # Two tests carry this marker: the real-RTSP soak in tests/test_live_stream_lag.py
+    # and the NFR-101 tail check in tests/test_acceptance.py. CI deselects them
+    # (-m "not slow", ci.yml) and .github/workflows/ holds nothing else, so nothing
+    # runs them on a schedule — they run when a person runs them.
+    "slow: measures a real server or the host rather than the code — deselected by CI, run by hand",
     "postgres: requires a live PostgreSQL (CI service container or local server)",
 ]
 
