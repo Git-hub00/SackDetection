@@ -1461,7 +1461,7 @@ def _source_haystack() -> str:
 #: That last sentence is enforced and not merely asserted:
 #: `test_every_entry_is_the_output_of_a_builder_this_module_runs` runs the builder behind
 #: every entry below and compares this whole mapping against what they produced. It was
-#: written because the claim used to be true of two of these twelve entries and was excused for
+#: written because the claim used to be true of two of the then-ten entries and was excused for
 #: the other eight on nothing but this list's own say-so.
 def _by_sentence(*pairs: tuple[str, ...]) -> dict[str, str]:
     """`(builder, *sentence-fragments)` -> `{sentence: builder}`.
@@ -1477,6 +1477,12 @@ COMPOSED_SENTENCES = _by_sentence(
     (
         "app.vision.health.low_rate_banner",
         "Analysing at 2.1 fps — only 1 look per sack, counts may be low (needs 4 fps)",
+    ),
+    (
+        "app.vision.health.host_capacity_banner",
+        "2 cameras share this host — together they are analysed at about 6.7 fps, and 2 cameras "
+        "need 8 fps (4 each) to count reliably. Run fewer cameras on this host, or give it more "
+        "cores or a GPU",
     ),
     (
         "app.vision.camera_worker.fault_sentence",
@@ -1669,7 +1675,7 @@ def _sentences_every_builder_produces() -> dict[str, str]:
 
     The executable half of that allow-list, in the same shape, so the two can be compared
     whole. Every builder named below is pure — no database, no ORM row, no camera, no
-    running pipeline — which is what lets all twelve be run in one function instead of two
+    running pipeline — which is what lets all fourteen be run in one function instead of two
     being run and eight being described.
 
     The frame counts and tallies are the guide's own numbers, so each sentence is assembled
@@ -1683,7 +1689,7 @@ def _sentences_every_builder_produces() -> dict[str, str]:
     from app.services.counting_region import LiveLoadReport, RegionReport
     from app.services.counts import CameraTally, resolve_load_count
     from app.vision.camera_worker import fault_sentence
-    from app.vision.health import low_rate_banner
+    from app.vision.health import host_capacity_banner, low_rate_banner
 
     def said(report: RegionReport) -> str:
         """A report's sentence, refusing the `None` that means "nothing to say".
@@ -1720,6 +1726,10 @@ def _sentences_every_builder_produces() -> dict[str, str]:
         float(config["pipeline"]["min_analysis_fps"]),
         float(config["fsm"]["t_confirm_in_s"]),
     )
+    # SAC-87: the two-camera rates f54c440 measured after the thread split, against the
+    # shipped floor — the same floor the sentence above is built from.
+    shared = host_capacity_banner([3.43, 3.27], 2, float(config["pipeline"]["min_analysis_fps"]))
+    assert shared is not None, "3.43 + 3.27 fps no longer falls short of two cameras' floor"
     # The guide quotes the sentence without the exception class the worker appends, which is
     # the same split `test_the_database_fault_sentence_is_what_the_worker_writes` makes.
     fault, marker, _ = fault_sentence(
@@ -1729,6 +1739,7 @@ def _sentences_every_builder_produces() -> dict[str, str]:
 
     return {
         rate: "app.vision.health.low_rate_banner",
+        shared: "app.vision.health.host_capacity_banner",
         fault: "app.vision.camera_worker.fault_sentence",
         note(340, 328): "app.services.counts (the disagreement note)",
         note(340, 340): "app.services.counts (the agreement note)",
@@ -1867,8 +1878,8 @@ class TestTheComposedSentencesAreQuotedAsBuilt:
     """The sentences that cannot be grepped, verified by running what builds them.
 
     `COMPOSED_SENTENCES` is an allow-list, and an allow-list with nothing behind it is how a
-    wrong sentence gets past a parity check. Every one of its twelve entries has a builder in
-    `backend/app/`, and `_sentences_every_builder_produces` runs all twelve.
+    wrong sentence gets past a parity check. Every one of its fourteen entries has a builder in
+    `backend/app/`, and `_sentences_every_builder_produces` runs all fourteen.
 
     The two tests under that one are not redundant with it. It proves the guide's sentence
     is the one the code builds; they prove the further things that make two of these

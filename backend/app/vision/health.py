@@ -71,6 +71,51 @@ def low_rate_banner(fps: float, floor: float, dwell_s: float) -> str:
     )
 
 
+def host_capacity_banner(rates: list[float], cameras: int, floor: float) -> str | None:
+    """SAC-87: the shared cause behind several slow cameras, said on every one of them.
+
+    `low_rate_banner` is one camera's own measurement and says nothing about why. On a
+    CPU-only host the why is usually the OTHER cameras: every camera worker runs the same
+    detector on the same cores, so a second camera does not arrive with a second budget and
+    every camera on the host drops below the floor together. Measured on 4 vCPU with no GPU
+    (docs/release-notes.md): one camera analysed at 4.07-5.31 fps; three at 0.93 / 1.00 /
+    0.93 fps — and three loads over about forty minutes counted 0 sacks each, with the
+    per-camera banners up the whole time and nothing naming what they had in common.
+
+    So this compares what the host manages IN TOTAL — the sum of the rates the workers have
+    measured — against what `cameras` cameras need, which is the floor each. One sentence for
+    the whole host, attached to every camera on it, because the remedy (fewer cameras here,
+    or more cores or a GPU) is a remedy for the host and not for any one camera. It is built
+    from the same measured rates and the same floor `low_rate_banner` uses: nothing here is a
+    prediction read off a table.
+
+    `None` — nothing to say — when the host has one camera (SAC-45 covers it, and there is
+    nothing to share), when no worker has measured a rate yet (a fleet nobody has measured is
+    not a fleet known to be slow), when the floor is turned off, or when the measured total
+    covers what the fleet needs.
+
+    At the moment a camera is ADDED its own rate is still unmeasured, so the sum is the other
+    cameras' rates while `cameras` already counts the new one: a host measured at 4.7 fps with
+    one camera says so on the response that confirms the second, before the second camera's
+    rate has been measured. That is what SAC-87 asked for, on the surfaces that already
+    exist. In the recorded measurements the total did not rise when a camera was added —
+    `_session_options` in app/vision/detect.py: 6.82 fps with one camera, 6.70 with two after
+    the thread split; docs/release-notes.md: ~4.7 with one and ~2.86 with three — so a total
+    that is short before the new worker starts is not one the new worker will make good.
+    """
+    if floor <= 0 or cameras < 2 or not rates:
+        return None
+    total = sum(rates)
+    needed = floor * cameras
+    if total >= needed:
+        return None
+    return (
+        f"{cameras} cameras share this host — together they are analysed at about "
+        f"{total:.1f} fps, and {cameras} cameras need {needed:.0f} fps ({floor:.0f} each) "
+        f"to count reliably. Run fewer cameras on this host, or give it more cores or a GPU"
+    )
+
+
 #: FS-104 defaults, mirrored by the ``health`` section of config.yaml (TDD §13).
 #: These are fallbacks for tests; production values arrive via ``from_config``.
 DEFAULT_BRIGHTNESS_MIN = 40.0  # mean luma

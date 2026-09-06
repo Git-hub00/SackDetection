@@ -1666,8 +1666,16 @@ not reintroduce a per-camera second model without re-measuring this table.
 
 Read the per-camera analysis rate off each camera's page and compare it to 4.0. If
 attaching camera N pushes the others below the floor, **they are all now counting badly and
-nothing says which camera caused it** — the banners fire per camera and are silent about the
-shared cause.
+nothing says which camera caused it**.
+
+> ~~the banners fire per camera and are silent about the shared cause~~ — **RETIRED 6 September
+> 2026 (SAC-87).** Every camera on the host now also carries one sentence about the host, the
+> same on each: `2 cameras share this host — together they are analysed at about 6.7 fps, and 2 cameras need 8 fps (4 each) to count reliably. Run fewer cameras on this host, or give it more cores or a GPU`
+> (`host_capacity_banner`, `backend/app/vision/health.py:74-116`; the figures are `f54c440`'s
+> two-camera measurement, 3.43 and 3.27 fps, recorded in `backend/app/vision/detect.py`). It is
+> on the response that confirms adding a camera, before the new camera's own rate has been
+> measured. It still names no single camera as the cause, because the remedy is the host's:
+> fewer cameras on it, or more cores or a GPU.
 
 A site that needs several cameras counting needs more cores, a GPU, or more hosts, and that
 should be decided from a measurement on the intended hardware rather than from this table.

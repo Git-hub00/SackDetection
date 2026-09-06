@@ -17,6 +17,8 @@ video being what somebody actually watches while a truck is loading.
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from app.vision.health import (
@@ -24,6 +26,7 @@ from app.vision.health import (
     BANNER_OFFLINE,
     BANNER_POOR_VIEW,
     CameraHealth,
+    host_capacity_banner,
     low_rate_banner,
 )
 
@@ -45,6 +48,113 @@ class TestTheWarningText:
         window keeps the message true instead of quietly making it wrong."""
         assert "6 looks" in low_rate_banner(4.0, 8.0, 1.5)
         assert "12 looks" in low_rate_banner(4.0, 8.0, 3.0)
+
+
+class TestSeveralSlowCamerasNameTheirSharedCause:
+    """SAC-87. `low_rate_banner` says a camera is slow; this says why, when the why is the
+    other cameras on the host.
+
+    The figures are the ticket's own, measured on 4 vCPU with no GPU and recorded in
+    docs/release-notes.md: one camera at 4.07-5.31 fps; three at 0.93 / 1.00 / 0.93 fps,
+    counting 0 sacks over about forty minutes with the per-camera banners up the whole time
+    and nothing naming what they had in common. Two cameras after the thread split (f54c440):
+    3.43 and 3.27 fps.
+    """
+
+    def test_one_camera_has_nothing_to_share(self) -> None:
+        """A lone slow camera is SAC-45's sentence and nobody else's fault."""
+        assert host_capacity_banner([2.0], 1, 4.0) is None
+
+    def test_three_cameras_at_the_measured_rates_name_the_host(self) -> None:
+        said = host_capacity_banner([0.93, 1.00, 0.93], 3, 4.0)
+        assert said is not None
+        assert said.startswith("3 cameras share this host")
+        assert "about 2.9 fps" in said
+        assert "need 12 fps (4 each)" in said
+
+    def test_a_host_with_rate_to_spare_says_nothing(self) -> None:
+        """Two cameras both clear of the floor: nothing is being divided short."""
+        assert host_capacity_banner([5.0, 4.5], 2, 4.0) is None
+
+    def test_the_boundary_is_the_floor_times_the_cameras(self) -> None:
+        assert host_capacity_banner([4.0, 4.0], 2, 4.0) is None
+        assert host_capacity_banner([4.0, 3.9], 2, 4.0) is not None
+
+    def test_a_second_camera_is_warned_about_the_moment_it_exists(self) -> None:
+        """At the add the new camera has no rate yet, so the sum is the first camera's 4.7 —
+        the ticket's one-camera figure — against what two need. test_api pins that this
+        reaches the response confirming the add, before the second camera's rate has been
+        measured."""
+        said = host_capacity_banner([4.7], 2, 4.0)
+        assert said is not None
+        assert "2 cameras share this host" in said
+        assert "about 4.7 fps" in said
+
+    def test_an_unmeasured_fleet_is_not_called_slow(self) -> None:
+        """No rate from any worker is "not measured", not "0 fps" — the rule
+        `test_an_unmeasured_rate_is_not_reported_as_slow` applies to one camera, for the
+        whole host."""
+        assert host_capacity_banner([], 3, 4.0) is None
+
+    def test_a_zero_floor_turns_it_off(self) -> None:
+        assert host_capacity_banner([0.5, 0.5], 2, 0.0) is None
+
+    def test_the_exact_words_for_two_cameras_after_the_thread_split(self) -> None:
+        """f54c440's two-camera figures, 3.43 and 3.27 fps, against the shipped floor. Quoted
+        in docs/TROUBLESHOOTING.md §3.4 and pinned there by test_troubleshooting_guide.py; word
+        for word here as well, so a rewording fails in the module that owns the sentence and
+        not only in the guide's."""
+        assert host_capacity_banner([3.43, 3.27], 2, 4.0) == (
+            "2 cameras share this host — together they are analysed at about 6.7 fps, and "
+            "2 cameras need 8 fps (4 each) to count reliably. Run fewer cameras on this host, "
+            "or give it more cores or a GPU"
+        )
+
+    def test_the_setup_guide_quotes_the_sentence_this_builds(self) -> None:
+        """`docs/LOCAL-SETUP.md` §10a quotes this sentence verbatim while retiring the claim
+        that nothing named the shared cause. A quoted sentence nobody runs is how a doc goes
+        stale in silence, which is what the retirement pattern in that file exists to stop —
+        so the quote is compared against what the builder produces from the same two figures
+        and the SHIPPED floor, not against a copy of itself.
+        """
+        import yaml
+
+        repo = Path(__file__).resolve().parents[2]
+        doc, config = repo / "docs" / "LOCAL-SETUP.md", repo / "config" / "config.yaml"
+        if not doc.exists() or not config.exists():
+            pytest.skip(
+                "the prose pin needs docs/ and config/ from the whole repository, and is "
+                "deliberately not a dependency of the backend suite"
+            )
+        floor = float(
+            yaml.safe_load(config.read_text(encoding="utf-8"))["pipeline"]["min_analysis_fps"]
+        )
+        said = host_capacity_banner([3.43, 3.27], 2, floor)
+        assert said is not None, "3.43 + 3.27 fps no longer falls short of two cameras' floor"
+        assert said in doc.read_text(encoding="utf-8"), (
+            "docs/LOCAL-SETUP.md §10a no longer quotes the sentence "
+            f"host_capacity_banner builds: {said!r}"
+        )
+
+    def test_the_sentence_is_about_a_count_and_is_an_input_to_none(self) -> None:
+        """SAC-87 is a sack-counting ticket, and this change alters no count.
+
+        The sentence is built in the API response layer from rates the workers had already
+        measured, and nothing that produces a count reads it. Pinned by name over the whole
+        of `backend/app/`: the counting path must not acquire a dependency on it — a worker
+        that skipped frames or narrowed its sampling "because the host is short" would be
+        exactly the change to counting this ticket does not make.
+        """
+        app_dir = Path(__file__).resolve().parents[1] / "app"
+        users = sorted(
+            path.relative_to(app_dir).as_posix()
+            for path in app_dir.rglob("*.py")
+            if "host_capacity_banner" in path.read_text(encoding="utf-8")
+        )
+        assert users == ["api/routers/system.py", "vision/health.py"], (
+            f"host_capacity_banner is named in {users}; it belongs in the module that builds "
+            "it and the response layer that attaches it, and nowhere that counts"
+        )
 
 
 class TestTheWarningReachesTheVideo:

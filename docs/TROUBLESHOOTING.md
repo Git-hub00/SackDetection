@@ -210,8 +210,11 @@ Nothing about several cameras or several makes changes the above. What it adds:
   through the relay is an ordinary `RTSP` camera whose address happens to be the ingest
   server. Its tile says nothing about the relay.
 - **frame rate is shared.** Cameras contend for the same CPU, so adding one can push all
-  of them under the rate needed to follow a sack, and each affected tile then carries the
-  `Analysing at …` sentence. This is the most common multi-camera fault and it is §3.4.
+  of them under the rate needed to follow a sack, and each affected camera then carries the
+  `Analysing at …` sentence; every camera of that host also carries one further sentence, the
+  same on each, saying how many cameras share it and what they together need — including a
+  camera that is above the floor and has no `Analysing at …` line of its own. This is the
+  most common multi-camera fault and it is §3.4.
 
 ---
 
@@ -648,6 +651,27 @@ and the camera page through `CameraBanners.tsx:49`. The floor is `4.0` fps
 (`config/config.yaml`, `pipeline.min_analysis_fps`) and the decision window is `0.5 s`
 (`fsm.t_confirm_in_s`), so 2.1 fps really is **one look** at each sack.
 
+**On a host with more than one camera a second sentence follows it, the same sentence on
+every camera of that host:**
+
+> `2 cameras share this host — together they are analysed at about 6.7 fps, and 2 cameras need 8 fps (4 each) to count reliably. Run fewer cameras on this host, or give it more cores or a GPU`
+
+Built by `host_capacity_banner`, `backend/app/vision/health.py:74-116`, from the sum of the
+rates the workers have measured against the floor times the number of cameras on the host,
+and attached by `/api/cameras`, `/api/health` and the single-camera endpoints — including the
+response that confirms adding a camera, before the new camera's own rate has been measured,
+so a camera that will leave the host short is told so at the moment it is added. The figures
+quoted are two cameras measured at 3.43 and 3.27 fps on 4 vCPU (`f54c440`, recorded in
+`backend/app/vision/detect.py`), and the sentence is pinned by `test_troubleshooting_guide.py`
+against the shipped floor. It names the cause the slow cameras share: every worker runs the
+same detector on the same cores, so adding a camera divides the analysis rate rather than
+adding to it. The remedy is the host's, not one camera's — fewer cameras on it, or more cores
+or a GPU. A host with one camera never carries it. It needed no frontend change to appear:
+`CameraBanners` renders whatever sentences the server puts in `banners`, verbatim and in
+order, so a new one arrives wherever that list is already rendered — which is the camera's
+own page and, outside the component's own test, nowhere else: `CameraDetail.tsx:356` is the
+only place in `frontend/src/` that renders `CameraBanners`.
+
 *How to tell it apart:* the sentence is on the tile or it is not. It is a measurement of
 that camera, not a guess.
 
@@ -1083,6 +1107,7 @@ are easy to miss.
 | `Poor Camera View — Counting Accuracy May Be Affected` (`health.py:47`) | the lens is blocked, the picture is blurred or dark, **or the camera has been knocked** | look at the lens. **If it was knocked, re-trace the truck bed** — the old one no longer lines up with the picture, and every count against it is suspect. This is the one on this list that quietly invalidates the setup |
 | `Below recommended quality — accuracy not warranted` (`health.py:48`) | the stream is below the quality floor, or its frame rate cannot be measured at all | nothing, unless you want the accuracy claim. It still counts. A phone camera **always** shows this, because MJPEG has no readable frame rate |
 | `Analysing at N fps — only M looks per sack, counts may be low (needs 4 fps)` | too slow to follow a dropping sack | §3.4 |
+| `N cameras share this host — together they are analysed at about X fps, and N cameras need Y fps (4 each) to count reliably. Run fewer cameras on this host, or give it more cores or a GPU` | the other cameras on this host are why this one is slow: all the host's cameras together are analysed at less than the floor times their number. The same sentence is on every camera of the host | fewer cameras on this host, or more cores or a GPU — §3.4 |
 | `The camera stopped sending — trying again` (`frontend/src/components/CameraPicture.tsx:57`) | the picture dropped and the browser is retrying, every 10 s | nothing. It does retry. If it does not come back, §3.5 |
 
 **More than one can be true at once, and they stack.** A camera can be poor-view *and*
@@ -1153,9 +1178,11 @@ If every direct camera works and every relayed camera does not, the relay is the
 no camera needs touching.
 
 **Step 4 — check whether they are simply starving each other.** If the "failing" cameras are
-not failing but *counting low*, and their tiles say `Analysing at …`, this is throughput and
-not connectivity: §3.4. **Adding a camera makes every other camera slower.** Two cameras on
-a 4 vCPU box is already below what this system needs.
+not failing but *counting low*, and their `Analysing at …` sentence is up, this is throughput
+and not connectivity: §3.4. Under that sentence sits one more, the same on every camera of
+the host, saying how many share it and what they together need — which is the answer to
+"which camera caused it": none of them on its own. **Adding a camera makes every other camera
+slower.** Two cameras on a 4 vCPU box is already below what this system needs.
 
 **Step 5 — only then look at the make.** Make matters for exactly one thing: the RTSP
 address, meaning the port and the stream path.

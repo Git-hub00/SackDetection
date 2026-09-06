@@ -3,7 +3,8 @@
  *
  * FS-104. The API builds one `banners` list per camera — offline, waiting for a publisher,
  * poor view, below the quality floor, no worker running, analysing too slowly to follow a
- * sack — and `CameraOut.banners` has carried it since it was written, with the comment
+ * sack, and (SAC-87) the cameras of one host together analysed too slowly for their number
+ * — and `CameraOut.banners` has carried it since it was written, with the comment
  * "built server-side so every surface says the same thing about the same camera".
  *
  * **Nothing rendered it.** `grep banners src/` found the type declaration and no consumer,

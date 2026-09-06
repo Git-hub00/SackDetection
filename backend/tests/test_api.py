@@ -2171,6 +2171,259 @@ class TestTheCameraReportsItsAnalysisRate:
         listed = next(row for row in client.get("/api/cameras").json() if row["id"] == camera_id)
         assert below_floor_warning(listed)
 
+    # ── SAC-87: the shared cause, on every camera ──────────────────────────────
+
+    @staticmethod
+    def _set_every_rate(rates: dict[int, float | None], default: float | None) -> int:
+        """Write every camera's measured rate the way a worker does; return the camera count.
+
+        `default` is for the rows the other tests in this module left behind — the engine is
+        module-scoped, so they are still here and still count towards the host's total,
+        exactly as they would on a real host.
+        """
+        from app.api import deps
+        from app.models import Camera
+
+        with deps._session_factory()() as db:  # noqa: SLF001
+            rows = db.query(Camera).all()
+            for row in rows:
+                row.analysis_fps = rates.get(int(row.id), default)
+            db.commit()
+            return len(rows)
+
+    @staticmethod
+    def _floor() -> float:
+        from app.core.settings import load_settings
+
+        return load_settings().pipeline.min_analysis_fps
+
+    def test_several_slow_cameras_name_their_shared_cause_on_every_one(
+        self, client: Any, monkeypatch: Any
+    ) -> None:
+        """SAC-87. Two cameras at the rates f54c440 measured after the thread split — 3.43 and
+        3.27 fps, both under the floor — each carry their own `Analysing at` sentence and then
+        ONE further sentence, identical on every camera of the host, naming what they share.
+        `/api/health` is the surface that reports stored rates, and the one the guide's §1.2
+        sends an operator to.
+        """
+        from app.vision.health import host_capacity_banner
+
+        first = self._camera(client, monkeypatch, "shared-a", 3.43)
+        second = self._camera(client, monkeypatch, "shared-b", 3.27)
+        cameras = self._set_every_rate({first: 3.43, second: 3.27}, default=None)
+        expected = host_capacity_banner([3.43, 3.27], cameras, self._floor())
+        assert expected is not None
+        body = client.get("/api/health").json()["cameras"]
+        assert len(body) == cameras
+        for entry in body:
+            assert entry["banners"][-1] == expected, (entry["id"], entry["banners"])
+        # The two slow cameras still say so for themselves, first: the symptom, then the cause.
+        for camera_id in (first, second):
+            entry = next(row for row in body if row["id"] == camera_id)
+            assert any("Analysing at" in banner for banner in entry["banners"][:-1])
+
+    def test_the_camera_list_sums_only_the_rates_it_reports(
+        self, client: Any, monkeypatch: Any
+    ) -> None:
+        """`GET /api/cameras` blanks a dead worker's rate, so with no worker beating it has no
+        measured total and names no shared cause — the total it would name is one its own rows
+        do not show. With every worker reported alive it reports the stored rates and the
+        sentence built from exactly those.
+        """
+        from app.api.routers import system
+        from app.vision.health import host_capacity_banner
+
+        first = self._camera(client, monkeypatch, "listed-a", 3.43)
+        second = self._camera(client, monkeypatch, "listed-b", 3.27)
+        cameras = self._set_every_rate({first: 3.43, second: 3.27}, default=None)
+        prefix = f"{cameras} cameras share this host"
+        listed = client.get("/api/cameras").json()
+        assert len(listed) == cameras
+        assert all(row["analysis_fps"] is None for row in listed)
+        assert not any(banner.startswith(prefix) for row in listed for banner in row["banners"])
+        monkeypatch.setattr(
+            system,
+            "_worker_liveness",
+            lambda _s, ids: dict.fromkeys([f"camera-worker:{cid}" for cid in ids], True),
+        )
+        listed = client.get("/api/cameras").json()
+        expected = host_capacity_banner([3.43, 3.27], cameras, self._floor())
+        assert expected is not None and expected.startswith(prefix)
+        assert all(row["banners"][-1] == expected for row in listed), listed
+
+    def test_which_responses_add_up_to_the_total_they_name(
+        self, client: Any, monkeypatch: Any
+    ) -> None:
+        """Which of the six endpoints carrying the host sentence report every row it sums.
+
+        The sentence names a total, and only two of the six report every rate that total is
+        made of. `GET /api/cameras` and `GET /api/health` return the whole fleet, so their
+        total is checkable against the response it arrives on — checked here by adding the
+        rates that response reports and reading the total back out of the sentence.
+
+        The four that go through `_one_camera_out` — `POST /api/cameras`,
+        `PUT /api/cameras/{id}`, `PUT /api/cameras/{id}/calibration` and
+        `POST /api/cameras/{id}/recording` — return ONE row and deliberately name the WHOLE
+        HOST's total, which that one row does not add up to. That is what the ticket asked
+        for, so it is pinned rather than treated as a defect: the sentence is about the host,
+        and the row it arrives on is one camera of it. The check that it really is the host's
+        total is that it comes back byte-identical to the sentence `/api/health` puts on every
+        camera of the same host.
+        """
+        import re
+
+        from app.api.routers import system
+
+        def named_total(sentence: str) -> str:
+            found = re.search(r"analysed at about ([0-9.]+) fps", sentence)
+            assert found is not None, sentence
+            return found.group(1)
+
+        first = self._camera(client, monkeypatch, "adds-a", 0.93)
+        second = self._camera(client, monkeypatch, "adds-b", 1.00)
+        # Above the floor, so it earns no `Analysing at` sentence of its own and still
+        # carries the host's: the sentence goes on every camera of the host, not on the
+        # slow ones only.
+        third = self._camera(client, monkeypatch, "adds-c", 9.00)
+        cameras = self._set_every_rate({first: 0.93, second: 1.00, third: 9.00}, default=0.93)
+        prefix = f"{cameras} cameras share this host"
+
+        def host_sentence(banners: list[str]) -> str:
+            assert banners and banners[-1].startswith(prefix), banners
+            return banners[-1]
+
+        # The two that report every row they sum. Every worker is reported alive so that
+        # `/api/cameras` keeps its rates; blanked, it names no total at all, which is
+        # `test_the_camera_list_sums_only_the_rates_it_reports`.
+        monkeypatch.setattr(
+            system,
+            "_worker_liveness",
+            lambda _s, ids: dict.fromkeys([f"camera-worker:{cid}" for cid in ids], True),
+        )
+        for body in (
+            client.get("/api/cameras").json(),
+            client.get("/api/health").json()["cameras"],
+        ):
+            assert len(body) == cameras
+            rates = [row["analysis_fps"] for row in body]
+            assert all(rate is not None for rate in rates), rates
+            for row in body:
+                assert named_total(host_sentence(row["banners"])) == f"{sum(rates):.1f}", row
+            fast = next(row for row in body if row["id"] == third)
+            assert fast["analysis_fps"] == pytest.approx(9.00)
+            assert not any("Analysing at" in banner for banner in fast["banners"])
+            assert host_sentence(fast["banners"])
+
+        # The four that do not. Same sentence, one row, and the row is not the total.
+        fleet = client.get("/api/health").json()["cameras"]
+        whole_host = host_sentence(fleet[0]["banners"])
+        assert all(host_sentence(row["banners"]) == whole_host for row in fleet)
+        zone = [[0.1, 0.2], [0.9, 0.2], [0.9, 0.9], [0.1, 0.9]]
+        for one_row in (
+            client.put(f"/api/cameras/{first}", json={"name": "adds-a"}).json(),
+            client.put(
+                f"/api/cameras/{first}/calibration",
+                json={"loading_zone": zone, "bed_band": {"y1": 0.20, "y2": 0.80}},
+            ).json(),
+            client.post(f"/api/cameras/{first}/recording", json={"policy": "OFF"}).json(),
+        ):
+            assert one_row["id"] == first
+            assert one_row["analysis_fps"] == pytest.approx(0.93)
+            assert host_sentence(one_row["banners"]) == whole_host
+            # The body reports this one camera's 0.93; the sentence on it names the host's.
+            assert named_total(whole_host) != f"{one_row['analysis_fps']:.1f}"
+
+        # `POST /api/cameras` is the fourth, and the one the ticket asked for: the host has
+        # just grown, the new row's own rate is unmeasured, and the 201 still names the total.
+        area = client.post("/api/areas", json={"name": "adds-up"}).json()
+        made = client.post(
+            "/api/cameras",
+            json={
+                "name": "adds-d",
+                "area_id": area["id"],
+                "stream_url": "rtsp://phone/adds-d",
+                "is_primary": True,
+            },
+        )
+        assert made.status_code == 201, made.text
+        grown = client.get("/api/health").json()["cameras"]
+        assert len(grown) == cameras + 1
+        assert made.json()["analysis_fps"] is None
+        assert made.json()["banners"][-1].startswith(f"{cameras + 1} cameras share this host")
+        assert all(row["banners"][-1] == made.json()["banners"][-1] for row in grown), grown
+
+    def test_adding_a_camera_says_so_on_the_response_that_confirms_it(
+        self, client: Any, monkeypatch: Any
+    ) -> None:
+        """The ticket's ask: say it at the moment of adding, not after a shift of zeros.
+
+        One camera measured at 4.7 fps — the ticket's own one-camera figure — and a second is
+        created. The second's rate is still `None`, and the 201 that confirms it already
+        carries the host sentence, built from 4.7 against what the fleet now needs.
+        """
+        from app.vision.health import host_capacity_banner
+
+        only = self._camera(client, monkeypatch, "only", 4.7)
+        before = self._set_every_rate({only: 4.7}, default=None)
+        area = client.post("/api/areas", json={"name": "rate-second"}).json()
+        made = client.post(
+            "/api/cameras",
+            json={
+                "name": "second",
+                "area_id": area["id"],
+                "stream_url": "rtsp://phone/second",
+                "is_primary": True,
+            },
+        )
+        assert made.status_code == 201, made.text
+        expected = host_capacity_banner([4.7], before + 1, self._floor())
+        assert expected is not None
+        assert made.json()["analysis_fps"] is None
+        assert made.json()["banners"][-1] == expected, made.json()["banners"]
+
+    def test_a_host_with_rate_to_spare_names_no_shared_cause(
+        self, client: Any, monkeypatch: Any
+    ) -> None:
+        self._camera(client, monkeypatch, "spare-a", 12.0)
+        self._camera(client, monkeypatch, "spare-b", 12.0)
+        cameras = self._set_every_rate({}, default=12.0)  # every camera at the configured rate
+        assert cameras >= 2
+        prefix = f"{cameras} cameras share this host"
+        for surface in (
+            client.get("/api/health").json()["cameras"],
+            client.get("/api/cameras").json(),
+        ):
+            assert not any(
+                banner.startswith(prefix) for row in surface for banner in row["banners"]
+            ), surface
+
+    def test_the_host_sentence_moves_no_count(self, client: Any, monkeypatch: Any) -> None:
+        """SAC-87 is a sack-counting ticket, and this change alters no count.
+
+        A finished load's figures are read; every camera on the host is then put under the
+        floor, so the host sentence is on every one of them; the load is read again. Every
+        `*_count` field is identical. The sentence is a statement about a count and an input
+        to none — `test_the_sentence_is_about_a_count_and_is_an_input_to_none` in
+        test_analysis_rate.py pins that structurally; this pins it on the wire.
+        """
+        from app.vision.health import host_capacity_banner
+
+        def counts(body: dict) -> dict:
+            return {key: value for key, value in body.items() if key.endswith("_count")}
+
+        _, _, session_id = make_session(client.factory, loaded=10, removed=1)
+        before = counts(client.get(f"/api/sessions/{session_id}").json())
+        assert before["net_count"] == 9, before
+        self._camera(client, monkeypatch, "neutral-a", 0.93)
+        self._camera(client, monkeypatch, "neutral-b", 1.00)
+        cameras = self._set_every_rate({}, default=0.93)
+        expected = host_capacity_banner([0.93] * cameras, cameras, self._floor())
+        assert expected is not None
+        fleet = client.get("/api/health").json()["cameras"]
+        assert len(fleet) == cameras >= 3
+        assert all(entry["banners"][-1] == expected for entry in fleet), fleet
+        assert counts(client.get(f"/api/sessions/{session_id}").json()) == before
+
 
 class TestEndingALoadTellsTheWorkers:
     """SAC-50, the other half of it.

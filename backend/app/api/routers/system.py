@@ -298,7 +298,12 @@ def _camera_row_out(row: Camera) -> CameraOut:
 
 
 def _camera_out(
-    row: Camera, settings: Settings, *, waiting: bool = False, fault: str | None = None
+    row: Camera,
+    settings: Settings,
+    *,
+    waiting: bool = False,
+    fault: str | None = None,
+    host: str | None = None,
 ) -> CameraOut:
     """One camera, with the warnings that belong to it.
 
@@ -325,7 +330,7 @@ def _camera_out(
     should be reasoned about as though it were.
     """
     camera = _camera_row_out(row)
-    camera.banners = _banners_for(camera, settings, waiting=waiting, fault=fault)
+    camera.banners = _banners_for(camera, settings, waiting=waiting, fault=fault, host=host)
     return camera
 
 
@@ -335,12 +340,20 @@ def _one_camera_out(row: Camera, settings: Settings, db: Session) -> CameraOut:
     A funnel of its own because there are now two of those notes and four callers. Each of
     those callers reading them separately is how one endpoint ends up reporting a fault and
     the next one does not — the exact drift the docstring above records for `banners`.
+
+    SAC-87. The host sentence needs every camera's rate, not this row's, so it is read here:
+    every row's `analysis_fps` AS STORED, which is the rule this response already reports its
+    own row's rate by (`_camera_row_out` copies the column). `create_camera` returns through
+    here, so a camera whose arrival puts the host short is told so on the 201 that confirms
+    it — its own rate is still unmeasured and the others' already add up short.
     """
+    stored = list(db.execute(select(Camera.analysis_fps)).scalars())
     return _camera_out(
         row,
         settings,
         waiting=row.id in _waiting_cameras(db, [row.id]),
         fault=_camera_faults(db, [row.id]).get(row.id),
+        host=_host_capacity_sentence(stored, len(stored), settings),
     )
 
 
@@ -365,6 +378,12 @@ def list_cameras(db: Session = DbSession, settings: Settings = AppSettings) -> l
             # A camera nobody is decoding has no current rate. Leaving the last one it
             # reported makes a dead worker's stale reading look like a live measurement.
             camera.analysis_fps = None
+        out.append(camera)
+    # SAC-87. One sentence for the host, from the rates THIS response reports — taken after
+    # the override above, so a dead worker's stale reading is not summed into a total presented
+    # as current. It goes on every camera, so it is built once all of them are known.
+    host = _host_capacity_sentence([camera.analysis_fps for camera in out], len(out), settings)
+    for row, camera in zip(rows, out, strict=True):
         # Built from the CORRECTED status, not the stored one: the no-worker override
         # above is exactly the case where the two disagree, and banners derived from
         # the row would say OK for a camera this response reports as OFFLINE.
@@ -378,8 +397,8 @@ def list_cameras(db: Session = DbSession, settings: Settings = AppSettings) -> l
             # dashboard fetches. So the one banner that distinguishes "a service is not
             # running" from "a cable is out" existed and reached no screen.
             no_worker=not workers.get(f"camera-worker:{row.id}", False),
+            host=host,
         )
-        out.append(camera)
     return out
 
 
@@ -1274,6 +1293,13 @@ def health(db: Session = DbSession, settings: Settings = AppSettings) -> HealthO
             # a stale reading presented as current is a measurement nobody took.
             analysis_fps=row.analysis_fps,
         )
+        cameras.append(entry)
+    # SAC-87. The host sentence, from the stored rates this response reports (above), on
+    # every camera — built once the whole fleet is known.
+    host = _host_capacity_sentence(
+        [entry.analysis_fps for entry in cameras], len(cameras), settings
+    )
+    for row, entry in zip(camera_rows, cameras, strict=True):
         # Built from `entry`, not from `row`, and that is the point of `_Bannerable`: the
         # no-worker override above is exactly where the two statuses disagree, and banners
         # derived from the row would say nothing at all for a camera stored as `OK` whose
@@ -1283,9 +1309,9 @@ def health(db: Session = DbSession, settings: Settings = AppSettings) -> HealthO
             settings,
             waiting=row.id in health_waiting,
             fault=health_faults.get(row.id),
-            no_worker=no_worker,
+            no_worker=not workers.get(f"camera-worker:{row.id}", False),
+            host=host,
         )
-        cameras.append(entry)
     try:
         db.execute(text("SELECT 1"))
         db_ok = True
@@ -1492,6 +1518,41 @@ def _camera_faults(db: Session, camera_ids: list[int]) -> dict[int, str]:
     return out
 
 
+def _host_capacity_sentence(
+    rates: Sequence[float | None], cameras: int, settings: Settings
+) -> str | None:
+    """SAC-87: the one sentence about the host, from the rates the calling response values.
+
+    `rates` is every camera's `analysis_fps` VALUED BY THE RULE THE CALLING RESPONSE USES FOR
+    ITS OWN ROWS, `None` included, and `cameras` is how many cameras the host has — the row
+    count, which is also the divisor the workers split their threads by
+    (`camera_worker._live_camera_count`). Three call sites, two rules, and this takes each
+    caller's own: `list_cameras` blanks a dead worker's rate and so sums only live
+    measurements; `health` and `_one_camera_out` report the row as stored and so sum stored
+    rates. No third rule is introduced here.
+
+    WHICH RESPONSES ADD UP TO THE TOTAL THEY NAME — two of the six, and that is deliberate.
+    `list_cameras` and `health` return the whole fleet, so the total in the sentence is the
+    sum of the rates in the response it arrives on and is checkable against it. The four that
+    go through `_one_camera_out` — `POST /api/cameras`, `PUT /api/cameras/{camera_id}`,
+    `PUT /api/cameras/{camera_id}/calibration`, `POST /api/cameras/{camera_id}/recording` —
+    return ONE row and name the WHOLE HOST's total, which that one row does not add up to:
+    measured on the wire, a three-camera host at 0.93 / 1.00 / 9.00 answers `PUT` with
+    `analysis_fps` 0.93 and a sentence naming about 10.9 fps. That is what the ticket asked
+    for rather than an oversight — the sentence is about the host, and the row it arrives on
+    is one camera of it — and `test_which_responses_add_up_to_the_total_they_name` in
+    test_api.py pins both halves, including that the single row's sentence comes back
+    byte-identical to the one `/api/health` puts on every camera of the same host.
+    """
+    from app.vision.health import host_capacity_banner
+
+    return host_capacity_banner(
+        [rate for rate in rates if rate is not None],
+        cameras,
+        settings.pipeline.min_analysis_fps,
+    )
+
+
 def _banners_for(
     camera: _Bannerable,
     settings: Settings,
@@ -1499,6 +1560,7 @@ def _banners_for(
     waiting: bool = False,
     fault: str | None = None,
     no_worker: bool = False,
+    host: str | None = None,
 ) -> list[str]:
     from app.vision.health import (
         BANNER_BELOW_FLOOR,
@@ -1551,6 +1613,15 @@ def _banners_for(
     # is the most alarming reading there is and must not be skipped as falsy.
     if floor > 0 and measured is not None and measured < floor:
         out.append(low_rate_banner(measured, floor, settings.fsm.t_confirm_in_s))
+    # SAC-87. The shared cause, when there is one: one sentence for the whole host, on EVERY
+    # camera of that host — a camera above the floor has no rate sentence of its own and still
+    # carries it — and appended last, so where there is a rate sentence this reads after it:
+    # the symptom, then what it has in common with the other cameras. Built by the caller
+    # (`_host_capacity_sentence`) from every camera's rate, which is why it is passed in
+    # rather than derived from this one camera; on the single-row callers the sentence
+    # therefore names a total this response does not itself report.
+    if host:
+        out.append(host)
     return out
 
 
