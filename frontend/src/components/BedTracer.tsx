@@ -19,13 +19,26 @@
  * precisely to end that, so such a camera now produces a total — taken against the WHOLE
  * PICTURE, which nobody measured; a different fault, not a fixed one.
  *
- * (The shipped load note for that state calls the region "a wide strip of the picture", which
- * understates it — `_derive_zones` returns `Box(0, 0, frame_w, frame_h)` and its own comment
- * says "It is the WHOLE frame, not narrowed to the bed band", while the docstring bullet three
- * lines above still says the opposite. Both are pre-existing on `main` and both are deliberate
- * operator-facing wording with reasoning written down beside them, so they are filed as
- * SAC-121 rather than reworded from inside this ticket. The sentences on THIS screen say
- * "the whole picture", which is what the code does.)
+ * (Until SAC-121 the shipped load note for that state called the region "a wide strip of the
+ * picture", which understated it — `_derive_zones` returns `Box(0, 0, frame_w, frame_h)` and
+ * its own comment says "It is the WHOLE frame, not narrowed to the bed band", while the
+ * docstring bullet above it said the opposite. Both were wording left over from the first
+ * version of the mode, which WAS the frame narrowed to the bed band: PR #31, `36253ae`,
+ * widened by PR #32, `5a6332b`, the same day. Both now say the whole picture.)
+ *
+ * **What this comment used to claim, and no longer can.** It said the sentences on THIS
+ * screen say "the whole picture" instead, and that had already gone false before SAC-121
+ * reached it. SAC-80 shipped `Pick a shape to draw. The bed decides what the count is taken
+ * against; without one it is taken against the whole picture instead.` here, and SAC-125
+ * (`d69feb5`) removed it along with the other explanatory sentences on this screen. The only
+ * "whole picture" left among this file's shipped strings warns against tracing the BED that
+ * wide, which is a different statement. The load note is not a substitute either:
+ * `Caveats.tsx` filters `TRUCK_BED_GUESSED` out of `countNotes`, and the other two lists
+ * that read `sessions.notes` (`flaggedCountNotes`, `linePlacementNotes`) match on kinds that
+ * do not include it, so the sentence reaches no screen at all — it is carried in the API
+ * payload and quoted in `docs/TROUBLESHOOTING.md` §5(f). Recorded rather than fixed: putting
+ * a sentence back onto a screen the owner had sentences taken off is a decision for its own
+ * ticket, not for a rewording change.
  *
  * Every sentence here has to be true of that state, and the first draft of several of them
  * said "counts nothing" instead. And a camera whose detector CAN see a truck is in a third
@@ -42,7 +55,7 @@
  *
  * The bed is optional, and the two things that happen without it are both worse than having
  * one: the region is derived from a detected vehicle, and the shipped detector has no vehicle
- * class — so in practice it falls back to the provisional strip above. Neither is a measured
+ * class — so in practice it falls back to the provisional region above. Neither is a measured
  * bed, which is the whole reason tracing one matters.
  *
  * **Normalised 0-1, never pixels.** The wire format is fractions of the frame, so a bed

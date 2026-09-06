@@ -1554,13 +1554,12 @@ COMPOSED_SENTENCES = _by_sentence(
         "so this is a count of that part and not of the whole load.",
     ),
     (
-        "app.services.counting_region (case 6, the guessed strip)",
-        "The sacks on this load were counted against a wide strip of the picture and not "
-        "against the truck bed: no truck bed has been marked out for this camera, and the "
-        "system cannot recognise the truck itself to work out where the bed is. A sack that "
-        "never went onto the truck can fall inside that strip and be counted. Mark out the "
-        "truck bed on this camera's picture so the next load is counted against the bed "
-        "itself.",
+        "app.services.counting_region (case 6, the guessed bed)",
+        "The sacks on this load were counted against the whole picture and not against the "
+        "truck bed: no truck bed has been marked out for this camera, and the system cannot "
+        "recognise the truck itself to work out where the bed is. A sack that never went onto "
+        "the truck can be counted the same as one that did. Mark out the truck bed on this "
+        "camera's picture so the next load is counted against the bed itself.",
     ),
     (
         "app.services.counts (the agreement note)",
@@ -1811,8 +1810,8 @@ def _sentences_every_builder_produces() -> dict[str, str]:
             )
         ): "app.services.counting_region (partial coverage)",
         # Case 6: no bed marked out and a detector with no `vehicle` class, so the load was
-        # counted against the frame narrowed to the bed band. The only one of these that
-        # sits under a load whose total is not nought.
+        # counted against the whole frame. The only one of these that sits under a load
+        # whose total is not nought.
         said(
             LiveLoadReport(
                 frames_analysed=analysed,
@@ -1826,7 +1825,7 @@ def _sentences_every_builder_produces() -> dict[str, str]:
                 region_provisional=True,
                 bed_covers_watched=None,
             )
-        ): "app.services.counting_region (case 6, the guessed strip)",
+        ): "app.services.counting_region (case 6, the guessed bed)",
         # SAC-80 case 7: a bed marked out over the whole of the watched part. Upload wording,
         # because §3.3 quotes the upload sentences; the coverage figure is the one the
         # placeholder produces, so the percentage in the guide is built rather than typed.

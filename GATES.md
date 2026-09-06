@@ -350,9 +350,18 @@ the follow-up change to this entry's branch. The two that matter:
   arrangements, each asserted to be caught by exactly one clause, each verified by deleting
   that clause and watching the test go red.
 
-**SAC-121 stays open and deliberately unfixed** — the provisional counting region is the whole
-frame while the shipped load note calls it "a wide strip of the picture". Operator-facing
-wording, pinned in three places, and it belongs where the wording can be argued on its own.
+~~**SAC-121 stays open and deliberately unfixed** — the provisional counting region is the
+whole frame while the shipped load note calls it "a wide strip of the picture". Operator-facing
+wording, pinned in three places, and it belongs where the wording can be argued on its own.~~
+**CLOSED 6 September 2026 on `claude/sac-121`, and the original wording is kept above rather
+than deleted.** The note now says "the whole picture", which is what
+`CameraPipeline._derive_zones` returns (`Box(0, 0, frame_w, frame_h)`), and the comments and
+docstrings that argued for the old name were rewritten with it.
+`PROVISIONAL_BED_KEY` keeps the value `"frame-band"`: it is written into every `count_events`
+row this mode produces (`extra.vehicle_key`), so a rename without a migration would make the
+mode of every count already written unreadable — the name is documented as historical
+instead. `docs/TROUBLESHOOTING.md` §5(f) carries the retired sentence and the three tests
+that hold the replacement.
 
 ## G1 impact · The load's count is no longer the higher camera's (2026-08-26, SAC-117)
 

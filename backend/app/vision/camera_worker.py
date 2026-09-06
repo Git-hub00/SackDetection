@@ -568,8 +568,8 @@ class LoadCoverage:
         self._watched_traced = (
             len(getattr(calibration, "loading_zone", None) or []) >= MIN_ZONE_POINTS
         )
-        #: Whether this worker counts against the provisional strip — the frame narrowed to
-        #: the bed band — because no bed is traced and its detector has no `vehicle` class
+        #: Whether this worker counts against the provisional region — the whole frame —
+        #: because no bed is traced and its detector has no `vehicle` class
         #: (`CameraPipeline.uses_provisional_region`). Read once for the same reason as the
         #: line above, and passed in rather than derived here because it needs the detector
         #: as well as the calibration, and this class is given facts rather than objects.

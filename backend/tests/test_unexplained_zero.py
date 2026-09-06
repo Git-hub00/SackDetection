@@ -171,7 +171,7 @@ def _report(**overrides: Any) -> RegionReport:
             "frames_with_truck_thrown_away": 0,
             "bed_traced": True,
             "camera_named": True,
-            # The region came from a bed somebody drew, so it is not the guessed strip
+            # The region came from a bed somebody drew, so it is not the guessed region
             # case 6 is about. Part of "a run that COULD count" for the same reason
             # `bed_traced` is: a helper whose default already fired would let a mutation
             # that fires on everything pass every test in this class.
@@ -249,19 +249,19 @@ def _no_truck_at_all(**overrides: Any) -> RegionReport:
     It used to be described as the product owner's own mill footage, and it is no longer
     that run. That clip's detector has no `vehicle` class at all — a class histogram over 11
     frames of it: `sack` 31, `human` 4, `road_vehicle` 1, `vehicle` **0** — so
-    `_derive_zones` now gives it the provisional strip and a count, and its report is
-    `_guessed_bed()` below. What is left in case 1 is a camera that COULD have seen a truck
-    and did not.
+    `_derive_zones` now gives it the provisional whole-frame region and a count, and its
+    report is `_guessed_bed()` below. What is left in case 1 is a camera that COULD have seen
+    a truck and did not.
     """
     return _truck_shut_out(**{"frames_with_truck_thrown_away": 0, **overrides})
 
 
 def _guessed_bed(**overrides: Any) -> RegionReport:
-    """Case 6: no bed traced, a detector with no `vehicle` class, so a guessed strip.
+    """Case 6: no bed traced, a detector with no `vehicle` class, so the whole frame — a guess.
 
     The product owner's own mill footage, as it is now analysed. Every field except the last
     is what `_report` calls "a run that could count" — a region on all 1,775 frames and
-    sacks tracked on 1,770 of them — because that is exactly what the provisional strip
+    sacks tracked on 1,770 of them — because that is exactly what the provisional region
     produces: it depends on no detection, so it is there on every frame, and sacks reach it.
 
     It differs from `_report()` in TWO fields, `bed_traced` and `region_provisional`, and
@@ -427,7 +427,17 @@ class TestWhichKindOfZeroThisIs:
     def test_the_wording_carries_no_jargon(self) -> None:
         """The operator's word for it is the truck bed. Checked because every earlier
         attempt at this message reached for the words in the code."""
-        banned = ("zone", "calibration", "FS-306", "FS-103", "region", "degenerate", "bbox")
+        banned = (
+            "zone",
+            "calibration",
+            "FS-306",
+            "FS-103",
+            "region",
+            "degenerate",
+            "bbox",
+            "strip",
+            "band",
+        )
         for report in (
             _report(frames_with_region=0, bed_traced=False),
             _report(frames_with_region=0, camera_named=False, bed_traced=False),
@@ -439,9 +449,11 @@ class TestWhichKindOfZeroThisIs:
             # The fifth, which names the same nameless shape and the truck it shut out.
             _truck_shut_out(),
             # Case 6, whose subject has no operator name either — it is not a shape anybody
-            # drew — so "a wide strip of the picture" is doing the same job as case 4's
-            # "the part of the picture this camera watches", and reaching for "band" or
-            # "the counting region" is the same failure.
+            # drew — so "the whole picture" is doing the same job as case 4's "the part of
+            # the picture this camera watches", and reaching for "the counting region" is
+            # the same failure. "strip" and "band" are banned because the sentence used to
+            # call this region "a wide strip of the picture" when `_derive_zones` returns
+            # the whole frame (SAC-121): the code's names for a narrower shape it once had.
             _guessed_bed(),
             _guessed_bed(camera_named=False),
         ):
@@ -1440,7 +1452,7 @@ class TestThePipelineMeasuresWhetherItCouldCountAtAll:
                 camera_named=True,
                 # The bed was traced, so this run cannot be the provisional one — read off
                 # the pipeline that produced the numbers rather than asserted, so a
-                # pipeline that somehow chose the guessed strip over a drawn bed fails
+                # pipeline that somehow chose the guessed region over a drawn bed fails
                 # here instead of being described as a drawn bed.
                 region_provisional=pipeline.uses_provisional_region,
                 # SAC-80. Off the calibration this run actually counted with, which is the

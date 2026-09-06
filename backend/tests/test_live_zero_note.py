@@ -1106,8 +1106,8 @@ class TestTheLiveWordingIsTrueOfALiveLoad:
             # 5 (SAC-78): no bed, and the watched part drawn where the truck is not
             report(frames_with_region=0, bed_traced=False, frames_with_truck_thrown_away=40),
             # 6: no bed, a detector that cannot see a truck, so the load was counted
-            # against a guessed strip. The only one of the six that is not about a zero,
-            # which is why its live wording is the hardest of the six to get right: the
+            # against the whole picture, a guess. The only one of the six that is not about a
+            # zero, which is why its live wording is the hardest of the six to get right: the
             # load WAS counted, so "so the next load can be counted" would be false here.
             report(bed_traced=False, region_provisional=True),
             # 7 (SAC-80): a bed marked out over the whole of the watched part. Like case 6
@@ -1199,9 +1199,9 @@ class TestOnlyOnePlaceDecides:
             "a few sacks carried past the edge",
             "the truck shut out of the watched part",
             "a truck driving past the edge",
-            "a guessed strip that counted",
-            "a guessed strip that counted nothing",
-            "a guessed strip that never resolved",
+            "a guessed bed that counted",
+            "a guessed bed that counted nothing",
+            "a guessed bed that never resolved",
             "a bed marked out over the whole watched part",
             "a bed at the threshold exactly",
             "a generously marked-out bed, just inside",

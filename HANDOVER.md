@@ -190,7 +190,8 @@ MERGE with one LOW comment nit, fixed before merge). A 300k-polygon fuzz confirm
 defect**. The working branch has been reset to `main` (`ca725cc`); the tree is clean.
 
 **There is no active development task right now.** The next work is whatever the owner asks for. If
-they ask nothing new, the open items are the optional follow-ups in §10 and SAC-121 (§9).
+they ask nothing new, the open items are the optional follow-ups in §10. (SAC-121, listed here as
+open until 6 September 2026, is fixed on `claude/sac-121` and awaiting review — §9.)
 
 **The ten SAC-122 findings and their state (all fixed unless noted):**
 1. Two more stutter-gate escapes (`;`, non-`.` terminators) — closed; then 3 more found by review
@@ -227,8 +228,9 @@ they ask nothing new, the open items are the optional follow-ups in §10 and SAC
    run every gate in §8, open a PR whose body mirrors the template, get an **independent adversarial
    review** (never self-approve), fold findings with **reproduce → fix → mutation-prove → re-review**,
    and squash-merge only when a round comes back clean.
-4. **SAC-121** is the one known open item (§9) — but it is operator-facing wording; do it only if the
-   owner asks, and as its own change.
+4. ~~**SAC-121** is the one known open item (§9) — but it is operator-facing wording; do it only if
+   the owner asks, and as its own change.~~ Done on `claude/sac-121` (6 September 2026), as its own
+   change; the original guidance is kept above rather than deleted.
 
 **The general loop for any review that returns DO-NOT-MERGE:** reproduce each finding, fix it, prove
 the fix by mutation (write the escaping input, watch the gate flip), keep application code minimal
@@ -297,9 +299,13 @@ worth flagging to the owner, not something to "fix" blindly.)
   1.19 → reports 8/6) and `python3 -m mypy` (2.3.0 → 3/3, the version `pip install ./backend[dev]`
   resolves = CI). Always say which you ran. `pyproject` pins `mypy>=1.10` unpinned — pinning it is a
   worthwhile follow-up.
-- **SAC-121 stays OPEN and deliberately UNFIXED:** the provisional region is the whole frame while the
-  shipped load note calls it "a wide strip of the picture". That is operator-facing wording pinned in
-  three places and belongs in its own change, not a drive-by edit. Do not "fix" it inside SAC-122.
+- ~~**SAC-121 stays OPEN and deliberately UNFIXED:** the provisional region is the whole frame while
+  the shipped load note calls it "a wide strip of the picture". That is operator-facing wording pinned
+  in three places and belongs in its own change, not a drive-by edit. Do not "fix" it inside SAC-122.~~
+  **CLOSED 6 September 2026 on `claude/sac-121`; the original wording is kept above rather than
+  deleted.** The note says "the whole picture" now. `PROVISIONAL_BED_KEY` keeps its `"frame-band"`
+  value on purpose — it is written into `count_events` rows, so renaming it needs a migration — and is
+  documented as a historical name. See `docs/TROUBLESHOOTING.md` §5(f).
 - **The 10 pre-existing backend failures** fail identically on `f54c440`; they are not yours.
 
 ---
@@ -309,7 +315,8 @@ worth flagging to the owner, not something to "fix" blindly.)
 - [x] SAC-123 / PR #49 — merged to `main` as `c718379`; Jira **Done**. Load lists every attached
       camera, a 0-count one at 0 (display-only). Owner approved the screenshots before merge.
 - [x] SAC-122 / PR #48 — merged to `main` as `ca725cc`; Jira **Done**; Confluence 170721281 updated.
-- [ ] SAC-121 — remains open, unfixed, by design (do only if the owner asks; §9).
+- [ ] ~~SAC-121 — remains open, unfixed, by design (do only if the owner asks; §9).~~ The wording
+      is fixed on `claude/sac-121` (§9); awaiting review and merge, so the box stays unticked.
 - [ ] (Optional follow-ups surfaced by review) pin `mypy` in `pyproject` so its red count is stable;
       ticket the "GitHub Actions produces no signal" infra failure for the owner.
 - [ ] No active dev task — awaiting the owner's next request.

@@ -86,9 +86,9 @@ log = structlog.get_logger("pipeline")
 #: log can tell which mode produced a count.
 FIXED_BED_KEY = "bed"
 
-#: The `vehicle_key` for the PROVISIONAL region — the whole frame narrowed to the bed
-#: band, used when nobody traced a bed and the detector running cannot ever produce the
-#: `vehicle` a bed would otherwise be derived from.
+#: The `vehicle_key` for the PROVISIONAL region — the whole frame, used when nobody traced
+#: a bed and the detector running cannot ever produce the `vehicle` a bed would otherwise
+#: be derived from.
 #:
 #: One key for the camera, stable for the life of the run, for exactly the reason
 #: `FIXED_BED_KEY` is: FS-304 dedups on (track, vehicle_key, kind), so a key that moved
@@ -97,9 +97,19 @@ FIXED_BED_KEY = "bed"
 #: `CameraPipeline.uses_provisional_region`.
 #:
 #: Its own value and not `FIXED_BED_KEY`, because the two are not the same claim: one
-#: region is a bed somebody measured and this one is a guess covering most of the picture.
-#: A reader of `count_events.vehicle_key` can tell which of the three modes produced a
-#: count, which is the only record of that fact the event rows carry.
+#: region is a bed somebody measured and this one is the whole picture, which nobody did.
+#: A reader of a count row's `extra.vehicle_key` — there is no such column; `CountEvent`
+#: carries it in the JSONB `extra` — can tell which of the three modes produced a count,
+#: which is the only record of that fact the event rows carry.
+#:
+#: The VALUE is a historical name and stays (SAC-121). It was chosen on 24 August 2026 in
+#: PR #31 (`36253ae`), when this region was `interior_zone((0, 0, w, h), bed_band,
+#: bed_inset)` — the frame narrowed to the bed band — and PR #32 (`5a6332b`) the same day
+#: made it `Box(0, 0, frame_w, frame_h)` while keeping the key. Read it as a label for the
+#: mode and not as a description of the shape: it is written into the count rows this mode
+#: produces, so renaming it without a migration would leave the mode of every count already
+#: written unreadable, and a migration would rewrite event rows to change a word. The
+#: comment beside the `Box` in `_derive_zones` is the statement of the shape.
 PROVISIONAL_BED_KEY = "frame-band"
 
 
@@ -886,8 +896,8 @@ class CameraPipeline:
         # tracker must see the same intervals the FSM does.
         sacks, vehicles = self.tracker.update(in_zone, ts=frame.video_ts)
 
-        # The frame's own size, because the provisional mode's region IS the frame
-        # narrowed to the bed band and `Calibration` carries no size to build it from.
+        # The frame's own size, because the provisional mode's region IS the whole frame
+        # and `Calibration` carries no size to build it from.
         # Read off the decoded image rather than the source's advertised resolution: a
         # region is only ever tested against boxes in this image's pixels, and the two
         # disagree on a stream that re-negotiates.
@@ -1417,9 +1427,11 @@ class CameraPipeline:
           the derived zone would be degenerate on every frame. That produces a count
           of zero from a perfect detector, so without this mode such a camera cannot
           be used at all (FR-101 requires the mill's existing cameras to work).
-        * **Provisional frame band**: no bed was traced AND the detector cannot ever emit
+        * **Provisional whole frame**: no bed was traced AND the detector cannot ever emit
           a `vehicle`, so the first mode has no input and the second has no drawing. The
-          whole frame narrowed to the bed band is used instead.
+          whole frame is used instead — NOT narrowed to the bed band; the comment beside
+          the `Box` below says why, and `PROVISIONAL_BED_KEY` keeps the name of the
+          narrower shape this started as.
 
         The third mode exists because the first two left a gap that swallowed every
         shipped install. `calibration_store.DEFAULT_BED_BAND` has always promised what

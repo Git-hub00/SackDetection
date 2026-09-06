@@ -661,11 +661,11 @@ class TestTheDeliberateSilenceOverAGenuineZeroIsUntouched:
 
         `TRUCK_BED_GUESSED` is the fifth, and it is a *deliberate* widening rather than a
         drifted one: with no bed marked out and a detector that has no `vehicle` class the
-        server now counts against a guessed strip instead of counting nothing, and a guessed
-        count rendered in the same silence as a measured one is the failure the four beside
-        it exist to end. It is listed here as a literal for the same reason the other four
-        are — the set is the contract, and a kind arriving without this line being edited is
-        the drift this test is for.
+        server now counts against the whole picture instead of counting nothing, and a
+        guessed count rendered in the same silence as a measured one is the failure the four
+        beside it exist to end. It is listed here as a literal for the same reason the other
+        four are — the set is the contract, and a kind arriving without this line being
+        edited is the drift this test is for.
 
         `TRUCK_BED_COVERS_WATCHED_PART` is the sixth (SAC-80), and it is deliberate in the
         same way and for a sharper reason: a truck bed traced over the whole of the watched

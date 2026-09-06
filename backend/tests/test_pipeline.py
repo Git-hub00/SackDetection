@@ -1565,7 +1565,7 @@ def _committed_vehicle_keys(factory: Any, session_id: int) -> set[str | None]:
     return {(row.extra or {}).get("vehicle_key") for row in rows if row.type == "LOAD"}
 
 
-class TestProvisionalFrameBandCounts:
+class TestProvisionalWholeFrameCounts:
     """FS-306's third mode — the fix for the structural zero on a fresh install.
 
     ## The defect this proves fixed
@@ -1581,7 +1581,7 @@ class TestProvisionalFrameBandCounts:
     "monitor the whole frame … **and it still counts**, which is the right trade … whereas
     a narrow guessed band would report a confident zero" — and the code did not keep that
     promise. The third mode does: with no traced bed and a detector that cannot emit
-    `vehicle`, the region is the whole frame narrowed to the bed band.
+    `vehicle`, the region is the whole frame.
 
     ## Why this test is behavioural and not a wording check
 
@@ -1640,8 +1640,8 @@ class TestProvisionalFrameBandCounts:
         # The durable count came from the provisional region and from nothing else: its
         # `vehicle_key` is the one stable key that mode uses.
         assert _committed_vehicle_keys(factory, session_id) == {PROVISIONAL_BED_KEY}
-        # A region existed on the frames it counted over — the provisional strip is there
-        # whatever the detector saw, exactly like a traced bed.
+        # A region existed on the frames it counted over — the provisional whole-frame
+        # region is there whatever the detector saw, exactly like a traced bed.
         assert result.frames_with_region == result.frames_processed
 
     def test_the_count_is_labelled_a_guess_not_a_measurement(
@@ -1682,7 +1682,7 @@ class TestProvisionalFrameBandCounts:
             camera_named=True,
             region_provisional=pipeline.uses_provisional_region,
             # SAC-80. Measured off this run's own calibration, which has no bed at all here
-            # — so the share is None, case 7 cannot fire, and the guessed-strip note is what
+            # — so the share is None, case 7 cannot fire, and the guessed-bed note is what
             # is left. Passing a literal would let case 7 take this load unnoticed.
             bed_covers_watched=pipeline.calibration.bed_covers_watched_share,
         ).note()
@@ -1710,7 +1710,7 @@ class TestTheProvisionalGateDoesNotOverfire:
 
         `sack-detector-north-out-v1` ships with `{0: "sack", 1: "vehicle"}`; a camera
         running it and no traced bed must derive its region from the truck it finds, not
-        fall into the provisional strip — otherwise the mode shadows the behaviour it was
+        fall into the provisional region — otherwise the mode shadows the behaviour it was
         added beside.
         """
         pipeline = self._pipeline_with(
@@ -1740,7 +1740,21 @@ class TestTheProvisionalGateDoesNotOverfire:
         zone = first[PROVISIONAL_BED_KEY]
         # The whole frame, not a band trimmed out of it — a fixed 0.35–0.95 strip is the
         # bed on no camera, and the operator's cameras each point differently.
-        assert (zone.zone.x1, zone.zone.y1, zone.zone.x2, zone.zone.y2) == (0.0, 0.0, 320.0, 240.0)
+        #
+        # SAC-121 hung words on this shape: the case-6 load note in
+        # `app/services/counting_region.py` and `docs/TROUBLESHOOTING.md` §5(f) both say
+        # "the whole picture" now, so the failure names them rather than only printing two
+        # tuples.
+        assert (zone.zone.x1, zone.zone.y1, zone.zone.x2, zone.zone.y2) == (
+            0.0,
+            0.0,
+            320.0,
+            240.0,
+        ), (
+            f"the provisional region is {zone.zone!r} on a 320x240 frame, not the whole "
+            "frame. The case-6 load note and docs/TROUBLESHOOTING.md §5(f) both say 'the "
+            "whole picture' (SAC-121); narrow this and those words go false."
+        )
         assert zone.bed_traced is False, (
             "the whole frame is not a measurement of a bed, so the width rule must stay off it"
         )

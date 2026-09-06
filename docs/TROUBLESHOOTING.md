@@ -456,7 +456,7 @@ sentence below is checked against a real builder run.*
 `models/sack-detector-north-out-v1.onnx`, which has a `vehicle` class. The model that
 ships as the default (`models/sack-detector-cuval-v1.onnx`) has only `sack`, so it can
 never produce a truck to work the bed out from, and a camera running it lands in **(f)**
-below instead: it counts, against a guessed strip. This state is a camera that *could*
+below instead: it counts, against the whole picture. This state is a camera that *could*
 have seen a truck and did not.
 
 > `No sacks were counted on this load: the truck bed has not been marked out for this
@@ -539,24 +539,37 @@ because a warning on every zero is worth the same as no warning at all.
 
 ---
 
-#### (f) The count was taken against a guessed strip of the picture
+#### (f) The count was taken against the whole picture, which nobody measured
 
 **The one to expect on a first camera at a mill**, because the shipped model has no
 `vehicle` class: with no truck bed marked out and no truck it can recognise, the system
-counts against the whole picture narrowed to a wide horizontal strip rather than counting
-nothing.
+counts against the whole picture rather than counting nothing.
 
-> `The sacks on this load were counted against a wide strip of the picture and not against
-> the truck bed: no truck bed has been marked out for this camera, and the system cannot
-> recognise the truck itself to work out where the bed is. A sack that never went onto the
-> truck can fall inside that strip and be counted. Mark out the truck bed on this camera's
-> picture so the next load is counted against the bed itself.`
+> `The sacks on this load were counted against the whole picture and not against the truck
+> bed: no truck bed has been marked out for this camera, and the system cannot recognise the
+> truck itself to work out where the bed is. A sack that never went onto the truck can be
+> counted the same as one that did. Mark out the truck bed on this camera's picture so the
+> next load is counted against the bed itself.`
 
 **Not a zero.** This is one of the three that sit under a figure that counted — (g) and (h)
 are the others — and what it says is where the figure came from: a sack resting on the ground
-inside that strip counts the same as one on the bed. **The fix is (a)'s fix** — trace the
+in the picture counts the same as one on the bed. **The fix is (a)'s fix** — trace the
 truck bed ([`ops/first-camera.md`](../ops/first-camera.md) §5) — and until it is done the
 number is usable rather than trustworthy.
+
+~~"a guessed strip of the picture"~~ — **RETIRED 6 September 2026 (SAC-121).** Until then this
+entry's heading, its opening paragraph ("the whole picture narrowed to a wide horizontal
+strip") and the note itself ("counted against a wide strip of the picture") all described the
+region as a strip. It is the whole frame: `CameraPipeline._derive_zones` has returned the
+frame's own box for it since 24 August 2026 (PR #32, `5a6332b`), and the strip wording was
+left over from PR #31 (`36253ae`) the same day, which built the region as the frame narrowed
+to the bed band — the shape `PROVISIONAL_BED_KEY` (`"frame-band"`) is still named after. The
+key is kept because it is written into the count rows that mode produces; the words were wrong
+and the key is a label. Three tests hold the replacement: the shape by
+`test_pipeline.py::TestTheProvisionalGateDoesNotOverfire::test_a_sack_only_detector_covers_the_whole_frame_and_draws_no_box`,
+the quote above by `test_troubleshooting_guide.py::TestTheComposedSentencesAreQuotedAsBuilt`,
+and the words "strip" and "band" staying out of the note by
+`test_unexplained_zero.py::TestWhichKindOfZeroThisIs::test_the_wording_carries_no_jargon`.
 
 ---
 

@@ -100,10 +100,10 @@ export const hasCaveats = (load: SessionSummary): boolean =>
  *
  * `TRUCK_BED_GUESSED` is the fifth, and the only one of them that sits under a count that
  * HAPPENED. With no truck bed marked out and a camera whose detector cannot recognise a truck,
- * the server now counts against the whole picture narrowed to a wide strip rather than
- * counting nothing — so the load has a total, and the total was taken against a guess. Without
- * this the same camera says nothing at all, which reads as an ordinary measured count: the
- * failure the four above it exist to end, with the sign reversed.
+ * the server now counts against the whole picture rather than counting nothing — so the load
+ * has a total, and the total was taken against a guess. Without this the same camera says
+ * nothing at all, which reads as an ordinary measured count: the failure the four above it
+ * exist to end, with the sign reversed.
  *
  * `TRUCK_BED_COVERS_WATCHED_PART` is the sixth, added for SAC-80, and it is the one whose
  * absence was invisible: a truck bed marked out over the whole of the watched part. Every
@@ -295,7 +295,7 @@ export const countNotes = (load: SessionDetail): SessionNote[] =>
     (note) =>
       COUNT_NOTE_KINDS.includes(note.kind) &&
       // Not shown on the load page at the owner's request: the guessed-bed note
-      // ("…counted against a wide strip of the picture and not against the truck bed…").
+      // ("…counted against the whole picture and not against the truck bed…").
       // It is still recorded on the session and still listed in COUNT_NOTE_KINDS, so the
       // backend↔frontend parity check stays exact — it is only not rendered here.
       note.kind !== 'TRUCK_BED_GUESSED' &&

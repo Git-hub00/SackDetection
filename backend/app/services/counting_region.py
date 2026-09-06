@@ -23,10 +23,10 @@ system saying it.
 
 **That structural zero has since been fixed rather than only explained**, and this module
 had to change with it. `CameraPipeline._derive_zones` now has a third mode: with no bed
-traced and a detector that can never emit `vehicle`, the counting region is the whole frame
-narrowed to the bed band, so such a camera counts. It is a **guess** — most of the picture,
-against a band nobody measured — and a guessed count presented as a measured one is this
-module's own failure wearing the opposite sign. Hence state 6.
+traced and a detector that can never emit `vehicle`, the counting region is the whole frame,
+so such a camera counts. It is a **guess** — the whole picture, which nobody measured — and
+a guessed count presented as a measured one is this module's own failure wearing the
+opposite sign. Hence state 6.
 
 ## The ruling
 
@@ -101,10 +101,10 @@ states, and it must say which:
 
 6. **A region existed throughout, and it was a guess.** No bed was traced and the detector
    cannot ever emit the vehicle a region would be derived from, so
-   `CameraPipeline._derive_zones` used the whole frame narrowed to the bed band and
-   counting happened against that. The only state here that is **not about a zero**: it is
-   reported whatever the count is, because what it says is not "this could not be counted"
-   but "this number was taken against a strip of the picture nobody measured".
+   `CameraPipeline._derive_zones` used the whole frame and counting happened against
+   that. The only state here that is **not about a zero**: it is reported whatever the
+   count is, because what it says is not "this could not be counted" but "this number was
+   taken against the whole picture, which nobody measured".
 
    It is the state the fix to the structural zero created. Before it, a camera with no
    traced bed and a sack-only detector produced no region and got case 1's sentence, which
@@ -187,12 +187,24 @@ watches**. Where case 1 tells the operator no truck was there, this one tells th
 state exists.
 
 Case 6 has the opposite problem from case 4: the thing it is about has no operator name
-because it is not a shape anybody drew. It calls the region **a wide strip of the picture**
-and says what that costs in the only terms a mill can act on — sacks that never went onto
-the truck can fall inside it — then names the same fix cases 1 and 3 name. What it must not
-do is apologise in the abstract: "less accurate" on its own is a judgement about how good
-the counting is, which is the thing this product refuses to print beside a number
-(`Caveats.tsx`). What it prints is what the strip IS and what marking out the bed changes.
+because it is not a shape anybody drew. It calls the region **the whole picture** — which
+is what `CameraPipeline._derive_zones` returns for it, `Box(0, 0, frame_w, frame_h)` — and
+says what that costs in the only terms a mill can act on — a sack that never went onto the
+truck can be counted the same as one that did — then names the same fix cases 1 and 3
+name. What it must not do is apologise in the abstract: "less accurate" on its own is a
+judgement about how good the counting is, which is the thing this product refuses to print
+beside a number (`Caveats.tsx`). What it prints is what the region IS and what marking out
+the bed changes.
+
+Until 6 September 2026 (SAC-121) the sentence called the region "a wide strip of the
+picture", a name chosen in PR #31 (`36253ae`, 24 August 2026), which built the region as
+`interior_zone((0, 0, w, h), bed_band, bed_inset)` — the frame narrowed to the bed band,
+and where `PROVISIONAL_BED_KEY = "frame-band"` got its value. PR #32 (`5a6332b`) widened it
+to `Box(0, 0, frame_w, frame_h)` the same day — 13:13 and 14:42 +0530 by their commit
+dates — and the words stayed. A strip of the picture reads as a part of it, and the region
+is all of it — an understatement that matters here precisely because the sentence's job is
+to say how a sack that never went onto the truck can be counted: the bigger the region, the
+truer that is.
 
 That "true in its own state" rule is also why there are two report classes and not one. The
 same seven states arise on an **uploaded file** and on a **live load** (SAC-75), decided
@@ -231,10 +243,10 @@ NOTE_BED_NOT_WATCHED = "TRUCK_BED_NOT_WATCHED"
 #: other, which is the nearly-true label in its purest form.
 NOTE_TRUCK_NOT_WATCHED = "TRUCK_OUTSIDE_WATCHED_PART"
 #: No bed was marked out and the detector on this camera has no `vehicle` class, so the
-#: count was taken against the whole picture narrowed to the bed band — a guess, and it
-#: counts. The only kind here that sits under a count that HAPPENED rather than one that
-#: could not, which is exactly why it may not borrow `NO_TRUCK_BED`: that kind's sentence
-#: says no sacks were counted, and this one is written over loads where they were.
+#: count was taken against the whole picture — a guess, and it counts. The only kind here
+#: that sits under a count that HAPPENED rather than one that could not, which is exactly
+#: why it may not borrow `NO_TRUCK_BED`: that kind's sentence says no sacks were counted,
+#: and this one is written over loads where they were.
 NOTE_BED_GUESSED = "TRUCK_BED_GUESSED"
 #: SAC-80. A bed WAS marked out — over all but a sliver of the watched part, so the bed barely
 #: narrows anything down. **Four of the five kinds above cannot reach this state and one can**,
@@ -396,9 +408,9 @@ class RegionReport:
     #: Whether the upload named a camera at all. False changes the fix, not the fault:
     #: with no camera named there is no stored bed to use and none to draw on either.
     camera_named: bool
-    #: Whether whatever region existed was the PROVISIONAL one — the whole frame narrowed
-    #: to the bed band, used when no bed was traced and the detector cannot ever emit the
-    #: `vehicle` FS-306 would derive a region from (`CameraPipeline.uses_provisional_region`).
+    #: Whether whatever region existed was the PROVISIONAL one — the whole frame, used when
+    #: no bed was traced and the detector cannot ever emit the `vehicle` FS-306 would derive
+    #: a region from (`CameraPipeline.uses_provisional_region`).
     #:
     #: A capability of the run and not a per-frame count, which is why it is a bool where
     #: its five neighbours are integers: the mode is chosen from a frozen calibration and a
@@ -556,7 +568,7 @@ class RegionReport:
 
     @property
     def the_bed_was_guessed(self) -> bool:
-        """Case 6. Counting happened, against the whole picture narrowed to the bed band.
+        """Case 6. Counting happened, against the whole picture.
 
         Three conditions, and each one is load-bearing:
 
@@ -573,10 +585,11 @@ class RegionReport:
           a shape they have already drawn — case 1's `_cause` exists for exactly that
           hazard.
         * `region_existed_throughout` — the sentence says sacks *were counted against* the
-          strip, so there has to have been a strip on the frames. A provisional run with no
-          usable region at all (a stored band lying entirely off the picture) is case 1,
-          whose sentence — no bed marked out, nothing for a sack to be counted onto — is
-          true of it.
+          whole picture, so there has to have been a region on the frames. `_derive_zones`
+          builds the provisional region from the decoded frame's own size, so it never
+          produces a provisional run with no region — but this is a plain dataclass any
+          caller can fill in, and a report saying so is case 1, whose sentence — no bed
+          marked out, nothing for a sack to be counted onto — is true of it.
 
         Disjoint from every state above it rather than ordered after them: cases 1 and 5
         need `region_never_existed`, case 3 needs a region on some frames and not others,
@@ -808,16 +821,16 @@ class RegionReport:
             # The middle part is a MECHANISM and not a verdict on the number, which is the
             # register `Caveats.tsx` requires of everything printed beside a total: "less
             # accurate" is a judgement about how good the counting is, while "a sack that
-            # never went onto the truck can fall inside that strip" is a fact about what
-            # was watched, and the second is the one a mill can act on.
+            # never went onto the truck can be counted the same as one that did" is a fact
+            # about what was watched, and the second is the one a mill can act on.
             #
             # Tested last by the convention cases 4 and 5 set, and — unlike case 5 — it
             # takes no run from any state above it: `the_bed_was_guessed` is disjoint from
             # all five, so moving it to the front changes no answer.
             parts = [
-                f"The sacks on this {self.SUBJECT} were counted against a wide strip of the "
-                f"picture and not against the truck bed: {self._guessed_cause()}.",
-                "A sack that never went onto the truck can fall inside that strip and be counted.",
+                f"The sacks on this {self.SUBJECT} were counted against the whole picture and "
+                f"not against the truck bed: {self._guessed_cause()}.",
+                "A sack that never went onto the truck can be counted the same as one that did.",
                 self._guessed_fix(),
             ]
             return (NOTE_BED_GUESSED, " ".join(parts))
@@ -958,7 +971,7 @@ class RegionReport:
     # ── The two parts of the case-6 sentence that vary ─────────────────────────
 
     def _guessed_cause(self) -> str:
-        """Why the strip was used. Two states, and case 1's pair minus the third.
+        """Why the whole picture was used. Two states, and case 1's pair minus the third.
 
         The same fork as `_cause`, one branch shorter: a bed that IS marked out cannot
         reach case 6 at all — `the_bed_was_guessed` requires `not bed_traced` — so there is
@@ -1041,6 +1054,6 @@ class LiveLoadReport(RegionReport):
     AFTER_CHECKING = "before the next load."
     #: Case 6's reward, said about the next load rather than about this one. "can be
     #: counted" would be false here in a way that matters: this load WAS counted, against
-    #: the strip, and an operator told the count needs the bed marked out before it can
-    #: happen at all would go looking for a total that is already on their screen.
+    #: the whole picture, and an operator told the count needs the bed marked out before it
+    #: can happen at all would go looking for a total that is already on their screen.
     FOR_ACCURACY = "so the next load is counted against the bed itself."
