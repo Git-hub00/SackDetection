@@ -118,8 +118,73 @@ remembered.
   frontend image builds the bundle inside the image.
 - **ffmpeg** on the host, for path B and for a handful of tests.
 - **About 4 GB of free disk** for path A. The backend image is 1.9 GB and is tagged
-  five times (one build, five service names); the clone itself is 1.1 GB, of which
-  201 MB is `models/` and 484 MB is `.git`.
+  five times (one build, five service names); the clone itself is **1.1 GB**, and the
+  single largest thing in it is not what most people guess. Read the next section before
+  you start a clone on a slow connection.
+
+### What the 1.1 GB is, and why the biggest part of it stays
+
+Measured on `53d2fef`, 6 September 2026, from **git itself** rather than from a `du` of
+somebody's checkout — a `du` also counts whatever that checkout has fetched since it was
+made, which is why the figure has been quoted differently in the past.
+
+| Part of a fresh clone | Size | Files | Measured with |
+|---|---|---|---|
+| the history it downloads (`.git`) | **483 MiB** (506.3 MB) | — | `echo origin/main \| git pack-objects --revs --stdout --delta-base-offset \| wc -c` |
+| the working tree it checks out | **554 MiB** (580.8 MB) | 9,185 | `git ls-tree -r -l 53d2fef`, summing blob sizes |
+| — of which `training/dataset/synth/` | **346 MiB** — 62.5% | 8,801 | as above, filtered on that prefix |
+| — of which `models/` | **201 MiB** — 36.3% | 14 | as above, filtered on that prefix |
+| — everything else: all the code, tests, docs, ops scripts, fixtures and config | **7 MiB** — 1.3% | 370 | as above |
+| **on disk after `git clone`** | **1.01 GiB** (1.09 GB) | | the first two rows, added |
+
+So **the generated training images are the largest single item in the clone**, larger than
+the four shipped detectors, and 99% of the *working tree* is those two directories — 62.5%
+plus 36.3%, the two rows above. That is the checkout, not the download: the table's first
+row is what a clone pulls down and the second is what it writes out, and this paragraph is
+about the second. The 7 MiB left over is the entire system.
+
+`models/` stays and that decision is already recorded, per file, in
+[`models/README.md`](../models/README.md): without the weights a fresh clone starts a
+stack whose detector has nothing to load, and "counts nothing" becomes indistinguishable
+from "not set up yet" — which is the failure this project exists to avoid.
+
+**`training/dataset/synth/` also stays, tracked, and this is the record of that decision.**
+Three options were considered: leave it and state the cost here; stop tracking it and
+regenerate it from `training/synth/generate.py`; or split it into a separate artefact. It
+stays, because untracking it does not buy what it looks like it buys:
+
+* **Removing it from `main` would not make a clone smaller to download.** Those 346 MiB are
+  already written into the 483 MiB of history. A `git rm` adds a commit and leaves every
+  byte in the pack; only the *checkout* gets smaller, and only for people who clone
+  afterwards. The download only comes back by rewriting history, which changes every commit
+  id in the repository — and that needs the owner's explicit say-so, which has not been
+  given, so it was not done.
+* **It is the only copy.** `training/synth/generate.py` is seeded rather than shuffled
+  (`SEED_BASE` per split, disjoint by construction), so the scenes are regenerable in
+  principle. Whether it reproduces these exact files byte for byte across Pillow and NumPy
+  versions has **not** been tested, and nothing here should be read as saying it has.
+
+What would change this decision: the owner asking for a history rewrite, or somebody
+needing to work here on a connection that makes 1 GB a real cost.
+
+**A shallow clone is not the answer either, and that was measured rather than assumed.**
+Summing on-disk object sizes: all 317 commits come to 496.7 MiB, and the single newest
+commit *by itself* comes to 479.1 MiB. History beyond the current tree is 17.6 MiB — 3.5%.
+`git clone --depth 1` therefore saves about 18 MiB of a 1.01 GiB clone. The pack is not
+history, it is this tree's blobs — and not only its JPEGs: **63.9%** of the 506.3 MB is the
+synth JPEGs and **34.9%** is the four `.onnx` detectors. Each share was measured by packing
+the set without that extension and differencing (`git rev-list --objects origin/main`, drop
+the matching lines, `git pack-objects --stdout --delta-base-offset | wc -c`). Neither format
+delta-compresses against anything, which is why 554 MiB of working tree packs to 483 MiB
+rather than to a fraction of it.
+
+`backend/tests/test_clone_size_claim.py` recomputes the working-tree half of the table above
+from git on every run, so those four rows cannot go quietly stale. **The other two rows are
+not recomputed and this is the difference.** The `.git` row is *attributed* — the test pins
+its literal and checks the command and date stay printed beside it, which freezes the number
+rather than checking it, so re-run that command yourself when the history grows. The
+`on disk after git clone` row is the first two added, so it is only ever as fresh as the
+`.git` row. The 63.9% / 34.9% split in the paragraph above is attributed the same way.
 
 ### The `pytest` / `mypy` trap — read this before you run anything
 

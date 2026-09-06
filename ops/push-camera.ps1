@@ -235,15 +235,45 @@ function Plain($secure) {
   [Runtime.InteropServices.Marshal]::PtrToStringAuto(
     [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure))
 }
+
+# An empty credential is refused HERE, and until SAC-83 this file did not refuse it while
+# ops/push-camera.sh always has:
+#     [ -n "$CAM_PASS" ] || { bad "Empty camera password."; exit 1; }
+# Left unchecked, an empty answer builds a URL with an empty field and the camera answers
+# 401 -- which reads as a WRONG password and sends the operator off to reset a password
+# that was never typed. The two files are documented as behavioural twins, so a rule that
+# holds in one half is a defect in the other; the owner runs Windows today and macOS next.
+#
+# [string]::IsNullOrEmpty and NOT IsNullOrWhiteSpace: the shell's `[ -n ... ]` accepts a
+# password that is a single space, so refusing one here would be a fresh divergence in the
+# other direction. The two halves are run against the same inputs -- including that space
+# -- by backend/tests/test_push_camera_twins.py, which lifts these lines out and executes
+# them under pwsh beside the shell ones under bash.
+#
+# A function rather than three inline `if`s precisely so it CAN be lifted out and run:
+# reading this file is what let the divergence stand for as long as it did.
+function RequireCredential($value, $what) {
+  if ([string]::IsNullOrEmpty($value)) {
+    Bad "Empty $what."
+    exit 1
+  }
+}
+
+$camPass = Plain $camPassSecure
+$pubPass = Plain $pubPassSecure
+RequireCredential $camPass "camera password"
+RequireCredential $pubUser "ingest user"
+RequireCredential $pubPass "ingest password"
+
 # THE important line. `/ ? #` end the authority of a URL and the password sits inside the
 # authority, so an unencoded one of those makes the address unparseable -- measured: the
 # port of rtsp://admin:Mill/North@10.0.0.5:554/live comes out as the text `Mill` -- and the
 # stream then fails in a way that looks exactly like a wrong password. `@` and `:` do parse
 # correctly (userinfo splits at the last `@`, user from password at the first `:`), and
 # EscapeDataString encodes them anyway so there is one rule here and not three.
-$camPassEnc = [System.Uri]::EscapeDataString((Plain $camPassSecure))
+$camPassEnc = [System.Uri]::EscapeDataString($camPass)
 $pubUserEnc = [System.Uri]::EscapeDataString($pubUser)
-$pubPassEnc = [System.Uri]::EscapeDataString((Plain $pubPassSecure))
+$pubPassEnc = [System.Uri]::EscapeDataString($pubPass)
 
 # ffprobe echoes the URL it was given -- credentials and all -- back into its OWN error
 # text. Verified in ops/push-camera.sh against the real line: a failed probe printed
@@ -389,17 +419,57 @@ Say "encoded camera password in it. Do not paste this window into a chat or a ti
 Say "without deleting that line."
 $vcodec = if ($Reencode) { @("-c:v","libx264","-preset","veryfast","-tune","zerolatency","-b:v","1500k") }
           else { @("-c:v","copy") }
+# ffmpeg's non-zero exit IS the signal here: it is the whole reason the "relay stopped
+# (exit N) -- retrying in 5s" path below exists. So, exactly as in ProbePath, the loop has
+# to be able to READ that exit rather than be thrown past it. PowerShell 7.3 and later can
+# turn a native command's non-zero exit into a TERMINATING error while
+# $ErrorActionPreference is "Stop" ($PSNativeCommandUseErrorActionPreference), and here
+# that would turn the auto-restart feature into a crash on the first dropped connection --
+# which is the failure the retry was written for.
+#
+# Measured on the build host (pwsh 7.4.6): the preference defaults to False, so this is a
+# hardening and not a rescue -- the claim that the loop is dead on arrival on modern
+# PowerShell would be false. But the preference is settable by a profile or a runner, and
+# with it on the unguarded loop dies at attempt 1 rather than retrying. Both halves of that
+# are executed in backend/tests/test_push_camera_twins.py.
+#
+# Assigning the preference INSIDE the function scopes it to the function, so nothing else
+# in this script relaxes -- the same shape, and for the same reason, as ProbePath. Setting
+# it at script scope would also cover the Restart-Service in section 2, whose failure is
+# caught deliberately.
+#
+# That SCOPING is the only thing these two functions share. What each does with its native
+# command's OUTPUT is deliberately opposite, and a review caught this file getting it
+# wrong: ProbePath assigns `& ffprobe ... 2>&1` to $script:probe because the sweep reads
+# that text back, so only $LASTEXITCODE leaves the function. RunRelay must NOT capture --
+# ffmpeg's moving `frame=` counter is the operator's one live signal -- but a bare
+# `& ffmpeg` leaves ffmpeg's stdout on the function's output stream, and `return
+# $LASTEXITCODE` then returns BOTH. Measured here with a stub writing one stdout line:
+# $rc came back System.Object[], Count 2, and "relay stopped (exit $rc)" rendered as
+# "relay stopped (exit STDOUT-LINE-FROM-FFMPEG 1)" -- the retry message the operator reads
+# turned into garbage, and the stdout line was swallowed into $rc instead of reaching the
+# terminal. `| Out-Host` sends that output to the host rather than down the pipeline:
+# $LASTEXITCODE is still set, the function returns one Int32, and the operator sees the
+# line. -f flv writes nothing to stdout in practice, so this was latent, not live.
+function RunRelay($rtspUrl, $vcodecArgs, $rtmpUrl) {
+  $ErrorActionPreference = "Continue"
+  # -rtsp_transport tcp: UDP drops packets over Wi-Fi and smears the picture in a way that
+  # reads as a detector fault. -an: nothing here uses audio, and several camera audio
+  # codecs cannot go into FLV at all, which makes ffmpeg fail for reasons unrelated to video.
+  # Not piped through Mask -- see the note above section 7's loop. $rtspUrl is whatever the
+  # probe settled on, which may be a swept path rather than -StreamPath as given.
+  # | Out-Host is load-bearing, not tidying: without it ffmpeg's stdout is returned
+  # alongside $LASTEXITCODE. See the note above this function.
+  & ffmpeg -hide_banner -loglevel warning -stats -rtsp_transport tcp -i $rtspUrl -an @vcodecArgs -f flv $rtmpUrl | Out-Host
+  return $LASTEXITCODE
+}
+
 $attempt = 0
 while ($true) {
   $attempt++
   Write-Host ""
   Say "relay attempt $attempt — $(Get-Date -Format 'HH:mm:ss')"
-  # -rtsp_transport tcp: UDP drops packets over Wi-Fi and smears the picture in a way that
-  # reads as a detector fault. -an: nothing here uses audio, and several camera audio
-  # codecs cannot go into FLV at all, which makes ffmpeg fail for reasons unrelated to video.
-  # Not piped through Mask -- see the note above section 7's loop. $rtsp is whatever the
-  # probe settled on, which may be a swept path rather than -StreamPath as given.
-  & ffmpeg -hide_banner -loglevel warning -stats -rtsp_transport tcp -i $rtsp -an @vcodec -f flv $rtmp
-  Bad "relay stopped (exit $LASTEXITCODE) — retrying in 5s"
+  $rc = RunRelay $rtsp $vcodec $rtmp
+  Bad "relay stopped (exit $rc) — retrying in 5s"
   Start-Sleep -Seconds 5
 }
