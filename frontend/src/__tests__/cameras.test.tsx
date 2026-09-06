@@ -199,6 +199,134 @@ describe('the cameras screen', () => {
     expect(await screen.findByLabelText('Name it the way the yard calls it')).toBeInTheDocument()
   })
 
+  /**
+   * SAC-82 — the push route, offered on the form rather than hidden in the database.
+   *
+   * The product owner's sentence was *"i just want that if i add a camera and put the rtsp
+   * link and add means it should show the live camera like the mobile cam shown"*, and for a
+   * camera on a mill LAN the form could not do it: the server pulls, and no address on that
+   * cable is reachable from Azure. The route that works has been running on the pilot VM the
+   * whole time and the only way to use it was to write a row into the database by hand.
+   *
+   * These four tests are the difference between offering it and describing it: the choice
+   * exists, choosing it sends NO address to a DIFFERENT endpoint, the answer's publish target
+   * reaches the screen, and a path the shipped ingest config does not already render says
+   * what has to be run before publishing to it will be accepted at all — that last one is the
+   * only warning an operator gets before a refused publish whose only symptom is at the
+   * camera end. The pull case beside them is what stops a fix here becoming a regression
+   * there — a camera that genuinely is routable must still be probed and stored exactly as
+   * before.
+   */
+  const relayed = {
+    camera: { ...camera({ id: 12, name: 'Mill gate' }), stream_url: 'rtsp://mediamtx:8554/phone/live' },
+    relay: {
+      path: 'phone/live',
+      publish_url: 'rtmp://sackcount.example:1935/phone/live',
+      publish_user_setting: 'MTX_PUBLISH_USER',
+      publish_pass_setting: 'MTX_PUBLISH_PASS',
+      config_command: './ops/make-ingest-config.sh',
+      ready: true,
+    },
+  }
+
+  it('offers sending the video to the server as a choice on the form', async () => {
+    api = fakeApi({
+      '/api/areas': [area()],
+      '/api/cameras': [camera()],
+      '/api/sessions': sessionsRoute([]),
+    })
+    mount(<Cameras />)
+    await userEvent.click(await screen.findByRole('button', { name: '+ Add a camera' }))
+    const choice = await screen.findByLabelText('How the video gets here')
+    // In the operator's words: nothing here names a protocol, a container or a port.
+    const options = [...choice.querySelectorAll('option')].map((o) => o.textContent ?? '')
+    expect(options.some((text) => /cannot be reached from the internet/i.test(text))).toBe(true)
+    // And pulling stays the default, because that is what every existing camera is.
+    expect(choice).toHaveValue('PULL')
+    expect(screen.getByLabelText('Camera address')).toBeInTheDocument()
+  })
+
+  it('sends no address at all when the camera is the one publishing', async () => {
+    api = fakeApi({
+      '/api/areas': [area(), area({ id: 2, name: 'Rear yard' })],
+      '/api/cameras': [camera()],
+      '/api/sessions': sessionsRoute([]),
+      'POST /api/cameras/relay': relayed,
+    })
+    mount(<Cameras />)
+    await userEvent.click(await screen.findByRole('button', { name: '+ Add a camera' }))
+    await userEvent.selectOptions(screen.getByLabelText('Which loading point'), '2')
+    await userEvent.selectOptions(screen.getByLabelText('How the video gets here'), 'RELAY')
+    // There is nothing to type, and the form must not ask for it: an address that works
+    // from here is exactly what this operator does not have.
+    expect(screen.queryByLabelText('Camera address')).not.toBeInTheDocument()
+    await userEvent.click(screen.getByRole('button', { name: 'Add camera' }))
+    await waitFor(() =>
+      expect(api.bodyOf('POST /api/cameras/relay')).toMatchObject({ area_id: 2, counts_sacks: true }),
+    )
+    // The pull endpoint was not called: a relayed camera must not be probed, because
+    // nothing has published to it yet by definition.
+    expect(api.calls.some((call) => call.path === '/api/cameras' && call.method === 'POST')).toBe(
+      false,
+    )
+    expect(api.bodyOf('POST /api/cameras/relay')).not.toHaveProperty('stream_url')
+  })
+
+  it('shows where to publish, and names the setting the password is read from', async () => {
+    api = fakeApi({
+      '/api/areas': [area()],
+      '/api/cameras': [camera()],
+      '/api/sessions': sessionsRoute([]),
+      'POST /api/cameras/relay': relayed,
+    })
+    mount(<Cameras />)
+    await userEvent.click(await screen.findByRole('button', { name: '+ Add a camera' }))
+    await userEvent.selectOptions(screen.getByLabelText('How the video gets here'), 'RELAY')
+    await userEvent.click(screen.getByRole('button', { name: 'Add camera' }))
+    // The generated address, in a field the operator can copy out of.
+    expect(await screen.findByLabelText('Publish this camera to')).toHaveValue(
+      'rtmp://sackcount.example:1935/phone/live',
+    )
+    // The NAME of the setting, never the secret itself: this screen has no login in front
+    // of it, so a password on it is a password in every screenshot of it.
+    expect(screen.getByText(/MTX_PUBLISH_PASS/)).toBeInTheDocument()
+    // And nothing in THIS DIALOG makes the operator learn the internals — `mediamtx` is how
+    // it is built. Scoped to the dialog and not to `document.body`, which is what it used to
+    // be: `CameraDetail` renders `camera.stream_url` in its Address row, so a relayed
+    // camera's own page does show `rtsp://mediamtx:8554/…` and always has. The body-wide
+    // version passed only because this fake camera list has no relayed row in it — an
+    // assertion broader than the product's guarantee, which review caught before a truthful
+    // list turned it red for the wrong reason.
+    const dialog = screen.getByRole('dialog', { name: "Send Mill gate's video here" })
+    expect(dialog.textContent).not.toMatch(/mediamtx/i)
+  })
+
+  it('says what has to be run first when the path is not configured yet', async () => {
+    api = fakeApi({
+      '/api/areas': [area()],
+      '/api/cameras': [camera()],
+      '/api/sessions': sessionsRoute([]),
+      'POST /api/cameras/relay': {
+        ...relayed,
+        relay: {
+          ...relayed.relay,
+          path: 'cam2/live',
+          publish_url: 'rtmp://sackcount.example:1935/cam2/live',
+          config_command: 'add cam2/live to MTX_INGEST_PATHS in .env, then run ./ops/make-ingest-config.sh',
+          ready: false,
+        },
+      },
+    })
+    mount(<Cameras />)
+    await userEvent.click(await screen.findByRole('button', { name: '+ Add a camera' }))
+    await userEvent.selectOptions(screen.getByLabelText('How the video gets here'), 'RELAY')
+    await userEvent.click(screen.getByRole('button', { name: 'Add camera' }))
+    // A path the ingest server has not been told about is refused as unconfigured and the
+    // only symptom is at the camera end, so this sentence is the whole difference between a
+    // setup that works and one that fails with nothing explaining it.
+    expect(await screen.findByText(/MTX_INGEST_PATHS/)).toBeInTheDocument()
+  })
+
   /** Both cases assert the row that was WRITTEN, because that stored flag is what makes a
    *  camera part of the cross-check — and the screen it lands on renders from the response. */
   it('makes the first camera at a loading point count the sacks there', async () => {

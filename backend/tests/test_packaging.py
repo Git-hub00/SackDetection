@@ -1924,12 +1924,12 @@ class TestTheDocumentAndTheScriptDoNotDrift:
     def test_every_relative_link_in_the_bundle_resolves_or_is_a_documented_casualty(
         self, bundle: Path
     ) -> None:
-        """`docs/` ships entire because of this: a subset saves 670 KiB and produces a manual
+        """`docs/` ships entire because of this: a subset saves 702 KiB and produces a manual
         full of dead links. The exact casualty set is in `docs/PACKAGING.md` §1 and is
         asserted here, so dropping a doc from the bundle fails a test instead of reaching a
         customer.
 
-        670 KiB is the 16 tracked files under `docs/`, and it is **0.32% of the 204.1 MB
+        702 KiB is the 16 tracked files under `docs/`, and it is **0.34% of the 204.2 MB
         default bundle** — the only denominator this tree actually measures.
 
         Two corrections live in this paragraph, both found by review rather than by me.

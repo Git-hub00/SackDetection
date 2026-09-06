@@ -630,17 +630,20 @@ anything: it waits up to 8 s for a picture and, if none comes, dials the address
 to work out why. The box counts the seconds and states the worst case, so **a long wait is
 not a hang.** Roughly ten seconds. Wait for it.
 
-**The refusal says which of three things happened**, and they need three different actions:
+**The refusal says which of four things happened**, and they need four different actions:
 
 | What you read | What it means | What to do |
 | --- | --- | --- |
+| *that address is on a private network and did not answer* | SAC-82. The same as the row below, plus one thing the address itself told us: it is in `10.x.x.x`, `172.16-31.x.x`, `192.168.x.x` or `169.254.x.x`, so it names a device on **your** network rather than one this server can name. The probe still ran and still failed — the address is not refused for its shape, and on a stack sitting on the camera's own LAN it is opened and the camera is added | **§0b.** Send the camera's video to the server: choose *this camera cannot be reached from the internet* in the add-camera dialog and publish to the address it gives back. Nothing about the camera's own settings is wrong |
 | *this server cannot reach that address at all* | no reply of any kind came back. The address is almost certainly correct and simply not reachable from where the stack is standing | **§0.** Either run the stack on the camera's network, or push the stream to it — §0b. Nothing about the camera needs changing |
 | *refused the connection* | the host IS there and nothing is serving on that port | check the camera's RTSP port, and that RTSP is switched on in the camera |
 | *something IS listening there* | the address and port are right and what came back was not a readable stream | check the username, password and the stream path after the host |
 
-The first of those is what a mill LAN produces, and before this it read the same as a
+The first two are what a mill LAN produces, and before this they read the same as a
 mistyped password — which sent the first person who tried it to check a password that was
-never wrong.
+never wrong. The first is the second narrowed: same finding, but the address said which
+network it is on, so the dialog can offer the route that works instead of leaving it to
+this table.
 
 **The one field that will catch you: `counts_sacks` defaults to `false`.** A camera saved
 without it streams a picture, appears healthy, shows a live tile — and contributes

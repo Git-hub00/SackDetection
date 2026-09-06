@@ -233,6 +233,48 @@ class CameraOut(Model):
     detect_model: str | None = None
 
 
+class RelayCameraIn(Model):
+    """SAC-82. Add a camera this server cannot reach, so it publishes to us instead.
+
+    No `stream_url`, deliberately: the whole point is that the operator has no address
+    that works from here, and asking them for an internal one is how the pilot's camera
+    row came to be written by hand. The address is generated
+    (`app.services.relay.next_ingest_path`) and the publish target is returned.
+    """
+
+    name: Annotated[str, Field(min_length=1, max_length=120)]
+    area_id: int
+    is_primary: bool = False
+    counts_sacks: bool = False
+
+
+class RelayTargetOut(Model):
+    """Where to send this camera's video, and what has to be true before it arrives."""
+
+    #: `app/stream` — the ingest path this camera owns and no other camera may share.
+    path: str
+    #: The RTMP address the camera (or `ops/push-camera.*`) publishes to. Carries no
+    #: credential: this response reaches a browser on a stack with no login of its own
+    #: (R-06), which is the same reason `CameraOut.stream_url` is redacted.
+    publish_url: str
+    #: The `.env` keys holding this path's publish user and password — the NAMES, so an
+    #: operator is told where to read them without the secret travelling.
+    publish_user_setting: str
+    publish_pass_setting: str
+    #: What has to be run before the ingest server knows this path exists.
+    config_command: str
+    #: True when this is the path an untouched `.env` already renders, so nothing has to
+    #: be regenerated or restarted before this camera can publish.
+    ready: bool
+
+
+class RelayCameraOut(Model):
+    """The stored camera, and the target it is waiting on."""
+
+    camera: CameraOut
+    relay: RelayTargetOut
+
+
 # ── Sessions ───────────────────────────────────────────────────────────────
 
 

@@ -1593,7 +1593,9 @@ class TestTheCardAndTheTracerDoNotSayTheSameWords:
         #                           reason. The old bed explainer and its five tracing-state
         #                           notes went when the screen became line-only.
         #   LoadDialogs.tsx     2   what starting and finishing a load will do
-        #   SetupDialogs.tsx    1   naming a camera
+        #   SetupDialogs.tsx    4   naming a camera, the two ways the video can get here,
+        #                           and what to expect after pressing Add for the second of
+        #                           them — see the dated note below
         #   Caveats.tsx         1   sacks already on the truck when the load started
         #   TodayHere.tsx       1   no earlier days to compare with
         #
@@ -1609,7 +1611,21 @@ class TestTheCardAndTheTracerDoNotSayTheSameWords:
         # then put ONE back as a `title` on the disabled Start button: the page no longer says
         # in words why a load cannot be started on a camera that is not sending, and a greyed
         # button with no reason anywhere was what the removal left. Hence 14, not 13.
-        assert len(cards) == 14, f"{len(cards)} prose runs, expected 14 — did one move or arrive?"
+        #
+        # **2026-09-06: 14 -> 17, SAC-82.** Three runs ARRIVED, none moved and none was
+        # dropped; `SetupDialogs.tsx` went 1 -> 4 and every other file is unchanged. The
+        # add-camera form now asks how the video gets here, so its two options are prose the
+        # operator reads and a third sentence explains the one that has no address field:
+        #
+        #   "This server opens the camera (it has an address reachable from here)"
+        #   "This camera cannot be reached from the internet — send its video to the server"
+        #   "There is nothing to type. Press Add camera and you will be given the address to
+        #    send this camera's video to, and where to read the password from."
+        #
+        # All three are `TRANSPORT_WORDS`/the RELAY note in `SetupDialogs.tsx`, which the
+        # camera page renders through its own add-camera dialog. This gate is about the two
+        # surfaces not saying the SAME words, and it goes on doing that at the higher number.
+        assert len(cards) == 17, f"{len(cards)} prose runs, expected 17 — did one move or arrive?"
         assert len(tracer) == 16, (
             f"{len(tracer)} tracer sentences, expected 16. A new one is fine; update this number "
             "so the change is deliberate"

@@ -21,9 +21,10 @@ from pathlib import Path
 from typing import Protocol
 
 import structlog
-from fastapi import APIRouter, HTTPException, Query, Response
+from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse
 from sqlalchemy import func, select, text, update
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
 from app.api.deps import (
@@ -58,11 +59,21 @@ from app.schemas.api import (
     HealthOut,
     ModelVersionOut,
     RecordingIn,
+    RelayCameraIn,
+    RelayCameraOut,
+    RelayTargetOut,
     StorageOut,
 )
 from app.services.alerts import CATALOGUE
 from app.services.events import OPEN_SESSION_STATUSES
 from app.services.recovery import WAITING_KEY, WORKER_FAULT_KEY
+from app.services.relay import (
+    DEFAULT_INGEST_PATH,
+    ingest_path_of,
+    next_ingest_path,
+    private_address_advice,
+    publish_target,
+)
 from app.services.retention import storage_verdict
 from app.vision.calibration_store import (
     BED_COVERS_WATCHED_AREA_RATIO,
@@ -519,27 +530,168 @@ def create_camera(
     )
     db.add(row)
     if body.is_primary:
-        db.flush()
-        # RETURNING, so the demotion is knowable rather than merely done (SAC-88). Still
-        # one statement inside the same transaction: an interleaved reader must never see
-        # two primaries for a bay, because both would commit and double every sack.
-        _announce_demotions(
-            db,
-            area_id=body.area_id,
-            promoted=row,
-            demoted_ids=list(
-                db.execute(
-                    update(Camera)
-                    .where(Camera.area_id == body.area_id, Camera.id != row.id)
-                    .where(Camera.is_primary.is_(True))
-                    .values(is_primary=False)
-                    .returning(Camera.id)
-                ).scalars()
-            ),
-        )
+        _promote_over_siblings(db, area_id=body.area_id, promoted=row)
     db.commit()
     db.refresh(row)
     return _one_camera_out(row, settings, db)
+
+
+def _promote_over_siblings(db: Session, *, area_id: int, promoted: Camera) -> None:
+    """Make `promoted` the only primary in its area, announcing whoever it displaced.
+
+    Lifted out of `create_camera` when `add_relayed_camera` needed the same thing, rather
+    than copied into it. Two copies of a rule whose failure mode is *two primaries commit
+    and every sack doubles* is not a rule, and a second camera added by the other route is
+    exactly where the copies would first disagree.
+
+    RETURNING, so the demotion is knowable rather than merely done (SAC-88). Still one
+    statement inside the same transaction: an interleaved reader must never see two
+    primaries for a bay, because both would commit and double every sack.
+    """
+    db.flush()
+    _announce_demotions(
+        db,
+        area_id=area_id,
+        promoted=promoted,
+        demoted_ids=list(
+            db.execute(
+                update(Camera)
+                .where(Camera.area_id == area_id, Camera.id != promoted.id)
+                .where(Camera.is_primary.is_(True))
+                .values(is_primary=False)
+                .returning(Camera.id)
+            ).scalars()
+        ),
+    )
+
+
+#: The advisory-lock key that serialises ingest-path allocation. Arbitrary and constant —
+#: what matters is that every allocator takes the same one. Postgres advisory locks share a
+#: single 64-bit space per database, so this number is written down here rather than
+#: computed, and anything else in this codebase that needs one must not reuse it.
+_INGEST_PATH_LOCK_KEY = 8282
+
+
+@router.post("/cameras/relay", response_model=RelayCameraOut, status_code=201)
+def add_relayed_camera(
+    body: RelayCameraIn,
+    request: Request,
+    db: Session = DbSession,
+    settings: Settings = AppSettings,
+) -> RelayCameraOut:
+    """SAC-82: add a camera this server cannot reach, and tell the operator where to send it.
+
+    `POST /api/cameras` is a PULL: it stores an address and a worker opens it, which needs a
+    route from here to the camera. A mill camera is on the mill's LAN and this stack is in
+    Azure, so for the deployment this product was built for that route does not exist —
+    `192.168.x.x` means "on the network of whoever is asking". The push route has been
+    running on the pilot VM the whole time (`ops/mediamtx.yml`, RTMP on 1935,
+    `ops/push-camera.*` to drive it) and nothing in the product offered it: the pilot's own
+    relayed camera row was written by hand, straight into the database.
+
+    Three things separate this from `create_camera`, and each is the absence of something:
+
+    * **No address is asked for.** The operator does not have one that works from here; the
+      path is allocated and the internal readback URL is derived from it.
+    * **No probe.** Nothing has published yet by definition, so opening the stream now would
+      fail — and would fail with `not_decodable`, the sentence that sent the owner looking
+      at a camera that was fine. A relayed camera is created UNPUBLISHED, on purpose.
+    * **It is marked as waiting, immediately.** Otherwise the first thing the operator sees
+      after adding it is `Camera Offline — Sack Count May Be Incomplete`, which is SAC-48's
+      exact complaint: "nothing has published to this path yet" and "the relay stopped" have
+      different fixes and must not share a sentence. The worker maintains this flag from
+      then on; this write is what covers the interval before any worker exists.
+
+    **One path per camera, enforced here and not only in `.env`.** Two publishers on one
+    path is a wrong count that nothing in the stack reports: MediaMTX accepts the second
+    stream, the worker reads whichever frames arrive, and both cameras look healthy.
+    `ops/make-ingest-config.sh` refuses a repeated path in the config; this refuses one in
+    the database, by never allocating a path another row already holds — including the
+    pilot's hand-written `phone/live`, which is read off its stored URL rather than a
+    column so that nothing had to be backfilled for it to count. That holds for two
+    SIMULTANEOUS adds only because of the advisory lock immediately below; the allocation
+    is a read followed by an insert, and without serialising it both readers see the same
+    free path. Measured, and the numbers are in that comment.
+    """
+    if db.get(LoadingArea, body.area_id) is None:
+        raise HTTPException(status_code=422, detail="area_id does not exist")
+    # **The allocation is serialised, and without this the rule above is not enforced.**
+    # `next_ingest_path` reads which paths are taken and the row claiming one is written
+    # after; under READ COMMITTED two overlapping requests both read the set as it was
+    # before either inserted, neither sees the other's uncommitted row, and both are handed
+    # `phone/live`. Measured on this route with the lock removed — two threads released
+    # together by a barrier, no injected delay, the table emptied between rounds — **11 of
+    # 12 rounds collided**, both requests 201, both rows storing the same URL. That is the
+    # two-publishers-on-one-path wrong count this route exists to prevent, arrived at
+    # through this route.
+    #
+    # A transaction-scoped advisory lock rather than a unique index on `stream_url`: the
+    # column is not unique on main and making it so is a migration that would refuse rows
+    # this ticket has no business refusing (two pulled cameras may legitimately share an
+    # address — a second view of one bay). `pg_advisory_xact_lock` releases at COMMIT or
+    # ROLLBACK with nothing to unwind, and it is held across the read and the insert, which
+    # is the whole window. The key is arbitrary and constant: one allocator, one lock.
+    db.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": _INGEST_PATH_LOCK_KEY})
+    taken = [ingest_path_of(url) for url in db.execute(select(Camera.stream_url)).scalars().all()]
+    target = publish_target(
+        next_ingest_path(taken),
+        # The address the browser reached this API on. The operator is talking to this
+        # server right now, so the name that got them here is the name that gets video
+        # here — and it is the only answer this code can give without guessing at a
+        # deployment's public DNS. `request.url.hostname` and not the Host header raw:
+        # the port is this stack's HTTP port and the RTMP one is 1935.
+        host=request.url.hostname or "",
+    )
+    row = Camera(
+        name=body.name,
+        area_id=body.area_id,
+        stream_url=target.stream_url,
+        # An ordinary RTSP row. What differs about a relayed camera is which way the video
+        # travels, not what the source is, so no new kind: every screen, worker and probe
+        # path already handles this row exactly as it handles the pilot's.
+        kind="RTSP",
+        counts_sacks=body.counts_sacks,
+        is_primary=body.is_primary,
+        # OFFLINE and not UNREACHABLE, which is the same distinction the worker draws
+        # (`camera_worker._report_waiting`): nothing is being counted, and that is true —
+        # but UNREACHABLE is a claim about the network that would send somebody to check a
+        # switch that is fine.
+        status="OFFLINE",
+        probe={},
+        below_floor=False,
+    )
+    db.add(row)
+    db.flush()
+    db.execute(
+        insert(SystemState)
+        .values(key=WAITING_KEY.format(camera_id=row.id), value={"waiting": True})
+        .on_conflict_do_update(index_elements=[SystemState.key], set_={"value": {"waiting": True}})
+    )
+    if body.is_primary:
+        _promote_over_siblings(db, area_id=body.area_id, promoted=row)
+    db.commit()
+    db.refresh(row)
+    log.info(
+        "relayed_camera_added",
+        camera_id=int(row.id),
+        area_id=body.area_id,
+        ingest_path=target.path,
+    )
+    return RelayCameraOut(
+        camera=_one_camera_out(row, settings, db),
+        relay=RelayTargetOut(
+            path=target.path,
+            publish_url=target.publish_url,
+            publish_user_setting=target.publish_user_setting,
+            publish_pass_setting=target.publish_pass_setting,
+            config_command=target.config_command,
+            # The first path is the one an untouched `.env` already renders, so it needs
+            # no regeneration and no restart. Any later one does, and saying so is the
+            # difference between a camera that works when the operator presses publish and
+            # one that is refused as an unconfigured path with nothing explaining why.
+            ready=target.path == DEFAULT_INGEST_PATH,
+        ),
+    )
 
 
 @router.put("/cameras/{camera_id}", response_model=CameraOut)
@@ -940,7 +1092,7 @@ def _resolve_or_422(kind: str, address: str) -> Resolution:
     reasons and say so in the same words. Three copies of this would drift, and the one
     that drifted would be the one an operator meets while a phone is switched off.
     """
-    from app.vision.sources import AddressError, resolve_source
+    from app.vision.sources import AddressError, resolve_source, well_formed
     from app.vision.urlsafe import MARKER, looks_redacted
 
     # SAC-96, and the loop this closes was opened by SAC-96's own fix. The camera page now
@@ -979,6 +1131,67 @@ def _resolve_or_422(kind: str, address: str) -> Resolution:
             status_code=422, detail=unusable_address_detail(kind, address, exc)
         ) from exc
     if not resolution.ok:
+        # SAC-82. AFTER the probe, and conditional on it having failed — which is a
+        # deliberate departure from the ticket's own wording, taken in review and recorded
+        # here because the code is where it will next be questioned.
+        #
+        # The ticket asked for this refusal BEFORE `resolve_source`, on the reasoning that
+        # an address in 10/8, 172.16/12, 192.168/16 or 169.254/16 names a host on the
+        # network of whoever is asking and so cannot answer from a data centre. That is
+        # true of the deployed Azure stack and false of the deployment this product
+        # documents FIRST: `docs/LOCAL-SETUP.md` §9a is a stack running on the mill's own
+        # LAN, where `192.168.x.x` is exactly what the operator has and pulling it works.
+        # An unconditional refusal cannot tell those apart, because the difference is not
+        # in the string — it is in where this process is standing. Shipped unconditionally
+        # it refused every camera on the primary supported setup, and made
+        # `docs/LOCAL-SETUP.md` ("on a local stack the refusal … should not appear") false
+        # on the day it merged.
+        #
+        # So the probe decides. A private address this server CAN open is created exactly
+        # as it always was; a private address that did not answer gets this sentence and
+        # `relay: True` instead of the generic one, because for that operator the push
+        # route is the answer and nothing else on this screen was going to say so. Nothing
+        # is dialled here that was not dialled before this branch existed — the address had
+        # already been probed by the line above — so the eight seconds are NOT saved for a
+        # private address any more. What is bought is the right sentence, not the wait.
+        #
+        # SAC-81 classifies what a probe found; this narrows one of its findings using
+        # something the string knows. A hostname that resolves to a LAN address is still
+        # invisible here and still lands on SAC-81's generic sentence.
+        #
+        # **`well_formed`, and that gate is not decoration.** "This server cannot reach it"
+        # is a claim about a working address, so it must not displace a sentence about an
+        # address that is not one yet. Live, and a test before this line existed:
+        # `rtsp://admin:pw@10.0.0.5:abc/ch1` fails the probe with an unusable port — the
+        # fault is the port, and naming the network would hide the one thing to change.
+        unreachable = private_address_advice(address) if well_formed(kind, address) else None
+        if unreachable is not None:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    # Deliberately NOT "this server cannot reach that address at all",
+                    # which is `sources.RTSP_FIXES[UNREACHABLE]`'s sentence and is quoted
+                    # as such by `ops/first-camera.md` and `docs/LOCAL-SETUP.md`. Two
+                    # near-identical headlines for two different findings is how a doc that
+                    # names one of them stops being checkable.
+                    "error": "that address is on a private network and did not answer",
+                    # The address is named, REDACTED. An operator with four cameras has to
+                    # see which one was refused (that is what
+                    # `TestNoCredentialReachesAnHttpResponse` pins), and an RTSP URL
+                    # routinely carries `user:pass@` on a stack with no login of its own —
+                    # so host, port and path survive and the credential does not, exactly
+                    # as every other refusal on this route does it.
+                    "detail": f"{redacted(address.strip())} — {unreachable}",
+                    # The real attempts, because there were real attempts. This body used
+                    # to carry `[]` on the reasoning that nothing had been dialled; now
+                    # something has, and an empty list would be a false record of it.
+                    "attempts": [attempt.as_dict() for attempt in resolution.attempts],
+                    "probe": resolution.probe,
+                    # The route that does work. `relay` is the flag a client keys on to
+                    # offer it; the sentence above is what a human reads.
+                    "relay": True,
+                },
+            )
         raise HTTPException(
             status_code=422,
             detail={

@@ -8,7 +8,7 @@
  */
 
 import { useState } from 'react'
-import type { Area, Camera, CameraKind } from '../api/client'
+import type { Area, Camera, CameraKind, RelayTarget } from '../api/client'
 import { useNow } from '../hooks/useNow'
 import { KIND_CANDIDATES, KIND_WORDS } from '../yard'
 import { Btn, Field, Modal, Note } from './ui'
@@ -30,6 +30,37 @@ export interface CameraDraft {
    * path was unreachable from the browser while the screen advertised it.
    */
   kind: CameraKind
+  /**
+   * SAC-82. WHICH WAY THE VIDEO TRAVELS, which is a different question from what the
+   * source is (`kind`) and had no answer on this screen at all.
+   *
+   * `PULL` is what this form has always done: store an address and let a worker open it.
+   * That needs a route from the server to the camera, and for the deployment this product
+   * was built for there is not one — the stack is in Azure and the camera is on the mill's
+   * cable, so `192.168.x.x` names a host on the operator's network and nothing from here.
+   * Measured against the owner's own camera: eight seconds, then a failure about the video
+   * of a camera that was serving a perfect picture.
+   *
+   * `RELAY` is the route that does work and has been running on the pilot VM the whole
+   * time. It was reachable only by writing a row into the database by hand, which is what
+   * the pilot's own camera is. A first-class choice here is the whole ticket.
+   */
+  transport: CameraTransport
+}
+
+export type CameraTransport = 'PULL' | 'RELAY'
+
+/**
+ * The choice in the operator's words, not ours.
+ *
+ * Neither option names a protocol, a container or a port. The question a person setting up
+ * a mill can actually answer is whether this server can reach the camera, and the ticket
+ * asks for it in those words: *"this camera cannot be reached from the internet; send its
+ * video to the server instead"*.
+ */
+export const TRANSPORT_WORDS: Record<CameraTransport, string> = {
+  PULL: 'This server opens the camera (it has an address reachable from here)',
+  RELAY: 'This camera cannot be reached from the internet — send its video to the server',
 }
 
 /**
@@ -189,6 +220,9 @@ export function AddCameraDialog({
     // CCTV is what nearly every camera at a mill is, and it is what the prefilled address
     // above is an example of, so it stays the default.
     kind: 'RTSP',
+    // PULL stays the default: it is what every existing camera is, and changing the
+    // default would change what pressing Add does for an installation where pulling works.
+    transport: 'PULL',
   })
   const [addingPoint, setAddingPoint] = useState(false)
 
@@ -264,6 +298,33 @@ export function AddCameraDialog({
           ))}
         </select>
       </Field>
+      <Field label="How the video gets here" htmlFor="cTransport" className="mt3">
+        <select
+          className="select"
+          id="cTransport"
+          value={draft.transport}
+          onChange={(e) =>
+            setDraft({ ...draft, transport: e.target.value as CameraTransport })
+          }
+        >
+          {(Object.keys(TRANSPORT_WORDS) as CameraTransport[]).map((transport) => (
+            <option key={transport} value={transport}>
+              {TRANSPORT_WORDS[transport]}
+            </option>
+          ))}
+        </select>
+      </Field>
+      {draft.transport === 'RELAY' ? (
+        /* No address field, deliberately. The operator has no address that works from
+           here — that is what they just said — and asking for one is how the pilot's
+           camera came to be a row written by hand. The address is generated on Add and
+           shown with the target to publish to. */
+        <p className="sub mt3">
+          There is nothing to type. Press <b>Add camera</b> and you will be given the
+          address to send this camera's video to, and where to read the password from.
+        </p>
+      ) : (
+      <>
       <Field label="What kind of camera" htmlFor="cKind" className="mt3">
         <select
           className="select"
@@ -303,10 +364,70 @@ export function AddCameraDialog({
           operator to work out, because the two are not interchangeable: a bare host:port
           is not an RTSP URL, and typing one under the wrong kind is refused. */}
       <p className="sub">{KIND_HELP[draft.kind]}</p>
+      </>
+      )}
       {/* Mounted only while the request is out, so its clock starts when the button was
-          pressed and stops existing when the answer arrives. */}
-      {busy && <WhileProbing address={draft.address} kind={draft.kind} />}
+          pressed and stops existing when the answer arrives. A relayed camera is not
+          probed at all — nothing has published to it yet by definition — so there is no
+          wait to describe and this must not claim one. */}
+      {busy && draft.transport === 'PULL' && (
+        <WhileProbing address={draft.address} kind={draft.kind} />
+      )}
       {error && <Note>{error}</Note>}
+    </Modal>
+  )
+}
+
+/**
+ * SAC-82. Where to send a relayed camera's video, shown once the camera exists.
+ *
+ * The ticket's second criterion, and the word "generates" in it is the point: the operator
+ * is given a path and an address, not told to invent one. Nothing here names `mediamtx`, a
+ * container or a compose service — those are how it is implemented, and an operator who has
+ * to learn them has been handed the same undocumented internals the pilot was.
+ *
+ * **The password is not here and cannot be.** What is shown is the NAME of the `.env` key
+ * that holds it. This screen has no login in front of it (R-06) and a secret on it is a
+ * secret in every screenshot of it, which is the rule SAC-96 established for the camera
+ * address and which applies to a publish credential for the same reason.
+ */
+export function PublishTargetDialog({
+  cameraName,
+  target,
+  onClose,
+}: {
+  cameraName: string
+  target: RelayTarget
+  onClose: () => void
+}) {
+  return (
+    <Modal
+      title={`Send ${cameraName}'s video here`}
+      onClose={onClose}
+      footer={<Btn variant="primary" onClick={onClose}>Done</Btn>}
+    >
+      <Field label="Publish this camera to" htmlFor="rTarget">
+        <input className="input" id="rTarget" readOnly value={target.publish_url} />
+      </Field>
+      <p className="sub">
+        Set the camera (or the relay script on a machine that can see it) to publish to that
+        address. Nothing is counted until something does — until then this camera shows{' '}
+        <b>waiting for the camera to start</b> rather than offline.
+      </p>
+      <p className="sub mt3">
+        The username and password for it are <b>{target.publish_user_setting}</b> and{' '}
+        <b>{target.publish_pass_setting}</b> in this installation's <b>.env</b> file. They
+        are not shown here on purpose.
+      </p>
+      {!target.ready && (
+        /* A path the ingest server has not been told about is refused as unconfigured, and
+           the only symptom is at the camera end. Saying so here is the difference between
+           a setup that works and one that fails with nothing explaining it. */
+        <Note>
+          One step first: {target.config_command}. Until that is done this address is
+          refused, and the camera will report a publishing failure with no other clue.
+        </Note>
+      )}
     </Modal>
   )
 }

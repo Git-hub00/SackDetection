@@ -1447,6 +1447,15 @@ seconds and states the worst case, so a long wait is not a hang. On a local stac
 refusal *this server cannot reach that address at all* should not appear — that message is
 the data-centre case from the top of this document.
 
+> **A private address is judged by the probe, not by its shape (SAC-82, 6 Sep 2026).** The
+> stack does not refuse `192.168.x.x` or `10.x.x.x` for being private; it opens it like any
+> other address, and the sentence above holds because on this deployment it opens. Only when
+> the probe has already failed does a private address get its own refusal —
+> *that address is on a private network and did not answer* — which names the range and
+> points at the push route. On a local stack that means the camera is off, the address is
+> wrong, or something is between you and it; **§9a.7** is the fallback, and it is still the
+> one most readers will never need.
+
 **Two things will then make it count zero with a perfect picture**, and they are the two
 biggest defects this product has had:
 

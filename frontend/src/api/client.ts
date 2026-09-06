@@ -561,6 +561,29 @@ export const FIELD_WORDS: Record<string, string> = {
   stream_url: 'Camera address',
 }
 
+/**
+ * SAC-82. Where a relayed camera's video has to be sent, as the server generated it.
+ *
+ * The credentials are NAMED and not carried: `publish_user_setting` is the key in `.env`
+ * that holds the publish user, not the user. A password on the wire to a browser is a
+ * password in a screenshot, and this stack has no login of its own (R-06).
+ */
+export interface RelayTarget {
+  /** `app/stream` — the ingest path this camera owns and no other camera may share. */
+  path: string
+  publish_url: string
+  publish_user_setting: string
+  publish_pass_setting: string
+  config_command: string
+  /** Whether the ingest server already knows this path, or has to be regenerated first. */
+  ready: boolean
+}
+
+export interface RelayedCamera {
+  camera: Camera
+  relay: RelayTarget
+}
+
 export function refusalMessage(detail: unknown): string | null {
   // The API's refusal messages are written for operators (the exact FS-802 upload strings,
   // for instance), so they are surfaced verbatim instead of being replaced by a generic
@@ -681,6 +704,25 @@ export const api = {
     kind?: CameraKind
     counts_sacks?: boolean
   }) => request<Camera>('/api/cameras', { method: 'POST', body: JSON.stringify(body) }),
+  /**
+   * SAC-82. Add a camera this server cannot reach, and get back where to send its video.
+   *
+   * No address is sent, because the operator does not have one that works from here — that
+   * is the whole reason this route exists. The server allocates an ingest path no other
+   * camera holds and answers with the RTMP address to publish to.
+   *
+   * Written BELOW `createCamera` on purpose. Inserted above it, the warning block that
+   * belongs to `createCamera` was left sitting on this function — two doc comments on the
+   * relay route and none on the one whose 422 the warning is about. Review caught it; the
+   * order is the fix.
+   */
+  createRelayCamera: (body: {
+    name: string
+    area_id: number
+    is_primary: boolean
+    counts_sacks: boolean
+  }) =>
+    request<RelayedCamera>('/api/cameras/relay', { method: 'POST', body: JSON.stringify(body) }),
   /**
    * Change one or more of a camera's settings.
    *

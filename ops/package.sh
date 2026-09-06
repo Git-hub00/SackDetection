@@ -11,7 +11,7 @@
 #
 # Somebody who has never seen this repository has to take ONE file to ONE machine,
 # follow ONE document, and end up with a stack they can paste an RTSP URL into. A
-# `git clone` is not that: it is ~554 MB across 9,185 files, and 346.1 MB of it —
+# `git clone` is not that: it is ~554 MB across 9,190 files, and 346.1 MB of it —
 # 8,826 files, 62% of the bytes — is `training/`, the model training pipeline. A
 # deployer never runs it. Nothing under `backend/app/` imports it; the detector the
 # stack loads is the `.onnx` file in `models/`, and `training/` is how that file was
