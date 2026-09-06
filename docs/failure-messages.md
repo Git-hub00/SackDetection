@@ -322,6 +322,59 @@ Marked unaudited rather than assumed good.
 in place destroys the evidence that justified the work, and a reader six months from now
 cannot tell an audit finding from a later edit.
 
+### 6 September 2026 — SAC-94: the alert ROW is reconciled too, not only the sentence
+
+The 23 August entry below says of a retry that recovers a lost sack: *"the API's sentence is
+reconciled against `count_events` at read time: an outstanding row whose sack is durably stored
+is a recovered one, whatever the bookkeeping says."* That closed the number an operator reads on
+the load. It did not touch **the row**, and
+the row is what `GET /api/alerts` serves: `AlertOut.message` and `AlertOut.extra` are the stored
+columns, so the FS-604 unreviewed set went on describing a stored sack as a lost one while the
+load's own page said the total was whole. One load, two answers, from two endpoints of one API.
+
+`EventCommitter._resolve_system_alert` is the writer that should have stamped it, and it is a
+best-effort second transaction after the count commits — a worker that dies between the two, or
+a database that accepts the count insert and refuses the alert UPDATE moments later, leaves
+`extra["resolved_at"]` absent for ever.
+
+So the answer the read path derives per request is now written back onto the row on restart,
+beside the FS-1101 counter rebuild and from the same event log, by the same join
+(`services/events.py::reconcile_count_write_alerts`, called from `recovery.recover_on_start`).
+Three properties are the point of it, and each has a test that fails without it:
+
+* **Only a sack proved durable is stamped.** Another truck's stored write, another crossing's,
+  and a row that carries no sack identity at all are all left outstanding. Clearing one of those
+  would drop a sack from a total with nothing on screen to say so.
+* **It cannot cost a counter rebuild.** The sweep runs in its own transaction after the rebuild
+  has committed, and a sweep that fails — the read refused, or the COMMIT of its own stamps
+  refused, which is the same flapping database this entry opens with — stamps nothing, reports
+  nothing and is logged rather than raised: the line is `count_write_alerts_unreconciled`. A
+  service does not fail to start over bookkeeping.
+* **It is idempotent.** A second start stamps nothing further and appends no second suffix.
+
+Read-time reconciliation stays: between a count landing and the next restart the row is still
+wrong, and the load's page must not be. `RecoveryReport.alerts_reconciled` carries the number of
+stamps that *committed* — it is assigned after the sweep's commit, never before — into
+`recovery_complete`, and into the `startup_recovery` line both the session manager and the
+catch-up worker log on start.
+
+**What this does NOT do**, and what is therefore retired here:
+
+> *"Not fixed here, and not by widening this sentence either — separating the two counts is
+> reconciliation work and belongs with SAC-94, which already owns the FS-604 row that this
+> channel and the queue can disagree about."* — 23 August 2026 (later), below.
+
+**RETIRED 6 September 2026.** SAC-94 shipped and separates nothing. It touches only whether a
+row still claims its sack is lost, never what kind of thing the row is about, so the entry
+below — the table, the measured identity, and the reasoning for the floor — describes the
+behaviour exactly as it still is. Only the sentence assigning that work to SAC-94 is withdrawn:
+the work is unowned again.
+
+Also unchanged: the FS-604 unreviewed set still has **no screen**. `useUnreviewedAlerts` is
+exported from `frontend/src/hooks/useAlerts.ts` and nothing calls it — §7 of
+`docs/TROUBLESHOOTING.md` holds that marker, and it holds after this change. What SAC-94 fixes
+is what the API says about the row, so that the queue is right on the day it gets a reader.
+
 ### 23 August 2026 (later) — a lost presence sighting turns a load's sack figure into a floor
 
 Recorded because it is user-visible, it is not what any row above describes, and nobody had

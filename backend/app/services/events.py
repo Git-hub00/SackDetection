@@ -18,7 +18,7 @@ from datetime import UTC, datetime
 from typing import Any, Literal, Protocol, cast
 
 import structlog
-from sqlalchemy import func, select, update
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
@@ -713,14 +713,7 @@ class EventCommitter(CommitSink):
                     return
                 stamp = datetime.now(UTC).isoformat()
                 for row in rows:
-                    extra = dict(row.extra or {})
-                    extra[count_integrity.RESOLVED_AT] = stamp
-                    row.extra = extra
-                    # Appended, so the row still reads as the failure it records and the
-                    # `COUNT_WRITE_MESSAGE_PREFIX` fallback still recognises it. A reviewer
-                    # opening the queue needs to know this one came back.
-                    if RETRY_RECOVERED_SUFFIX not in row.message:
-                        row.message = f"{row.message}{RETRY_RECOVERED_SUFFIX}"
+                    _stamp_resolved(row, stamp)
                 session.commit()
                 log.info(
                     "count_write_alert_resolved",
@@ -730,6 +723,182 @@ class EventCommitter(CommitSink):
                 )
         except Exception as exc:  # noqa: BLE001 - the count is durable; this is bookkeeping
             log.warning("system_alert_resolve_failed", session_id=draft.session_id, error=str(exc))
+
+
+def _stamp_resolved(row: Alert, stamp: str) -> None:
+    """Write "this sack's count is durable" onto one count-write row.
+
+    The one shape both writers produce — `EventCommitter._resolve_system_alert` on the
+    commit that lands, and `reconcile_count_write_alerts` on restart (SAC-94) — so a reader
+    of the FS-604 queue sees one kind of recovered row however the recovery was noticed.
+
+    ``extra`` is reassigned rather than edited in place, for the reason `_raise_system_alert`
+    gives: a JSONB dict mutated through its own reference is not seen as changed and the
+    UPDATE is silently never emitted. The suffix is appended, so the row still reads as the
+    failure it records and the `COUNT_WRITE_MESSAGE_PREFIX` fallback still recognises it.
+
+    Appending it only once is a guard and not a reachable path: `_outstanding_alert_query`
+    carries ``resolved_at IS NULL`` in its key and the sweep skips anything
+    `count_integrity.is_outstanding` rejects, so neither writer selects a row it has already
+    stamped. The guard is kept, and pinned by a test that calls this function twice, because
+    two writers now share it and a reader of the FS-604 queue must see one recovery per row
+    however many of them noticed it.
+    """
+    extra = dict(row.extra or {})
+    extra[count_integrity.RESOLVED_AT] = stamp
+    row.extra = extra
+    if RETRY_RECOVERED_SUFFIX not in row.message:
+        row.message = f"{row.message}{RETRY_RECOVERED_SUFFIX}"
+
+
+#: The SQL twin of `count_integrity.is_count_write_failure`. Used by the loads page to keep
+#: its alert read proportional to the loads on it (review Mi3), and by the restart sweep
+#: below to find the rows it may stamp.
+#:
+#: It must select a superset of nothing and a subset of nothing — it must select exactly what
+#: the Python predicate accepts, because a row it drops is a load that stops saying its total
+#: is short. `test_alert_surface.py::TestTheSqlNarrowingAndThePythonGuardAgree` pins that over
+#: a matrix of rows, so this is one rule expressed twice rather than two rules, which is the
+#: distinction the removed `code == "SYSTEM"` copy in `api/routers/sessions.py` failed.
+COUNT_WRITE_CLAUSE = and_(
+    Alert.code == "SYSTEM",
+    or_(
+        Alert.extra["fault"].astext == COUNT_WRITE_FAULT,
+        Alert.message.startswith(count_integrity.COUNT_WRITE_MESSAGE_PREFIX),
+    ),
+)
+
+
+def durable_sacks(
+    db: Session, grouped: dict[int, list[Alert]]
+) -> dict[int, set[count_integrity.SackKey]]:
+    """Which of the sacks these alerts claim to have lost are actually in `count_events`.
+
+    The read-time half of review M3, and the reason the load's sentence is about the count
+    rather than about whether one best-effort UPDATE ran. Since SAC-94 it is also the
+    restart sweep's question — `reconcile_count_write_alerts` writes its answer back onto
+    the rows — so both ends reconcile on one join rather than two.
+
+    Keyed on the counting engine's identity — camera, event type, track, the truck the FSM
+    attributed the sack to (``extra["vehicle_key"]``) and which crossing it was (the event's
+    own ``ts``) — which is what `sack_key` returns and what `_raise_system_alert` writes onto
+    the row. It is deliberately NOT the table's FS-304 quadruple: two crossings of one track
+    are two sacks, one of them can be stored while the other is dropped, and matching on the
+    quadruple would reconcile the lost one against the stored one's row. That is review B1 in
+    the other direction.
+
+    It is also deliberately not ``vehicle_label``, which is what round three found: that
+    column holds one string per session, so a key built on it reconciles any lost sack against
+    any stored one in the same load.
+
+    A stored event with no ``vehicle_key`` in its ``extra`` yields ``None`` in that position,
+    which matches only an alert row that also lacks one. Nothing is reconciled on a guess.
+
+    Rows with no identity on them are not looked up and are never reconciled: nothing can be
+    asked about them, and clearing them on a guess is how a lost sack stops being mentioned.
+    """
+    wanted = {
+        session_id: count_integrity.outstanding_sack_keys(alerts)
+        for session_id, alerts in grouped.items()
+    }
+    ids = [session_id for session_id, keys in wanted.items() if keys]
+    if not ids:
+        return {}
+    rows = db.execute(
+        select(
+            CountEvent.session_id,
+            CountEvent.camera_id,
+            CountEvent.type,
+            CountEvent.track_id,
+            CountEvent.extra[count_integrity.VEHICLE_KEY].astext,
+            CountEvent.ts,
+        ).where(
+            CountEvent.session_id.in_(ids),
+            # The tracks named by the outstanding rows, and no others. A load's whole event
+            # log is exactly the unbounded read Mi3 closed on the alert side.
+            CountEvent.track_id.in_(sorted({key[2] for keys in wanted.values() for key in keys})),
+        )
+    ).all()
+    durable: dict[int, set[count_integrity.SackKey]] = {}
+    for session_id, camera_id, event_type, track_id, vehicle_key, event_ts in rows:
+        durable.setdefault(int(session_id), set()).add(
+            (
+                camera_id,
+                str(event_type),
+                int(track_id),
+                vehicle_key,
+                # Unconditional: unlike ``extra["vehicle_key"]`` above, `count_events.ts` is
+                # NOT NULL in the model, the DDL and every migration, so there is no
+                # unrecorded-crossing case for a stored event to fall into.
+                count_integrity.crossing_stamp(event_ts),
+            )
+        )
+    return {
+        session_id: durable.get(session_id, set()) & keys for session_id, keys in wanted.items()
+    }
+
+
+def reconcile_count_write_alerts(db: Session) -> int:
+    """Stamp every outstanding count-write row whose sack IS in `count_events` — SAC-94.
+
+    The write-side half of review M3. `_resolve_system_alert` is a best-effort second
+    transaction after the count commits, and there are two reachable ways for it not to run:
+    the worker dies between the two transactions, or the resolve UPDATE is refused by the
+    same flapping database that refused the original count insert. Either way the count is
+    durable and the row goes on saying it is not. The load's page stopped trusting the row
+    (`api/routers/sessions._count_integrity` asks `count_events` per request), but the FS-604
+    unreviewed set is served straight off the row — `GET /api/alerts?unreviewed=true` returns
+    `AlertOut`, whose ``extra`` and ``message`` are the stored columns — so it went on serving
+    a stored sack as a lost one. One load, two answers, from two endpoints of one API.
+
+    So on restart the answer the read path derives per request is written back onto the row,
+    from the same event log FS-1101 rebuilds the counters from and by the same join
+    (`durable_sacks`). What is stamped is EXACTLY what the read path would have reconciled:
+    an outstanding row (`count_integrity.is_outstanding`) whose full identity
+    (`count_integrity.sack_key`) is present in `count_events`. A row that cannot name its sack
+    is never stamped — the ``extra IS NULL`` rows SAC-94 puts out of scope keep producing the
+    floor sentence — and a row whose sack is a different truck's or a different crossing's is
+    not stamped either, which is review B1 held at this end too.
+
+    The selection is `COUNT_WRITE_CLAUSE` alone; whether a row is still outstanding is decided
+    in Python by the predicate the sentence uses, so this sweep and the load's page cannot
+    disagree about which rows are open. That is one read of `alerts` narrowed by that clause,
+    once per start, over every session: the queue is not scoped to open loads, so neither is
+    this.
+
+    ``resolved_at`` is the sweep's own moment. It says "known durable as of", not when the
+    retry landed — the record does not hold that, and inventing it is the kind of claim this
+    area exists to stop.
+
+    Nothing is committed here, and nothing is logged here either. The caller owns the
+    transaction, so every stamp this sweep decided lands or none does, and a read that fails
+    raises before any row is touched: a failed query is the absence of a fact, never a stamp
+    (SAC-92's lesson). What is returned is therefore what this sweep DECIDED to stamp, which
+    only the caller's commit turns into what it stamped — so the caller reports it and logs
+    it after that commit, in the order `_resolve_system_alert` already writes in at the other
+    end of this pair.
+    """
+    rows = db.execute(select(Alert).where(COUNT_WRITE_CLAUSE)).scalars().all()
+    grouped: dict[int, list[Alert]] = {}
+    for row in rows:
+        if row.session_id is not None:
+            grouped.setdefault(int(row.session_id), []).append(row)
+    stored = durable_sacks(db, grouped)
+    stamp = datetime.now(UTC).isoformat()
+    stamped = 0
+    for session_id, alerts in grouped.items():
+        durable = stored.get(session_id)
+        if not durable:
+            continue
+        for row in alerts:
+            if not count_integrity.is_outstanding(row):
+                continue
+            key = count_integrity.sack_key(row)
+            if key is None or key not in durable:
+                continue
+            _stamp_resolved(row, stamp)
+            stamped += 1
+    return stamped
 
 
 def recompute_all_counters(session: Session, session_id: int) -> dict[str, int]:

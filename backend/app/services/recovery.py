@@ -17,6 +17,14 @@ Recovery on start-up, in order:
 3. Work out per-camera downtime from `last_frame_ts:<camera_id>` and open a gap for
    each window.
 4. Record a restart marker with the downtime start and the recovery time.
+5. **Reconcile the count-write alert rows against the same event log** (SAC-94). A sack
+   whose write failed, was retried and landed can be left with its alert row still
+   saying it is lost — the stamp that clears it is a best-effort second transaction that
+   a dying worker or a flapping database can skip — and `GET /api/alerts`, which is the
+   FS-604 unreviewed set, serves that row's ``message`` and ``extra`` as stored. The rows
+   whose sack is in `count_events` are stamped here, in a transaction of their own after
+   the counters are committed, so bookkeeping can never be the reason a counter rebuild
+   did not happen. See `events.reconcile_count_write_alerts`.
 
 Then, per gap: ask the NVR for the footage. Got it → process through the standard
 pipeline tagged `source=catchup`, commit only events *inside the window*, and mark
@@ -40,7 +48,11 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.models import Camera, Gap, SessionRow, SystemState
-from app.services.events import EventDraft, restore_counters_from_events
+from app.services.events import (
+    EventDraft,
+    reconcile_count_write_alerts,
+    restore_counters_from_events,
+)
 
 log = structlog.get_logger("recovery")
 
@@ -101,6 +113,13 @@ class RecoveryReport:
     recovered_at: datetime | None = None
     #: (camera_id, seconds) per gap, for the log line an operator reads later.
     gap_windows: list[tuple[int, float]] = field(default_factory=list)
+    #: SAC-94. Count-write alert rows stamped resolved because their sack is in the event
+    #: log — and COMMITTED: assigned only once the sweep's own transaction has committed, so
+    #: it can never count a stamp that rolled back. Zero on a healthy start; zero also when
+    #: the sweep failed, whether the read was refused or the commit of its stamps was, which
+    #: is logged (`count_write_alerts_unreconciled`) and is not a claim that nothing needed
+    #: stamping.
+    alerts_reconciled: int = 0
 
 
 @dataclass
@@ -223,6 +242,30 @@ def recover_on_start(
         _write_marker(db, report)
         db.commit()
 
+    # SAC-94. The alert rows are re-derived from the same event log the counters were, in
+    # a transaction of their own: all of the sweep's stamps land or none do, and a failure
+    # here cannot undo the counter rebuild above, which is what the operator's total rests
+    # on. A sweep that fails stamps nothing — the absence of an answer is not an answer
+    # (SAC-92) — and is logged rather than raised, because a service must not fail to
+    # start over bookkeeping about rows the load's own page already reads correctly.
+    #
+    # The order below is the whole of that last sentence's honesty. The failure this ticket
+    # is premised on is a database that takes the count insert and refuses the alert UPDATE
+    # moments later, so the refused COMMIT is as reachable here as the refused read — and
+    # `reconcile_count_write_alerts` returns what it DECIDED to stamp, which only this commit
+    # makes true. Reporting or logging that number before the commit would have the startup
+    # line claim rows reconciled that had just rolled back. So: commit, then report, then
+    # log — the order `EventCommitter._resolve_system_alert` writes in at the other end.
+    try:
+        with session_factory() as db:
+            stamped = reconcile_count_write_alerts(db)
+            db.commit()
+            report.alerts_reconciled = stamped
+            if stamped:
+                log.info("count_write_alerts_reconciled", rows=stamped)
+    except Exception as exc:  # noqa: BLE001 - see above; the count is durable either way
+        log.warning("count_write_alerts_unreconciled", error=str(exc))
+
     # After the commit, so the note and the alert attach to rows that exist.
     for gap_id, camera_id, session_id, start, end in unrecoverable:
         _mark_unverified(
@@ -242,6 +285,7 @@ def recover_on_start(
         counters_corrected=report.counters_corrected,
         gaps=report.gaps_opened,
         unverified=len(unrecoverable),
+        alerts_reconciled=report.alerts_reconciled,
     )
     return report
 

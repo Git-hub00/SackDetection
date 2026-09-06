@@ -16,7 +16,7 @@ from typing import Any
 
 import structlog
 from fastapi import APIRouter, HTTPException, Query, Response
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.api.deps import (
@@ -64,11 +64,18 @@ from app.services.counts import (
     resolve_loads,
 )
 
+# Aliased to the leading-underscore names this page's tests and its own comments already use
+# (`_COUNT_WRITE_CLAUSE` here; `_durable_sacks` below the next comment block). Both moved to
+# `services.events` in SAC-94, so the restart sweep there (`reconcile_count_write_alerts`)
+# and this read path share ONE predicate and ONE join rather than a copy each.
+from app.services.events import COUNT_WRITE_CLAUSE as _COUNT_WRITE_CLAUSE
+
 # The OPEN-LIVE-LOAD set, and deliberately not `COUNTABLE_SESSION_STATUSES` beside it:
 # the question here is "is a load already in progress at this loading point", which
 # `PROCESSING` (an upload analysis, FS-803) is not an answer to. Conflating the two sets
 # is what caused SAC-62; see the comments on both in `services/events.py`.
 from app.services.events import OPEN_SESSION_STATUSES
+from app.services.events import durable_sacks as _durable_sacks
 from app.services.object_store import ObjectStore, ObjectStoreError
 from app.services.recovery import NOT_VERIFIED
 from app.services.session_archive import ArchiveError, archive_key, archive_session
@@ -239,23 +246,6 @@ def _alert_counts(db: Session, session_ids: list[int]) -> dict[int, tuple[int, i
     return {int(sid): (int(total), int(unreviewed)) for sid, total, unreviewed in rows if sid}
 
 
-#: The SQL twin of `count_integrity.is_count_write_failure`, used only to keep the page's
-#: alert read proportional to the loads on it (review Mi3).
-#:
-#: It must select a superset of nothing and a subset of nothing — it must select exactly what
-#: the Python predicate accepts, because a row it drops is a load that stops saying its total
-#: is short. `test_alert_surface.py::TestTheSqlNarrowingAndThePythonGuardAgree` pins that over
-#: a matrix of rows, so this is one rule expressed twice rather than two rules, which is the
-#: distinction the removed `code == "SYSTEM"` copy failed.
-_COUNT_WRITE_CLAUSE = and_(
-    Alert.code == "SYSTEM",
-    or_(
-        Alert.extra["fault"].astext == count_integrity.COUNT_WRITE_FAULT,
-        Alert.message.startswith(count_integrity.COUNT_WRITE_MESSAGE_PREFIX),
-    ),
-)
-
-
 def _count_integrity(db: Session, session_ids: list[int]) -> dict[int, str]:
     """The count-integrity sentence per session, for the sessions that have one.
 
@@ -300,7 +290,8 @@ def _count_integrity(db: Session, session_ids: list[int]) -> dict[int, str]:
     includes every way they could disagree. One rule, two expressions, and a test that fails
     when they drift — which is the only form of duplication this file will carry, because a
     narrowing that silently drops a genuine count-write row costs the load its sentence, and
-    that is the failure the whole area exists to end.
+    that is the failure the whole area exists to end. (The clause is `events.COUNT_WRITE_CLAUSE`
+    since SAC-94, imported above under the name this docstring and the tests use.)
 
     A `LIMIT` is deliberately not the bound. It would drop rows by arrival order, which on
     this table means dropping a lost sack quietly.
@@ -319,6 +310,9 @@ def _count_integrity(db: Session, session_ids: list[int]) -> dict[int, str]:
     # Review M3. Ask `count_events` whether the sacks these rows claim to have lost are in
     # fact stored, instead of trusting `extra["resolved_at"]` — a stored *description* of
     # durability, written by a best-effort second transaction that can simply not run.
+    # Since SAC-94 the same answer is written back onto the row on restart
+    # (`events.reconcile_count_write_alerts`); this read stays, because between the count
+    # landing and the next restart the row is still wrong and this page must not be.
     #
     # Bounded, and bounded by the thing that makes it rare: it runs only over the loads that
     # have an outstanding count-write row, which on a healthy mill is none of them, and it
@@ -330,73 +324,6 @@ def _count_integrity(db: Session, session_ids: list[int]) -> dict[int, str]:
         if said is not None:
             found[session_id] = said
     return found
-
-
-def _durable_sacks(
-    db: Session, grouped: dict[int, list[Alert]]
-) -> dict[int, set[count_integrity.SackKey]]:
-    """Which of the sacks these alerts claim to have lost are actually in `count_events`.
-
-    The read-time half of review M3, and the reason the sentence is now about the count
-    rather than about whether one best-effort UPDATE ran.
-
-    Keyed on the counting engine's identity — camera, event type, track, the truck the FSM
-    attributed the sack to (``extra["vehicle_key"]``) and which crossing it was (the event's
-    own ``ts``) — which is what `sack_key` returns and what `_raise_system_alert` writes onto
-    the row. It is deliberately NOT the table's FS-304 quadruple: two crossings of one track
-    are two sacks, one of them can be stored while the other is dropped, and matching on the
-    quadruple would reconcile the lost one against the stored one's row. That is review B1 in
-    the other direction.
-
-    It is also deliberately not ``vehicle_label``, which is what round three found: that
-    column holds one string per session, so a key built on it reconciles any lost sack against
-    any stored one in the same load.
-
-    A stored event with no ``vehicle_key`` in its ``extra`` yields ``None`` in that position,
-    which matches only an alert row that also lacks one. Nothing is reconciled on a guess.
-
-    Rows with no identity on them are not looked up and are never reconciled: nothing can be
-    asked about them, and clearing them on a guess is how a lost sack stops being mentioned.
-    """
-    wanted = {
-        session_id: count_integrity.outstanding_sack_keys(alerts)
-        for session_id, alerts in grouped.items()
-    }
-    ids = [session_id for session_id, keys in wanted.items() if keys]
-    if not ids:
-        return {}
-    rows = db.execute(
-        select(
-            CountEvent.session_id,
-            CountEvent.camera_id,
-            CountEvent.type,
-            CountEvent.track_id,
-            CountEvent.extra[count_integrity.VEHICLE_KEY].astext,
-            CountEvent.ts,
-        ).where(
-            CountEvent.session_id.in_(ids),
-            # The tracks named by the outstanding rows, and no others. A load's whole event
-            # log is exactly the unbounded read Mi3 closed on the alert side.
-            CountEvent.track_id.in_(sorted({key[2] for keys in wanted.values() for key in keys})),
-        )
-    ).all()
-    durable: dict[int, set[count_integrity.SackKey]] = {}
-    for session_id, camera_id, event_type, track_id, vehicle_key, event_ts in rows:
-        durable.setdefault(int(session_id), set()).add(
-            (
-                camera_id,
-                str(event_type),
-                int(track_id),
-                vehicle_key,
-                # Unconditional: unlike ``extra["vehicle_key"]`` above, `count_events.ts` is
-                # NOT NULL in the model, the DDL and every migration, so there is no
-                # unrecorded-crossing case for a stored event to fall into.
-                count_integrity.crossing_stamp(event_ts),
-            )
-        )
-    return {
-        session_id: durable.get(session_id, set()) & keys for session_id, keys in wanted.items()
-    }
 
 
 def _event_out(event: CountEvent) -> CountEventOut:

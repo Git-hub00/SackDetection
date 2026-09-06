@@ -41,8 +41,16 @@ from app.core.db import make_session_factory
 from app.models import Alert, Camera, CountEvent, LoadingArea, SessionRow
 from app.schemas.api import AlertOut
 from app.services import count_integrity
+from app.services import events as events_module
+from app.services import recovery as recovery_module
 from app.services.alerts import CATALOGUE, AlertService
-from app.services.events import EventCommitter, EventDraft
+from app.services.events import (
+    RETRY_RECOVERED_SUFFIX,
+    EventCommitter,
+    EventDraft,
+    _stamp_resolved,
+)
+from app.services.recovery import recover_on_start
 from app.vision.counting_fsm import FsmEvent
 from app.vision.pipeline import FIXED_BED_KEY, CameraPipeline
 from app.vision.stream import Frame
@@ -1519,6 +1527,543 @@ class TestTheSentenceIsAboutTheCountAndNotAboutTheBookkeeping:
         assert found == {
             session_id: {(camera_id, "LOAD", 205, "veh-1", count_integrity.crossing_stamp(TS))}
         }, "one identity asked about, one durable answer — not sixty events"
+
+
+class _DiesBetweenTheTwoTransactions(EventCommitter):
+    """A committer whose process is gone before the bookkeeping transaction runs.
+
+    SAC-94's first failure mode. The second — the resolve UPDATE refused by the same flapping
+    database that refused the original insert — leaves the row in the identical state (the
+    count durable, ``resolved_at`` absent), so one committer stands for both.
+    """
+
+    def _resolve_system_alert(self, draft: EventDraft) -> None:
+        return None
+
+
+class _UnreadableSession(BrokenSession):
+    """`BrokenSession` for a caller that opens its session with ``with``, as recovery does."""
+
+    def __enter__(self) -> _UnreadableSession:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+
+class _CommitRefusedSession:
+    """A real session whose stamps are written and then refused AT COMMIT.
+
+    `_UnreadableSession` above is a refused READ. This is the other end of the same flapping
+    database, and the end this ticket is actually premised on: one that takes a write and
+    refuses the commit moments later. Both SELECTs and the UPDATE really run — ``flush``
+    emits the UPDATE before the refusal, so this is a commit that was refused and not a write
+    that was never attempted — and then the transaction goes back, exactly as a refused
+    COMMIT leaves it.
+    """
+
+    def __init__(self, real: Any) -> None:
+        self._real = real
+        self.flushed = False
+
+    def __enter__(self) -> _CommitRefusedSession:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    def add(self, obj: object) -> None:
+        self._real.add(obj)
+
+    def get(self, *args: Any, **kwargs: Any) -> Any:
+        return self._real.get(*args, **kwargs)
+
+    def execute(self, *args: Any, **kwargs: Any) -> Any:
+        return self._real.execute(*args, **kwargs)
+
+    def commit(self) -> None:
+        self._real.flush()
+        self.flushed = True
+        self._real.rollback()
+        raise RuntimeError("simulated commit refusal after the stamps were written")
+
+    def rollback(self) -> None:
+        self._real.rollback()
+
+    def close(self) -> None:
+        self._real.close()
+
+
+class _LogSpy:
+    """Every structlog line a patched module writes during one start, in order.
+
+    Not `caplog`: structlog binds its stream when a logger is first used, so — as
+    `test_failure_messages.test_a_write_failure_does_not_replace_the_fault_with_its_own`
+    records for the same reason — an assertion on `caplog` here would be vacuous rather than
+    false. Substituting the module's own `log` measures exactly what was emitted.
+    """
+
+    def __init__(self) -> None:
+        self.lines: list[tuple[str, dict[str, Any]]] = []
+
+    def _record(self, event: str, **kw: Any) -> None:
+        self.lines.append((event, kw))
+
+    debug = info = warning = error = _record
+
+    @property
+    def events(self) -> list[str]:
+        return [event for event, _ in self.lines]
+
+
+class TestTheRowItselfIsReconciledOnRestart:
+    """SAC-94. Review M3 fixed the SENTENCE; the ROW stayed wrong, and the queue reads the row.
+
+    `_resolve_system_alert` is a best-effort second transaction (the class above says why it
+    can fail to run). When it does not, the FS-604 unreviewed set — what
+    `GET /api/alerts?unreviewed=true` serves, which is `AlertOut` over the row's own stored
+    ``extra`` and ``message`` — goes on reporting a stored sack as a lost one, while the
+    load's own page, reconciled per request since M3, says the total is whole. One load, two
+    answers. `AlertOut.model_validate` is what these tests assert over, because it is exactly
+    what that endpoint returns for the row.
+
+    So the answer the read path derives per request is written back onto the row on restart,
+    beside the FS-1101 counter rebuild and from the same event log
+    (`recovery.recover_on_start` -> `events.reconcile_count_write_alerts`). Driven through
+    `recover_on_start` itself rather than the sweep function, so what is proved is the path a
+    starting session manager runs.
+
+    Every negative case here guards the direction SAC-92 taught: a sack that is NOT proved
+    durable — another truck's, a row with no identity, a read that failed — stays outstanding.
+    Clearing on a guess drops a sack from a total with nothing on screen to say so.
+    """
+
+    @staticmethod
+    def _recovered_without_a_stamp(factory: Any, *, track: int = 77) -> tuple[int, int]:
+        """The ticket's shape: the count landed, the bookkeeping transaction did not run."""
+        camera_id, session_id = _seed(factory, loaded=0)
+        committer = _DiesBetweenTheTwoTransactions(factory, SpyPublisher())
+        draft = _draft(session_id, camera_id, track=track)
+        _refuse_count_events(factory)
+        assert committer.commit(draft).status == "failed"
+        _allow_count_events(factory)
+        assert committer.commit(draft).status == "committed"
+        return camera_id, session_id
+
+    @staticmethod
+    def _state(factory: Any, session_id: int) -> tuple[tuple[int, int, int], list[Alert]]:
+        """`(loaded, removed, every count_events row)`, and every alert row, lowest id first.
+
+        The two reads are deliberately unfiltered: each test here seeds exactly one session,
+        so a stray event or a second alert row anywhere in the database is a change these
+        assertions must catch rather than scope away.
+        """
+        with factory() as db:
+            row = db.get(SessionRow, session_id)
+            assert row is not None
+            events = db.execute(sa.select(sa.func.count(CountEvent.id))).scalar_one()
+            alerts = list(db.execute(select(Alert).order_by(Alert.id)).scalars())
+            return (int(row.loaded_count), int(row.removed_count), int(events)), alerts
+
+    def test_the_queue_serves_a_stored_sack_as_lost_until_a_restart_stamps_the_row(
+        self, factory: Any
+    ) -> None:
+        """The reproduction first, then the fix, on the payload the FS-604 queue is built from."""
+        _, session_id = self._recovered_without_a_stamp(factory)
+        before, rows = self._state(factory, session_id)
+        assert before == (1, 0, 1), "the sack IS stored and the total is CORRECT"
+        assert len(rows) == 1
+        served = AlertOut.model_validate(rows[0])
+        # What `GET /api/alerts?unreviewed=true` serves for this row before the fix: in the
+        # queue, unstamped, without the suffix that tells a reviewer this one came back — and
+        # so, to anything reading the row, a sack that is still lost.
+        assert served.reviewed_at is None
+        assert (served.extra or {}).get(count_integrity.RESOLVED_AT) is None
+        assert RETRY_RECOVERED_SUFFIX not in served.message
+        assert count_integrity.is_outstanding(rows[0]), "the row says the sack is still lost"
+
+        report = recover_on_start(factory)
+
+        after, rows = self._state(factory, session_id)
+        assert report.alerts_reconciled == 1
+        assert report.counters_corrected == 0, "the counters already matched the event log"
+        assert after == before, "reconciling the row changes no count"
+        served = AlertOut.model_validate(rows[0])
+        assert (served.extra or {}).get(count_integrity.RESOLVED_AT) is not None
+        assert served.message.endswith(RETRY_RECOVERED_SUFFIX)
+        assert not count_integrity.is_outstanding(rows[0])
+        assert served.reviewed_at is None, "still in the queue: FS-604 auto-expires nothing"
+
+    def test_a_sack_that_really_is_missing_keeps_its_row_outstanding(self, factory: Any) -> None:
+        """Review B1 at this end: two crossings of one track on two trucks, one stored."""
+        camera_id, session_id = _seed(factory, loaded=0)
+        committer = EventCommitter(factory, SpyPublisher())
+        _refuse_count_events(factory)
+        lost = _draft(session_id, camera_id, track=5, vehicle_key="veh-B")
+        assert committer.commit(lost).status == "failed"
+        _allow_count_events(factory)
+        stored = _draft(session_id, camera_id, track=5, vehicle_key="veh-A")
+        assert committer.commit(stored).status == "committed"
+        before, _ = self._state(factory, session_id)
+
+        report = recover_on_start(factory)
+
+        after, rows = self._state(factory, session_id)
+        assert report.alerts_reconciled == 0
+        assert after == before == (1, 0, 1)
+        assert len(rows) == 1
+        assert count_integrity.is_outstanding(rows[0]), "another truck's write is not this one"
+        assert RETRY_RECOVERED_SUFFIX not in rows[0].message
+        said = count_integrity.sentence(rows)
+        assert said is not None
+        assert said.startswith("A sack counted on this load could not be saved"), said
+
+    def test_a_row_that_cannot_name_its_sack_is_never_stamped(self, factory: Any) -> None:
+        """A row with ``extra`` NULL. Out of scope by the ticket, and by design.
+
+        A stored event on the same track is right there, and it must not be taken as this
+        row's sack: the row cannot say which sack it lost, so the floor sentence stays.
+        """
+        camera_id, session_id = _seed(factory, loaded=0)
+        committer = EventCommitter(factory, SpyPublisher())
+        assert committer.commit(_draft(session_id, camera_id, track=5)).status == "committed"
+        legacy = "Event write failed — count unchanged: connection reset"
+        with factory() as db:
+            db.add(
+                Alert(
+                    session_id=session_id,
+                    camera_id=camera_id,
+                    code="SYSTEM",
+                    severity="red",
+                    message=legacy,
+                    started_at=TS,
+                    ended_at=TS,
+                    extra=None,
+                )
+            )
+            db.commit()
+
+        report = recover_on_start(factory)
+
+        _, rows = self._state(factory, session_id)
+        assert report.alerts_reconciled == 0
+        assert len(rows) == 1
+        assert rows[0].extra is None
+        assert rows[0].message == legacy
+        said = count_integrity.sentence(rows)
+        assert said is not None
+        assert said.startswith("At least one sack counted on this load could not be saved"), said
+
+    def test_one_load_with_a_recovered_sack_a_lost_one_and_a_nameless_row(
+        self, factory: Any
+    ) -> None:
+        """The three kinds of row on ONE load, so the per-ROW decision is what is proved.
+
+        On each of the two negative loads above, NOTHING the rows claim to have lost is in
+        `count_events` — so `durable_sacks` hands back an empty set for the load and the
+        sweep's per-SESSION shortcut (`if not durable: continue`) answers them before any row
+        is looked at. Here one of the load's own sacks IS durable, so the shortcut cannot
+        fire and each row is judged on its own identity:
+
+        * ``recovered`` — retried, stored, stamp never landed. Stamped.
+        * ``lost`` — a second crossing of the same track, never stored. Left outstanding.
+        * ``nameless`` — ``extra`` NULL, out of scope by the ticket. Left untouched.
+
+        The sentence derived from the rows ALONE is the operator-facing before/after: "At
+        least 2 sacks" while the recovered row still claims to be lost, "At least one sack"
+        once the sweep has corrected it — and never None, because one sack really is gone.
+        """
+        camera_id, session_id = _seed(factory, loaded=0)
+        committer = _DiesBetweenTheTwoTransactions(factory, SpyPublisher())
+        recovered = _draft(session_id, camera_id, track=11, vehicle_key="veh-A", at=TS)
+        lost = _draft(session_id, camera_id, track=11, vehicle_key="veh-B", at=TS2)
+        _refuse_count_events(factory)
+        assert committer.commit(recovered).status == "failed"
+        assert committer.commit(lost).status == "failed"
+        _allow_count_events(factory)
+        assert committer.commit(recovered).status == "committed"
+        nameless = "Event write failed — count unchanged: connection reset"
+        with factory() as db:
+            db.add(
+                Alert(
+                    session_id=session_id,
+                    camera_id=camera_id,
+                    code="SYSTEM",
+                    severity="red",
+                    message=nameless,
+                    started_at=TS,
+                    ended_at=TS,
+                    extra=None,
+                )
+            )
+            db.commit()
+        before, rows = self._state(factory, session_id)
+        assert before == (1, 0, 1), "one of the two sacks is stored; the other never was"
+        assert len(rows) == 3
+        assert count_integrity.sentence(rows) == (
+            "At least 2 sacks counted on this load could not be saved, and the record does "
+            "not say how many. This total may be lower than what was counted. "
+            "Check it against the weighbridge before you use this figure."
+        )
+
+        report = recover_on_start(factory)
+
+        after, rows = self._state(factory, session_id)
+        assert report.alerts_reconciled == 1, "exactly one of the three rows was stamped"
+        assert after == before, "reconciling rows changes no count"
+        stamped, still_lost, untouched = rows
+        assert (stamped.extra or {}).get(count_integrity.VEHICLE_KEY) == "veh-A"
+        assert not count_integrity.is_outstanding(stamped)
+        assert stamped.message.endswith(RETRY_RECOVERED_SUFFIX)
+        assert (still_lost.extra or {}).get(count_integrity.VEHICLE_KEY) == "veh-B"
+        assert count_integrity.is_outstanding(still_lost), "never stored, so still lost"
+        assert RETRY_RECOVERED_SUFFIX not in still_lost.message
+        assert untouched.extra is None and untouched.message == nameless
+        assert count_integrity.is_outstanding(untouched)
+        assert count_integrity.sentence(rows) == (
+            "At least one sack counted on this load could not be saved, and the record does "
+            "not say how many. This total may be lower than what was counted. "
+            "Check it against the weighbridge before you use this figure."
+        )
+
+    def test_a_count_write_row_with_no_load_does_not_stop_the_sweep(self, factory: Any) -> None:
+        """``alerts.session_id`` is nullable, and `COUNT_WRITE_CLAUSE` does not exclude NULL.
+
+        A row with no load cannot be reconciled — there is no event log to ask, because
+        `count_events.session_id` is what the join is on. What matters is that it is passed
+        over rather than taken into the grouping, where it would raise and, behind
+        `recover_on_start`'s containment, silently cost EVERY load its reconciliation.
+        """
+        _, session_id = self._recovered_without_a_stamp(factory)
+        with factory() as db:
+            db.add(
+                Alert(
+                    session_id=None,
+                    camera_id=None,
+                    code="SYSTEM",
+                    severity="red",
+                    message="Event write failed — count unchanged: no session",
+                    started_at=TS,
+                    ended_at=TS,
+                    extra={"fault": count_integrity.COUNT_WRITE_FAULT},
+                )
+            )
+            db.commit()
+
+        report = recover_on_start(factory)
+
+        _, rows = self._state(factory, session_id)
+        assert report.alerts_reconciled == 1, "the load's row was still reconciled"
+        on_a_load = [row for row in rows if row.session_id == session_id]
+        assert len(on_a_load) == 1
+        assert not count_integrity.is_outstanding(on_a_load[0])
+        loadless = [row for row in rows if row.session_id is None]
+        assert len(loadless) == 1
+        assert count_integrity.is_outstanding(loadless[0]), "nothing was guessed about it"
+
+    def test_a_row_already_stamped_keeps_the_moment_it_was_stamped_with(self, factory: Any) -> None:
+        """The sweep reads `is_outstanding` per ROW, not per load — and here it has to.
+
+        Two rows carrying ONE sack identity, one already resolved and one not, with that
+        sack durable in `count_events`. `durable_sacks` answers per session, so the durable
+        set is non-empty and the resolved row's own key is in it; only the per-row
+        `is_outstanding` check keeps the sweep off it.
+
+        Re-stamping it would not be harmless. ``resolved_at`` is the moment the count was
+        known durable, and overwriting a real one from `_resolve_system_alert` with this
+        start's clock replaces a fact with a later approximation of it.
+
+        The pair is built by hand: the writers cannot produce it, because
+        `_raise_system_alert` coalesces onto the same identity and `crossing_ts` makes a
+        second crossing a second identity. That is the point — this pins the guard, not a
+        scenario.
+        """
+        camera_id, session_id = _seed(factory, loaded=0)
+        committer = EventCommitter(factory, SpyPublisher())
+        durable = _draft(session_id, camera_id, track=5, vehicle_key="veh-A", at=TS)
+        assert committer.commit(durable).status == "committed"
+        identity = {
+            "fault": count_integrity.COUNT_WRITE_FAULT,
+            count_integrity.EVENT_TYPE: "LOAD",
+            count_integrity.TRACK_ID: 5,
+            count_integrity.VEHICLE_KEY: "veh-A",
+            count_integrity.CROSSING_TS: count_integrity.crossing_stamp(TS),
+        }
+        earlier = "2026-08-14T10:00:05+00:00"
+        with factory() as db:
+            # `_resolve_system_alert` already stamped this one when the retry landed.
+            db.add(
+                Alert(
+                    session_id=session_id,
+                    camera_id=camera_id,
+                    code="SYSTEM",
+                    severity="red",
+                    message=f"Event write failed — count unchanged: reset{RETRY_RECOVERED_SUFFIX}",
+                    started_at=TS,
+                    ended_at=TS,
+                    extra={**identity, count_integrity.RESOLVED_AT: earlier},
+                )
+            )
+            db.add(
+                Alert(
+                    session_id=session_id,
+                    camera_id=camera_id,
+                    code="SYSTEM",
+                    severity="red",
+                    message="Event write failed — count unchanged: reset",
+                    started_at=TS,
+                    ended_at=TS,
+                    extra=dict(identity),
+                )
+            )
+            db.commit()
+
+        report = recover_on_start(factory)
+
+        _, rows = self._state(factory, session_id)
+        assert report.alerts_reconciled == 1, "only the outstanding row was touched"
+        already, freshly = rows
+        assert (already.extra or {})[count_integrity.RESOLVED_AT] == earlier
+        assert already.message.count(RETRY_RECOVERED_SUFFIX) == 1
+        assert (freshly.extra or {})[count_integrity.RESOLVED_AT] != earlier
+        assert freshly.message.endswith(RETRY_RECOVERED_SUFFIX)
+
+    def test_stamping_one_row_twice_leaves_one_suffix(self) -> None:
+        """The guard inside `_stamp_resolved`, now that two writers share that function.
+
+        Asserted on the function directly rather than through a path, because there is no
+        path: `_outstanding_alert_query` carries ``resolved_at IS NULL`` in its key and the
+        sweep skips anything `is_outstanding` rejects, so neither writer selects a row it
+        has already stamped. What the guard protects is a reader of the FS-604 queue seeing
+        one recovery on a row however many writers noticed it — and the message staying one
+        a reader can read at all.
+        """
+        row = Alert(
+            session_id=1,
+            camera_id=1,
+            code="SYSTEM",
+            severity="red",
+            message="Event write failed — count unchanged: connection reset",
+            started_at=TS,
+            ended_at=TS,
+            extra={"fault": count_integrity.COUNT_WRITE_FAULT},
+        )
+
+        _stamp_resolved(row, "2026-09-06T00:00:00+00:00")
+        after_one = row.message
+        _stamp_resolved(row, "2026-09-06T01:00:00+00:00")
+
+        assert row.message == after_one
+        assert row.message.count(RETRY_RECOVERED_SUFFIX) == 1
+        assert count_integrity.is_count_write_failure(row), "still reads as the fault it is"
+        assert not count_integrity.is_outstanding(row)
+        # The stamp itself is the LATEST answer rather than the first: it says "known
+        # durable as of", and the later sweep knew it more recently.
+        assert (row.extra or {})[count_integrity.RESOLVED_AT] == "2026-09-06T01:00:00+00:00"
+
+    def test_a_second_restart_changes_nothing(self, factory: Any) -> None:
+        """Idempotent: one stamp, one suffix, however many times the service starts."""
+        _, session_id = self._recovered_without_a_stamp(factory)
+        assert recover_on_start(factory).alerts_reconciled == 1
+        _, rows = self._state(factory, session_id)
+        once = (rows[0].message, dict(rows[0].extra or {}))
+        assert once[0].count(RETRY_RECOVERED_SUFFIX) == 1
+
+        assert recover_on_start(factory).alerts_reconciled == 0
+
+        _, rows = self._state(factory, session_id)
+        assert (rows[0].message, dict(rows[0].extra or {})) == once
+
+    def test_a_sweep_that_cannot_read_stamps_nothing_and_leaves_the_counter_rebuild_done(
+        self, factory: Any
+    ) -> None:
+        """SAC-92's lesson, applied: a failed read is the absence of a fact, not a fact.
+
+        The sweep's own database read fails. The row must stay outstanding — no stamp on a
+        guess — and the counter rebuild, which is what an operator's total rests on, must
+        have happened regardless and the service must have come up.
+        """
+        _, session_id = self._recovered_without_a_stamp(factory)
+        with factory() as db:
+            # A wrong cached counter, so that the rebuild having run is visible.
+            db.execute(
+                sa.update(SessionRow).where(SessionRow.id == session_id).values(loaded_count=7)
+            )
+            db.commit()
+        calls = {"n": 0}
+
+        def unreadable_for_the_sweep() -> Any:
+            # `recover_on_start` opens one session for the counter rebuild and the marker,
+            # then one for the sweep — no camera here carries a last-frame stamp, so no gap
+            # is marked in between. The second is the one that cannot read.
+            calls["n"] += 1
+            real = factory()
+            return _UnreadableSession(real) if calls["n"] == 2 else real
+
+        report = recover_on_start(unreadable_for_the_sweep)
+
+        counts, rows = self._state(factory, session_id)
+        assert calls["n"] == 2, "the sweep was reached, and nothing else opened a session"
+        assert report.counters_corrected == 1, "the counters were rebuilt from the event log"
+        assert counts == (1, 0, 1)
+        assert report.alerts_reconciled == 0
+        assert count_integrity.is_outstanding(rows[0]), "nothing was stamped on a failed read"
+        assert RETRY_RECOVERED_SUFFIX not in rows[0].message
+
+    def test_a_sweep_whose_commit_is_refused_reports_and_logs_nothing_reconciled(
+        self, factory: Any, monkeypatch: Any
+    ) -> None:
+        """The refused COMMIT — the failure mode this ticket is premised on, met by the sweep.
+
+        The test above is a refused READ, where nothing was ever decided. Here everything is:
+        the SELECTs run, the UPDATE is emitted, and the commit is refused, so every stamp
+        rolls back. `reconcile_count_write_alerts` returns what it DECIDED to stamp, and only
+        the caller's commit turns that into what it stamped — so a report assigned, or a line
+        logged, before that commit would have the startup account say a row was reconciled
+        while the row on disk still calls the sack lost. That is the same "one load, two
+        answers" this ticket exists to close, between the log and the table this time.
+        """
+        _, session_id = self._recovered_without_a_stamp(factory)
+        before, rows = self._state(factory, session_id)
+        assert before == (1, 0, 1), "the sack IS stored and the total is CORRECT"
+        assert count_integrity.is_outstanding(rows[0]), "the row starts out saying it is lost"
+        spy = _LogSpy()
+        # Both modules, because either one of them may hold the line that claims the stamps
+        # landed, and neither may write it when they did not.
+        monkeypatch.setattr(recovery_module, "log", spy)
+        monkeypatch.setattr(events_module, "log", spy)
+        calls: dict[str, Any] = {"n": 0, "sweep": None}
+
+        def refuses_the_sweeps_commit() -> Any:
+            # Same session order as the failed-read test above: the counter rebuild and the
+            # marker first, the sweep second. The second is the one whose commit is refused.
+            calls["n"] += 1
+            real = factory()
+            if calls["n"] != 2:
+                return real
+            calls["sweep"] = _CommitRefusedSession(real)
+            return calls["sweep"]
+
+        report = recover_on_start(refuses_the_sweeps_commit)
+
+        after, rows = self._state(factory, session_id)
+        assert calls["n"] == 2, "the sweep was reached, and nothing else opened a session"
+        assert calls["sweep"].flushed, "the UPDATE was emitted: a refused commit, not a skipped one"
+        assert after == before, "a sweep that fails costs no count"
+        assert count_integrity.is_outstanding(rows[0]), "the stamp rolled back with the commit"
+        assert RETRY_RECOVERED_SUFFIX not in rows[0].message
+        assert report.alerts_reconciled == 0, (
+            "nothing is stamped on disk, so the report must not say a row was reconciled"
+        )
+        # The startup log is the only account an operator has of a start, and it must not
+        # contradict itself: the failure line, and no line claiming the stamps landed.
+        assert "count_write_alerts_unreconciled" in spy.events
+        assert "count_write_alerts_reconciled" not in spy.events, (
+            f"a start whose stamps rolled back logged them as reconciled: {spy.lines}"
+        )
+        complete = [kw for event, kw in spy.lines if event == "recovery_complete"]
+        assert len(complete) == 1, spy.events
+        assert complete[0]["alerts_reconciled"] == 0, "the service still came up, and said zero"
 
 
 class TestTheIdentityIsPerTruckAndNotPerSession:

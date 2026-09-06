@@ -61,6 +61,7 @@ def main() -> None:  # pragma: no cover - the loop is a process entry point
         sessions=report.sessions_reloaded,
         counters_corrected=report.counters_corrected,
         gaps=report.gaps_opened,
+        alerts_reconciled=report.alerts_reconciled,
     )
 
     manager = SessionManager(

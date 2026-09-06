@@ -71,6 +71,7 @@ def main() -> None:  # pragma: no cover - the logic is exercised via recovery.py
         sessions=report.sessions_reloaded,
         counters_corrected=report.counters_corrected,
         gaps=report.gaps_opened,
+        alerts_reconciled=report.alerts_reconciled,
     )
 
     while True:
