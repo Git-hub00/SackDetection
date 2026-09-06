@@ -506,12 +506,17 @@ Two traps in §5 worth naming here, because they produce this same zero:
 - a `fixed_bed_zone` covering the **whole frame** is worse than none: it USED to silence this
   very diagnostic, so the zero went back to being a *silent* zero. Since SAC-80 it does not —
   such a load carries §3.3(g) with the percentage in it — but the bed is still not a bed, and
-  it still stops loads starting on their own. **That holds while a watched part was drawn.**
-  §3.3(g) is measured against the drawn watched polygon, so on a camera whose `loading_zone`
-  is `[]` — legal, and meaning *watch the whole frame* — there is no coverage to print and the
-  zero is silent again. The same emptiness also disarms the write guard, so such a camera can
-  still be created today: [SAC-143](https://sharpmindlabs.atlassian.net/browse/SAC-143), and
-  §5's entry on this has the measurement;
+  it still stops loads starting on their own. **The qualifier "while a watched part was
+  drawn" was needed here until 6 September 2026 and is now needed only for part of the
+  case.** [SAC-143](https://sharpmindlabs.atlassian.net/browse/SAC-143) made §3.3(g) and the
+  write guard measure the bed against the region the camera really watches, which with an
+  empty `loading_zone` is the **whole frame** — that is what `Calibration.contains` tests
+  against on such a camera. The 95% threshold did not move, so nothing measured against a
+  drawn watched part changed. Measured on a migrated database: a bed over the whole frame is
+  **100%**, refused on write and named on the load; a 1% inset is **96%**, likewise. **What
+  is left**: a 2% inset — the pilot camera's own rectangle — is **92%** of the frame, under
+  the threshold, so with no watched part drawn it is still accepted and still silent. Draw
+  the watched part and the same rectangle measures 100%;
 - trace it **generously**. A bed too small to hold a sack is refused with the measurement
   in it, in the server's own words.
 
@@ -1839,11 +1844,15 @@ in [`docs/failure-messages.md`](failure-messages.md).
   was false without it: the guard divides by the watched polygon that was drawn, the coverage
   is unanswerable when `loading_zone` is `[]`, and `[]` is legal and means *watch the whole
   frame*. Measured through the real endpoint against a migrated database on 6 September 2026:
-  an empty `loading_zone` with a bed covering the frame is accepted with a **200**. Such a
-  load is also the one exception to this entry's opening — it is still **silent**, because
-  §3.3(g) needs a coverage figure and §3.3(h) needs a drawn watched part, and neither exists.
-  Reachable since the guard shipped (`568453a`), not a regression; tracked as
-  [SAC-143](https://sharpmindlabs.atlassian.net/browse/SAC-143). A watched part that is drawn
+  an empty `loading_zone` with a bed covering the frame was accepted with a **200**, and such
+  a load was the one exception to this entry's opening — **silent**, because §3.3(g) needed a
+  coverage figure and §3.3(h) needs a drawn watched part, and neither existed. Reachable
+  since the guard shipped (`568453a`), never a regression. **Narrowed the same day by
+  [SAC-143](https://sharpmindlabs.atlassian.net/browse/SAC-143)**: the coverage is now taken
+  against the whole frame when no watched part is drawn, so a bed over the frame is 100% —
+  refused on write, and §3.3(g) on any row already holding one. The threshold is unmoved at
+  95%, which leaves the pilot camera's own 2% inset at **92%** of the frame: accepted, and
+  silent, on a camera with no watched part drawn. A watched part that is drawn
   but *unusable* is not affected: three corners on one line are refused on write, and a stored
   one that cannot be measured gets §3.3(h) rather than silence.
   ~~the screen disables **Save** ... the camera page reports that as *bed covers everything*~~

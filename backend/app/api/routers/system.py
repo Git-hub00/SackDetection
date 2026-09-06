@@ -78,6 +78,7 @@ from app.services.retention import storage_verdict
 from app.vision.calibration_store import (
     BED_COVERS_WATCHED_AREA_RATIO,
     bed_covers_the_watched_area,
+    watched_area_or_whole_frame,
 )
 from app.vision.geometry import polygon_area, polygon_meets_itself
 from app.vision.model_catalog import UnknownDetector, available_detectors, resolve_choice
@@ -966,9 +967,16 @@ def set_calibration(
         # A 422 costs a legitimate wide bed one retrace with a real boundary; accepting it
         # costs a count of zero with no explanation, and the second is the failure this whole
         # project is audited against.
+        #
+        # SAC-143. `watched_area_or_whole_frame`, not `body.loading_zone` — the region the
+        # camera WATCHES rather than the polygon that was drawn. An empty `loading_zone` is
+        # legal and means watch the whole frame, and passing it straight in made this
+        # measurement `None`, which short-circuits the `covers is not None` below. Measured
+        # through this endpoint before the change: `loading_zone: []` with the pilot VM's
+        # rectangle as the bed answered 200 and stored it verbatim.
         covers = bed_covers_the_watched_area(
             [(float(x), float(y)) for x, y in body.fixed_bed_zone],
-            [(float(x), float(y)) for x, y in body.loading_zone],
+            watched_area_or_whole_frame([(float(x), float(y)) for x, y in body.loading_zone]),
         )
         if covers is not None and covers >= BED_COVERS_WATCHED_AREA_RATIO:
             raise HTTPException(

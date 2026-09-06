@@ -357,10 +357,22 @@ class Calibration:
         keeps such callers exactly where they were; every camera the product builds goes through
         `calibration_from_stored`, which goes through `from_normalised`.
         """
-        from app.vision.calibration_store import bed_covers_the_watched_area
+        from app.vision.calibration_store import (
+            bed_covers_the_watched_area,
+            watched_area_or_whole_frame,
+        )
 
         if self.drawn_loading_zone is not None:
-            return bed_covers_the_watched_area(self.drawn_fixed_bed_zone, self.drawn_loading_zone)
+            return bed_covers_the_watched_area(
+                self.drawn_fixed_bed_zone,
+                # SAC-143, and the substitution is on the DRAWN branch only. An empty
+                # `loading_zone` means watch the whole frame (`contains` returns True for
+                # every box below), so the watched area of such a camera is the unit square
+                # and not "unanswerable". The pixel fallback below gets no substitution
+                # because `WHOLE_FRAME_WATCHED` is normalised: the unit square in pixels is
+                # one pixel, which would answer 1.0 about every bed on earth.
+                watched_area_or_whole_frame(self.drawn_loading_zone),
+            )
         return bed_covers_the_watched_area(self.fixed_bed_zone, self.loading_zone)
 
     def contains(self, bbox: tuple[float, float, float, float]) -> bool:

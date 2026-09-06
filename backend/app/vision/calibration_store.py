@@ -96,6 +96,70 @@ MIN_ZONE_POINTS = 3
 #:
 BED_COVERS_WATCHED_AREA_RATIO = 0.95
 
+#: SAC-143. The watched area of a camera with NO watched part drawn, in normalised
+#: coordinates. `Calibration.contains` is `if not self.loading_zone: return True` —
+#: *"uncalibrated camera monitors the whole frame"* (`app/vision/pipeline.py`) — so an empty
+#: `loading_zone` is not an absent watched part, it is the unit square, and it is the region
+#: every sack on such a camera is tested against.
+#:
+#: **Normalised only.** It is the unit square, so handing it to a function alongside PIXEL
+#: shapes would measure a bed against one square pixel. Both call sites — `set_calibration`
+#: and `Calibration.bed_covers_watched_share`'s drawn branch — are the two that carry
+#: normalised fractions; that function's pixel fallback is left alone for exactly this reason.
+WHOLE_FRAME_WATCHED: tuple[tuple[float, float], ...] = (
+    (0.0, 0.0),
+    (1.0, 0.0),
+    (1.0, 1.0),
+    (0.0, 1.0),
+)
+
+
+def watched_area_or_whole_frame(
+    watched: Sequence[tuple[float, float]] | None,
+) -> Sequence[tuple[float, float]]:
+    """The region a camera really watches, given the polygon that was drawn (SAC-143).
+
+    An empty `loading_zone` is legal on `CalibrationIn` — no `min_length` — and it means
+    *watch the whole frame*. `bed_covers_the_watched_area` answers `None` for it, being fewer
+    than `MIN_ZONE_POINTS` points, and `None` short-circuits both the write guard's
+    `covers is not None and covers >= …` and `RegionReport.the_bed_covers_the_watched_part`.
+    So a bed traced over the whole picture was accepted with a **200** and then counted in
+    silence, which is the state SAC-80's guard exists to stop, one shape over.
+
+    **Measured this session, through the real endpoint on a migrated Postgres**, before this
+    function existed: `PUT /api/cameras/1/calibration` with `loading_zone: []` and
+    `fixed_bed_zone: [[0.02,0.02],[0.98,0.02],[0.98,0.98],[0.02,0.98]]` — the pilot VM's exact
+    rectangle — answered `200`, stored that rectangle verbatim, and left the loading point at
+    `auto_sessions_possible: false`.
+
+    **It substitutes a shape; it does not move the threshold**, and that is the whole of the
+    safety argument. `BED_COVERS_WATCHED_AREA_RATIO` is 0.95 before and after, so every bed
+    measured against a DRAWN watched part answers exactly what it answered before — which is
+    what keeps `ops/first-camera.md` §5's own generously-traced example at 0.876 and accepted.
+    Measured against the whole frame with the same 0.95, using `bed_covers_the_watched_area`:
+
+        the whole frame drawn as a bed, [[0,0],[1,0],[1,1],[0,1]]     1.000  refused
+        1% inset  [[.01,.01],[.99,.01],[.99,.99],[.01,.99]]           0.960  refused
+        the pilot VM's rectangle, 2% inset                            0.922  ACCEPTED
+        the runbook §5 example bed, on a whole-frame camera           0.528  accepted
+        a generous 5% inset [[.05,.05],[.95,.05],[.95,.95],[.05,.95]] 0.810  accepted
+        `A_BED`, a real traced bed                                    0.210  accepted
+        a tight bed round the truck [[.3,.4],[.6,.4],[.6,.7],[.3,.7]] 0.090  accepted
+
+    **The third row is a residual and is written down rather than rounded off.** The pilot
+    VM's own rectangle covers 0.922 of the frame, below 0.95, so this change does not refuse
+    it. Catching it needs a threshold at or under 0.922, and the generous bed two rows down
+    sits at 0.810 — 0.11 of margin, against the 0.074 the shipped 0.95 leaves above §5's
+    drawn-watched example. Whether that is enough margin is a measurement nobody has taken
+    against real whole-frame cameras, and moving a counting-adjacent threshold on an untaken
+    measurement is how SAC-118 came to decline ~38% of ordinary loads.
+    `test_the_pilot_rectangle_on_a_whole_frame_camera_is_still_accepted` holds that row with
+    its number, so the residual fails a test rather than being remembered.
+    """
+    if watched and len(watched) >= MIN_ZONE_POINTS:
+        return watched
+    return WHOLE_FRAME_WATCHED
+
 
 def bed_covers_the_watched_area(
     bed: Sequence[tuple[float, float]] | None, watched: Sequence[tuple[float, float]] | None

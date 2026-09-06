@@ -832,19 +832,34 @@ Saving a counting line on that page clears a stored placeholder: the page sends
 > can, and this paragraph said the stronger thing for a round. The guard measures the bed
 > against the watched polygon *you drew*, and if you draw none the measurement has no
 > answer, so the refusal never fires. Sending `loading_zone: []` — which is legal, and means
-> *watch the whole frame* — together with a bed covering the frame is **accepted with a 200
-> today**, measured through this endpoint against a real database, with the exact rectangle
-> this section warns about. Such a camera is also the quiet kind: the two notes that would
-> point at the bed both need something it has not got — one needs a coverage figure, the
-> other needs a drawn watched part — so a zero on it arrives with nothing naming the bed,
-> which is the exact failure SAC-80 exists to end. Tracked as
-> [SAC-143](https://sharpmindlabs.atlassian.net/browse/SAC-143); it is not new, it has been
-> reachable since the guard shipped in `568453a`. Until it is closed, **always draw the
-> watched part** — that is what arms the refusal. Drawing a *bad* one is safe: a watched
-> part whose three corners lie on one line is refused on its own account (*"the loading zone
-> covers 0 px² of a 1920x1080 frame"*), and a stored one that cannot be measured puts **The
-> part of the picture this camera watches is not a shape that can be measured** on the load.
-> Only drawing *nothing* is silent.
+> *watch the whole frame* — together with a bed covering the frame was **accepted with a 200**,
+> measured through this endpoint against a real database, with the exact rectangle this
+> section warns about. Such a camera was also the quiet kind: the two notes that would point
+> at the bed both need something it has not got — one needs a coverage figure, the other
+> needs a drawn watched part — so a zero on it arrived with nothing naming the bed, which is
+> the exact failure SAC-80 exists to end. Reachable since the guard shipped in `568453a`.
+>
+> **PARTLY CLOSED 6 September 2026 by
+> [SAC-143](https://sharpmindlabs.atlassian.net/browse/SAC-143).** The guard now measures the
+> bed against the region the camera really watches: with no watched part drawn, that is the
+> whole frame, because `Calibration.contains` returns `True` for every detection on such a
+> camera. The threshold is unmoved at 95%, so nothing measured against a *drawn* watched part
+> changed at all. Measured through the endpoint on a migrated database, `loading_zone: []`
+> with the bed named: the whole frame `[[0,0],[1,0],[1,1],[0,1]]` is **100%** and refused;
+> `[[0.01,0.01],[0.99,0.01],[0.99,0.99],[0.01,0.99]]` is **96%** and refused; the same
+> load's zero now carries the bed-covers-everything note instead of nothing.
+>
+> **What is still open, and it is the rectangle in this very section.** A 2% inset —
+> `[[0.02,0.02],[0.98,0.02],[0.98,0.98],[0.02,0.98]]`, the pilot camera's own — covers
+> **92%** of the frame, which is under 95%, so on a camera with no watched part drawn it is
+> still accepted and a zero on it is still silent. On a camera that *does* draw that same
+> rectangle as its watched part it measures 100% and is refused. So the advice below stands:
+> **always draw the watched part** — that is what makes the refusal exact. Drawing a *bad*
+> one is safe: a watched part whose three corners lie on one line is refused on its own
+> account (*"the loading zone covers 0 px² of a 1920x1080 frame"*), and a stored one that
+> cannot be measured puts **The part of the picture this camera watches is not a shape that
+> can be measured** on the load. Only drawing *nothing* can still be silent, and only for a
+> bed between 0% and 95% of the frame.
 
 ### Trace it generously
 

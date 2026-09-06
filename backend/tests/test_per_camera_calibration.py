@@ -36,6 +36,7 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
 import pytest
@@ -1813,6 +1814,15 @@ class TestTheCameraThatAlreadyHoldsThePlaceholder:
     measure against the region actually watched rather than the polygon drawn — is a
     behaviour change to a counting-adjacent guard and needs its own review.
 
+    **SAC-143 made exactly that change**, and the qualifier above survives it in a narrower
+    form. `watched_area_or_whole_frame` substitutes the unit square when no watched part is
+    drawn, so `loading_zone: []` with a bed over the whole frame is now a 422 and its stored
+    rows carry `TRUCK_BED_COVERS_WATCHED_PART` — `TestTheCameraThatWatchesTheWholeFrame` and
+    `TestTheStoredWholeFrameBedIsNoLongerSilent` at the foot of this file. The threshold did
+    not move, so **`PILOT_PLACEHOLDER` itself is 0.9216 of the frame and is still accepted
+    with no watched part drawn**; it is 1.0 and refused with one, which is what the class
+    below asserts. The residual has its own test rather than a note.
+
     **The boundary is worth stating, because it shows the guard is one condition from
     correct rather than misconceived.** Of the shapes that make the coverage answer `None`,
     only *nothing drawn* also makes `watched_traced` false. A three-corner watched part on
@@ -1953,3 +1963,213 @@ class TestTheCameraThatAlreadyHoldsThePlaceholder:
         )
         assert response.status_code == 422
         assert "100% of the watched area" in json.dumps(response.json())
+
+
+class TestTheCameraThatWatchesTheWholeFrame:
+    """SAC-143. The hole SAC-80's guard left one shape over, and closing it.
+
+    `CalibrationIn` puts no `min_length` on `loading_zone`, so `[]` is legal, and it means
+    *watch the whole frame*: `Calibration.contains` is `if not self.loading_zone: return
+    True` — *"uncalibrated camera monitors the whole frame"*. Before this class,
+    `bed_covers_the_watched_area` was handed that empty list, answered `None` for being
+    fewer than three points, and `None` short-circuits `covers is not None and covers >= …`
+    in `set_calibration`. **Measured through this endpoint on a migrated Postgres before the
+    fix**: `loading_zone: []` with `PILOT_PLACEHOLDER` as the bed answered `200`, stored that
+    rectangle verbatim, and left the loading point at `auto_sessions_possible: false`.
+
+    The fix substitutes the region actually watched — `watched_area_or_whole_frame` — and
+    moves NO threshold. `BED_COVERS_WATCHED_AREA_RATIO` is 0.95 before and after, which is
+    why `TestCalibrationGuards` in `test_api.py` still passes unchanged: every bed measured
+    against a drawn watched part answers exactly what it answered before.
+    """
+
+    #: The whole picture traced as a bed on a camera that watches the whole picture. 1.000.
+    WHOLE_FRAME_BED = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]
+    #: `ops/first-camera.md` §5's own worked example, the bed the runbook hands operators.
+    RUNBOOK_BED = [[0.08, 0.35], [0.92, 0.35], [0.94, 0.95], [0.06, 0.95]]
+    #: Larger than the runbook's and still a real bed with a real boundary. 0.810.
+    GENEROUS_BED = [[0.05, 0.05], [0.95, 0.05], [0.95, 0.95], [0.05, 0.95]]
+    BAND = {"y1": 0.35, "y2": 0.95}
+
+    def _put(self, client: TestClient, camera_id: int, bed: list[list[float]]) -> Any:
+        return client.put(
+            f"/api/cameras/{camera_id}/calibration",
+            json={"loading_zone": [], "bed_band": self.BAND, "fixed_bed_zone": bed},
+        )
+
+    def test_a_bed_over_the_whole_frame_is_refused_with_no_watched_part_drawn(
+        self, client: TestClient, one_bay_holding_the_placeholder: tuple[int, int]
+    ) -> None:
+        """The reproduction, now answered. 200 before this change, 422 after.
+
+        The refusal is the SAME sentence the drawn-watched case gets, deliberately: an
+        operator who traced the whole picture as a bed has made one mistake whether or not
+        they also drew a watched part, and the fix — trace the bed round the truck bed — is
+        the same one.
+        """
+        _, camera_id = one_bay_holding_the_placeholder
+        response = self._put(client, camera_id, self.WHOLE_FRAME_BED)
+        assert response.status_code == 422, response.text
+        detail = response.json()["detail"]
+        assert "100% of the watched area" in detail, detail
+        assert "barely narrows anything down" in detail
+
+    def test_a_bed_one_percent_inside_the_frame_is_refused_too(
+        self, client: TestClient, one_bay_holding_the_placeholder: tuple[int, int]
+    ) -> None:
+        """0.960 of the frame. Equality with the frame is not the test — a guard comparing
+        coordinates against 0 and 1 rather than measuring an area would wave this through."""
+        _, camera_id = one_bay_holding_the_placeholder
+        bed = [[0.01, 0.01], [0.99, 0.01], [0.99, 0.99], [0.01, 0.99]]
+        assert self._put(client, camera_id, bed).status_code == 422
+
+    def test_the_runbook_s_own_example_bed_is_accepted_on_a_whole_frame_camera(
+        self, client: TestClient, one_bay_holding_the_placeholder: tuple[int, int]
+    ) -> None:
+        """**Criterion 5 of SAC-80, carried over to the new case, and the test this whole
+        change is most likely to be broken by.**
+
+        `ops/first-camera.md` §5 tells operators to trace *"more generously than feels
+        necessary"* and hands out these exact polygons. Against the whole frame this bed
+        measures **0.528** — the same shape measures 0.876 against §5's drawn watched part,
+        because the denominator is bigger here. A fix that lowered
+        `BED_COVERS_WATCHED_AREA_RATIO` far enough to catch the pilot rectangle's 0.922 would
+        have to pass 0.810 (`GENEROUS_BED`, below) before it reached this one, so the pair of
+        them is what fails first.
+        """
+        _, camera_id = one_bay_holding_the_placeholder
+        assert self._put(client, camera_id, self.RUNBOOK_BED).status_code == 200
+
+    def test_a_generous_real_bed_stays_silent_on_a_whole_frame_camera(
+        self,
+        client: TestClient,
+        api_engine: sa.engine.Engine,
+        one_bay_holding_the_placeholder: tuple[int, int],
+    ) -> None:
+        """0.810 of the frame — larger than the runbook's own example, and still a real bed.
+
+        This is the row that has to hold if the threshold is ever lowered to catch more:
+        `min` over what this change refuses is 0.960, and this bed is 0.150 below it. It is
+        asserted stored as well as accepted, because a 200 that dropped the bed would satisfy
+        a status-code-only assertion while doing the opposite of what this test is named for.
+        """
+        _, camera_id = one_bay_holding_the_placeholder
+        response = self._put(client, camera_id, self.GENEROUS_BED)
+        assert response.status_code == 200, response.text
+        assert _stored(api_engine, camera_id)["current"]["fixed_bed_zone"] == self.GENEROUS_BED
+
+    def test_the_pilot_rectangle_on_a_whole_frame_camera_is_still_accepted(
+        self, client: TestClient, one_bay_holding_the_placeholder: tuple[int, int]
+    ) -> None:
+        """**The residual this change does NOT close, pinned with the number that explains it.**
+
+        `PILOT_PLACEHOLDER` is a 2% inset, so against the whole frame its box covers
+        0.96 x 0.96 = **0.9216**, which is below the shipped 0.95 and therefore accepted.
+        Against a DRAWN watched part of the same rectangle it is 1.000 and refused
+        (`test_the_placeholder_cannot_be_written_back_through_the_endpoint`), so which answer
+        this rectangle gets depends on whether a watched part was drawn — and that is worth a
+        test rather than a note, because it is the one case a reader of SAC-143 will assume
+        was closed.
+
+        Closing it means a threshold at or under 0.9216 for whole-frame cameras, which is a
+        second calibrated constant and a second measurement; `watched_area_or_whole_frame`
+        states why that measurement was not taken here. **This test asserts today's answer,
+        not a desirable one.** A later change that lowers the bar should DELETE it, with the
+        measurement that justifies the new bar — not widen it.
+        """
+        from app.vision.calibration_store import (
+            BED_COVERS_WATCHED_AREA_RATIO,
+            WHOLE_FRAME_WATCHED,
+            bed_covers_the_watched_area,
+        )
+
+        covers = bed_covers_the_watched_area(
+            [(float(x), float(y)) for x, y in PILOT_PLACEHOLDER], WHOLE_FRAME_WATCHED
+        )
+        assert covers == pytest.approx(0.9216)
+        assert covers < BED_COVERS_WATCHED_AREA_RATIO
+
+        _, camera_id = one_bay_holding_the_placeholder
+        assert self._put(client, camera_id, PILOT_PLACEHOLDER).status_code == 200
+
+    def test_no_watched_part_and_no_bed_is_untouched(
+        self, client: TestClient, one_bay_holding_the_placeholder: tuple[int, int]
+    ) -> None:
+        """A camera watching the whole frame with no bed at all is `NO_TRUCK_BED`, a state
+        with its own sentence, and the guard must not reach it. The substitution happens
+        inside the `fixed_bed_zone is not None` branch, so it cannot — asserted rather than
+        argued, because moving the guard one line out would break it silently."""
+        _, camera_id = one_bay_holding_the_placeholder
+        response = client.put(
+            f"/api/cameras/{camera_id}/calibration",
+            json={"loading_zone": [], "bed_band": self.BAND},
+        )
+        assert response.status_code == 200, response.text
+
+
+class TestTheStoredWholeFrameBedIsNoLongerSilent:
+    """SAC-143 step 3: the row the write guard cannot reach.
+
+    A camera stored through the hole above — `loading_zone: []`, a bed over the whole
+    picture — had every zero-explanation state disarmed at once. `NO_TRUCK_BED` cannot fire
+    because a bed IS traced; `TRUCK_BED_COVERS_WATCHED_PART` could not fire because
+    `bed_covers_watched` was `None`; and `WATCHED_PART_UNUSABLE` could not fire because
+    `watched_traced` is `len(loading_zone) >= 3`, which is false. So the load carried a count
+    of zero with no sentence under it — the outcome `counting_region` exists to make
+    impossible.
+
+    The fix arms the seventh state on the same substitution the write guard uses, so the
+    figure in the sentence and the figure in the refusal come from one function.
+    """
+
+    WHOLE_FRAME_BED = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
+
+    def _report(self, bed: list[tuple[float, float]], watched: list[tuple[float, float]]) -> Any:
+        from app.services.counting_region import RegionReport
+        from app.vision.pipeline import Calibration
+
+        calibration = Calibration.from_normalised(
+            watched, (0.35, 0.95), width=1920, height=1080, fixed_bed_zone=bed
+        )
+        return RegionReport(
+            frames_analysed=100,
+            frames_with_region=100,
+            frames_with_sacks=40,
+            frames_with_sacks_thrown_away=0,
+            frames_with_truck_thrown_away=0,
+            bed_traced=bool(calibration.uses_fixed_bed),
+            watched_traced=len(calibration.loading_zone or []) >= 3,
+            camera_named=True,
+            region_provisional=False,
+            bed_covers_watched=calibration.bed_covers_watched_share,
+        )
+
+    def test_a_zero_on_such_a_camera_is_named_rather_than_silent(self) -> None:
+        """The state the pilot VM's hole produces, read the way a load record reads it."""
+        from app.services.counting_region import NOTE_BED_COVERS_WATCHED
+
+        report = self._report(self.WHOLE_FRAME_BED, [])
+        assert report.watched_traced is False
+        assert report.bed_covers_watched == pytest.approx(1.0)
+        note = report.note()
+        assert note is not None, "a count on this camera is silent again"
+        assert note["kind"] == NOTE_BED_COVERS_WATCHED
+        assert "covers 100% of the" in note["message"]
+
+    def test_a_real_bed_on_such_a_camera_still_says_nothing(self) -> None:
+        """The other half, and the one that would make this note noise. A whole-frame camera
+        with a genuinely traced bed — `A_BED`, 0.21 of the frame — is an ordinary camera and
+        an ordinary zero on it is an ordinary answer."""
+        report = self._report([(float(x), float(y)) for x, y in A_BED], [])
+        assert report.bed_covers_watched == pytest.approx(0.21)
+        assert report.note() is None
+
+    def test_a_drawn_watched_part_answers_exactly_what_it_answered_before(self) -> None:
+        """No threshold moved and no drawn shape re-measured: `A_BED` inside `A_WATCHED` is
+        0.26 of it, the figure `test_per_camera_calibration`'s module docstring quotes."""
+        report = self._report(
+            [(float(x), float(y)) for x, y in A_BED],
+            [(float(x), float(y)) for x, y in A_WATCHED],
+        )
+        assert report.bed_covers_watched == pytest.approx(0.2593, abs=5e-4)
+        assert report.note() is None
