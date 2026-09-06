@@ -685,6 +685,15 @@ camera's total is not a count against the truck bed.
 
 ### Trace it on the camera's own picture
 
+> **RETIRED 6 September 2026: the screen this walkthrough describes was replaced on
+> 31 August 2026 (SAC-125, `d69feb5`).** The card on the camera's own page is now headed
+> **The counting line**. It draws one line and which side of it is into the truck; it draws
+> no bed, and it saves none — every save from that card sends `fixed_bed_zone: null`. So the
+> steps, the buttons and the six-state pill described below no longer exist. The
+> `PUT /api/cameras/<id>/calibration` body further down is unchanged and is still how a bed
+> is traced. Rewriting this walkthrough for the counting line is a separate change; it is
+> marked here rather than left reading as current.
+
 Open the camera in the dashboard. The card **What this camera watches** is on that camera's
 own page, over its live picture, and does the whole job:
 
@@ -796,11 +805,43 @@ empty, for two reasons that are easy to miss:
 Clear it by sending `fixed_bed_zone: null` — omitting the field does the same thing — or
 trace a real one. **Do not leave a rectangle covering the frame.**
 
-**Since SAC-80 you cannot newly create one.** A bed covering 95% or more of the watched
-area is refused by the API with the measurement in it, and the screen disables **Save** and
-says the same thing before a request is made. A camera that already holds one keeps it —
-storage was never rewritten — and the card head reports it as *bed covers everything*
-rather than as a traced bed, which is what it is.
+Both halves of that sentence are run rather than asserted, by
+`backend/tests/test_per_camera_calibration.py::TestTheCameraThatAlreadyHoldsThePlaceholder`:
+a camera row holding the placeholder above, the null sent through the real endpoint, the
+stored bed gone, the old value kept in `history`, and the loading point's
+`auto_sessions_possible` back to `true`. The two remedies do not have the same consequence
+and the tests say which: **clearing** the bed brings automatic load start back, **tracing a
+real bed** does not — that camera is still pointed into a bed with no truck in its picture.
+
+**Since SAC-80 you cannot newly create one while you have drawn a watched part.** A bed
+covering 95% or more of the watched area is refused by the API with the measurement in it.
+A camera that already holds one keeps it — storage was never
+rewritten. ~~the screen disables **Save** and says the same thing
+before a request is made ... the card head reports it as *bed covers everything* rather than
+as a traced bed~~ — **RETIRED 6 September 2026: both went stale on 31 August 2026 when the
+counting line replaced bed tracing (SAC-125, `d69feb5`).** The camera page now draws a
+counting line and never a bed, so it cannot create a placeholder at all, and no pill names a
+bed state — the bed-tracing screen this section describes above is the one SAC-125 replaced.
+Saving a counting line on that page clears a stored placeholder: the page sends
+`fixed_bed_zone: null` with every save and the API stores exactly that.
+
+> **Do not read the heading above as "the API cannot be made to store a placeholder".** It
+> can, and this paragraph said the stronger thing for a round. The guard measures the bed
+> against the watched polygon *you drew*, and if you draw none the measurement has no
+> answer, so the refusal never fires. Sending `loading_zone: []` — which is legal, and means
+> *watch the whole frame* — together with a bed covering the frame is **accepted with a 200
+> today**, measured through this endpoint against a real database, with the exact rectangle
+> this section warns about. Such a camera is also the quiet kind: the two notes that would
+> point at the bed both need something it has not got — one needs a coverage figure, the
+> other needs a drawn watched part — so a zero on it arrives with nothing naming the bed,
+> which is the exact failure SAC-80 exists to end. Tracked as
+> [SAC-143](https://sharpmindlabs.atlassian.net/browse/SAC-143); it is not new, it has been
+> reachable since the guard shipped in `568453a`. Until it is closed, **always draw the
+> watched part** — that is what arms the refusal. Drawing a *bad* one is safe: a watched
+> part whose three corners lie on one line is refused on its own account (*"the loading zone
+> covers 0 px² of a 1920x1080 frame"*), and a stored one that cannot be measured puts **The
+> part of the picture this camera watches is not a shape that can be measured** on the load.
+> Only drawing *nothing* is silent.
 
 ### Trace it generously
 

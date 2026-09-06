@@ -506,7 +506,12 @@ Two traps in §5 worth naming here, because they produce this same zero:
 - a `fixed_bed_zone` covering the **whole frame** is worse than none: it USED to silence this
   very diagnostic, so the zero went back to being a *silent* zero. Since SAC-80 it does not —
   such a load carries §3.3(g) with the percentage in it — but the bed is still not a bed, and
-  it still stops loads starting on their own;
+  it still stops loads starting on their own. **That holds while a watched part was drawn.**
+  §3.3(g) is measured against the drawn watched polygon, so on a camera whose `loading_zone`
+  is `[]` — legal, and meaning *watch the whole frame* — there is no coverage to print and the
+  zero is silent again. The same emptiness also disarms the write guard, so such a camera can
+  still be created today: [SAC-143](https://sharpmindlabs.atlassian.net/browse/SAC-143), and
+  §5's entry on this has the measurement;
 - trace it **generously**. A bed too small to hold a sack is refused with the measurement
   in it, in the server's own words.
 
@@ -1828,13 +1833,35 @@ in [`docs/failure-messages.md`](failure-messages.md).
   entirely; since SAC-80 such a load carries §3.3(g) naming the percentage, so it is reported
   rather than silent. The old wording also said "a camera that counts nothing" — a bed on
   every frame produces real totals, taken against a shape that narrows nothing down. Never
-  store a placeholder rectangle (§3.3a). A new one can no longer be created — the API refuses
-  95% or more of the watched area and the screen disables **Save** — but a camera that already
-  holds one still has it, and the camera page reports that as *bed covers everything*.
+  store a placeholder rectangle (§3.3a). A new one can no longer be created **while a watched
+  part is drawn** — the API refuses 95% or more of the watched area — but a camera that
+  already holds one still has it. That qualifier was missing here for a round and the sentence
+  was false without it: the guard divides by the watched polygon that was drawn, the coverage
+  is unanswerable when `loading_zone` is `[]`, and `[]` is legal and means *watch the whole
+  frame*. Measured through the real endpoint against a migrated database on 6 September 2026:
+  an empty `loading_zone` with a bed covering the frame is accepted with a **200**. Such a
+  load is also the one exception to this entry's opening — it is still **silent**, because
+  §3.3(g) needs a coverage figure and §3.3(h) needs a drawn watched part, and neither exists.
+  Reachable since the guard shipped (`568453a`), not a regression; tracked as
+  [SAC-143](https://sharpmindlabs.atlassian.net/browse/SAC-143). A watched part that is drawn
+  but *unusable* is not affected: three corners on one line are refused on write, and a stored
+  one that cannot be measured gets §3.3(h) rather than silence.
+  ~~the screen disables **Save** ... the camera page reports that as *bed covers everything*~~
+  — **RETIRED 6 September 2026: both went stale on 31 August 2026 when the counting line
+  replaced bed tracing (SAC-125, `d69feb5`).** The camera page now draws a counting line and
+  never a bed, so the screen cannot create a placeholder at all, and no pill names a bed state
+  — `tracingState` in `BedTracer.tsx` is called by nothing outside its own tests. A camera
+  holding a placeholder is named on its loads (§3.3g) and in the camera page's sentence about
+  loads not starting on their own. Saving a counting line on that page clears it: the page
+  sends `fixed_bed_zone: null` with every save and the API stores exactly that.
 - **There is no upload screen** (§3.11). The **Add a camera** form CAN now add a phone
   (§3.1). Those are missing surfaces, not faults — but looking for them wastes an afternoon.
-  The bed-tracing screen that used to head this line now exists: **What this camera
-  watches**, on the camera's own page.
+  The bed-tracing screen that used to head this line was built and then replaced:
+  ~~it now exists: **What this camera watches**, on the camera's own page~~ — **RETIRED
+  6 September 2026: stale from 31 August 2026, when the counting line replaced bed tracing
+  (SAC-125, `d69feb5`).** The card in that place is now headed **The counting line**, it
+  draws one line rather than two polygons, and it saves no bed at all. Pinned by
+  `TestTheBedPillTheGuideOnceDescribed`.
 
 ---
 

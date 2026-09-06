@@ -2525,3 +2525,66 @@ class TestTheDoubledCountSectionSaysWhatTheCodeDoes:
             "§3.14 has to give the operator the threshold that actually produces the cliff"
         )
         assert "chronyc tracking" in section, "and the command that reads it"
+
+
+class TestTheBedPillTheGuideOnceDescribed:
+    """§5 said a camera holding a whole-frame bed shows *bed covers everything* on its page.
+
+    True from 27 August 2026 (SAC-80, `568453a`) and false from 31 August (SAC-125, `d69feb5`),
+    which deleted `tracingState` and `TRACING_PILL` from `CameraDetail.tsx` and put `LINE_PILL`
+    in their place; §5 here and §5 of `ops/first-camera.md` went on saying it for the six days
+    to 6 September. Held the way §7's markers are held — against the source, not against a
+    date. Two claims, because the retirements make two: no screen NAMES a bed state, and the
+    card can no longer MAKE one. If either becomes false again, this fails and both
+    retirements have to be rewritten in the same commit.
+    """
+
+    RETIREMENT = (
+        "RETIRED 6 September 2026: both went stale on 31 August 2026 when the counting line "
+        "replaced bed tracing (SAC-125, `d69feb5`)"
+    )
+
+    def test_no_screen_calls_tracing_state_and_both_documents_say_so(self, guide_flat: str) -> None:
+        callers = [
+            str(path.relative_to(FRONTEND))
+            for pattern in ("**/*.ts", "**/*.tsx")
+            for path in FRONTEND.glob(pattern)
+            if path.name != "BedTracer.tsx"
+            and "__tests__" not in path.parts
+            and "tracingState(" in path.read_text(encoding="utf-8")
+        ]
+        assert not callers, (
+            f"{callers} now call tracingState: a screen names a bed state again, so the "
+            "retirement of *bed covers everything* in §5 and in ops/first-camera.md §5 is false"
+        )
+        assert self.RETIREMENT in guide_flat
+        runbook = (REPO_ROOT / "ops" / "first-camera.md").read_text(encoding="utf-8")
+        assert self.RETIREMENT in " ".join(runbook.split())
+
+    def test_the_card_saves_no_bed_at_all_and_the_page_stores_that(self) -> None:
+        """The other half of both retirements, and the stronger half.
+
+        "No pill names a bed state" would still allow a screen that quietly SAVED one. What
+        the two documents now say is that the card cannot make a placeholder at all, so the
+        claim to hold is about what it hands to `onSave`: one `Traced`, with an empty bed,
+        which the page turns into an explicit `fixed_bed_zone: null`. The API end of that
+        sentence — that null is what gets stored, and that it lifts the auto-start
+        consequence — is run against a real database by
+        `test_per_camera_calibration.TestTheCameraThatAlreadyHoldsThePlaceholder`.
+        """
+        tracer = (FRONTEND / "components" / "BedTracer.tsx").read_text(encoding="utf-8")
+        saved = re.findall(r"const\s+traced\s*:\s*Traced\s*=\s*\{([^}]*)\}", tracer)
+        assert len(saved) == 1, (
+            f"{len(saved)} tracings are built in BedTracer.tsx; the retirement's claim that "
+            "the card saves no bed is about the one it hands to onSave, so more than one "
+            "means this test is no longer reading the thing it names"
+        )
+        assert re.search(r"\bbed:\s*\[\s*\]", saved[0]), (
+            f"the card now builds a bed ({saved[0].strip()!r}), so it CAN create a "
+            "placeholder again and both retirements are false"
+        )
+        page = (FRONTEND / "pages" / "CameraDetail.tsx").read_text(encoding="utf-8")
+        assert "fixed_bed_zone: traced.bed.length >= MIN_POINTS ? traced.bed : null" in page, (
+            "the camera page no longer sends an explicit null for a bed it was not given, so "
+            '"the page sends fixed_bed_zone: null with every save" is false'
+        )

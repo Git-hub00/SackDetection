@@ -1716,3 +1716,224 @@ class TestTheScreenQuotesTheServerRatherThanAParaphrase:
             # way the bundler will and compare against the server's own sentence.
             flat = re.sub(r"'\s*\+\s*\n?\s*'", "", source)
             assert self.FIXTURE in flat, f"{name} no longer quotes the server's real refusal"
+
+
+#: The pilot VM camera's stored `fixed_bed_zone`, and its `loading_zone`, byte-identical.
+#: Quoted from SAC-80's own description of the machine, and from `ops/first-camera.md` §5
+#: and `calibration_store.BED_COVERS_WATCHED_AREA_RATIO`'s justification, which both give
+#: this rectangle verbatim.
+PILOT_PLACEHOLDER = [[0.02, 0.02], [0.98, 0.02], [0.98, 0.98], [0.02, 0.98]]
+
+
+@pytest.fixture()
+def one_bay_holding_the_placeholder(api_engine: sa.engine.Engine) -> tuple[int, int]:
+    """One loading point, one camera, in the state the pilot VM is in.
+
+    Written straight into the column rather than through the API, and that is the point of
+    the fixture: the write guard REFUSES this calibration, so a row holding it can only have
+    been written before the guard existed. Every other SAC-80 test drives the endpoint and
+    therefore can never reach this row's state.
+
+    One camera, not two, because `auto_sessions_possible` is a property of the loading point:
+    a second camera with no bed makes it true whatever this one holds, and the consequence
+    under test would be unobservable.
+    """
+    from app.core.db import make_session_factory
+
+    with make_session_factory(api_engine)() as db:
+        tag = uuid4().hex[:8]
+        area = LoadingArea(name=f"bay-placeholder-{tag}")
+        db.add(area)
+        db.flush()
+        camera = Camera(
+            name=f"pilot-{tag}",
+            area_id=area.id,
+            stream_url="rtsp://cam/pilot",
+            is_primary=True,
+            counts_sacks=True,
+            status="OK",
+            probe={"width": 1920, "height": 1080},
+            calibration={
+                "current": {
+                    "loading_zone": PILOT_PLACEHOLDER,
+                    "bed_band": {"y1": 0.35, "y2": 0.95},
+                    "ref_frame": True,
+                    "fixed_bed_zone": PILOT_PLACEHOLDER,
+                    "counting_line": None,
+                    "saved_at": "2026-08-01T00:00:00+00:00",
+                },
+                "history": [],
+            },
+        )
+        db.add(camera)
+        db.commit()
+        return int(area.id), int(camera.id)
+
+
+def _area(client: TestClient, area_id: int) -> dict:
+    return next(row for row in client.get("/api/areas").json() if row["id"] == area_id)
+
+
+class TestTheCameraThatAlreadyHoldsThePlaceholder:
+    """SAC-80's last criterion, and the one the write guard cannot reach.
+
+    `PUT /api/cameras/<id>/calibration` refuses a bed covering 95% or more of the watched
+    area **while a watched part is drawn**. It does nothing for the camera that already has
+    the placeholder — storage was never rewritten — which is the pilot VM, and it is the
+    machine the owner's first real camera test starts from.
+
+    **The qualifier is load-bearing and the unqualified sentence was here for a round.** It
+    read *"so no camera can be given the placeholder again"*, and that is false. The guard
+    divides by the DRAWN watched polygon, `bed_covers_the_watched_area` answers `None` when
+    `loading_zone` is empty, and `None` short-circuits the 422 —
+    `if covers is not None and covers >= …` (`app/api/routers/system.py`). `CalibrationIn`
+    puts no `min_length` on `loading_zone`, so `[]` is legal, and it means *watch the whole
+    frame*. Measured through the real endpoint against a migrated Postgres, this session:
+    `loading_zone: []` with this file's own `PILOT_PLACEHOLDER` as the bed answered **200**,
+    stored that rectangle verbatim, and left the loading point at
+    `auto_sessions_possible: false`. That is the pilot VM's exact shape, accepted today.
+    Filed as [SAC-143](https://sharpmindlabs.atlassian.net/browse/SAC-143) rather than
+    closed here: it is pre-existing on `main` since `568453a`, and the one-clause fix —
+    measure against the region actually watched rather than the polygon drawn — is a
+    behaviour change to a counting-adjacent guard and needs its own review.
+
+    **The boundary is worth stating, because it shows the guard is one condition from
+    correct rather than misconceived.** Of the shapes that make the coverage answer `None`,
+    only *nothing drawn* also makes `watched_traced` false. A three-corner watched part on
+    one line answers `None` too — `polygon_area` gives it 2.8e-17 — but `watched_traced` is
+    `len(loading_zone) >= 3` (`app/services/uploads.py`), so it is true, and
+    `WATCHED_PART_UNUSABLE` names that load rather than leaving it silent. Measured both
+    ways this session: the same `RegionReport` fields with `watched_traced=False` give
+    `note() is None`, and with `watched_traced=True` give `WATCHED_PART_UNUSABLE`. The
+    collinear outline is also refused on write by a different guard — *"the loading zone
+    covers 0 px² of a 1920x1080 frame"* — so the EMPTY watched part is the only one of them
+    the endpoint accepts, and the only one that is silent afterwards.
+
+    Both documents tell an operator what to do about it in one sentence: *"Clear it by
+    sending `fixed_bed_zone: null` — omitting the field does the same thing — or trace a real
+    one"* (`ops/first-camera.md` §5), and the camera page's counting-line card now sends that
+    null on every save (`docs/TROUBLESHOOTING.md` §5). Until this class both halves of that
+    were prose: nothing anywhere ran the correction, and nothing asserted that running it
+    lifts the consequence it is prescribed for.
+
+    The consequence is the second one SAC-80 names and the quieter of the two — a loading
+    point reporting `auto_sessions_possible: false` because ANY bed of three or more points
+    marks the camera bed-pointed. An operator who switched auto-start on gets no loads and,
+    until SAC-80, no reason.
+    """
+
+    #: A real bed for this camera, not another whole-frame one: 0.26 of the watched area,
+    #: the same generously-traced shape `A_BED` is inside `A_WATCHED`. Used to show the
+    #: clearing test is about the null and not about the endpoint refusing everything.
+    REAL_WATCHED = A_WATCHED
+    REAL_BED = A_BED
+
+    def test_the_stored_placeholder_stops_loads_starting_on_their_own(
+        self, client: TestClient, one_bay_holding_the_placeholder: tuple[int, int]
+    ) -> None:
+        """The state the pilot VM is in, read through the API an operator's screen reads."""
+        area_id, _ = one_bay_holding_the_placeholder
+        assert _area(client, area_id)["auto_sessions_possible"] is False
+
+    def test_sending_null_clears_it_and_loads_can_start_again(
+        self,
+        client: TestClient,
+        api_engine: sa.engine.Engine,
+        one_bay_holding_the_placeholder: tuple[int, int],
+    ) -> None:
+        """The runbook's own correction, run: `fixed_bed_zone: null`.
+
+        Three things are asserted rather than one, because a fix that only did the first
+        would leave the operator exactly where they started. The stored bed goes; the
+        loading point stops reporting that loads cannot start on their own; and the
+        placeholder is kept in `history`, so the correction is recoverable and auditable
+        rather than a silent overwrite of what the camera used to hold.
+        """
+        area_id, camera_id = one_bay_holding_the_placeholder
+        assert _area(client, area_id)["auto_sessions_possible"] is False
+
+        response = client.put(
+            f"/api/cameras/{camera_id}/calibration",
+            json={
+                "loading_zone": self.REAL_WATCHED,
+                "bed_band": A_BAND,
+                "fixed_bed_zone": None,
+            },
+        )
+        assert response.status_code == 200, response.text
+
+        stored = _stored(api_engine, camera_id)
+        assert stored["current"]["fixed_bed_zone"] is None
+        assert _area(client, area_id)["auto_sessions_possible"] is True
+        assert stored["history"][-1]["fixed_bed_zone"] == PILOT_PLACEHOLDER
+
+    def test_omitting_the_field_does_the_same_thing(
+        self,
+        client: TestClient,
+        api_engine: sa.engine.Engine,
+        one_bay_holding_the_placeholder: tuple[int, int],
+    ) -> None:
+        """The other half of the runbook's sentence, and it is not obviously true.
+
+        `fixed_bed_zone` is optional on `CalibrationIn`, and an optional field that is absent
+        could reasonably mean *leave what is stored alone* — which on this camera would be
+        the difference between a correction and a no-op that reads as one. It does not: the
+        endpoint writes a full replacement.
+        """
+        area_id, camera_id = one_bay_holding_the_placeholder
+        response = client.put(
+            f"/api/cameras/{camera_id}/calibration",
+            json={"loading_zone": self.REAL_WATCHED, "bed_band": A_BAND},
+        )
+        assert response.status_code == 200, response.text
+        assert _stored(api_engine, camera_id)["current"]["fixed_bed_zone"] is None
+        assert _area(client, area_id)["auto_sessions_possible"] is True
+
+    def test_tracing_a_real_bed_instead_leaves_the_camera_bed_pointed(
+        self,
+        client: TestClient,
+        api_engine: sa.engine.Engine,
+        one_bay_holding_the_placeholder: tuple[int, int],
+    ) -> None:
+        """The runbook offers two corrections and they do not have the same consequence.
+
+        Tracing a real bed takes the camera out of the state SAC-80 is about — the bed no
+        longer covers the watched area, so the seventh note stops applying to its loads — and
+        it does NOT bring auto-start back, because the camera is still bed-pointed and still
+        has no truck in its picture for a load to open against. Asserted so the two remedies
+        cannot be read as interchangeable, and so a future change that made a real bed lift
+        `auto_sessions_possible` has to say why.
+        """
+        area_id, camera_id = one_bay_holding_the_placeholder
+        response = client.put(
+            f"/api/cameras/{camera_id}/calibration",
+            json={
+                "loading_zone": self.REAL_WATCHED,
+                "bed_band": A_BAND,
+                "fixed_bed_zone": self.REAL_BED,
+            },
+        )
+        assert response.status_code == 200, response.text
+        assert _stored(api_engine, camera_id)["current"]["fixed_bed_zone"] == self.REAL_BED
+        assert _area(client, area_id)["auto_sessions_possible"] is False
+
+    def test_the_placeholder_cannot_be_written_back_through_the_endpoint(
+        self, client: TestClient, one_bay_holding_the_placeholder: tuple[int, int]
+    ) -> None:
+        """What the guard does and does not cover, in one test.
+
+        The row exists, so the guard plainly did not stop it being stored — and the same
+        polygons through the endpoint are refused with the measurement in them. That pair is
+        the whole reason criterion 8 is a separate criterion from criterion 3.
+        """
+        _, camera_id = one_bay_holding_the_placeholder
+        response = client.put(
+            f"/api/cameras/{camera_id}/calibration",
+            json={
+                "loading_zone": PILOT_PLACEHOLDER,
+                "bed_band": A_BAND,
+                "fixed_bed_zone": PILOT_PLACEHOLDER,
+            },
+        )
+        assert response.status_code == 422
+        assert "100% of the watched area" in json.dumps(response.json())
