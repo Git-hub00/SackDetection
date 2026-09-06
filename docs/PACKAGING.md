@@ -32,7 +32,7 @@ dist/sackcount-<version>.tar.gz    the same thing, as one file to move
 ### Measured, on this repository, at the tip of this branch
 
 Re-measured every round, and the checkout row does move: it was 9,122 files at `778e37e`,
-9,123 at `9307504`, and is 9,185 here. **The heading names the tree rather than a commit
+9,123 at `9307504`, and is 9,186 here. **The heading names the tree rather than a commit
 hash, because the hash was stale by construction:** every round labelled the table with the
 commit it was measured at, and the very act of editing this document moved the bundle figure
 off that commit. That row describes the tree the script is packaging,
@@ -56,33 +56,50 @@ own run prints `MANIFEST.txt: 205 files, 204.0 MB` a line earlier, which is the 
 measured without the manifest — see §3.1 for why that count is always one short of the total.
 (The manifest is the only file the script leaves out of its own count. `VERSION` is generated
 too and IS counted, which is why the bundle holds 206 files but only 204 of them come from the
-checkout — 9,185 tracked less 8,981 left out, which is what makes `Left out` add up.)
+checkout — 9,186 tracked less 8,982 left out, which is what makes `Left out` add up.)
 
-**So the two figures differ in the file count and agree on the size: 205 files / 204.0 MB from
-the script, 206 / 204.0 MB in the table.** The size columns have not always agreed, and this
-paragraph has now been wrong in both directions. For two rounds it claimed the manifest "is a
-few kilobytes, which does not move a figure rounded to a tenth of a MiB, so both lines print
-the same size"; that stopped being true when the bundle sat a shade over 203.85 MiB and the
-manifest's ~19 KiB carried it across the rounding boundary. It then claimed they differ in
-BOTH columns, and on this run they do not — 204.0 MiB has enough room either side of it that
-the manifest no longer moves the tenth. Which is the point the earlier correction was reaching
-for and stated too narrowly: a claim that two numbers agree, or that they differ, is only ever
-true of the two numbers it was checked against.
+**On the 3 September run the two figures differ in BOTH columns: 205 files / 204.0 MB from the
+script, 206 / 204.1 MB in the table.** The manifest's own ~19 KiB is what carries the
+206-file total over the rounding boundary that the 205-file total sits under. **No byte count
+is quoted for it here**, for the reason the paragraph below gives: the first attempt did quote
+one, and review measured it stale by 845 bytes at its own commit, because the edit that added
+the figure changed the bundle it described. Whether these two agree has now flipped three times, and the lesson is the
+only durable part: for two rounds this paragraph claimed the manifest "is a few kilobytes,
+which does not move a figure rounded to a tenth of a MiB, so both lines print the same size";
+then that they differ in both columns; then that on that run they agreed on size, because
+204.0 MiB had room either side. All three were true of the run they were checked against and
+none is a rule. **A claim that two numbers agree, or that they differ, is only ever true of
+the two numbers it was checked against** — so this paragraph names its run, and expects to be
+edited again the next time a shipped document changes size.
 
 *No byte count is quoted in this paragraph, and that is deliberate. The first version gave
-one — 213,757,350 — and it was already stale when it was written, because the edit that added
-the paragraph changed the bundle it described. A figure that cannot survive its own commit
-does not belong in prose; the two the test pins (the file count and the MiB) are in the table
+one — an exact nine-digit total — and it was already stale when it was written, because the
+edit that added the paragraph changed the bundle it described. A figure that cannot survive
+its own commit does not belong in prose; the two the test pins (the file count and the MiB) are in the table
 above, and `ops/package.sh` prints the exact bytes on every run.*
 
 | | files | size |
 |---|---:|---:|
-| The git checkout | 9,185 | ~554 MB |
-| **The bundle** | **206** | **204.0 MB** |
+| The git checkout | 9,186 | ~554 MB |
+| **The bundle** | **206** | **204.1 MB** |
 | — as `.tar.gz` | 1 | 169.5 MB |
-| Left out | 8,981 | 349.8 MB |
+| Left out | 8,982 | 349.9 MB |
 | — of which `training/` | 8,826 | 346.1 MB |
 
+> **Re-measured again on 3 September** (SAC-132/SAC-134 edited two shipped documents, which is
+> exactly the case the note above §1 warns about): one `ops/package.sh --no-archive` run plus
+> `git ls-files`, every figure from that single run. The bundle moved 204.0 → **204.1 MB** and
+> `Left out` 349.8 → **349.9 MB**; `docs/` grew 664 → **670 KiB**.
+>
+> **This note first claimed "every file count was unchanged", and review measured that false.**
+> The checkout is **9,186** and `Left out` **8,982**, both one higher, because this change adds
+> a tracked file (`backend/tests/test_line_placement_live.py`) — and `backend/tests/` is not
+> shipped, so the bundle's own count stays at 206. The cause is worth naming: the measurement
+> was taken while that file was still UNTRACKED, so `git ls-files` did not see it. Stage first,
+> then measure. The arithmetic still closes: 9,186 − 8,982 = 204 checkout files in the bundle. **The `.tar.gz` row was NOT re-measured on 3 September** — that build
+> needs ~370 MB and this sandbox had 2.2 GB free, so 169.5 MB is the 1 September figure and is
+> now one document-edit stale. Treat it as indicative rather than current.
+>
 > **Every row except the `.tar.gz` one was re-measured on 1 September** against one real
 > `ops/package.sh --no-archive` run and `git ls-files` — every figure below comes from that
 > single run, because a table assembled from several is a table whose rows were never true at
@@ -118,7 +135,7 @@ even that one only tells you when the suite it lives in actually runs.
 
 **The row that adds up is `Left out` + the bundle's CHECKOUT files, which is 204 and not 206.**
 Two of the bundle's files exist nowhere in the tree — `MANIFEST.txt` and `VERSION`, both
-written by the script — so 8,981 + 204 = 9,185 while 8,981 + 206 does not. This paragraph is
+written by the script — so 8,982 + 204 = 9,186 while 8,982 + 206 does not. This paragraph is
 here because the round-5 edit "corrected" `Left out` to 8,963 by subtracting 197 from 9,160
 rather than by measuring, and was wrong: the arithmetic that looks obvious is off by exactly
 the number of generated files. Measure it (`git ls-files` against the built bundle); do not
@@ -135,7 +152,7 @@ derive it.
 | `frontend/` — `Dockerfile`, `package.json`, `package-lock.json`, `src/`, the build config | the dashboard. The image builds it (`frontend/Dockerfile`); with `--with-images` the **built** image ships instead and nothing is compiled on the target |
 | `models/` — 4 × `.onnx` plus each one's `.meta.json` / `.eval.json`, and `README.md` | **the sidecar JSON is not optional.** `app/vision/model_meta.py` reads `<weights>.meta.json` for the class map and `model_catalog.py` reads `<weights>.eval.json` for the measured accuracy. A bundle of bare `.onnx` files starts and then mislabels every box |
 | `ops/` — all of it | `deploy.sh`, `backup.sh`, `nginx.conf`, the ingest generator, the camera scripts, and every runbook. Every file in `ops/` is a deployment part |
-| `docs/` — all of it | 664 KiB across 16 files — **0.32% of the 204.0 MB default bundle**, the only denominator this table measures. A `--with-images` bundle's size is not measured anywhere in this repository, so no percentage is given against one (re-measured 1 September; it said 388 KB / 0.2%, wrong by 70%, with no date and no test — and then said 662 KiB, which was this file's size at the PARENT commit, stale before it was even committed, exactly as the note above §1 warns). Shipped whole so that every relative link between the runbooks resolves; a subset saves nothing and produces a manual full of dead links |
+| `docs/` — all of it | 670 KiB across 16 files — **0.32% of the 204.1 MB default bundle**, the only denominator this table measures. A `--with-images` bundle's size is not measured anywhere in this repository, so no percentage is given against one (re-measured 1 September; it said 388 KB / 0.2%, wrong by 70%, with no date and no test — and then said 662 KiB, which was this file's size at the PARENT commit, stale before it was even committed, exactly as the note above §1 warns). Shipped whole so that every relative link between the runbooks resolves; a subset saves nothing and produces a manual full of dead links |
 | `README.md` | the entry point |
 | `VERSION`, `MANIFEST.txt` | what this is, and proof it arrived intact |
 
@@ -841,11 +858,16 @@ correct RTSP format on its own web page**, next to the RTSP port number. On the 
 camera connected to this system, the documented path for its make returned 404 along with
 eleven other candidates, while that page had the answer on it the whole time.
 
-Animals, people and vehicles need no extra setup — `config/config.yaml` ships
-`coco-context-yolov8m.onnx` as the context detector and its categories are per-camera
-tick-boxes beside *Sacks*. They cost frame rate: measured on a 16-vCPU VM, the sack model
-alone is 275 ms/frame and the two together 470 ms. Untick categories to get the rate back;
-`config/config.yaml` has the measurements.
+**This system counts sacks and nothing else.** There is no setup for animals, people or
+vehicles because there is no detection of them: `8ed5971` (SAC-106, 25 August 2026) removed
+multi-category detection, and `config/config.yaml` ships one model — `active:
+models/sack-detector-cuval-v1.onnx`. This paragraph previously told you the opposite: that
+the config shipped `coco-context-yolov8m.onnx` as a context detector, that its categories
+were per-camera tick-boxes beside *Sacks*, and that `config/config.yaml` held 275 ms and
+470 ms per-frame measurements. All three were true when written on 23 August and false two
+days later. None of them is true now — there are no such tick-boxes, and `grep` for those
+figures in `config/config.yaml` returns nothing — so do not go looking for a feature to
+untick.
 
 **Before you add the second camera, read §4.8.** On 4 vCPU with no GPU this stack counts
 with *one* camera; a second puts both below the counting floor and a third counts nothing at

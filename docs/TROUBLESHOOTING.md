@@ -1699,14 +1699,19 @@ in [`docs/failure-messages.md`](failure-messages.md).
   truck and the reported figure is **−1**, because the line's loaded side was marked on the
   ramp the sacks come up rather than on the truck bed, and because the line sits at the height
   a sack rides at on a worker's shoulder so carries cross it and cross straight back and the
-  pairs cancel. §3.14 has the symptom and the check. **An UPLOADED video now explains itself**
-  — the load's page carries the sentence and names the calibration screen — and the live path
-  does not: it uses the same note mechanism (`counting_region.LiveLoadReport` →
-  `SqlSessionStore.append_note`) and this is not wired into it. So a mill watching a load
-  happen sees the wrong figure with no caveat, and only learns why if somebody re-runs the
-  footage as an upload. This is the same shape as the entry above it — a number that is wrong
-  for a reason the system knows and does not say — and it is on this list because the live path
-  is the one a mill meets first. [SAC-130](https://sharpmindlabs.atlassian.net/browse/SAC-130).
+  pairs cancel. §3.14 has the symptom and the check. **FIXED, 3 September 2026
+  (SAC-134), and left on this list as a correction rather than deleted.** Both paths explain
+  themselves now: an uploaded video did already, and a live load does too — the load's page
+  carries the sentence and names the calibration screen. The entry used to say the live path
+  "does not: it uses the same note mechanism … and this is not wired into it", which was true
+  when written. It is wired now, through `camera_worker.LoadCoverage._write_line_note`, and it
+  reads only the crossings of the camera whose line is being judged — a load with two cameras
+  gets a verdict per camera rather than one pooled from both.
+  **What is still true:** the figure itself is not corrected, only explained. A load counted
+  on a badly placed line keeps its wrong number until somebody moves the line on the
+  calibration screen, which is what the sentence tells them to do.
+  [SAC-130](https://sharpmindlabs.atlassian.net/browse/SAC-130),
+  [SAC-134](https://sharpmindlabs.atlassian.net/browse/SAC-134).
 - **A constant skew between two cameras on one bay doubles that bay's figure, and nothing
   detects it.** Measured: a 0.5 s skew reports 40 of 40 correctly, a 0.6 s skew reports 80 —
   a cliff at `pipeline.reconcile_window_s`, with no gradual reading in between. A detector
@@ -1718,8 +1723,13 @@ in [`docs/failure-messages.md`](failure-messages.md).
   reference and the full measurement are in `backend/app/services/reconcile.py`, and the
   operator check that *does* work — comparing the two hosts' clock offsets directly — is
   §3.14. [SAC-118](https://sharpmindlabs.atlassian.net/browse/SAC-118).
-- **A suppressed duplicate count**, and **a person seen but not recorded**, are the same
-  shape: honest internally, silent on screen.
+- **A suppressed duplicate count** is honest internally and silent on screen.
+  This entry used to pair that with *"a person seen but not recorded"*, and that half is
+  **RETIRED, and was false from 25 August 2026**: `8ed5971` (SAC-106) removed multi-category
+  detection entirely, so there is no person detection to be silent about — no
+  `counts_people`, no context detector in `config/config.yaml`, and no column on any table.
+  Retired rather than deleted, because the entry was correct when it was written on
+  23 August and the pattern of it going false unremarked is what SAC-132 is about.
 - **The database or the message bus being down** is reported on `/api/health`, which no
   screen renders (§4.4). What you *will* see is panels failing to read and counts marked
   stale — honest about the symptom, silent about the cause.
@@ -1727,11 +1737,19 @@ in [`docs/failure-messages.md`](failure-messages.md).
   surfaces as uploads being refused, and nowhere else — and the guard measures `media_root`
   alone, so it is not a statement about the volume the counts are written to. Its
   `stop_recording` verdict has no consumer at all. §3.11(a).
-- **A camera's password is on screen and in the API.** The camera page prints the stored
-  address verbatim, credentials included, and `GET /api/cameras` returns the same string.
-  The failure *sentences* redact — `rtsp://…@192.0.2.10:554/path` — but this field does not.
-  Nothing is wrong with a count because of it; it is on this list because §6 asks you to send
-  screenshots. [SAC-96](https://sharpmindlabs.atlassian.net/browse/SAC-96).
+- **The camera address you can SEE is safe to share. The one in the database is not.**
+  This entry used to say the opposite — *"A camera's password is on screen and in the API …
+  this field does not [redact]"* — and it went false the day SAC-96 shipped, three sections
+  from a §3.10 row that says so correctly. §3.10 is the one to believe, and it is not restated
+  here: the response and the camera page both show the address with the credential replaced
+  by a marker (`redacted()`, called at `backend/app/api/routers/system.py`), so it is safe to
+  read out and to paste into a ticket, which is what §6 needs.
+  **The part that remains a real caveat, and the reason this entry is not simply deleted:**
+  the STORED `stream_url` still carries the password. A database dump, a backup, or a query
+  against `cameras` exposes it, and the credential committed to this repository's history
+  before SAC-84 is still unrotated. Nothing is wrong with a count because of any of this.
+  [SAC-96](https://sharpmindlabs.atlassian.net/browse/SAC-96),
+  [SAC-132](https://sharpmindlabs.atlassian.net/browse/SAC-132).
 - **Which windows of a load went unwatched** (`SessionDetail.gaps`) has no screen. The
   *fact* that some window went unwatched does appear, as `Some footage from this load is
   missing.` (`Caveats.tsx:23`) — but not which window.
@@ -1936,17 +1954,28 @@ trust.
 
 ### The claims that go stale when something else merges, and what stops them silently
 
-Five statements in this document are true of `main` and would become false if another open
-change lands. A wrong honesty marker discredits every other marker, so each of these is held
-by a test that fails the moment the thing it describes changes — the guide then has to be
-edited in the same commit rather than quietly going wrong.
+Every statement in the table below is true of `main` and would become false if another open
+change lands. A wrong honesty marker discredits every other marker, so each is held by a test
+that fails the moment the thing it describes changes — the guide then has to be edited in the
+same commit rather than quietly going wrong. **No count is given for how many there are:** an
+earlier version said "Five", this commit adds two, and a number that has to be edited whenever
+a row is added is the same defect this table exists to catch.
 
-| The claim | True of `main` at `2d96fc7` because | What makes it fail loudly |
+**And no single commit is given either.** The middle column used to be headed "True of `main`
+at `2d96fc7`", which review measured false for the two rows added in September: at `2d96fc7`
+(23 August) the camera address was not yet redacted in the response, and
+`app/vision/categories.py` still existed, so both rows are false at the commit that header
+claimed them true of. One fixed hash cannot date rows added at different times — each row now
+names its own ticket, and the test beside it is what actually keeps it honest.
+
+| The claim | True of `main` because | What makes it fail loudly |
 |---|---|---|
 | no screen reads `GET /api/storage` (§3.10, §5) | `client.ts` defines `api.storage()` and nothing calls it | `test_the_storage_meter_still_has_no_screen` |
 | the alert rows reach no alerts LIST, QUEUE or BANNER. A failed count write cannot reach the banner strip even in principle — it is written closed (`ended_at = started_at`) and the strip is driven off `active` deliberately — and FS-604's unreviewed set has no UI at all. What it DOES reach on a live load is the per-camera fault line on the load's own page, unformatted (§5, §3.5(b)) | `hooks/useAlerts.ts` exports `useUnreviewedAlerts` and **nothing calls it**; `Dashboard.tsx:54` calls `useActiveAlerts` only; `PerCameraBuildUp.tsx:150` reads `SessionDetail.alerts` and its `cameraFault` falls through to any code | `test_a_failed_count_write_still_reaches_no_alert_screen`. **This marker was retired on 1 September 2026 and REINSTATED the same day**: the endpoint gaining a reader was mistaken for the surface existing, and §5 was rewritten to send an operator to a "review queue" that has no UI. The marker now asserts a *page* consumes the hook, not that a caller exists somewhere |
 | nothing *calls* `/api/health` (§4.4) | `client.ts` defines the fetch; no caller. Stated as "nothing calls it", not "nothing fetches it" — the client function is itself in `frontend/src/` | `test_nothing_calls_the_health_endpoint` |
 | `ops/find-camera.*` report one camera rather than listing a subnet, and ship one site's defaults (§3.8) | both twins carry a hard-coded default MAC and a hard-coded `SUBNET` | `test_find_camera_still_reports_one_camera` |
+| the camera address in `GET /api/cameras` and on the camera page has its credential replaced by a marker, while the STORED value still carries it (§5, §3.10) | `system.py` calls `redacted(row.stream_url)` on the response only, and its own docstring records that the stored row is untouched | `test_the_camera_address_is_still_redacted_in_the_api`. **This row exists because §5 said the OPPOSITE for two days after SAC-96 shipped the redaction** — the marker asserts the redaction from both ends, the function and the call site, so removing either fails rather than quietly making §5 true again (SAC-132) |
+| this system counts sacks and nothing else — no person, animal or vehicle detection anywhere (§5, and `PACKAGING.md` §5) | no `counts_people`/`counts_animals`/`counts_vehicles` in `backend/app/`, `frontend/src/` or `config/`; no such column on any table; `config/config.yaml` ships one model | `test_there_is_still_no_category_detection_to_be_silent_about`. `8ed5971` (SAC-106) removed it on 25 August and left two documents promising it — one of them telling an installer to untick tick-boxes that do not exist (SAC-132) |
 | ~~the **Add a camera** form always creates an `RTSP` camera, so only an RTSP camera could be added from the dashboard~~ — **RETIRED 1 September 2026: this went stale exactly as predicted.** `Cameras.tsx` now sends `kind: draft.kind` (SAC-65/SAC-68), so the form can add a phone, and §3.1 no longer claims otherwise | `Cameras.tsx:48` sends `kind` explicitly; its own comment says omitting it "silently put an IP Webcam phone through the single-fixed-URL probe and refused it" | `test_the_add_camera_form_can_now_add_a_phone` replaces the marker. The prediction in this row — *"PR #22 changes this surface, so of the five this is the one most likely to go stale on a merge"* — was right, and the marker fired on the merge. Nobody saw it for four weeks because CI was dying at `ruff format --check` before pytest ran (SAC-131) |
 
 **One document-to-document conflict, named rather than left for a reader to trip over.** The

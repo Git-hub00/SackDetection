@@ -580,9 +580,20 @@ class LoadCoverage:
         #: there is passes it. A required argument here would be a `TypeError` in a live
         #: worker's constructor — the note is the thing that may fail, never the counting.
         self._provisional_region = bool(provisional_region)
+        #: SAC-134. Whether this camera counts on a LINE at all, read once off the same
+        #: calibration and for the same reason as `_bed_traced` above: the camera row can be
+        #: edited mid-load, and a note derived from a line drawn after this load started
+        #: would describe a different load. A zone-counted camera gets no line note — its
+        #: LOAD/REMOVE pattern means something else entirely, and a sentence naming a line it
+        #: has no line for would be worse than silence. Same rule as `uploads._line_notes`.
+        self._counts_on_a_line = getattr(calibration, "counting_line", None) is not None
         self._session_id = NO_SESSION
         self._opened_at = RegionCounters()
         self._reported: deque[int] = deque(maxlen=self.RECENT_LOADS)
+        #: Its own deque, NOT `_reported`. `_write` adds the id to that one before it
+        #: composes, so sharing it would mean the coverage note always suppressed the line
+        #: note for the same load. Bounded for the reason `_reported` is.
+        self._line_reported: deque[int] = deque(maxlen=self.RECENT_LOADS)
 
     def follow(self, session_id: int, result) -> None:  # noqa: ANN001
         """Re-base the counters on an assignment change, reporting the load that closed.
@@ -602,6 +613,11 @@ class LoadCoverage:
         closing, self._session_id = self._session_id, session_id
         if closing != NO_SESSION:
             self._write(closing, RegionCounters.read(result).since(self._opened_at))
+            # SAC-134. After `_write`, not instead of it: they answer different questions
+            # (was there anywhere to count / is the line where the count needs it) and a
+            # load can need both sentences. Each is guarded on its own, so one failing
+            # database read cannot cost the other its note.
+            self._write_line_note(closing)
         # Re-based whichever way the transition went, including to NO_SESSION: the frames
         # between one truck leaving and the next arriving belong to neither load, so they
         # must not be sitting in the baseline when the next one opens.
@@ -669,6 +685,158 @@ class LoadCoverage:
             frames_with_sacks=span.frames_with_sacks,
             frames_with_sacks_thrown_away=span.frames_with_sacks_thrown_away,
             frames_with_truck_thrown_away=span.frames_with_truck_thrown_away,
+        )
+
+    def _write_line_note(self, session_id: int) -> None:
+        """Say whether this camera's counting LINE is where the count needs it (SAC-134).
+
+        `line_placement` shipped wired to the upload path only, and said so in its own
+        "Three limits": *"THE LIVE PATH GETS NOTHING."* This closes that. The gap it left
+        is the one SAC-75 was raised for and `LiveLoadReport` warns about in the same
+        words — *"`80d68cd` gave an uploaded video a sentence explaining its zero and left
+        the live path silent, and the live path is the one a mill meets first"* — on a
+        fault worse than a zero, because the figure has the wrong SIGN. Measured on the
+        product owner's own footage: eight carries onto the truck, reported as **-1**.
+
+        **Reads this camera's rows only.** The one real difference from
+        `uploads._line_notes`, and it is load-bearing rather than tidiness. An upload
+        writes `camera_id = NULL` and has no per-camera rows to separate; a live load can
+        have two cameras attached, each with its OWN line drawn in its own place. Pooling
+        them would judge one camera's placement using crossings that another camera's line
+        produced, and report the verdict against both. So the filter is `camera_id` and
+        not just `session_id`, which also means an upload's rows can never reach here.
+
+        **Media time from `extra.video_ts`, exactly as the upload path reads it.** For a
+        live stream that value is elapsed time since the stream started
+        (`vision/stream.py`), so it is a real clock for `cancelling_pairs` rather than the
+        system clock DR-104 warns about. A row with no media time is passed through with
+        `ts=None` rather than dropped: it still counts toward direction, which needs no
+        clock.
+
+        **Guarded whole, and for the same reason `_write` is.** This runs inside
+        `CameraPipeline.on_frame`, where the frame callback goes on to publish the live
+        view and offer the FS-901 stills. A database that is briefly unreachable must cost
+        a sentence, never the picture on the wall or the count.
+
+        Neither fault this can raise changes a count. `line_placement` states that
+        outright, and the note is appended through the store like every other note here.
+        """
+        if not self._counts_on_a_line or session_id in self._line_reported:
+            return
+        self._line_reported.append(session_id)
+        try:
+            from sqlalchemy import select
+
+            from app.models import CountEvent, SessionRow
+            from app.services.line_placement import Crossing, messages, report
+
+            with self._factory() as db:
+                session = db.get(SessionRow, session_id)
+                # `is False`, not `not …`: a row that cannot be read leaves this None, and
+                # None must not become "the truck was empty" — that is the value that buys
+                # the direction verdict, and buying it with an unknown is SAC-92's mistake.
+                arrived_empty = getattr(session, "preexisting_sacks", None) is False
+                rows = db.execute(
+                    select(CountEvent.type, CountEvent.track_id, CountEvent.extra).where(
+                        CountEvent.session_id == session_id,
+                        CountEvent.camera_id == self._camera_id,
+                        CountEvent.type.in_(("LOAD", "REMOVE")),
+                    )
+                ).all()
+                # How many cameras committed to THIS load, which decides whether this
+                # camera's arithmetic is the load's figure or only one input to it. See
+                # `_scoped` below for why the sentence cannot be written without it.
+                committing = db.execute(
+                    select(CountEvent.camera_id)
+                    .where(
+                        CountEvent.session_id == session_id,
+                        CountEvent.camera_id.is_not(None),
+                    )
+                    .distinct()
+                ).all()
+            crossings = []
+            for kind, track_id, extra in rows:
+                media_ts = (extra or {}).get("video_ts")
+                crossings.append(
+                    Crossing(
+                        kind=kind,
+                        track_id=int(track_id),
+                        ts=float(media_ts) if isinstance(media_ts, int | float) else None,
+                    )
+                )
+            placement = report(crossings, truck_arrived_empty=arrived_empty)
+            if not placement.faults:
+                # A line doing its job produces nothing, for the reason `counting_region`
+                # gives for a clean load: a warning printed on every load is worth what no
+                # warning is worth.
+                return
+            from app.services.session_store import SqlSessionStore
+            from app.services.sessions import SessionNote
+
+            store = SqlSessionStore(self._factory)
+            shared = len(committing) > 1
+            for fault, said in zip(placement.faults, messages(placement), strict=True):
+                # Through the store rather than a read-modify-write of `sessions.notes`:
+                # its append is a single `||` in SQL, so this and a note written by the
+                # session manager finalising the same load concatenate instead of one
+                # erasing the other.
+                store.append_note(
+                    session_id,
+                    SessionNote(
+                        kind=fault,
+                        message=self._scoped(said, shared=shared),
+                        ts=time.time(),
+                    ),
+                )
+        except Exception as exc:  # noqa: BLE001 - a lost note must not stop counting
+            log.error(
+                "line_placement_note_failed",
+                camera_id=self._camera_id,
+                session_id=session_id,
+                error=str(exc),
+            )
+            return
+        log.info(
+            "line_placement_note_written",
+            camera_id=self._camera_id,
+            session_id=session_id,
+            faults=list(placement.faults),
+            crossings=len(crossings),
+            cameras_committing=len(committing),
+        )
+
+    def _scoped(self, said: str, *, shared: bool) -> str:
+        """Name whose crossings this verdict is about, because on THIS path it is not the load's.
+
+        `line_placement`'s sentences were written for the upload path, where a load has
+        exactly one row-set (`camera_id = NULL`) so "this load's count" and "this camera's
+        crossings" are the same thing. `went_backwards_message` says *"the figure reads
+        {net:+d} … that figure is wrong"* on that basis.
+
+        **They are NOT the same thing on a live load.** SAC-67 has every camera that is
+        `is_primary` or `counts_sacks` commit for the same load, and `counts_sacks` is an
+        operator toggle on the camera screen. So a bay with a good primary camera and a
+        second camera whose line is inverted produces a load whose own figure is the
+        primary's — measured, 8 — beside this camera's arithmetic of -1. Writing the
+        unscoped sentence there tells an operator their correct figure is wrong, and says
+        it about the cross-check camera whose disagreement is the whole point of SAC-67.
+        Review caught exactly that, on a two-camera load built from the shipped default.
+
+        So the fix is to scope the sentence rather than to suppress the fault: suppressing
+        would lose the warning in the configuration where a misplaced line is MOST likely,
+        which is the bay with more than one camera in it. The shared message text is left
+        untouched — the upload path's premise is still true there.
+        """
+        who = f"Camera {self._camera_id}: "
+        if not shared:
+            return who + said
+        return (
+            who
+            + said
+            + " NOTE: more than one camera counted this load, so the figures above are THIS "
+            "camera's own crossings and not necessarily the load's total — the load's total "
+            "is resolved across its cameras. Compare the per-camera build-up on this page "
+            "before acting on the number."
         )
 
 

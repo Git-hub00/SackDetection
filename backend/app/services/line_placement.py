@@ -109,15 +109,23 @@ minute, at the one place it is fixable: the calibration screen.
 
 ## Three limits of this module, named rather than left to be discovered
 
-**1. THE LIVE PATH GETS NOTHING. This is wired to the upload path only.** A live load on a
-camera with an inverted line still reports a figure of the wrong sign in silence after this
-change. The seam exists and is unused: `camera_worker` already writes coverage notes through
-`counting_region.LiveLoadReport(...).note()` into `SqlSessionStore.append_note`, which is the
-identical mechanism. `LiveLoadReport`'s own docstring is the precedent and the warning —
-*"SAC-75. `80d68cd` gave an uploaded video a sentence explaining its zero and left the live
-path silent, and the live path is the one a mill meets first."* This module reproduces that,
-on a fault worse than the one SAC-75 was about, and it is a deliberate scope line rather than
-an oversight only because it is written here.
+**1. THE LIVE PATH NOW GETS THIS TOO — SAC-134, and this limit is retired rather than
+deleted.** It read: *"THE LIVE PATH GETS NOTHING. This is wired to the upload path only."*
+That was true when written and is false now. `camera_worker.LoadCoverage._write_line_note`
+calls `report` and `messages` on the closing load's own `count_events` rows and appends the
+same two faults through `SqlSessionStore.append_note` — the seam this limit named as existing
+and unused. `LiveLoadReport`'s docstring was the precedent and the warning, and the warning
+was warranted: *"SAC-75. `80d68cd` gave an uploaded video a sentence explaining its zero and
+left the live path silent, and the live path is the one a mill meets first."*
+
+**One thing differs between the two paths, and it is not cosmetic.** The live reader filters
+on `camera_id` as well as `session_id`; `uploads._line_notes` filters on `session_id` alone
+and must not start. An upload writes `camera_id = NULL` and has one line; a live load can
+have two cameras attached, each with its OWN line drawn in its own place, and pooling their
+crossings would judge one camera's placement from another camera's evidence. Both directions
+are pinned in `tests/test_line_placement_live.py` — and the second of them only became a real
+test after review measured the first attempt passing with the filter deleted, because the row
+set it used reached the same verdict pooled or filtered.
 
 **2. FS-304's dedup flattens repeated oscillation in STORED rows.** `count_events` is unique
 on `(session_id, camera_id, track_id, type)` with `NULLS NOT DISTINCT`

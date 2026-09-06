@@ -2095,6 +2095,86 @@ class TestTheMarkersThatGoStaleWhenSomethingElseMerges:
             )
         assert "hard-coded default MAC" in guide_flat
 
+    def test_the_camera_address_is_still_redacted_in_the_api(self, guide_flat: str) -> None:
+        """SAC-132. §5 said the OPPOSITE of this for two days, and §3.10 said it correctly.
+
+        This marker exists because that is the defect it guards against in reverse: if the
+        redaction is ever removed, §5 must go back to warning that the address on screen
+        carries the password, and it must fail here rather than quietly become true again.
+
+        Asserted from BOTH ends, as `test_the_add_camera_form_can_now_add_a_phone…` is: the
+        function has to actually remove a credential, AND the response path has to call it.
+        Either half alone can pass while the operator-facing behaviour is wrong — a called
+        function that redacts nothing, or a working function nobody calls.
+        """
+        from app.vision.urlsafe import looks_redacted, redacted
+
+        hidden = redacted("rtsp://admin:s3cr3t@192.0.2.10:554/Streaming/Channels/101")
+        assert "s3cr3t" not in hidden, (
+            f"`redacted()` no longer removes the credential: {hidden!r}. §5 and §3.10 both "
+            "tell an operator the displayed address is safe to paste into a ticket."
+        )
+        assert looks_redacted(hidden), f"the marker is gone from {hidden!r}"
+
+        source = (REPO_ROOT / "backend" / "app" / "api" / "routers" / "system.py").read_text(
+            encoding="utf-8"
+        )
+        assert "camera.stream_url = redacted(row.stream_url)" in source, (
+            "the camera response no longer redacts `stream_url`, so §3.10's 'safe to read "
+            "out and to paste into a ticket' is false and §5 has to warn again"
+        )
+        assert "safe to read out" in guide_flat, (
+            "§3.10 must still say the displayed address is safe to share"
+        )
+        # NOT an absence check on the old claim: this document retires rather than deletes,
+        # so §5 quotes the retired sentence inside its own correction. Asserting the
+        # correction is present is the only form of this that can hold.
+        assert "The camera address you can SEE is safe to share" in guide_flat, (
+            "§5's retired password bullet has been reverted or removed; SAC-132 requires the "
+            "corrected claim, and the stored-value caveat with it"
+        )
+        assert "STORED `stream_url` still carries the password" in guide_flat, (
+            "§5 lost the caveat that is still true and is the reason the entry was not deleted"
+        )
+
+    def test_there_is_still_no_category_detection_to_be_silent_about(self, guide_flat: str) -> None:
+        """SAC-132. `8ed5971` (SAC-106) removed it and left TWO documents promising it.
+
+        §5 said a person could be "seen but not recorded", and `PACKAGING.md` §5 told an
+        installer that `config/config.yaml` shipped a context detector whose categories were
+        per-camera tick-boxes — sending them to untick something that does not exist. That
+        one errs in the UNSAFE direction, which is why this marker covers both documents
+        rather than only this one.
+        """
+        names = ("counts_people", "counts_animals", "counts_vehicles")
+        offenders = []
+        for root in (REPO_ROOT / "backend" / "app", FRONTEND, REPO_ROOT / "config"):
+            for path in root.rglob("*"):
+                if not path.is_file() or path.suffix not in {".py", ".ts", ".tsx", ".yaml", ".yml"}:
+                    continue
+                text = path.read_text(encoding="utf-8", errors="ignore")
+                if any(name in text for name in names):
+                    offenders.append(str(path.relative_to(REPO_ROOT)))
+        assert not offenders, (
+            f"category detection is back in {offenders}. §5 and PACKAGING.md §5 both now "
+            "state that this system counts sacks and nothing else, and both must be edited "
+            "in the same commit that reintroduces it."
+        )
+
+        packaging = (REPO_ROOT / "docs" / "PACKAGING.md").read_text(encoding="utf-8")
+        assert "counts sacks and nothing else" in packaging, (
+            "PACKAGING.md §5 no longer states the single-category truth"
+        )
+        for promise in ("need no extra setup", "per-camera\ntick-boxes"):
+            assert promise not in packaging, (
+                f"PACKAGING.md §5 promises a removed feature again: {promise!r}"
+            )
+        # Same reason as the marker above: the retirement note quotes the retired half, so
+        # the assertion is that the retirement is there, not that the words are gone.
+        assert "RETIRED, and was false from 25 August 2026" in guide_flat, (
+            "§5's 'a person seen but not recorded' half is no longer marked retired"
+        )
+
     def test_the_add_camera_form_can_now_add_a_phone_and_the_guide_says_so(
         self, guide_flat: str
     ) -> None:
