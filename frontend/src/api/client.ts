@@ -61,8 +61,11 @@ export interface SessionSummary {
   /**
    * SAC-67. **The load's count** — the one figure to display.
    *
-   * Resolved server-side by one function: a correction if one was made, otherwise the
-   * highest per-camera tally, otherwise `net_count`. It is on the list payload as well as
+   * Resolved server-side by one function ranking FOUR sources: a correction if one was
+   * made, otherwise the reconciled count (SAC-117 — each distinct sack counted once across
+   * the cameras that saw it), otherwise the highest per-camera tally, otherwise
+   * `net_count`. Rank 2 was missing from this line and it is the rank that IS the figure on
+   * every two-camera load taken since SAC-117. It is on the list payload as well as
    * the detail one, which is what lets the Loads table and a load's own page show the same
    * number. Re-deriving it here would give a two-camera load its own total on one screen
    * and the higher camera's figure on the other.

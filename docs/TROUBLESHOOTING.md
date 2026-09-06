@@ -169,9 +169,19 @@ and it is one of exactly three sentences. See §3.7.
 - **nothing under it** except, where they are true, `Some footage from this load is
   missing.` or `This truck already had sacks on it when the load started, so they are not
   in this count.` (`frontend/src/components/Caveats.tsx:23`, `:27-28`);
-- with **two or more counting cameras**, a `Counted by N cameras` card, each camera's own
-  tally, and a pill reading either `they agree` or `N apart`
-  (`frontend/src/components/PerCamera.tsx:67`).
+- with **two or more counting cameras**, a **`How each camera counted`** card
+  (`frontend/src/components/PerCameraBuildUp.tsx:201`) carrying a pill that reads either
+  `they agree` or `N apart` (`:205`), and under it each camera's own tally (`:238`).
+
+  **RETIRED 2026-09-06 (SAC-119), twice over.** This bullet cited `PerCamera.tsx:67` until
+  this ticket's first round, which measured that file at 66 lines and so found the citation
+  pointing past its end. That round replaced it with `PerCamera.tsx:44`, `:46`, `:51` and
+  named the card `Counted by N cameras` — a real card, in the wrong file. `/loads/<id>`
+  renders `PerCameraBuildUp` (`pages/LoadDetail.tsx:526`) and never `PerCameraPane`, whose
+  only caller in the app is `LiveLoadCard` and which has no pill in it at all (`grep -c Pill`
+  over `PerCamera.tsx` is 0). No length is quoted here now: a present-tense line count is a
+  claim that goes false on the next edit to the file, which is how the `:67` citation went
+  wrong in the first place.
 
 **A sentence under the count is the thing to read.** Those sentences mean *the number
 above may never have been a measurement at all*. §3.3.
@@ -182,16 +192,23 @@ panel listing one camera would imply a comparison nobody made.
 ### 1.6 Settings
 
 `/settings`. The one panel worth checking on a multi-camera site is **Where the count is
-cross-checked** (`frontend/src/pages/Settings.tsx:319`). Per loading point it shows a pill
+cross-checked** (`frontend/src/pages/Settings.tsx:232`). Per loading point it shows a pill
 and a sentence:
 
 | Pill | Sentence | Healthy? |
 |---|---|---|
-| `N cameras` | `Both count the same truck; the higher figure is the load, the gap is shown.` | yes — this is the cross-check working |
+| `N cameras` | `These cameras count the same truck; each sack is matched across them and counted once, and the gap between their own tallies is shown.` | yes — this is the cross-check working |
 | `one camera` | `A missed sack here would go unnoticed. A second camera would catch it.` | working, not cross-checked |
 | `nothing counting` | `A load started here would count nothing.` | **no.** §3.7 |
 
-Lines: `Settings.tsx:348`, `:350`, `:351`.
+Lines: `Settings.tsx:265`, `:267`, `:268`.
+
+**RETIRED 2026-09-06 (SAC-119).** Row 1 read *"Both count the same truck; the higher figure
+is the load, the gap is shown."* — the rule SAC-117 replaced, still being explained on the
+one screen that describes the cross-check with no load in hand. The higher tally is now rank
+3 and the fallback; each sack matched across the cameras and counted once is rank 2 and the
+figure. The citations beside it were stale in the same pass: `Settings.tsx:319`, `:348`,
+`:350` and `:351` all pointed past the end of a 301-line file.
 
 ### 1.7 Working, with four cameras of three makes
 
@@ -1452,11 +1469,22 @@ the remedy
 **What it means.** This is the cross-check doing its job, and it is not double counting.
 
 - each counting camera keeps **its own tally**;
-- **the load's figure is the highest of them, never the sum.** A camera undercounts when a
-  sack passes behind a worker; a camera does not invent a sack that was never carried;
+- **the load's figure is never the sum.** Where the two cameras' crossings could be matched
+  to each other it is each distinct sack counted once (rank 2, FS-507 — §3.14); where they
+  could not, it is the highest of the tallies (rank 3), on the argument that a camera
+  undercounts when a sack passes behind a worker and does not invent a sack that was never
+  carried;
 - the lower figure is shown anyway, with the gap named
-  (`frontend/src/components/PerCamera.tsx:45`, `:67`, from the server's sentence in
-  `backend/app/services/counts.py:224-241`):
+  (`frontend/src/components/PerCamera.tsx:46`, `:51`, from the server's sentence in
+  `backend/app/services/counts.py:239-310`):
+
+  **RETIRED 2026-09-06 (SAC-119).** This read *"the load's figure is the highest of them,
+  never the sum"*, which stopped being true for a matched two-camera load when SAC-117 made
+  the reconciliation rank 2. The two citations beside it were stale in the same pass:
+  `PerCamera.tsx:67` pointed past the end of a file this ticket measured at 66 lines (it has
+  since grown, which is why no length is quoted in §1.5), and `counts.py:224-241` names
+  the tail of `resolve_load_count` rather than `_consolidate`, which builds the sentence
+  quoted below and now sits at `:239-310`.
 
 > `12 apart. Using the higher: a camera misses a sack, it does not invent one.`
 

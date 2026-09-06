@@ -114,15 +114,24 @@ export function loadCount(load: SessionSummary | SessionDetail): number {
  * WHICH RULE produced this load's figure — the client's mirror of the server's
  * `resolve_load_count().source`.
  *
- * Exists because four review rounds found the same defect on six different screens: a
- * surface that shows the right NUMBER and then describes it by the wrong RULE. "Using the
- * higher: a camera misses a sack" printed under a reconciled figure neither camera reported;
- * "the higher of two cameras that agree" in the correction dialog over a figure that was
- * 6 when both cameras said 5. The number was fixed each time and the sentence was left.
+ * Exists because five review rounds of SAC-117 found the same defect nine times: a surface
+ * that shows the right NUMBER and then describes it by the wrong RULE. "Using the higher: a
+ * camera misses a sack" printed under a reconciled figure neither camera reported; "the
+ * higher of two cameras that agree" in the correction dialog over a figure that was 6 when
+ * both cameras said 5. The number was fixed each time and the sentence was left.
  *
  * A screen that wants to explain the figure must ask THIS, not infer the rule from whichever
- * field it happens to be reading. One enumeration test asserts every such surface agrees with
- * it, so the seventh instance fails a test instead of reaching a mill.
+ * field it happens to be reading.
+ *
+ * **This docstring used to end "so the seventh instance fails a test instead of reaching a
+ * mill". Instance 7 reached the mill.** `_consolidate`'s reconciled clause ended ", which is
+ * neither camera's own total" about a figure that WAS both cameras' total, and it travelled
+ * verbatim into the downloadable archive manifest; instances 8 and 9 were found in the same
+ * round. The enumeration that was supposed to stop them rendered two components and had no
+ * list of surfaces at all. SAC-119 is the fix: the census
+ * (`__tests__/count-surfaces.test.tsx` with `backend/tests/test_count_surfaces.py`) re-derives
+ * the surface list from the source tree on every run, so a tenth instance fails on the commit
+ * that writes it rather than after it ships.
  */
 export type CountRule = 'correction' | 'reconciled' | 'cameras' | 'session'
 

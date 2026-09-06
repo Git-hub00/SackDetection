@@ -20,10 +20,13 @@ Which arithmetic, and why it is the arithmetic the prototype specified:
   NOT count towards "loads finished", because it has not finished — two different numbers
   on purpose, so that an owner adding them up by hand gets the same answer the screen
   shows.
-* **Every load's contribution is its RESOLVED count** — `services.counts` — so a day
-  total, a week bar and the load's own page cannot disagree. A total that summed
-  `sessions.net_count` would, for a load watched by two cameras, add the sum of both
-  cameras' events where the load's page shows the higher of the two.
+* **Every load's contribution is its RESOLVED count** — `services.counts`, which ranks four
+  sources and not three: a correction if one was made, otherwise the reconciled count
+  (SAC-117 · FS-507 — each distinct sack counted once across the cameras that saw it),
+  otherwise the highest per-camera tally, otherwise `net_count`. So a day total, a week bar
+  and the load's own page cannot disagree. A total that summed `sessions.net_count` would,
+  for a load watched by two cameras, add the sum of both cameras' events where the load's
+  page shows the resolved figure — on a matched two-camera load, the reconciliation.
 * **`loads_running` is the one figure that is not about a day.** It counts loads open right
   now whatever day they began, because that is what the words say and it is read against
   the live cards on the same screen: a load that started at 23:50 and is still counting is

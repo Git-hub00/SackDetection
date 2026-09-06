@@ -9,7 +9,6 @@
 import { Link } from 'react-router-dom'
 import type { Area, SessionSummary } from '../api/client'
 import {
-  countedByCameras,
   dayIndex,
   dayLabel,
   dur,
@@ -104,7 +103,14 @@ export function LoadTable({
                   {load.corrected_net !== null && (
                     <>
                       {' '}
-                      <span className="pill pill--done" title={`Counted ${nfmt(countedByCameras(load))}, corrected`}>
+                      {/* SAC-119 instance 9. This said `Counted ${countedByCameras(load)}, corrected`.
+                          These rows are the LIST payload, which carries no `per_camera`,
+                          `consolidated` or `reconciled` — so `countedByCameras` fell through to
+                          `net_count`, and on a two-camera load that is the SUM of both cameras'
+                          events. A truck that took 40 under cameras that saw 40 and 37 got
+                          "Counted 77, corrected". The figure is on the load's own page, which
+                          has the evidence; this row does not, so it does not claim one. */}
+                      <span className="pill pill--done" title="Corrected by hand. Open the load to see what the cameras counted.">
                         corrected
                       </span>
                     </>

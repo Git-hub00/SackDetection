@@ -184,7 +184,7 @@ The commit gate is therefore **Primary *or* `counts_sacks`**, and the `or` is lo
 
 **What the amendment gives up, stated plainly.** The one-camera rule was what made "one physical sack → one count" true *structurally* — by construction, with no arithmetic to get wrong. That is gone. In its place:
 
-1. **The per-camera tallies are separate rows** (FS-505), so two cameras seeing one sack produce one +1 each in their own tallies and the load's figure is the higher of the two, not their sum. FR-702's cross-camera de-duplication is now satisfied **at the resolution and not at the commit**.
+1. **The per-camera tallies are separate rows** (FS-505), so two cameras seeing one sack produce one +1 each in their own tallies and the load's figure is never their sum: it is each distinct sack counted once across them where the crossings could be matched (FS-507, rank 2), and the higher of the two where they could not (rank 3). FR-702's cross-camera de-duplication is now satisfied **at the resolution and not at the commit**. *(RETIRED 2026-09-06 (SAC-119): this read "the load's figure is the higher of the two", which FS-507 demoted to the fallback.)*
 2. **`sessions.net_count` therefore means something different for a multi-camera load** than it did in 1.3: it is the count of *this session's* LOAD and REMOVE events, which for two counting cameras is the sum of both, and is **not the number of sacks on the truck.** It keeps that meaning deliberately, because it is the invariant restart recovery rebuilds from the event log (FS-1101). Anything that shows a person a number must show the resolved figure (FS-506) instead — which is why the live push carries both, and why only one of the two may be rendered.
 
 Secondary cameras that do not count still run full detection and tracking for display, corroboration and health, and their uncertainty conditions still raise alerts against the same session.
@@ -741,7 +741,7 @@ counting.
 | Start a load at a loading point that does not exist | Refused (404) | *Not found* — never "a load is already open here" about a place that is not there (FS-406) |
 | An IP Webcam address cannot be reached on any candidate | The camera is marked UNREACHABLE; the stored frame size is left alone | Every candidate that was tried, how each failed, and the fix named first — press Start server / wrong endpoint / clear the app's password (FS-106) |
 | An IP Webcam stream reports no usable frame rate | The camera is flagged below the quality floor | The `BELOW_FLOOR` badge, never a fabricated rate (FS-106, FS-102) |
-| Two cameras on one load disagree | The higher tally is the load's figure | Both tallies, the gap, and the sentence that the higher is used because a camera misses a sack rather than inventing one (FS-506) |
+| Two cameras on one load disagree | Each distinct sack counted once across them where their crossings could be matched (FS-507, rank 2); the higher tally where they could not (rank 3) | Both tallies, the gap, and the server's sentence naming which of the two produced the figure (FS-506) — *RETIRED 2026-09-06 (SAC-119): this row read "The higher tally is the load's figure" and "the sentence that the higher is used because a camera misses a sack rather than inventing one", which is rank 3 described as the rule* |
 | A load has fewer than two counting cameras | No cross-check is reported | The panel is absent, not rendered as agreement (FS-506) |
 | The site settings row is missing | Refused (503); no defaults are invented | A message naming the migration that creates the row (FS-710) |
 | The plant timezone is not a timezone the system knows | Today's figures are refused (503) rather than computed on a UTC boundary | A message naming the setting that is wrong (FS-708) |
@@ -790,7 +790,7 @@ Made while documenting the product build (SAC-64 … SAC-74) **from the merged d
 | **New: FS-106** | Camera source kinds (`RTSP`, `IPWEBCAM`) and candidate probing. FS-101's "stream URL (RTSP) or capture-device ID" does not describe an MJPEG endpoint on a phone, which is why this is a new id and not a wider sentence there. |
 | **New: FS-406** | Starting a load by hand at a loading point, and its three refusals. |
 | **New: FS-505** | Per-camera tallies: what is stored, when, and what deliberately writes nothing. |
-| **New: FS-506** | What a load's count *is* — correction, then the highest per-camera tally, then the load's own counters. |
+| **New: FS-506** | What a load's count *is* — correction, then the reconciled count (FS-507), then the highest per-camera tally, then the load's own counters. *(RETIRED 2026-09-06 (SAC-119): this listed three ranks and omitted FS-507, the rank that is the figure on every matched two-camera load.)* |
 | **New: FS-708** | Today and the last seven days, recomputed on read. |
 | **New: FS-709** | Whether the count on screen is current — a timestamp, not a warning. |
 | **New: FS-710** | Site settings in one enforced row. |

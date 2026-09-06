@@ -62,5 +62,18 @@ export function PerCameraPane({
  * page has imported this component since. It kept passing its own tests the whole time,
  * which is how a component reaches production reachable by nothing at all — and it took
  * the reconciled note with it, so the breakdown behind every multi-camera figure was
- * unreachable. That sentence now renders in `PerCameraBuildUp`, where the page can see it.
+ * unreachable.
+ *
+ * **SAC-119: the last sentence of that paragraph used to read "That sentence now renders in
+ * `PerCameraBuildUp`, where the page can see it." It does not.** `grep -rn '\.note'` over
+ * `frontend/src` finds `consolidated.note` here (`:51`) and in `CameraDetail` (`:487`), and
+ * `reconciled.note` nowhere at all.
+ *
+ * **Neither sentence reaches `/loads/<id>`, and the rule is not explained there at all.** That
+ * page renders `PerCameraBuildUp` (`pages/LoadDetail.tsx:526`), which has no `.note` render;
+ * this pane's only caller in the app is `LiveLoadCard` (`:97`). So a load's page shows the
+ * per-camera tallies and the `they agree` / `N apart` pill and no sentence naming the rule
+ * that produced the figure above them — the reconciliation's own breakdown ("N sacks put on,
+ * counted once each across 2 cameras. Both cameras saw M; K were seen by one camera only.")
+ * and the server's consolidation sentence alike. Two missing surfaces rather than a wrong one.
  */

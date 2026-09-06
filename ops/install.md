@@ -163,23 +163,34 @@ Two cameras watching one truck have their crossings matched to each other and ea
 counted once, instead of the load taking the higher of the two totals (FS-507). That matching
 has an **operational precondition, and it is not optional.**
 
-**Both cameras must be analysing at or above `pipeline.min_analysis_fps` (4.0).** The matcher
-pairs two cameras' events within `pipeline.reconcile_window_s` (0.5 s), which is two frames at
-4.0 fps. Below that floor a camera's frames are further apart than the window, so the same
-sack lands outside it and gets counted twice.
+**The matcher pairs two cameras' events within `pipeline.reconcile_window_s` (0.5 s)**, which
+is two frames at `pipeline.min_analysis_fps` (4.0). The further apart a camera's frames are,
+the more often one camera's stamp of a sack lands outside the other's window — and an unpaired
+crossing is counted separately, so the load reads high.
 
 Measured on this product, 40 sacks both cameras saw, 300 trials per rate:
 
 | both cameras analysing at | loads overcounted | worst |
 |---|---:|---:|
-| 4.0 fps — the required floor | 0 % | — |
+| 4.0 fps — `min_analysis_fps` | 0 % | — |
 | 3.4 fps — measured on 4 vCPU, two cameras | 0 % | — |
 | **1.8 fps** | **19 %** | **+20 %** |
 | 1.8 and 4.0 mixed | 30 % | +7 % |
 
-`config/config.yaml` documents ~1.8 fps for a CPU-only host. **So a CPU-only host is not a
-supported home for a second counting camera on the same bed**, and one camera there is the
-correct configuration until the host has a GPU or fewer cameras.
+**RETIRED 2026-09-06 (SAC-119).** This section read *"Both cameras must be analysing at or
+above `pipeline.min_analysis_fps` (4.0)"* and *"Below that floor … the same sack lands outside
+it and gets counted twice"* — contradicted by row 2 of its own table, where 3.4 fps
+overcounted **0 %** of 300 trials, and by the pilot, which
+[SAC-87](https://sharpmindlabs.atlassian.net/browse/SAC-87) records running two cameras at
+**3.35 fps each**. An installer was being told a deployment this page's own measurement
+supports is unsupported. What is measured: 4.0 and 3.4 are both clean, 1.8 is not, and
+nothing on this page measures anything between 1.8 and 3.4 — so where the behaviour turns is
+**NOT VERIFIED**, and a rate under 3.4 has no measurement behind it either way.
+
+`config/config.yaml` documents ~1.8 fps for a CPU-only host, which is the one rate here that
+was measured overcounting. **So a CPU-only host is not a supported home for a second counting
+camera on the same bed**, and one camera there is the correct configuration until the host has
+a GPU or fewer cameras.
 
 Two things to check before enabling the second camera:
 

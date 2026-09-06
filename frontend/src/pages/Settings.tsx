@@ -258,7 +258,11 @@ export function Settings() {
                       </div>
                       <div className="sub">
                         {counters.length >= 2
-                          ? 'Both count the same truck; the higher figure is the load, the gap is shown.'
+                          ? /* SAC-119 instance 8. This read "the higher figure is the load" —
+                               the rule SAC-117 replaced, on the one screen that explains the
+                               cross-check with NO load in hand, which is why the per-load
+                               enumeration could not reach it. */
+                            'These cameras count the same truck; each sack is matched across them and counted once, and the gap between their own tallies is shown.'
                           : counters.length === 1
                             ? 'A missed sack here would go unnoticed. A second camera would catch it.'
                             : 'A load started here would count nothing.'}

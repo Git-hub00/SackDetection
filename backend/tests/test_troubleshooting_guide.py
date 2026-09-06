@@ -1894,8 +1894,10 @@ class TestTheComposedSentencesAreQuotedAsBuilt:
         every entry is something a builder here actually produced, that no sentence was
         reworded on one side only, and that the builder each entry names is the module that
         really builds it. The third caught a real error — two entries credited
-        `frontend/src/format.ts` for a sentence assembled in `app.services.counts`, where
-        `PerCamera.tsx` renders only a separate `they agree` pill.
+        `frontend/src/format.ts` for a sentence assembled in `app.services.counts`, which the
+        frontend only renders (`PerCamera.tsx:51`). *(SAC-119: this read "where `PerCamera.tsx`
+        renders only a separate `they agree` pill". That file renders no pill — `grep -c Pill`
+        over it is 0 — and the `they agree` pill is `PerCameraBuildUp.tsx:205`.)*
 
         Before this test, eight of the then-ten entries were excused from parity with no builder
         ever called, so rewording one in the guide and in this list together left both guide

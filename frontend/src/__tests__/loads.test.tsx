@@ -138,8 +138,15 @@ describe('the loads table', () => {
     const row = view.container.querySelector('tbody tr') as HTMLElement
     expect(within(row).getByText('414')).toBeInTheDocument()
     expect(within(row).getByText('corrected')).toBeInTheDocument()
-    // The counted figure is not thrown away — it is on the badge for anybody checking.
-    expect(within(row).getByTitle('Counted 412, corrected')).toBeInTheDocument()
+    // SAC-119 instance 9. The badge used to read `Counted 412, corrected`, taken from
+    // `countedByCameras` — which on a LIST payload finds no `per_camera`, no `consolidated`
+    // and no `reconciled` and falls through to `net_count`. On a two-camera load that is the
+    // SUM of both cameras' events: "Counted 77" for a truck that took 40. The row has no
+    // evidence for a camera figure, so it names none and points at the page that does.
+    expect(
+      within(row).getByTitle('Corrected by hand. Open the load to see what the cameras counted.'),
+    ).toBeInTheDocument()
+    expect(within(row).queryByTitle(/Counted \d/)).toBeNull()
   })
 
   it("shows the server's resolved figure, never one re-derived here", async () => {

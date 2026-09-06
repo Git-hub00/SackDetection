@@ -408,15 +408,24 @@ class SessionSummary(Model):
     #: will not open each row to find out.
     has_unverified_gap: bool = False
     #: SAC-67 · FS-503. **The load's count** — the one figure to display, resolved by
-    #: `services.counts.resolve_load_count`: a correction if one was made, otherwise the
-    #: highest per-camera tally, otherwise `net_count`.
+    #: `services.counts.resolve_load_count`, which ranks FOUR sources and not three: a
+    #: correction if one was made, otherwise the reconciled count (SAC-117 · FS-507 — each
+    #: distinct sack counted once across the cameras that saw it), otherwise the highest
+    #: per-camera tally, otherwise `net_count`.
+    #:
+    #: Rank 2 was missing from this line for the whole of SAC-117, and it is the rank that
+    #: IS the figure on every two-camera load taken since: a reader of this docstring alone
+    #: would conclude a cross-checked load displays the higher camera's tally, which is the
+    #: rule SAC-117 superseded.
     #:
     #: On the LIST payload and not only on the detail one, because the Loads table shows a
     #: count per row. Without it every client would have to re-derive the ranking from
     #: `corrected_net` and `net_count`, could not see the per-camera tallies from a list
     #: response at all, and would therefore show a two-camera load's total — the sum of
-    #: both cameras' events — where its page shows the higher of the two. Two numbers for
-    #: one load on two screens is the fault this field exists to prevent.
+    #: both cameras' events — where its page shows the resolved figure: the reconciliation
+    #: on a matched two-camera load, and the highest tally only on a load no reconciliation
+    #: could be computed for. Two numbers for one load on two screens is the fault this
+    #: field exists to prevent.
     #:
     #: It is also what the FS-706 `count`/`count_min`/`count_max` filters match, so the
     #: figure a row is found by is the figure the row displays.
@@ -471,7 +480,11 @@ class ConsolidatedOut(Model):
     corroboration that never happened.
     """
 
-    #: The load's count — the highest tally.
+    #: The **highest per-camera tally** on this load. It is the load's count only where no
+    #: rule above rank 3 applies — false on every reconciled load and on every corrected one,
+    #: which is why `SessionSummaryOut.final_count` and not this field is the figure to show.
+    #: Named `count` because that is what it meant when rank 3 was the top rule; the name is
+    #: on the wire and kept, the claim it used to carry is not.
     count: int
     #: Highest minus lowest. A gap that widens over days is how a mill learns a camera
     #: needs moving, so it is reported rather than resolved away.
@@ -782,9 +795,16 @@ class DashboardTodayOut(Model):
     #: Today in the plant's timezone, `YYYY-MM-DD`.
     date: str
     #: Sacks on every load STARTED today, running loads included — the sacks are on the
-    #: truck already. Each load contributes its resolved count (a correction, else the
-    #: highest per-camera tally, else its own net), so this total and each load's own page
-    #: cannot disagree.
+    #: truck already. Each load contributes its resolved count, which ranks FOUR sources and
+    #: not three: a correction if one was made, otherwise the reconciled count (SAC-117 ·
+    #: FS-507 — each distinct sack counted once across the cameras that saw it), otherwise
+    #: the highest per-camera tally, otherwise its own net. So this total and each load's own
+    #: page cannot disagree.
+    #:
+    #: This line listed three ranks and omitted rank 2 — the identical omission corrected on
+    #: `final_count` above, and the rank that IS the figure on every matched two-camera load.
+    #: A reader of this docstring alone would have concluded the day total sums the higher
+    #: camera's tally, which is the rule SAC-117 superseded.
     sacks_today: int
     loads_finished: int
     #: Loads open RIGHT NOW, whatever day they started. The one figure here that is not

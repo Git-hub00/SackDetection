@@ -4,7 +4,7 @@ FS-506 is this module's ranking and its two renderings. FS-505 is the per-camera
 reads and `record_camera_count` writes, further down. FS-503 stays cited because the single
 figure this resolves to is what makes its rule true across several cameras.
 
-A load has three possible sources for its figure and they are ranked, not merged:
+A load has four possible sources for its figure and they are ranked, not merged:
 
 1. **an operator correction** (`sessions.corrected_count`) — a person counted by hand
    and decided; nothing outranks that (FS-1001);
@@ -149,7 +149,7 @@ class Consolidation:
 
 @dataclass(frozen=True)
 class LoadCount:
-    """A load's count, and which of the three sources produced it."""
+    """A load's count, and which of the four sources produced it."""
 
     count: int
     #: Which rule won. Carried because "412 from a correction" and "412 because both
@@ -289,9 +289,19 @@ def _consolidate(
         # The new case. `{gap} apart` and `they agree` are both still true of the CAMERAS,
         # and the clause about which figure the load uses is the only thing replaced — the
         # rule this note asserts has to be the rule that produced the figure.
+        #
+        # SAC-119 instance 7. The trailing clause used to be unconditional, and two cameras
+        # that each counted 5 reconciling to 5 read "…counted once each, which is neither
+        # camera's own total" — false in the GOOD case, the one where every sack was seen by
+        # both cameras, and it travelled into the downloadable archive manifest. It is now
+        # said only where it is true: where the reconciled figure is no tally on this load.
+        aside = ""
+        if reconciled not in {tally.net_count for tally in ranked}:
+            whose = "neither camera's" if len(ranked) == 2 else "no camera's"
+            aside = f", which is {whose} own total"
         note = (
             f"{facts} This load's count is {reconciled:,} — the sacks matched across the "
-            "cameras and counted once each, which is neither camera's own total."
+            f"cameras and counted once each{aside}."
         )
     elif gap == 0:
         note = facts

@@ -296,9 +296,12 @@ describe('where the count is cross-checked', () => {
     const two = within(card).getByText('Main gate').closest('.row') as HTMLElement
     expect(two).not.toBeNull()
     expect(within(two).getByText('2 cameras')).toBeInTheDocument()
+    // SAC-119 instance 8: this read "the higher figure is the load" — rank 3, the rule the
+    // reconciliation replaced — on the one screen that explains the cross-check with no load
+    // in hand, which is why the per-load enumeration could not reach it.
     expect(
       within(two).getByText(
-        'Both count the same truck; the higher figure is the load, the gap is shown.',
+        'These cameras count the same truck; each sack is matched across them and counted once, and the gap between their own tallies is shown.',
       ),
     ).toBeInTheDocument()
 

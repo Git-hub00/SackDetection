@@ -340,7 +340,7 @@ def _manifest(
             # events across every camera that committed, which is the number `events.csv`
             # adds up to and therefore has to remain readable against it.
             "count": resolved.count,
-            # Which of the three rules produced `count`, so a reader does not have to infer
+            # Which of the four rules produced `count`, so a reader does not have to infer
             # it from whether the other fields happen to agree.
             "count_from": resolved.source,
             "loaded": row.loaded_count,
