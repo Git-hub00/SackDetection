@@ -245,7 +245,7 @@ and `frontend/src/__tests__/failure-messages.test.tsx` hold them.
 
 | # | Fix | FS |
 |---|---|---|
-| 1.2a–e | **The camera's banners are rendered** — on the grid tile and on the camera's own page, verbatim (`components/CameraBanners.tsx`). Five server-side diagnoses that reached nobody now reach the screen. | FS-104 |
+| 1.2a–e | **The camera's banners are rendered** — on the camera's own page, verbatim (`components/CameraBanners.tsx`, mounted at `pages/CameraDetail.tsx:356` and nowhere else in `frontend/src/`, measured 2026-09-06). Five server-side diagnoses that reached nobody now reach that screen. *~~on the grid tile and on the camera's own page~~ — **RETIRED 2026-09-06 (SAC-145):** 2026-08-31 took them off the grid at the owner's request; `CameraTile.tsx` does not import the component.* | FS-104 |
 | 1.1a–e | **A worker that cannot start, or that dies, records why.** `LiveReporter.set_fault` writes the sentence to `system_state` (the same mechanism SAC-48 used for "waiting"), `run()` gained the `except Exception` it never had, and the API renders that sentence **in place of** the generic offline one — because "Camera Offline" is a false claim about a camera that is sitting there perfectly reachable. Cleared once a worker starts, so a fault does not outlive its repair. | FS-104 |
 | 1.2c | **`/api/cameras` now builds the no-worker sentence too.** It was only ever built by `/api/health`, which nothing in the dashboard fetches — so the one banner distinguishing a stopped service from a pulled cable could not reach a screen even once the banners were rendered. It joins the offline sentence rather than replacing it: the two do not contradict each other, and FS-104's wording is only displaced by a sentence that makes it untrue. | FS-104 |
 | 3a | **Object storage enabled without credentials answers the specified 409**, naming both variables and both ways out, instead of a bare 500. | FS-1301 |
@@ -461,9 +461,11 @@ that had no caveat while the header of `Caveats.tsx` asserted it did.
 
 * **§1.2's heading** — *"Nothing in the frontend renders it… `grep banners src/` returns the
   type declaration and nothing else"* — has been false since `b32abef` and `68058ac`
-  (22–23 August 2026). All five sentences 1.2a–e reach the screen, on the grid tile and the
-  camera's own page, and §7 already records the fix. The heading is the stale part, not the
-  table.
+  (22–23 August 2026). All five sentences 1.2a–e reach the screen, and §7 already records the
+  fix. The heading is the stale part, not the table. *~~on the grid tile and the camera's own
+  page~~ — **RETIRED 2026-09-06 (SAC-145):** true when written, false since 2026-08-31. They
+  reach the camera's own page only (`pages/CameraDetail.tsx:356`); the grid tile carries the
+  name, the loading point and the Offline/Live mark.*
 * **§5b** — *"`GET /api/alerts`, and `SessionDetail.alerts` · Consumers in `src/`: **none**"* —
   is superseded by this section. Both have consumers, and the queue §5b called out as needing
   a screen of its own has one.

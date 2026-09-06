@@ -70,6 +70,16 @@ WS drop, then full resync.
 click focuses that camera in Live. A tile in OFFLINE/POOR_VIEW state shows the
 banner text over a frozen last frame with timestamp.
 
+> ~~A tile in OFFLINE/POOR_VIEW state shows the banner text~~ — **RETIRED 2026-09-06
+> (SAC-145): not as shipped.** On 2026-08-31 the owner asked for the health sentences off the
+> grid; `components/CameraTile.tsx` does not import `CameraBanners`, and measured 2026-09-06
+> `pages/CameraDetail.tsx:356` is the only place in `frontend/src/` that renders it. The
+> shipped tile carries the picture (or *"No picture"*), the name, the count, the `Live` tag,
+> the loading point, *"Open camera →"*, and its pills — one `Pill`
+> (`Offline`/`Watching`/`Waiting for a truck`) and, while counting a load, a `ShortCountPill`
+> and a `CountingPill` as well. This paragraph is the design as
+> specified, kept for the record; `docs/TROUBLESHOOTING.md` §1.2 is the screen as built.
+
 ### 4.3 Session detail (FS-705)
 Header: vehicle label, type (Live/Upload), status, model version. Count block:
 AI net (and "Corrected: N" beside it when corrections exist — original never

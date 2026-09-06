@@ -10,9 +10,16 @@
  * **And the badge is not the whole answer either.** `Offline` is one word for several
  * faults that send somebody to different places: a cable, a phone nobody pressed start on,
  * a service that is not running, a detector file that is missing. The server already works
- * out which and writes the sentence (`_banners_for`, FS-104); this tile renders it, because
- * for a while nothing did and every one of those read as `Offline`. See
- * `docs/failure-messages.md` §1.2.
+ * out which and writes the sentence (`_banners_for`, FS-104). ~~this tile renders it, because
+ * for a while nothing did and every one of those read as `Offline`~~ — **RETIRED 2026-09-06
+ * (SAC-145).** It was true once: this tile imported `CameraBanners` from `68058ac`
+ * (2026-08-22) until `2dfea65` (2026-08-31), when the owner asked for the health sentences
+ * off the grid. It has not imported it since, and nothing in this file renders
+ * `camera.banners`.
+ * Measured: `grep -n CameraBanners frontend/src/**` returns one render site in all of
+ * `frontend/src/`, `pages/CameraDetail.tsx:356`. So the badge is still not the whole answer —
+ * but the rest of the answer is on the camera's own page, not here. See
+ * `docs/failure-messages.md` §1.2 and `docs/TROUBLESHOOTING.md` §1.2.
  */
 
 import type { Camera, SessionSummary } from '../api/client'

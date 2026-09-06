@@ -26,13 +26,36 @@
  * version of the mode, which WAS the frame narrowed to the bed band: PR #31, `36253ae`,
  * widened by PR #32, `5a6332b`, the same day. Both now say the whole picture.)
  *
- * **What this comment used to claim, and no longer can.** It said the sentences on THIS
- * screen say "the whole picture" instead, and that had already gone false before SAC-121
- * reached it. SAC-80 shipped `Pick a shape to draw. The bed decides what the count is taken
- * against; without one it is taken against the whole picture instead.` here, and SAC-125
- * (`d69feb5`) removed it along with the other explanatory sentences on this screen. The only
- * "whole picture" left among this file's shipped strings warns against tracing the BED that
- * wide, which is a different statement. The load note is not a substitute either:
+ * **What this comment used to claim, and no longer can.** ~~"the sentences on THIS screen say
+ * *the whole picture* instead"~~ — **RETIRED 2026-09-06 (SAC-142).** SAC-80 shipped
+ * `Pick a shape to draw. The bed decides what the count is taken against; without one it is
+ * taken against the whole picture instead.` here, and SAC-125 (`d69feb5`) removed it along
+ * with the other explanatory sentences on this screen; the claim had therefore already gone
+ * false before SAC-121 reached it, and nothing replaced the sentence.
+ *
+ * **What this screen says today**, measured 2026-09-06 — every string it can render, and
+ * there are no others: the picture's alt text *"Live picture from <name>, to draw the counting
+ * line on"*; with no picture, *"This camera is not sending a picture, so there is nothing to
+ * draw the line on yet."*; four buttons, *"Draw the counting line"* / *"Redraw the counting
+ * line"*, *"Flip the in/out direction"*, *"Undo the last point"* and *"Save the counting
+ * line"* / *"Saving…"*; and one sentence under them, whichever of *"Click one end of the
+ * line, where sacks cross into the truck."*, *"Click the other end of the line."*, *"Draw a
+ * line at the point sacks are carried in. Every crossing of it is one sack."* or *"The arrow
+ * points the way into the truck: a sack crossing toward it is counted, the other way is a
+ * removal. Use Flip if the arrow points the wrong way."* applies; and a fault paragraph
+ * (`{problem}` / `{error}` at the foot of the form), which this screen DOES reach. It is
+ * called with `bed: []` and `watched: WHOLE_FRAME`, so every bed and watched-part branch of
+ * `tracingProblem` falls through, but two line branches fire from ordinary use: *"Finish the
+ * counting line — click its other end, then the truck side."* after one click, and *"The
+ * counting line has both ends in the same place — draw it with two clearly separate ends."*
+ * after two clicks in one spot. Both are pinned as reachable by `bed-tracer.test.tsx`. Not
+ * one of the strings above contains
+ * the words "the whole picture", and not one of them says what a count with no bed is taken
+ * against. The two remaining occurrences in this file are not on this screen: `WHOLE_FRAME`'s
+ * comment, which is prose, and `tracingProblem`'s bed-too-wide warning, which is a shipped
+ * string but is unreachable from here — this screen calls `tracingProblem` with `bed: []`, and
+ * `bedCoverage` returns `null` below `MIN_POINTS` corners, so the branch that would print it
+ * cannot be taken. The load note is not a substitute either:
  * `Caveats.tsx` filters `TRUCK_BED_GUESSED` out of `countNotes`, and the other two lists
  * that read `sessions.notes` (`flaggedCountNotes`, `linePlacementNotes`) match on kinds that
  * do not include it, so the sentence reaches no screen at all — it is carried in the API

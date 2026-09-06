@@ -75,11 +75,17 @@ all. This one fact is the first section of both camera documents
 ([`ops/first-camera.md`](../ops/first-camera.md) §0 and
 [`docs/LOCAL-SETUP.md`](LOCAL-SETUP.md) "Read this first").
 
-**b. Every sentence on a camera tile is the server's own words, shown unchanged.** The
+**b. Every sentence about a camera's health is the server's own words, shown unchanged.** The
 server works out which fault it is and writes the sentence; the screen prints it. So the
 sentence is worth reading slowly — it is not a generic label, and two sentences that look
 similar send you to different places. `frontend/src/components/CameraBanners.tsx` is the
-component that does it, and it re-words nothing.
+component that does it, and it re-words nothing. **It has exactly one home: the camera's own
+page** (`frontend/src/pages/CameraDetail.tsx:356`, the only place in `frontend/src/` that
+renders it, measured 2026-09-06).
+
+> ~~Every sentence on a camera **tile** is the server's own words~~ — **RETIRED 2026-09-06
+> (SAC-145).** A tile carries no health sentence at all since 2026-08-31 (§1.2). Read them on
+> the camera's own page, or from `curl -s http://localhost/api/health` (§4.4).
 
 **c. Each camera is a separate process.** One camera failing does not touch the others,
 and one camera coming back does not need the system restarted. A change you save to a
@@ -121,8 +127,10 @@ happening in the bay" must not look the same.
 - the picture, with a `Live` tag (`CameraDetail.tsx:212`);
 - over the picture, one of `second view`, `N sacks`, or `waiting for a truck`
   (`CameraDetail.tsx:215-219`);
-- **nothing** in the notes strip directly under the picture (`CameraDetail.tsx:231-233` —
-  same component as the tile, same sentences);
+- **nothing** in the notes strip directly under the picture (`CameraDetail.tsx:346-357`,
+  `CameraBanners` at `:356` — this is the ONLY place the health sentences are rendered;
+  ~~same component as the tile, same sentences~~ — **RETIRED 2026-09-06 (SAC-145):** the tile
+  has not rendered them since 2026-08-31, and the citation was 115 lines out of date);
 - a **This camera** card giving the loading point, `Counts sacks here: Yes` or
   `No — extra view only`, `What it is:` either `CCTV camera over RTSP` or
   `Phone running the IP Webcam app` (`CameraDetail.tsx:46-47`), and the address —
@@ -214,8 +222,11 @@ figure. The citations beside it were stale in the same pass: `Settings.tsx:319`,
 
 Nothing about several cameras or several makes changes the above. What it adds:
 
-- **each camera has its own tile with its own sentences.** Two of four carrying a sentence
+- **each camera has its own page with its own sentences.** Two of four carrying a sentence
   and two clean is normal on a mixed site, and it tells you exactly which two to work on.
+  ~~each camera has its own **tile** with its own sentences~~ — **RETIRED 2026-09-06
+  (SAC-145):** a tile carries name, loading point and one pill (§1.2). Comparing four cameras
+  at a glance means four camera pages, or one `curl -s http://localhost/api/health` (§4.4).
 - **`Counts:` differs per camera and that is the design.** A camera watching the gate for
   vehicles and a camera over the bed counting sacks are both healthy; they read
   differently. A camera showing `Looks for:` rather than `Counts:` is a second view
@@ -669,12 +680,14 @@ Split it first: **too low** and **too high** are different faults.
 #### Too low
 
 **(a) The camera is being looked at too slowly to follow a dropping sack.** The most common
-cause of a quietly low count on any site with more than one camera. The tile says so:
+cause of a quietly low count on any site with more than one camera. The camera's own page
+says so (~~the tile says so~~ — **RETIRED 2026-09-06 (SAC-145):** not since 2026-08-31):
 
 > `Analysing at 2.1 fps — only 1 look per sack, counts may be low (needs 4 fps)`
 
-Built by `low_rate_banner`, `backend/app/vision/health.py:57-72`, and rendered on the tile
-and the camera page through `CameraBanners.tsx:49`. The floor is `4.0` fps
+Built by `low_rate_banner`, `backend/app/vision/health.py:57-72`, and rendered on the camera's
+own page through `CameraBanners.tsx:52` — ~~on the tile and the camera page~~, **RETIRED
+2026-09-06 (SAC-145)**, and contradicted about twenty lines further down by this same section. The floor is `4.0` fps
 (`config/config.yaml`, `pipeline.min_analysis_fps`) and the decision window is `0.5 s`
 (`fsm.t_confirm_in_s`), so 2.1 fps really is **one look** at each sack.
 
@@ -699,8 +712,10 @@ order, so a new one arrives wherever that list is already rendered — which is 
 own page and, outside the component's own test, nowhere else: `CameraDetail.tsx:356` is the
 only place in `frontend/src/` that renders `CameraBanners`.
 
-*How to tell it apart:* the sentence is on the tile or it is not. It is a measurement of
-that camera, not a guess.
+*How to tell it apart:* the sentence is on the camera's own page or it is not. It is a
+measurement of that camera, not a guess. (~~the sentence is on the **tile** or it is not~~ —
+**RETIRED 2026-09-06 (SAC-145)**; if you would rather not click through four cameras,
+`curl -s http://localhost/api/health` lists `banners` for all of them at once, §4.4.)
 
 *The fix, in the order worth trying* — all three from
 [`ops/first-camera.md`](../ops/first-camera.md) §7:
@@ -751,8 +766,10 @@ in §5 that you can prevent outright.
 the camera is dead, and it is not always about the camera at all.
 
 **First: read whether there is a second sentence under it.** The server distinguishes these
-cases and the tile shows them all (`_banners_for`,
-`backend/app/api/routers/system.py:1214-1275`).
+cases and the camera's own page shows them all (`_banners_for`,
+`backend/app/api/routers/system.py:1556-1625`). ~~the **tile** shows them all~~ — **RETIRED
+2026-09-06 (SAC-145):** it has shown none since 2026-08-31, and the citation was 342 lines out
+of date.
 
 ---
 
@@ -777,7 +794,8 @@ exactly this symptom and is worth checking early
 
 #### (b) `Camera Offline` **plus** `No worker is processing this camera — nothing is being counted`
 
-(`backend/app/api/routers/system.py:1059`.)
+(`BANNER_NO_WORKER`, `backend/app/api/routers/system.py:1366` — this citation read `:1059`
+until 2026-09-06, 307 lines out of date, SAC-145.)
 
 **These two appear together on purpose** and they are not the same fault. The second means
 **nothing is decoding this camera** — a service to start, not a cable to chase.
@@ -787,7 +805,8 @@ exactly this symptom and is worth checking early
 1. the camera-worker service is not running, or is crash-looping;
 2. **Redis is unreachable from the API.** Worker liveness is read from Redis, and
    `_worker_liveness` reports *unknown as down*
-   (`backend/app/api/routers/system.py:1072-1077`). So a Redis outage makes **every camera**
+   (`backend/app/api/routers/system.py:1369-1389` — this citation read `:1072-1077` until
+   2026-09-06, 297 lines out of date, SAC-145). So a Redis outage makes **every camera**
    read Offline with this sentence **while the workers are in fact running**. Whether they
    are also still *counting* is a different question, and the answer is not the same for
    every truck. Read the box below before telling anyone their counts are safe.
@@ -2053,7 +2072,8 @@ document; every measurement above was taken against private services on their ow
 two, on 4 vCPU) are carried over from [`ops/first-camera.md`](../ops/first-camera.md) §7,
 which itself records that they were supplied as measurements and have no commit behind them
 in this repository. Treat them as indicative and measure on your own hardware — each
-camera's tile states that camera's own rate, so this is something you can check rather than
+camera's own page states that camera's own rate (~~each camera's **tile**~~ — **RETIRED
+2026-09-06 (SAC-145)**), so this is something you can check rather than
 trust.
 
 ### The claims that go stale when something else merges, and what stops them silently

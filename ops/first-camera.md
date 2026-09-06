@@ -994,8 +994,9 @@ More than the halving you would expect, because the cameras contend for the same
 > recorded: 1.2 fps at 320×240 and 0.38 at 640×360 on the same 4 vCPU, and 3.6 fps at
 > 1280×720 on a 16 vCPU host with one model, dropping to 2.1 fps with two models running.
 > Treat the exact numbers as indicative and **measure on your own hardware** — the
-> low-frame-rate banner on each camera's tile states that camera's own analysed rate, so
-> this is a thing you can check rather than trust.
+> low-frame-rate banner on each camera's own page states that camera's own analysed rate, so
+> this is a thing you can check rather than trust. ~~on each camera's **tile**~~ — **RETIRED
+> 6 September 2026 (SAC-145):** the health sentences came off the grid on 31 August 2026.
 
 What that means in practice, because a frame rate is not self-explanatory:
 
@@ -1076,7 +1077,8 @@ Each step separates two faults that look the same from the screen.
    load's own page: if the bed was never traced, it says so in plain words. §5.
 5. **A picture and a count that is too low** — the bed again, traced too tightly (§5), or
    the frame rate (§7). Each has its own surface: the **load's page** names a bed problem,
-   the **camera's tile** names a frame-rate one.
+   the **camera's own page** names a frame-rate one. (~~the **camera's tile**~~ — **RETIRED
+   6 September 2026 (SAC-145):** the tile carries no health sentence since 31 August 2026.)
 6. **A count that is too high** — the standing pile on a part-loaded truck being counted
    as sacks. Known, measured, not yet solved: on one clip four of nine counts were the pile.
    Correct the load from its own page; corrections are visible, never silent, and the
@@ -1084,8 +1086,12 @@ Each step separates two faults that look the same from the screen.
 
 ### What each sentence on the screen actually means
 
-The camera tile and the camera's own page show the server's sentences verbatim. These are
-the ones you will meet:
+The camera's own page shows the server's sentences verbatim (`CameraBanners`, mounted at
+`frontend/src/pages/CameraDetail.tsx:356` and nowhere else in `frontend/src/`, measured
+6 September 2026). ~~The camera **tile** and the camera's own page show them~~ — **RETIRED
+6 September 2026 (SAC-145):** the tile stopped carrying them on 31 August 2026. If you would
+rather not click through each camera, `curl -s http://localhost/api/health` returns the same
+wording per camera in its `banners` field. These are the ones you will meet:
 
 | What the screen says | What it means | What to do |
 |---|---|---|

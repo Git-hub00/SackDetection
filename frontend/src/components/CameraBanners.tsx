@@ -33,8 +33,11 @@ import type { Camera, CameraHealth } from '../api/client'
 /**
  * Either shape that carries banners: the camera list's row, or `/api/health`'s.
  *
- * Both are rendered by this one component so the camera grid and any health panel cannot
- * drift into saying different things about one camera.
+ * Both are rendered by this one component so no two surfaces can drift into saying different
+ * things about one camera. ~~so the camera grid and any health panel cannot drift~~ —
+ * **RETIRED 2026-09-06 (SAC-145):** the camera grid is not one of those surfaces. `CameraTile`
+ * does not mount this component; measured 2026-09-06, `pages/CameraDetail.tsx:356` is the only
+ * render site in `frontend/src/`.
  */
 export type Bannered = Pick<Camera, 'banners'> | Pick<CameraHealth, 'banners'>
 

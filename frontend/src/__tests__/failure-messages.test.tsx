@@ -15,11 +15,16 @@
  *   knocked out of position.
  *
  *   **2026-08-31, by the owner's explicit instruction:** those sentences were taken OFF the
- *   cameras grid tile and off the camera's own page — the owner asked for both screens to
- *   carry the name, the loading point and the Offline/Live mark only. `CameraBanners` and the
- *   tests directly below still hold its wording, but nothing mounts it, so a camera's
- *   diagnosis currently reaches no screen. That is a deliberate product decision, NOT the
- *   SAC-81 defect returning; if the diagnosis is wanted back, give it one home and re-pin it.
+ *   cameras grid tile — the grid carries the name, the loading point and the Offline/Live mark
+ *   only, and `CameraTile.tsx` does not import this component.
+ *
+ *   ~~and off the camera's own page … nothing mounts it, so a camera's diagnosis currently
+ *   reaches no screen~~ — **RETIRED 2026-09-06 (SAC-145).** The camera's own page kept it:
+ *   `pages/CameraDetail.tsx:356` mounts `CameraBanners`, and the comment above that line
+ *   records it as restored on 2026-08-31 after review, because removing it took the SAC-45
+ *   undercount warning off every screen at once. Measured 2026-09-06: that is the ONLY render
+ *   site in `frontend/src/` outside this file. The diagnosis reaches one screen, not none —
+ *   which is a deliberate product decision, NOT the SAC-81 defect returning.
  * * **The count-sacks toggle.** Its failure wrote into a state whose only renderer sits in a
  *   card that is not mounted while a load is running, and it did not toast either. The
  *   button appeared to do nothing.
