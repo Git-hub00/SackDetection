@@ -1213,6 +1213,39 @@ class TestTheOtherClaimsTheGuideMakesAboutItself:
             "§6 must say that the redaction it promises does not cover the Address field"
         )
 
+    def test_every_test_the_guide_names_exists(self, guide: str) -> None:
+        """A test name in backticks is a claim, and one of them was a prefix of the real name.
+
+        Written for SAC-120. `7bc6fec` (1 September 2026) retired §7's phone-form row and wrote
+        `test_the_add_camera_form_can_now_add_a_phone` into it as the replacement marker; the
+        test that commit added is
+        `test_the_add_camera_form_can_now_add_a_phone_and_the_guide_says_so`. Nothing checked
+        the name, so a row whose purpose is to send a reader to its own proof sent them to a
+        prefix of it — enough for `pytest -k`, not enough for the reader.
+
+        Resolved against every `def test_` under `backend/tests/`, not only this file: §7 cites
+        `test_troubleshooting_guide_process.py` as well, and a marker may live in either. File
+        names are not matched — the pattern wants a backtick on both sides of a bare identifier.
+        """
+        cited = sorted(set(re.findall(r"`(test_[a-z0-9_]+)`", guide)))
+        # A floor, so a change to how the guide marks names cannot pass by matching nothing.
+        # Six distinct names were cited when this was written.
+        assert len(cited) >= 6, f"the guide cites {cited}; it used to cite six tests by name"
+        defined = {
+            name
+            for path in (REPO_ROOT / "backend" / "tests").rglob("test_*.py")
+            for name in re.findall(
+                r"(?m)^[ \t]*(?:async[ \t]+)?def[ \t]+(test_\w+)[ \t]*\(",
+                path.read_text(encoding="utf-8"),
+            )
+        }
+        missing = [name for name in cited if name not in defined]
+        assert not missing, (
+            f"{missing} are cited by the guide as tests, and no `def` under backend/tests/ has "
+            f"that name. Cite the full name: a prefix satisfies `pytest -k` and fails the "
+            f"reader who goes looking for it"
+        )
+
 
 class TestEverySentenceTheGuideQuotesStillExists:
     """The second line of defence: wording drift, in both directions.
