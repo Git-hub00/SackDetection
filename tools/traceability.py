@@ -111,16 +111,11 @@ DEFINITION = re.compile(
 
 
 def definitions_in(text: str) -> set[str]:
-    return {
-        match.group("heading") or match.group("row")
-        for match in DEFINITION.finditer(text)
-    }
+    return {match.group("heading") or match.group("row") for match in DEFINITION.finditer(text)}
 
 
 #: ``FR-401…FR-404`` and ``BR-01...BR-06`` both mean "everything between".
-RANGE = re.compile(
-    r"\b(BR|FR|NFR|FS|DR|OQ)-(\d{2,4})\s*(?:…|\.\.\.)\s*(?:\1-)?(\d{2,4})\b"
-)
+RANGE = re.compile(r"\b(BR|FR|NFR|FS|DR|OQ)-(\d{2,4})\s*(?:…|\.\.\.)\s*(?:\1-)?(\d{2,4})\b")
 
 #: A region of a controlled document that talks ABOUT requirement ids rather than
 #: with them: errata, deprecation notes, "renamed X to Y" records.
@@ -225,9 +220,7 @@ def fsd_decomposition() -> dict[str, set[str]]:
     return mapping
 
 
-def apply_decomposition(
-    requirements: dict[str, Requirement], mapping: dict[str, set[str]]
-) -> None:
+def apply_decomposition(requirements: dict[str, Requirement], mapping: dict[str, set[str]]) -> None:
     """Propagate FS coverage to the requirements the FSD says each FS implements."""
     for fs_id, cited in mapping.items():
         fs = requirements.get(fs_id)
@@ -235,9 +228,7 @@ def apply_decomposition(
             continue
         # Read the FS's OWN status before anything is propagated, so coverage can
         # never travel two hops (FR -> FS -> another FR) and inflate itself.
-        fs_status = (
-            "COVERED" if (fs.code and fs.tests) else "UNTESTED" if fs.code else "GAP"
-        )
+        fs_status = "COVERED" if (fs.code and fs.tests) else "UNTESTED" if fs.code else "GAP"
         if fs_status == "GAP":
             continue
         for rid in cited:
@@ -256,11 +247,7 @@ def iter_files(roots: list[Path], suffixes: tuple[str, ...]) -> list[Path]:
         if not root.is_dir():
             continue
         for path in sorted(root.rglob("*")):
-            if (
-                path.is_file()
-                and path.suffix in suffixes
-                and "__pycache__" not in path.parts
-            ):
+            if path.is_file() and path.suffix in suffixes and "__pycache__" not in path.parts:
                 out.append(path)
     return out
 
@@ -360,8 +347,10 @@ def render_markdown(requirements: dict[str, Requirement]) -> str:
         "",
         "## Summary by family",
         "",
-        "| Family | Total | Covered | Covered via FS | Untested | Untested via FS "
-        "| Test-only | Gap |",
+        (
+            "| Family | Total | Covered | Covered via FS | Untested | Untested via FS "
+            "| Test-only | Gap |"
+        ),
         "|---|---|---|---|---|---|---|---|",
     ]
     for family in [*FAMILIES, *sorted(f for f in counts if f not in FAMILIES)]:
@@ -431,9 +420,7 @@ def render_markdown(requirements: dict[str, Requirement]) -> str:
             "|---|---|",
         ]
         for requirement in dangling:
-            lines.append(
-                f"| {requirement.rid} | {', '.join(sorted(requirement.sources))} |"
-            )
+            lines.append(f"| {requirement.rid} | {', '.join(sorted(requirement.sources))} |")
 
     gaps = sorted(
         (r for r in requirements.values() if r.status == "GAP" and not r.dangling),
@@ -473,9 +460,7 @@ def render_markdown(requirements: dict[str, Requirement]) -> str:
             "|---|---|",
         ]
         for requirement in test_only:
-            lines.append(
-                f"| {requirement.rid} | {', '.join(sorted(requirement.tests))} |"
-            )
+            lines.append(f"| {requirement.rid} | {', '.join(sorted(requirement.tests))} |")
 
     invented = sorted(
         (r for r in requirements.values() if "(not in any document)" in r.sources),
@@ -515,9 +500,7 @@ def render_markdown(requirements: dict[str, Requirement]) -> str:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--full", action="store_true", help="list every requirement")
-    parser.add_argument(
-        "--markdown", action="store_true", help="write docs/traceability.md"
-    )
+    parser.add_argument("--markdown", action="store_true", help="write docs/traceability.md")
     parser.add_argument(
         "--check",
         action="store_true",
@@ -572,11 +555,7 @@ def main() -> int:
     if untested or untested_via:
         print("\nImplemented but named by no test:")
         for requirement in sorted(
-            (
-                r
-                for r in requirements.values()
-                if r.status in ("UNTESTED", "UNTESTED-VIA")
-            ),
+            (r for r in requirements.values() if r.status in ("UNTESTED", "UNTESTED-VIA")),
             key=lambda r: sort_key(r.rid),
         ):
             print(f"  {requirement.rid:<10} {requirement.evidence}")
@@ -585,27 +564,17 @@ def main() -> int:
     if dangling:
         print("\nDangling ids — cited in prose, defined by no heading (likely a typo):")
         for requirement in sorted(dangling, key=lambda r: sort_key(r.rid)):
-            print(
-                f"  {requirement.rid:<10} cited in {', '.join(sorted(requirement.sources))}"
-            )
+            print(f"  {requirement.rid:<10} cited in {', '.join(sorted(requirement.sources))}")
 
-    real_gaps = [
-        r for r in requirements.values() if r.status == "GAP" and not r.dangling
-    ]
+    real_gaps = [r for r in requirements.values() if r.status == "GAP" and not r.dangling]
     if real_gaps:
         print("\nGaps — nothing implements these, directly or through an FS:")
         for requirement in sorted(real_gaps, key=lambda r: sort_key(r.rid)):
-            print(
-                f"  {requirement.rid:<10} defined in {', '.join(sorted(requirement.defined_in))}"
-            )
+            print(f"  {requirement.rid:<10} defined in {', '.join(sorted(requirement.defined_in))}")
 
-    invented = [
-        r for r in requirements.values() if "(not in any document)" in r.sources
-    ]
+    invented = [r for r in requirements.values() if "(not in any document)" in r.sources]
     if invented:
-        print(
-            "\nReferenced in code but defined in no document (typo or invented rule):"
-        )
+        print("\nReferenced in code but defined in no document (typo or invented rule):")
         for requirement in sorted(invented, key=lambda r: sort_key(r.rid)):
             where = sorted(requirement.code | requirement.tests)
             print(f"  {requirement.rid:<10} {', '.join(where)}")

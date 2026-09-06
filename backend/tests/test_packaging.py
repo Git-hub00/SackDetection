@@ -411,6 +411,24 @@ def extract_ps1_array(name: str) -> list[str]:
     return re.findall(r'^\s*"([^"]+)"', block.group(1), re.MULTILINE)
 
 
+def sh_parser_flags() -> set[str]:
+    """Every option token the argument parser handles, read from its `case "$1" in … esac`
+    arms — the one place that decides what `ops/package.sh` accepts. This is the only way to
+    check the OTHER direction of the `--help` drift: a flag the parser takes that no `usage()`
+    line documents cannot be found by probing `--help`, because `--help` is exactly where it
+    is missing. The catch-all `*)` and any non-flag arm are dropped."""
+    block = re.search(
+        r'while \[ \$# -gt 0 \]; do\n\s*case "\$1" in\n(.*?)^\s*esac',
+        sh_text(),
+        re.DOTALL | re.MULTILINE,
+    )
+    assert block, "ops/package.sh: could not find the option parser's case block"
+    flags: set[str] = set()
+    for arm in re.findall(r"^\s*([^\s)]+)\)", block.group(1), re.MULTILINE):
+        flags.update(token for token in arm.split("|") if token.startswith("-"))
+    return flags
+
+
 # ──────────────────────────────────────────────────────────────────────────────────
 # Fixtures — both of them run the real script
 # ──────────────────────────────────────────────────────────────────────────────────
@@ -1324,10 +1342,20 @@ class TestTheTwoPackagersAgree:
         is exactly the guarantee this branch exists to make true.
         """
         soft = "\u00ad"
-        rel = f"{soft}training/x.py"
-        target = tiny_repo / rel
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text("x = 1\n", encoding="utf-8")
+        # Two ignorable-prefixed paths, one for each kind of comparison selection makes.
+        #   {soft}training/x.py exercises `OrdStarts $path "training/"` (Test-Excluded): a
+        #       culture-sensitive `StartsWith` treats the prefix as absent and EXCLUDES it.
+        #   {soft}.env          exercises `OrdEq $leaf ".env"` (Get-SecretKind): a
+        #       culture-sensitive `-ceq` treats the prefix as absent and REFUSES it, so the
+        #       `.ps1` dies while the byte-comparing `.sh` ships it. Its sibling site,
+        #       `OrdStarts $leaf ".env."`, was already covered; this exact-`.env` OrdEq site
+        #       was not, and a mutation of it to `-ceq` survived every packaging test.
+        # Both paths must reach BOTH bundles, and the two manifests must stay byte-identical.
+        added = {f"{soft}training/x.py": "x = 1\n", f"{soft}.env": "PLACEHOLDER=x\n"}
+        for name, body in added.items():
+            target = tiny_repo / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(body, encoding="utf-8")
         git = [
             "git",
             "-c",
@@ -1337,7 +1365,7 @@ class TestTheTwoPackagersAgree:
             "-c",
             "commit.gpgsign=false",
         ]
-        subprocess.run([*git, "add", "-f", rel], cwd=tiny_repo, check=True)  # noqa: S603
+        subprocess.run([*git, "add", "-f", *added], cwd=tiny_repo, check=True)  # noqa: S603
         try:
             manifests: dict[str, bytes] = {}
             for twin in ("sh", "ps1"):
@@ -1349,13 +1377,15 @@ class TestTheTwoPackagersAgree:
                 "the twins disagree about a tree containing an ignorable character; one of "
                 "them is comparing paths linguistically instead of by byte"
             )
-            assert rel.encode("utf-8") in manifests["sh"], (
-                f"{rel!r} reached neither bundle — both twins excluded it, which would make "
-                "them agree for the wrong reason and hide the defect this test exists for"
-            )
+            for name in added:
+                assert name.encode("utf-8") in manifests["sh"], (
+                    f"{name!r} reached neither bundle — both twins excluded it, which would "
+                    "make them agree for the wrong reason and hide the defect this test is for"
+                )
         finally:
-            subprocess.run([*git, "rm", "-q", "--cached", rel], cwd=tiny_repo, check=True)  # noqa: S603
-            target.unlink()
+            for name in added:
+                subprocess.run([*git, "rm", "-q", "--cached", name], cwd=tiny_repo, check=True)  # noqa: S603
+                (tiny_repo / name).unlink()
 
     def test_both_refuse_a_tracked_path_with_a_newline(self, tiny_repo: Path) -> None:
         """The one shape the twins cannot both read: the `.sh` handles NUL-delimited records
@@ -1427,6 +1457,28 @@ class TestTheTwinsAgreeWhereItCannotBeRun:
         assert extract_sh_array("EXCLUDE_DIRS") == extract_ps1_array("ExcludeDirs")
         assert extract_sh_array("EXCLUDE_FILES") == extract_ps1_array("ExcludeFiles")
         assert extract_sh_array("BUNDLED_IMAGES") == extract_ps1_array("BundledImages")
+
+    def test_the_two_headers_describe_the_same_secret_rule(self) -> None:
+        """The `WHAT IS NOT IN HERE` headers are prose, and no executed comparison can pin
+        prose — which is how they drifted, and how this ticket started. The `.ps1` header
+        once said only "`.env` is gitignored" and named `Deny-Secrets`, the build-side
+        caller, while the `.sh` said "`.env` and `.env.*` … at every depth" and named
+        `secret_kind`, the shared list itself. A reader checking one twin against the other
+        met two different rules over code that was already byte-identical. Both headers must
+        state the depth rule and name the one function that IS the whole of the list, or they
+        can disagree again in prose while the manifests stay equal.
+
+        There is no artefact this reads off; it is inspection, and it stays in this class."""
+        sh_header = re.match(r"(?:#.*\n)+", sh_text())
+        ps1_header = re.search(r"<#(.*?)#>", ps1_text(), re.DOTALL)
+        assert sh_header and ps1_header, "a twin's header block could not be located"
+        for text, listname in (
+            (sh_header.group(0), "secret_kind"),
+            (ps1_header.group(1), "Get-SecretKind"),
+        ):
+            assert "`.env` and `.env.*`" in text, f"{listname}: header dropped the `.env.*` rule"
+            assert "at every depth" in text, f"{listname}: header dropped 'at every depth'"
+            assert listname in text, f"header no longer names its shared list {listname}"
 
     def test_the_powershell_side_defeats_the_defaults_that_only_bite_on_windows(self) -> None:
         """Three PowerShell defaults that produce a *different file* — but only on a machine
@@ -1615,10 +1667,26 @@ class TestTheTarballIsBuiltAndIsNotLeftHalfWritten:
                 f"{tarball.name} is only {tarball.stat().st_size} bytes"
             )
             with tarfile.open(tarball, "r:gz") as tf:
+                members = tf.getmembers()
+                # ── The shape of every member, not just the files it names ──────────────
+                # `-C sackcount-<version>` is what keeps these out; the PR body argues it in
+                # prose. These three lines assert it of the artefact, so `tar -x` at the far
+                # end cannot be steered outside the bundle by a future change: no absolute
+                # path, no `..` that climbs out of the extract directory, and no symlink or
+                # hardlink pointing anywhere at all.
+                assert [m.name for m in members if m.name.startswith("/")] == [], (
+                    "the tarball carries an absolute member path"
+                )
+                assert [m.name for m in members if ".." in m.name.split("/")] == [], (
+                    "the tarball carries a `..` member that would extract outside the bundle"
+                )
+                assert [m.name for m in members if m.issym() or m.islnk()] == [], (
+                    "the tarball carries a symlink or hardlink member"
+                )
                 # Files only. A tar member list also carries a directory entry for every
                 # level, and comparing those against a manifest of files is a comparison
                 # between two different things.
-                names = [m.name for m in tf.getmembers() if m.isfile()]
+                names = [m.name for m in members if m.isfile()]
             top = {n.split("/", 1)[0] for n in names}
             assert top == {tarball.name[: -len(".tar.gz")]}, (
                 f"the tarball does not hold exactly one top-level directory: {sorted(top)}"
@@ -1886,6 +1954,22 @@ class TestTheDocumentAndTheScriptDoNotDrift:
         assert bogus.returncode != 0, "the script accepted a flag that does not exist"
         assert "unknown option" in bogus.stdout + bogus.stderr
 
+        # ── The other direction, which the check above cannot see (N9) ──────────────────
+        # Everything `--help` advertises is proven real above. That is one-directional: a
+        # flag the parser's `case` block handles but no `usage()` line documents survives it
+        # untouched, because probing `--help` can only ever range over what `--help` prints.
+        # So the parser's own arms are read — the single place that decides what the script
+        # accepts — and every one must appear somewhere in the `--help` text.
+        parser_flags = sh_parser_flags()
+        assert {"--with-images", "--help"} <= parser_flags, (
+            f"the option parser was not located; got {sorted(parser_flags)}"
+        )
+        undocumented = sorted(f for f in parser_flags if f not in helped.stdout)
+        assert undocumented == [], (
+            f"the parser accepts {undocumented}, but --help never names them: a flag was "
+            "added to the case block with no line in usage(), and the two have drifted apart"
+        )
+
         doc = PACKAGING_DOC.read_text(encoding="utf-8")
         missing = {flag for flag in advertised if flag not in doc}
         assert missing == set(), f"undocumented flags: {sorted(missing)}"
@@ -1924,13 +2008,19 @@ class TestTheDocumentAndTheScriptDoNotDrift:
     def test_every_relative_link_in_the_bundle_resolves_or_is_a_documented_casualty(
         self, bundle: Path
     ) -> None:
-        """`docs/` ships entire because of this: a subset saves 702 KiB and produces a manual
+        """`docs/` ships entire because of this: a subset saves 709 KiB and produces a manual
         full of dead links. The exact casualty set is in `docs/PACKAGING.md` §1 and is
         asserted here, so dropping a doc from the bundle fails a test instead of reaching a
         customer.
 
-        702 KiB is the 16 tracked files under `docs/`, and it is **0.34% of the 204.2 MB
+        709 KiB is the 16 tracked files under `docs/`, and it is **0.34% of the 204.2 MB
         default bundle** — the only denominator this tree actually measures.
+
+        Round 9 (SAC-146): both figures in this paragraph are now ASSERTED, from this
+        docstring, by `test_the_doc_names_the_real_sizes_and_they_are_still_true` — against
+        `git ls-files` for the KiB and against the real bundle for the percentage. They had
+        gone stale twice by being repeated in two places with nothing comparing them; they
+        can no longer disagree with `docs/PACKAGING.md` §2 without a test failing.
 
         Two corrections live in this paragraph, both found by review rather than by me.
         Round 6: it said 662 KiB, which was `docs/`'s size at the PARENT commit, stale before
@@ -2139,13 +2229,118 @@ class TestTheDocumentAndTheScriptDoNotDrift:
 
     def test_the_doc_names_the_real_sizes_and_they_are_still_true(self, bundle: Path) -> None:
         """The measured table in §1. Checked against the bundle rather than trusted, because
-        a size table is exactly the kind of thing that stops being true silently."""
+        a size table is exactly the kind of thing that stops being true silently.
+
+        **Every row is now asserted.** Until SAC-146 only the bundle row was, and the other
+        three rotted exactly as an unasserted number does: on `main` the checkout row read
+        9,186 against a real 9,188 and `Left out` 8,982 against 8,984 (two merges each added
+        a tracked file that is not shipped), and §2's `docs/` figure read 670 KiB against a
+        real 698. Nothing failed, because nothing was looking.
+
+        `Left out` is measured as **tracked-minus-bundle**, never by subtracting the bundle
+        total from the checkout total. §1 explains why: the obvious arithmetic is off by
+        exactly the two files the script GENERATES — `MANIFEST.txt` and `VERSION` — which are
+        in the bundle and are not tracked. At this commit 9,190 − 207 = 8,983 and the real
+        answer is 8,985. `assert_left_out_is_not_derived_by_subtraction` below pins that gap
+        so the shortcut cannot be reintroduced as a "simplification".
+
+        **Accept the consequence.** §1 already states it for the bundle row and it now holds
+        for all four: a commit that adds or removes a tracked file, or that edits any document
+        the bundle ships (this file's own §1 included), fails this test until the table is
+        updated. That is the point of a pin, not a fault in it — re-run
+        `ops/package.sh --no-archive` and copy the figures it prints.
+
+        Units are chosen to sit off the rounding boundaries, because a figure one byte from
+        flipping is a figure that fails for no reason anybody can act on. The checkout row is
+        whole MB (`~554`), which has 200-odd KiB of clearance either side; the bundle,
+        `Left out` and `training/` rows are to a tenth of a MiB, which is what the script
+        prints; `docs/` is whole KiB and its share of the bundle is two decimals.
+        """
         doc = PACKAGING_DOC.read_text(encoding="utf-8")
         files = bundle_files(bundle)
         megabytes = sum((bundle / p).stat().st_size for p in files) / 1048576
+
+        # --- the bundle row -------------------------------------------------------------
         assert f"| **{len(files)}** |" in doc, (
             f"docs/PACKAGING.md does not say the bundle is {len(files)} files"
         )
         assert f"{megabytes:.1f} MB" in doc, (
             f"docs/PACKAGING.md does not say the bundle is {megabytes:.1f} MB"
+        )
+
+        # --- the checkout row -----------------------------------------------------------
+        tracked = [
+            q
+            for q in subprocess.run(  # noqa: S603
+                ["git", "ls-files", "-z"],
+                cwd=REPO_ROOT,
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.split("\0")
+            if q
+        ]
+        tracked_bytes = sum((REPO_ROOT / q).stat().st_size for q in tracked)
+        checkout_row = (
+            f"| The git checkout | {len(tracked):,} | ~{tracked_bytes / 1048576:.0f} MB |"
+        )
+        assert checkout_row in doc, (
+            f"docs/PACKAGING.md §1 does not carry the row\n    {checkout_row}\n"
+            f"`git ls-files` counts {len(tracked):,} files totalling {tracked_bytes:,} bytes "
+            f"({tracked_bytes / 1048576:.2f} MB) in this tree."
+        )
+
+        # --- the `Left out` row, measured, NOT derived ----------------------------------
+        left_out = [q for q in tracked if q not in files]
+        left_bytes = sum((REPO_ROOT / q).stat().st_size for q in left_out)
+        left_row = f"| Left out | {len(left_out):,} | {left_bytes / 1048576:.1f} MB |"
+        assert left_row in doc, (
+            f"docs/PACKAGING.md §1 does not carry the row\n    {left_row}\n"
+            f"{len(left_out):,} tracked files are absent from the bundle, totalling "
+            f"{left_bytes:,} bytes ({left_bytes / 1048576:.2f} MB)."
+        )
+
+        # The gap §1 warns about, pinned. If someone rewrites the line above as
+        # `len(tracked) - len(files)` this fires, and the message says why it is wrong.
+        generated = sorted(files - set(tracked))
+        assert generated == ["MANIFEST.txt", "VERSION"], (
+            "the bundle's generated files have changed; `Left out` is tracked-minus-bundle "
+            f"and the gap against naive subtraction is exactly this set: {generated}"
+        )
+        assert len(tracked) - len(files) == len(left_out) - len(generated), (
+            "the arithmetic §1 describes no longer closes"
+        )
+
+        # --- the `training/` row ---------------------------------------------------------
+        training = [q for q in left_out if q.startswith("training/")]
+        training_bytes = sum((REPO_ROOT / q).stat().st_size for q in training)
+        training_row = (
+            f"| — of which `training/` | {len(training):,} | {training_bytes / 1048576:.1f} MB |"
+        )
+        assert training_row in doc, (
+            f"docs/PACKAGING.md §1 does not carry the row\n    {training_row}\n"
+            f"`training/` is {len(training):,} files, {training_bytes:,} bytes."
+        )
+
+        # --- §2's `docs/` figure, and the copy of it in this file's own docstring --------
+        docs_files = [q for q in tracked if q.startswith("docs/")]
+        docs_bytes = sum((REPO_ROOT / q).stat().st_size for q in docs_files)
+        kib = f"{docs_bytes / 1024:.0f} KiB"
+        share = f"{100 * docs_bytes / (megabytes * 1048576):.2f}%"
+        census = f"{kib} across {len(docs_files)} files"
+        assert census in doc, (
+            f"docs/PACKAGING.md §2 does not say `docs/` is {census}; it is {docs_bytes:,} bytes "
+            f"in {len(docs_files)} tracked files."
+        )
+        assert f"**{share} of the {megabytes:.1f} MB default bundle**" in doc, (
+            f"docs/PACKAGING.md §2 does not say `docs/` is {share} of the {megabytes:.1f} MB bundle"
+        )
+        # The same two figures are repeated in a docstring in this file, which is how they
+        # went stale twice before (rounds 6 and 7, both recorded there). Asserted from the
+        # attribute, so the repetition cannot drift away from the document.
+        echo = self.test_every_relative_link_in_the_bundle_resolves_or_is_a_documented_casualty
+        repeated = echo.__doc__ or ""
+        assert kib in repeated and share in repeated, (
+            f"the docstring of {echo.__name__} repeats §2's `docs/` figure and no longer "
+            f"agrees with it: it must say {kib} and {share}."
         )

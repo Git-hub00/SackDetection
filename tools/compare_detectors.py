@@ -224,7 +224,9 @@ def compare(
     capture.release()
     if writer is not None:
         writer.release()
-    print(f"clip: {clip.name}  {total} frames @ {fps:.1f} fps, sampled every {every_s}s", flush=True)
+    print(
+        f"clip: {clip.name}  {total} frames @ {fps:.1f} fps, sampled every {every_s}s", flush=True
+    )
     return [readings[name].report() for name, _ in built]
 
 

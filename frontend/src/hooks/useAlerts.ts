@@ -40,7 +40,7 @@
  * maintained its own copy would eventually hold a banner the server had closed.
  */
 
-import { useCallback, useEffect } from 'react'
+import { useCallback } from 'react'
 import { api, type Alert } from '../api/client'
 import { useFetch, useInterval, type Fetched } from './useFetch'
 import { useLive, useLiveMessages } from '../ws/LiveContext'
@@ -49,38 +49,17 @@ import { useLive, useLiveMessages } from '../ws/LiveContext'
  * How many rows either question comes back with at most.
  *
  * Nothing auto-expires from the FS-604 queue, so it grows without bound and this cap is
- * real rather than theoretical. It is stated on the screen — `Alerts.tsx` prints how many
- * it is showing — for the same reason the Loads table states its page size: "no matches
- * here" and "no such alert" must not be confusable.
+ * real rather than theoretical.
+ *
+ * RETIRED 2026-09-06 (SAC-140): "It is stated on the screen — `Alerts.tsx` prints how many
+ * it is showing — for the same reason the Loads table states its page size: 'no matches
+ * here' and 'no such alert' must not be confusable." There is no such file:
+ * `find frontend/src -name 'Alerts.tsx'` returns nothing.
  */
 export const ALERT_LIMIT = 500
 
 /** A poll, so a condition that ends while the socket is quiet does not sit on screen. */
 export const ALERT_POLL_MS = 30_000
-
-/**
- * Every mounted alert query, so a change made in THIS tab reaches all of them at once.
- *
- * Measured in a browser before this existed: ticking a row on the Alerts screen took the
- * list from three rows to two and left the rail badge reading 3. Two answers to one
- * question, inches apart, with nothing to say which was current — the fault this product
- * keeps correcting, rebuilt by a fix for a neighbouring one.
- *
- * The server publishes on review too, so every OTHER open dashboard is corrected by the
- * socket. This is for the tab that made the change: it already knows, and it must not
- * contradict itself for up to `ALERT_POLL_MS` while the news goes round the houses — least
- * of all when the socket is down, which is a state this application is explicit about.
- *
- * A module-level set rather than a context provider. There is nothing to configure and no
- * value to read, so a provider would be a wrapper that exists to be wrapped; and a hook
- * that works wherever it is called cannot be forgotten on a new screen.
- */
-const listeners = new Set<() => void>()
-
-/** Re-read every mounted alert query now. Called after a write this client made. */
-export const alertsChanged = (): void => {
-  for (const listener of [...listeners]) listener()
-}
 
 function useAlertQuery(filters: Record<string, unknown>, key: string): Fetched<Alert[]> {
   const { resyncKey } = useLive()
@@ -103,13 +82,6 @@ function useAlertQuery(filters: Record<string, unknown>, key: string): Fetched<A
       [query.reload],
     ),
   )
-  useEffect(() => {
-    const listener = () => query.reload()
-    listeners.add(listener)
-    return () => {
-      listeners.delete(listener)
-    }
-  }, [query.reload])
   useInterval(query.reload, ALERT_POLL_MS)
   return query
 }

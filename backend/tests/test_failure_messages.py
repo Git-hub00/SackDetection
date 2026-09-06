@@ -59,7 +59,8 @@ class TestTheScreenIsToldWhyAWorkerStopped:
     """FS-104. A recorded fault is the sentence, in place of the one about the cable."""
 
     @pytest.fixture(scope="class")
-    def factory(self) -> Any:
+    @classmethod
+    def factory(cls) -> Any:
         return make_session_factory(fresh_migrated_engine(os.environ["DATABASE_URL"]))
 
     def _camera(self, factory: Any, *, status: str = "OFFLINE", fault: object = None) -> int:
@@ -374,10 +375,12 @@ worker.run(int(sys.argv[1]))
 """
 
     @pytest.fixture(scope="class")
-    def engine(self) -> Any:
+    @classmethod
+    def engine(cls) -> Any:
         return fresh_migrated_engine(os.environ["DATABASE_URL"])
 
-    def _spawn(self, engine: Any, program: str, tmp_path: Path, *, fault: str | None) -> Any:
+    @staticmethod
+    def _spawn(engine: Any, program: str, tmp_path: Path, *, fault: str | None) -> Any:
         """One camera, optionally already carrying a fault, and one real worker over it."""
         with make_session_factory(engine)() as db:
             area = LoadingArea(name=f"Area {uuid4().hex[:8]}")
@@ -418,16 +421,16 @@ worker.run(int(sys.argv[1]))
         return camera_id, done
 
     @pytest.fixture(scope="class")
-    def crashed(self, engine: Any, tmp_path_factory: Any) -> Any:
+    @classmethod
+    def crashed(cls, engine: Any, tmp_path_factory: Any) -> Any:
         """One child process, run once, and everything below reads its aftermath."""
-        return self._spawn(engine, self.CHILD, tmp_path_factory.mktemp("worker-fault"), fault=None)
+        return cls._spawn(engine, cls.CHILD, tmp_path_factory.mktemp("worker-fault"), fault=None)
 
     @pytest.fixture(scope="class")
-    def started_cleanly(self, engine: Any, tmp_path_factory: Any) -> Any:
+    @classmethod
+    def started_cleanly(cls, engine: Any, tmp_path_factory: Any) -> Any:
         """A worker that starts, over a camera that already carries yesterday's fault."""
-        return self._spawn(
-            engine, self.CHILD_OK, tmp_path_factory.mktemp("worker-ok"), fault=A_FAULT
-        )
+        return cls._spawn(engine, cls.CHILD_OK, tmp_path_factory.mktemp("worker-ok"), fault=A_FAULT)
 
     def _fault(self, engine: Any, camera_id: int) -> str | None:
         with engine.connect() as conn:

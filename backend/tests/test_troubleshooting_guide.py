@@ -362,7 +362,8 @@ class TestTheFiveOutageRowsSayWhatTheCountsActuallyDo:
     """
 
     @pytest.fixture(scope="class")
-    def factory(self) -> Any:
+    @classmethod
+    def factory(cls) -> Any:
         return make_session_factory(fresh_migrated_engine(os.environ["DATABASE_URL"]))
 
     @pytest.fixture()
@@ -609,7 +610,8 @@ class TestTheRestartTheGuideMentionsCostsWhatTheGuideSaysItCosts:
     PHYSICAL_SACKS = 8
 
     @pytest.fixture(scope="class")
-    def factory(self) -> Any:
+    @classmethod
+    def factory(cls) -> Any:
         return make_session_factory(fresh_migrated_engine(os.environ["DATABASE_URL"]))
 
     @staticmethod

@@ -78,13 +78,12 @@ def main() -> int:
     media_root.mkdir(parents=True, exist_ok=True)
     os.environ["MEDIA_ROOT"] = str(media_root)
 
-    from fastapi.testclient import TestClient
-
     from app.api.main import app
     from app.core.db import make_engine, make_session_factory
     from app.core.settings import load_settings
     from app.services.upload_worker_main import build_pipeline_factory
     from app.services.uploads import UploadRunner
+    from fastapi.testclient import TestClient
 
     settings = load_settings()
     factory = make_session_factory(make_engine(settings.database_url))

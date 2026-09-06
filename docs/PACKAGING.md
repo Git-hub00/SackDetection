@@ -32,15 +32,24 @@ dist/sackcount-<version>.tar.gz    the same thing, as one file to move
 ### Measured, on this repository, at the tip of this branch
 
 Re-measured every round, and the checkout row does move: it was 9,122 files at `778e37e`,
-9,123 at `9307504`, and is 9,190 here. **The heading names the tree rather than a commit
+9,123 at `9307504`, and is 9,192 here. **The heading names the tree rather than a commit
 hash, because the hash was stale by construction:** every round labelled the table with the
 commit it was measured at, and the very act of editing this document moved the bundle figure
 off that commit. That row describes the tree the script is packaging,
 which is the branch, so it names its commit.
 
-`backend/tests/test_packaging.py` asserts the **bundle** row of this table against a
-really-built bundle, so that row cannot drift quietly. The others are measured here and
-dated; figures are to a tenth of a MiB.
+`backend/tests/test_packaging.py::TestTheDocumentAndTheScriptDoNotDrift::test_the_doc_names_the_real_sizes_and_they_are_still_true`
+asserts **every row of this table**, and §2's `docs/` figure, against a really-built bundle
+and a real `git ls-files`. Until SAC-146 only the **bundle** row was asserted; the other
+three were prose, and all three rotted — see the 6 September note below for what they read
+and what they should have read. Figures are to a tenth of a MiB, except the checkout row,
+which is whole MB on purpose: it moves with every commit and a tenth-of-a-MiB figure there
+fails for a reason nobody can act on.
+
+`Left out` is measured as **tracked-minus-bundle**, and the test refuses to let that be
+"simplified" into a subtraction, because the subtraction is wrong: 9,190 − 207 = 8,983 and
+the real answer is 8,985. The two missing files are the two the script GENERATES —
+`MANIFEST.txt` and `VERSION`, which are in the bundle and are not tracked.
 
 > **That precision does not in fact survive an edit to this document, and this line used to
 > claim it did.** The bundle ships `docs/`, so editing any document in it moves the total —
@@ -52,11 +61,11 @@ dated; figures are to a tenth of a MiB.
 > document, and treat the test failure as the reminder rather than as a fault.
 
 The bundle row counts **everything in the bundle**, `MANIFEST.txt` included. The script's
-own run prints `MANIFEST.txt: 206 files, 204.1 MB` a line earlier, which is the same bundle
+own run prints `MANIFEST.txt: 207 files, 204.1 MB` a line earlier, which is the same bundle
 measured without the manifest — see §3.1 for why that count is always one short of the total.
 (The manifest is the only file the script leaves out of its own count. `VERSION` is generated
-too and IS counted, which is why the bundle holds 207 files but only 205 of them come from the
-checkout — 9,190 tracked less 8,985 left out, which is what makes `Left out` add up.)
+too and IS counted, which is why the bundle holds 208 files but only 206 of them come from the
+checkout — 9,192 tracked less 8,986 left out, which is what makes `Left out` add up.)
 
 **On the 3 September run the two figures differ in BOTH columns: 205 files / 204.0 MB from the
 script, 206 / 204.1 MB in the table.** The manifest's own ~19 KiB is what carries the
@@ -80,12 +89,18 @@ above, and `ops/package.sh` prints the exact bytes on every run.*
 
 | | files | size |
 |---|---:|---:|
-| The git checkout | 9,190 | ~554 MB |
-| **The bundle** | **207** | **204.2 MB** |
+| The git checkout | 9,192 | ~554 MB |
+| **The bundle** | **208** | **204.2 MB** |
 | — as `.tar.gz` | 1 | 169.5 MB |
-| Left out | 8,985 | 350.1 MB |
+| Left out | 8,986 | 350.2 MB |
 | — of which `training/` | 8,826 | 346.1 MB |
 
+> **Re-measured again on 6 September, for SAC-144.** A root `ruff.toml` is a shipped file, so
+> the bundle is **208 / 204.2 MB** and the checkout **9,192 / 554.3 MB** — SAC-144 adds that
+> config and `backend/tests/test_lint_gate.py`, and only the first of the two ships. `Left out`
+> **8,986 / 350.2 MB**, `docs/` **709 KiB**, `MANIFEST.txt` 20,595 bytes over 207 entries. The
+> table failed on 207 before this note existed, which is the pin working.
+>
 > **Re-measured on 6 September** (SAC-82 ships one new module, `backend/app/services/relay.py`):
 > one `ops/package.sh` run — with the archive this time — plus `git ls-tree -r --long`, every
 > figure below from that single run. The bundle is **207 files / 204.2 MB**, `Left out` **8,985
@@ -105,8 +120,21 @@ above, and `ops/package.sh` prints the exact bytes on every run.*
 > twelve merges, so no single one is at fault, which is why no single review caught it. Only
 > the bundle row is asserted against a real bundle, so only the bundle row failed — and it
 > failed here, for this branch's one shipped file, which is how the other three came to be
-> measured at all. **SAC-146 tracks pinning the rest**; until it lands they are prose, and
-> prose rots.
+> measured at all. **SAC-146 has now pinned the rest**, and §2's `docs/` figure with them, so
+> the sentence "until it lands they are prose, and prose rots" is RETIRED: as of 6 September
+> every row is asserted, plus §2's `docs/` census and its share of the bundle. Re-measured at this commit, from one `ops/package.sh --no-archive` run plus
+> `git ls-files`: bundle **207 / 204.2 MB**, checkout **9,190 / 554.3 MB**, `Left out`
+> **8,985 / 350.2 MB** (it was 350.1 and this commit's own test additions under
+> `backend/tests/`, which are not shipped, carried it over the boundary — the pin caught
+> that), `training/` **8,826 / 346.1 MB** unchanged, `docs/` **705 KiB**, MANIFEST.txt
+> 20,519 bytes / 206 entries, and 205 of the 207 bundle files come from the checkout.
+> The `docs/` figure was carried past its boundary twice while writing this note, which
+> is the behaviour §1 describes rather than a surprise: this document is inside the thing
+> it measures, so the last edit before the commit is the one the figure has to be true
+> for. It is 704.91 KiB here, 421 bytes clear of 704.5 and 603 of 705.5, and the test is
+> what established that rather than arithmetic done by hand. The cost is the
+> one the bundle row already imposed and which this document already accepts — a commit that
+> adds a tracked file, or edits any shipped document, fails the test until it is re-measured.
 >
 > **`docs/` was 701 KiB when this note was first written and is 702 KiB now.** Review
 > measured that the 701 figure sat eight bytes under its rounding boundary, and the two
@@ -167,7 +195,7 @@ even that one only tells you when the suite it lives in actually runs.
 
 **The row that adds up is `Left out` + the bundle's CHECKOUT files, which is 205 and not 207.**
 Two of the bundle's files exist nowhere in the tree — `MANIFEST.txt` and `VERSION`, both
-written by the script — so 8,985 + 205 = 9,190 while 8,985 + 207 does not. This paragraph is
+written by the script — so 8,986 + 206 = 9,192 while 8,986 + 208 does not. This paragraph is
 here because the round-5 edit "corrected" `Left out` to 8,963 by subtracting 197 from 9,160
 rather than by measuring, and was wrong: the arithmetic that looks obvious is off by exactly
 the number of generated files. Measure it (`git ls-files` against the built bundle); do not
@@ -184,7 +212,7 @@ derive it.
 | `frontend/` — `Dockerfile`, `package.json`, `package-lock.json`, `src/`, the build config | the dashboard. The image builds it (`frontend/Dockerfile`); with `--with-images` the **built** image ships instead and nothing is compiled on the target |
 | `models/` — 4 × `.onnx` plus each one's `.meta.json` / `.eval.json`, and `README.md` | **the sidecar JSON is not optional.** `app/vision/model_meta.py` reads `<weights>.meta.json` for the class map and `model_catalog.py` reads `<weights>.eval.json` for the measured accuracy. A bundle of bare `.onnx` files starts and then mislabels every box |
 | `ops/` — all of it | `deploy.sh`, `backup.sh`, `nginx.conf`, the ingest generator, the camera scripts, and every runbook. Every file in `ops/` is a deployment part |
-| `docs/` — all of it | 702 KiB across 16 files — **0.34% of the 204.2 MB default bundle**, the only denominator this table measures. A `--with-images` bundle's size is not measured anywhere in this repository, so no percentage is given against one (re-measured 1 September; it said 388 KB / 0.2%, wrong by 70%, with no date and no test — and then said 662 KiB, which was this file's size at the PARENT commit, stale before it was even committed, exactly as the note above §1 warns). Shipped whole so that every relative link between the runbooks resolves; a subset saves nothing and produces a manual full of dead links |
+| `docs/` — all of it | 709 KiB across 16 files — **0.34% of the 204.2 MB default bundle**, the only denominator this table measures. Both figures are asserted by `test_the_doc_names_the_real_sizes_and_they_are_still_true`, against `git ls-files` and a real bundle, and so is the copy of them in that file's own docstring — they were repeated in two places and went stale in both. The KiB figure is now parked away from its rounding boundary rather than eight bytes under it: at 6 September it is 704.91 KiB, half a KiB of room either side, and an editor who adds a paragraph here should re-run the test rather than assume it survived. The eight-byte margin the 6 September review found under the 701 figure is why this row now states its own clearance: a number that flips on a one-word edit reads as a measurement and behaves as a coin toss, and the reviewer who has to decide whether a failure is real deserves to know which of the two it is. The figure is re-derived by the test on every run, so the sentence you are reading is checked rather than remembered; if it disagrees with `git ls-files` the suite says so and names both numbers. A `--with-images` bundle's size is not measured anywhere in this repository, so no percentage is given against one (re-measured 1 September; it said 388 KB / 0.2%, wrong by 70%, with no date and no test — and then said 662 KiB, which was this file's size at the PARENT commit, stale before it was even committed, exactly as the note above §1 warns). Shipped whole so that every relative link between the runbooks resolves; a subset saves nothing and produces a manual full of dead links |
 | `README.md` | the entry point |
 | `VERSION`, `MANIFEST.txt` | what this is, and proof it arrived intact |
 
@@ -385,7 +413,7 @@ wrong both times
 so it is not a number worth remembering, and pinning it would only produce a third wrong
 one. What is worth remembering is the count.
 
-**One less than the file count.** The bundle holds 207 files; `MANIFEST.txt` lists 206 of
+**One less than the file count.** The bundle holds 208 files; `MANIFEST.txt` lists 207 of
 them, because it cannot contain its own digest. That is the one number in the bundle that is
 deliberately one less than the other, and it is spelled out here so nobody spends ten minutes
 looking for the missing file.

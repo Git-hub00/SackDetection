@@ -1,0 +1,63 @@
+# Repository-root Ruff configuration. Added by SAC-144.
+#
+# WHY THIS FILE EXISTS, measured on ruff 0.16.3 on 6 Sep 2026:
+#
+# `[tool.ruff]` lived only in `backend/pyproject.toml`. Ruff resolves settings from the
+# closest configuration file in each file's ancestors, so every Python file OUTSIDE
+# `backend/` — the three `tools/` scripts, the captured probe under `docs/evidence/`, the
+# review artefact under `programs/` — was judged against ruff's BUILT-IN default instead of
+# this project's standard. Measured with `--show-settings`: `tools/analyse_clip.py` resolved
+# to 415 enabled rules with no root config, where `backend/pyproject.toml` selects six
+# families; and the formatter used ruff's default line length of 88 where the project uses
+# 100. `.github/workflows/ci.yml` lints `backend/` only, so CI never saw either.
+#
+# The consequence was measured, from this worktree, before this file was added:
+#   cd <repo root> && python3 -m ruff check .          -> Found 13 errors  (4 files)
+#   cd <repo root> && python3 -m ruff format --check . -> 9 files would be reformatted
+# The error count is CHECKOUT-DEPENDENT — this worktree is a sparse checkout with
+# `training/` absent, and SAC-144 records 31 errors across 13 files in a full checkout.
+# Never quote either figure without naming the tree it was measured in.
+#
+# So: one tree, one answer. The lint selection below is `backend/pyproject.toml`'s,
+# character for character, and the line length and target version match it too.
+
+line-length = 100
+target-version = "py311"
+
+# Frozen records rather than source, and that is the whole reason they are excluded.
+#
+# `docs/evidence/` holds captured probe programs. `sac118-lag-detector.probe.py` says so in
+# its own header: "The withdrawn module's internals, inlined verbatim so this probe stays
+# runnable after backend/app/services/camera_lag.py was removed from the tree. Copied from
+# 287ecd8." A linter that rewrites it — `C408` alone wanted to rewrite six `dict()` calls —
+# turns a transcript of what was run into a transcript of what was not.
+#
+# `programs/*/reviews/` is the same in the other direction: decision memos and round-by-round
+# review notes. Ruff 0.16 formats Python fenced in Markdown, and `ruff format --check .`
+# from the root wanted to reformat five `.md` review records here as well as the `.py` one.
+#
+# Neither directory is imported, packaged or executed by the product: measured with
+# `grep -rn "docs.evidence\|reviews" backend/app/` -> no hits.
+#
+# `training/` is excluded for a DIFFERENT and weaker reason, recorded rather than hidden:
+# this branch is contractually forbidden to modify it, so its errors cannot be fixed here.
+# They were still measured, because an exclusion nobody has looked behind is a silence.
+# `training/` is absent from this sparse worktree, so it was extracted from git objects
+# (`git show HEAD:<path>` for each `training/**/*.py`) into a scratch tree carrying this
+# same `ruff.toml`, and linted there on 6 Sep 2026. Eight errors, five files:
+#   training/compare_captures.py:35   B905  zip() without an explicit strict=
+#   training/compare_captures.py:77,79,80  E501 line too long (121, 121, 104 > 100)
+#   training/eval_on_clip.py:63       I001  import block un-sorted
+#   training/import_yolov5.py:120     E501  line too long (106 > 100)
+#   training/probe_confidence.py:24   I001  import block un-sorted
+#   training/site_dataset.py:109      B905  zip() without an explicit strict=
+# Two are auto-fixable. Remove this entry in the commit that fixes them.
+extend-exclude = [
+    "docs/evidence",
+    "programs/*/reviews",
+    "training",
+]
+
+[lint]
+# Identical to `backend/pyproject.toml`'s `[tool.ruff.lint] select`.
+select = ["E", "F", "W", "I", "UP", "B"]

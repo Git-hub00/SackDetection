@@ -835,7 +835,6 @@ export const api = {
    *  `unreviewed: true` = nobody has looked at it yet (the FS-604 queue).
    *  They are different questions — do not answer one with the other. */
   alerts: (filters: Record<string, unknown> = {}) => request<Alert[]>(`/api/alerts${query(filters)}`),
-  reviewAlert: (id: number) => request<Alert>(`/api/alerts/${id}/review`, { method: 'POST' }),
 
   uploads: () => request<Upload[]>('/api/uploads'),
   upload: (id: number) => request<Upload>(`/api/uploads/${id}`),
