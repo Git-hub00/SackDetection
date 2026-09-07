@@ -15,7 +15,9 @@ The assertions that matter most here are not "does it return 200". They are:
 
 from __future__ import annotations
 
+import json
 import os
+import re
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -657,6 +659,90 @@ class TestCameras:
         assert response.status_code == 200, response.text
         stored = response.json()
         assert stored["calibration"]["current"]["fixed_bed_zone"] is not None
+
+    def test_the_runbook_s_OWN_example_LINE_is_accepted_and_switches_the_camera(
+        self, client: Any
+    ) -> None:
+        """SAC-149 round 4. `ops/first-camera.md` §5 now shows TWO bodies, and the test above
+        only ever posted one of them.
+
+        The gap was not cosmetic. For one commit §5 showed a single merged body — the bed
+        example with `counting_line` added — introduced as "for a bed, now the only thing".
+        A stored line makes the camera count crossings instead of running the zone FSM, so
+        that body set a `fixed_bed_zone` and then made it inert: the camera reports a bed,
+        and nothing counts against it. Review caught it by posting the body to a real
+        endpoint; nothing in the suite did, because the only test claiming to cover §5's
+        example was not sending §5's example any more.
+
+        So this asserts the half the other test cannot: the line body is accepted, and
+        `counts_on_a_line` really does flip. §5 is now two mutually exclusive bodies and
+        both are covered.
+        """
+        _, camera_id, _ = make_session(client.factory)
+        response = client.put(
+            f"/api/cameras/{camera_id}/calibration",
+            json={
+                "loading_zone": [[0.05, 0.30], [0.95, 0.30], [0.95, 0.97], [0.05, 0.97]],
+                "bed_band": {"y1": 0.40, "y2": 0.90},
+                "counting_line": {"a": [0.20, 0.55], "b": [0.80, 0.55], "inside": [0.50, 0.85]},
+            },
+        )
+        assert response.status_code == 200, response.text
+        current = response.json()["calibration"]["current"]
+        assert current["counting_line"] == {
+            "a": [0.20, 0.55],
+            "b": [0.80, 0.55],
+            "inside": [0.50, 0.85],
+        }, "the runbook's line example did not round-trip"
+        # The bed field is absent from that body, so a camera set up from it counts on the
+        # line and has no bed to be confused about. This is the assertion that makes the
+        # two-body split in §5 load-bearing rather than a formatting choice.
+        assert current["fixed_bed_zone"] is None, (
+            "§5's line body must not leave a bed behind — a stored bed on a line-counted "
+            "camera is reported and never counted against"
+        )
+
+    def test_every_calibration_body_ops_first_camera_md_PRINTS_is_accepted(
+        self, client: Any
+    ) -> None:
+        """Reads §5's fenced bodies out of the runbook and posts them. No hand-copied JSON.
+
+        The two tests above hand-copy §5's bodies, and that is precisely how round 4's defect
+        survived: §5's example gained a `counting_line` field, the test kept posting the old
+        three-field body, and the test that claimed to cover "the runbook's own example" was
+        not covering the runbook's own example any more. The assertion was true when written
+        and quietly stopped being true, which is this repository's signature failure.
+
+        So this one takes the document as the input. Whatever §5 prints in a
+        `PUT /api/cameras/<id>/calibration` fence is what gets posted. Change the runbook and
+        this test changes with it; print a body the API refuses and it fails naming the body.
+        """
+        doc = (Path(__file__).resolve().parents[2] / "ops" / "first-camera.md").read_text("utf-8")
+        bodies = [
+            json.loads(block[block.index("{") :])
+            for block in re.findall(r"```\n(PUT /api/cameras/<id>/calibration\n.*?)```", doc, re.S)
+        ]
+        assert len(bodies) >= 2, (
+            f"§5 of ops/first-camera.md should print at least the bed body and the line body; "
+            f"found {len(bodies)}. If the section was restructured, this test has to follow."
+        )
+
+        for body in bodies:
+            _, camera_id, _ = make_session(client.factory)
+            response = client.put(f"/api/cameras/{camera_id}/calibration", json=body)
+            assert response.status_code == 200, (
+                f"a body ops/first-camera.md §5 tells an operator to paste was refused "
+                f"({response.status_code}): {body} -> {response.text}"
+            )
+            current = response.json()["calibration"]["current"]
+            # Each body must produce ONE coherent mode. A body that sets both a line and a bed
+            # is the round-4 defect: the camera counts crossings and reports a bed that plays
+            # no part in any count.
+            assert not (current["counting_line"] and current["fixed_bed_zone"]), (
+                "§5 prints a body that sets BOTH a counting line and a fixed bed. A stored "
+                "line makes the camera count crossings, so the bed is stored and inert — the "
+                f"defect the two-body split exists to prevent: {body}"
+            )
 
     def test_a_generously_traced_bed_five_percent_inside_is_accepted(self, client: Any) -> None:
         """0.879 of the watched area — larger than the runbook's example and still a real bed

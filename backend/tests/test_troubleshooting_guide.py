@@ -1505,6 +1505,16 @@ COMPOSED_SENTENCES = _by_sentence(
         "taken against the bed itself.",
     ),
     (
+        # SAC-157, and a warning for whoever picks it up. This sentence instructs the operator
+        # to "Retrace the watched part on the camera's own screen" — a control no screen has
+        # had since SAC-125 (31 August 2026) replaced bed tracing with the counting line. It is
+        # a shipped product string, so correcting it is a behaviour change and its own commit.
+        #
+        # The trap when you go looking: `grep "Retrace the watched part" backend/app/` returns
+        # NOTHING. The phrase breaks across two f-string lines at counting_region.py:896-897,
+        # so every contiguous-phrase sweep this project has run would have missed it — and this
+        # tuple is the only place in the tree that holds the sentence assembled. Search for a
+        # distinctive fragment on ONE line, or search here.
         "app.services.counting_region (case 8, the unusable watched part)",
         "The part of the picture this camera watches is not a shape that can be measured, so "
         "nothing about the count on this video could be checked against the truck bed. Its "
@@ -2727,3 +2737,248 @@ class TestTheOneScreenThatRendersTheHealthBanners:
             f"§3.4(a) cites CameraBanners.tsx{sorted(cited)} for the line that renders the "
             f"low-rate sentence; it is on line {printed[0]}"
         )
+
+
+class TestNoRunbookNamesAControlTheScreenDoesNotRender:
+    """SAC-149, and SAC-147's third ask, which is the same guard.
+
+    Two operator runbooks spent seven days telling the installer to open a card called
+    **What this camera watches** and press **Save this tracing**. SAC-125 replaced that
+    screen on 31 August 2026. Neither string had been rendered since, and
+    `docs/TROUBLESHOOTING.md` §7 recorded the replacement on 6 September — so from that day
+    the file contained the instruction and its own refutation, 1,384 lines apart.
+
+    SAC-125, SAC-142, SAC-145 and SAC-147 each read this surface and each left it standing.
+    Four readings is the argument for an assertion rather than a fifth. The direction that
+    matters is `CONTROLS`: a control a runbook tells somebody to press must exist. `RETIRED`
+    guards the other direction — a removed control must not come back unannounced, and must
+    not be quoted as live prose.
+
+    Deliberately a list rather than a scrape. A scrape of every bolded phrase in these two
+    files matches hundreds of things that are not controls, and a guard that fires on
+    ordinary prose gets deleted rather than fixed — this repository's `ops-scripts` gate
+    uses `^[^#]*` for exactly that reason, and an earlier test-name gate of mine fired on
+    its own explanation of the mistake it existed to catch. The cost of a list is that a new
+    control needs a row; `test_every_control_named_here_is_still_named_by_a_runbook` is what
+    stops the list rotting in the other direction.
+    """
+
+    #: Every control string the operator runbooks tell somebody to look for or press, read
+    #: off `CameraDetail.tsx` (the card head) and `BedTracer.tsx` (the four buttons).
+    CONTROLS = (
+        "The counting line",
+        "Draw the counting line",
+        "Redraw the counting line",
+        "Flip the in/out direction",
+        "Undo the last point",
+        "Save the counting line",
+    )
+
+    #: Removed from the screen by SAC-125 (`d69feb5`, 31 August 2026). A runbook may mention
+    #: these only inside a strikethrough retirement note.
+    RETIRED = ("What this camera watches", "Save this tracing")
+
+    #: The shipped operator documents. `docs/PACKAGING.md` is included because its
+    #: first-camera list carried the same dead instruction at step 4, and it ships inside the
+    #: bundle, where nobody can look at the screen to discover the difference.
+    #: Round 2's review found `docs/LOCAL-SETUP.md` and `HANDOVER.md` carrying the parallel
+    #: instruction and outside this tuple, so the sweep that corrected three documents left
+    #: two saying the old thing. A document that tells an operator to press something belongs
+    #: here; one that only mentions the feature does not.
+    RUNBOOKS = (
+        Path("docs") / "TROUBLESHOOTING.md",
+        Path("ops") / "first-camera.md",
+        Path("docs") / "PACKAGING.md",
+        Path("docs") / "LOCAL-SETUP.md",
+        Path("HANDOVER.md"),
+    )
+
+    #: `~~…~~` spanning newlines. Markdown strikethrough is this project's retirement mark:
+    #: quote the old claim, date it, say what is true. A dead string inside one is a record;
+    #: outside one it is an instruction.
+    STRUCK = re.compile(r"~~.*?~~", re.DOTALL)
+
+    #: No retirement note is longer than this. The span cap exists because `STRUCK` fails in
+    #: the PASS direction: round 2's review added two stray literal `~~` to ordinary prose,
+    #: one either side of a live `Save this tracing`, and the mispaired span swallowed the
+    #: violation while keeping the file's `~~` count even. A single stray mark swallowed
+    #: 26,391 characters — lines 701-1132 of `ops/first-camera.md` — measured, not estimated.
+    #:
+    #: **The cap NARROWS that; it does not close it.** Round 3's review defeated the capped
+    #: version with two stray marks 807 characters apart — even parity, well under the cap.
+    #: The positive check below narrowed it again and did not close it either: round 4
+    #: defeated THAT by placing the strays just above a genuine note, so the mispaired span
+    #: borrowed the next note's RETIRED through the trailer window.
+    #:
+    #: **This is NOT closed, and the four rules below do not make it so.** They move the
+    #: guard's idea of "struck" closer to a reader's — GFM strikethrough cannot cross a
+    #: paragraph break, and its delimiters must be flanking, so `~~ x ~~` with inner spaces is
+    #: not strikethrough at all — but `~~.*?~~` remains an APPROXIMATION OF GFM, and the
+    #: residual class is known rather than guessed:
+    #:
+    #:   * a paragraph break **inside a blockquote**, written `>` on a line of its own, which
+    #:     contains no `\n\n` and so passes the blank-line rule. This is the house style's own
+    #:     shape — retirement notes live in blockquotes — and it is the most plausible way this
+    #:     reopens.
+    #:   * a retired string inside a **fenced code block**, which renders literally.
+    #:   * a marker landing in a later paragraph of the same blockquote.
+    #:
+    #: Four rounds of review took the word "closed" out of this comment three times, and the
+    #: version that replaced it said a fourth defeat should remove the word again rather than
+    #: add a fourth special case. Round 5 found three more, so the word is out. **The move
+    #: that would actually end it is to stop approximating and render the document**, which is
+    #: a real dependency decision — `markdown_it` is importable here only transitively through
+    #: `rich`, not as a declared backend dependency — and so is its own change, not a rider.
+    #:
+    #: What the four rules DO buy is worth keeping: every construction that defeated an
+    #: earlier version fails against this one, and all 32 struck spans across the five
+    #: runbooks were rendered and confirmed to produce a real `<s>`. The guard catches the
+    #: failure it was built for — prose left behind by a renamed control — and it is not a
+    #: proof that no such prose can hide.
+    #: Measured on the five runbooks at the time of writing — struck share 0.04% to 2.16%,
+    #: longest genuine note 336 characters. An earlier version of this comment said "all
+    #: three runbooks strike under 1.2%", which was stale in its own commit: the same commit
+    #: made RUNBOOKS five entries and two of the five exceed it.
+    LONGEST_RETIREMENT_NOTE = 2_000
+
+    #: How far past a struck span to look for its RETIRED/REMOVED marker. The house style
+    #: puts the marker immediately after the closing `~~`, so this only has to span the
+    #: em-dash and the bolded word; 200 characters is generous for that and far short of the
+    #: 807 that round 3's planted violation needed.
+    MARKER_WINDOW = 200
+
+    @staticmethod
+    def _rendered() -> str:
+        """Every PRODUCTION `.tsx` under `frontend/src`, comments stripped.
+
+        Comments must go: `BedTracer.tsx` quotes both retired strings in its own header to
+        record that it stopped rendering them, so a plain substring check cannot tell a
+        screen that renders a control from a screen that explains it does not.
+
+        `__tests__` must go for a sharper reason, found by trying to break this class rather
+        than by reading it. The first version globbed every `.tsx`, and renaming the button
+        in `BedTracer.tsx` did not fail the test: `cameras.test.tsx` and
+        `bed-tracer.test.tsx` both name **Save the counting line** in their own assertions,
+        so eleven test files were being counted as screens. It measured "some `.tsx`
+        mentions this string" and not "a screen renders it" — a control could be deleted
+        from the component and the guard would stay green on the strength of the test that
+        used to exercise it. That is the exact substitution this class was written to catch,
+        so it is worth naming here.
+
+        **What this still measures, stated exactly, because the fix above narrowed the gap
+        rather than closing it:** *the string appears somewhere in production `.tsx` source
+        with comments stripped.* It is a proxy for "a screen renders it", not a proof. Round
+        2's review broke the narrowed version in one line — rename the real button AND add
+        `const DEAD_NEVER_RENDERED = 'Save the counting line'` to `CameraDetail.tsx`, and all
+        four assertions pass while no screen renders the control. A stale constant, an unused
+        prop default, an `aria-label` or a `{false && …}` branch defeats it the same way.
+
+        Closing that needs the string's *position* — a JSX text node or a mounted attribute —
+        which means parsing TSX, and the reason this class lives in a Python suite at all is
+        that `frontend/node_modules` is absent in CI's backend job and in every agent
+        worktree. The proxy is kept because the failure it actually guards is prose drifting
+        from a renamed or deleted control, and for that it is load-bearing. It is not a
+        guarantee that every named control is reachable, and no prose anywhere should claim
+        it is.
+        """
+        return "\n".join(
+            _without_comments(path.read_text("utf-8"))
+            for path in sorted(FRONTEND.rglob("*.tsx"))
+            if "__tests__" not in path.parts
+        )
+
+    def test_every_control_a_runbook_names_is_rendered(self) -> None:
+        rendered = self._rendered()
+        missing = [control for control in self.CONTROLS if control not in rendered]
+        assert not missing, (
+            f"{missing}: a runbook tells the operator to use these and no screen renders "
+            "them. This is SAC-149 again — an installer stuck at the step "
+            "ops/first-camera.md §5 calls 'the step that decides everything', with no way "
+            "to discover what the control is really called."
+        )
+
+    def test_every_control_named_here_is_still_named_by_a_runbook(self) -> None:
+        """Keeps `CONTROLS` from rotting into a list of things nothing depends on.
+
+        Without this, a control dropped from every runbook stays asserted here forever and
+        the list stops describing anything. A row that no runbook names should be deleted,
+        not left passing.
+        """
+        prose = "\n".join((REPO_ROOT / runbook).read_text("utf-8") for runbook in self.RUNBOOKS)
+        orphans = [control for control in self.CONTROLS if control not in prose]
+        assert not orphans, (
+            f"{orphans}: named in CONTROLS but in none of {[str(r) for r in self.RUNBOOKS]}. "
+            "Delete the row, or say which runbook it is for."
+        )
+
+    def test_a_retired_control_is_never_rendered_again(self) -> None:
+        rendered = self._rendered()
+        back = [dead for dead in self.RETIRED if dead in rendered]
+        assert not back, (
+            f"{back}: rendered again by a screen. These were removed by SAC-125. If a "
+            "screen really does show them now, the runbooks' retirement notes are the lie "
+            "and both have to be rewritten together — which is the whole failure this "
+            "class exists to prevent."
+        )
+
+    def test_no_strikethrough_swallows_more_than_a_retirement_note(self) -> None:
+        """A mispaired `~~` blanks the rest of the file, and blanking passes.
+
+        This guards the guard below rather than the documents: every assertion that reads
+        "outside a strikethrough" is only as good as where the strikethroughs are agreed to
+        end. An unmatched mark makes the next one close it, and everything between two
+        unrelated notes stops being scanned — silently, and in the direction that reports
+        success.
+        """
+        for runbook in self.RUNBOOKS:
+            text = (REPO_ROOT / runbook).read_text("utf-8")
+            assert text.count("~~") % 2 == 0, (
+                f"{runbook} has an odd number of `~~` marks, so one strikethrough runs to "
+                "the next unrelated note and everything between them stops being checked"
+            )
+            for span in self.STRUCK.finditer(text):
+                assert len(span.group()) <= self.LONGEST_RETIREMENT_NOTE, (
+                    f"{runbook} has a struck span of {len(span.group()):,} characters, past "
+                    f"the {self.LONGEST_RETIREMENT_NOTE:,} a retirement note takes. Either a "
+                    "`~~` is mispaired and is swallowing live prose, or a genuine note grew "
+                    f"— it begins: {span.group()[:120]!r}"
+                )
+
+    def test_no_runbook_instructs_a_retired_control_outside_a_retirement_note(self) -> None:
+        for runbook in self.RUNBOOKS:
+            text = (REPO_ROOT / runbook).read_text("utf-8")
+            # The house style is `~~quote~~ — **RETIRED <date> (<ticket>)**`, so the marker
+            # sits AFTER the closing `~~`, not inside it. A span therefore excuses a retired
+            # control only if RETIRED or REMOVED appears in the span or in the prose that
+            # immediately follows it. Two stray marks bracketing live text have neither.
+            live = text
+            for span in self.STRUCK.finditer(text):
+                # A span crossing a blank line is not strikethrough to the READER. GFM
+                # strikethrough is an inline construct and cannot span a paragraph break,
+                # while `~~.*?~~` with DOTALL happily does — so without this the guard
+                # exempts text the operator reads as a live instruction. Both breaks review
+                # found needed exactly that crossing to stay invisible on the page. No
+                # genuine note is touched: measured across the five runbooks, 32 struck
+                # spans, none containing a blank line.
+                if "\n\n" in span.group():
+                    continue
+                # GFM delimiters must be FLANKING: `~~` followed by whitespace does not open
+                # and `~~` preceded by whitespace does not close. `~~ old text ~~` — the way
+                # a person naturally types a strikethrough — is therefore not one, and round
+                # 4's review defeated the blank-line rule with a single extra space, in one
+                # paragraph, leaving the instruction live on the page. Measured: 32 genuine
+                # spans across the five runbooks, none rejected by this.
+                if span.group()[2:3].isspace() or span.group()[-3:-2].isspace():
+                    continue
+                trailer = text[span.end() : span.end() + self.MARKER_WINDOW]
+                if any(mark in span.group() + trailer for mark in ("RETIRED", "REMOVED")):
+                    live = live.replace(span.group(), "")
+            for dead in self.RETIRED:
+                assert dead not in live, (
+                    f"{runbook} names '{dead}' outside a RETIREMENT note. No screen renders "
+                    "it. Retire it in the house style — strike the quote, date it, mark "
+                    "RETIRED, then say what the control is really called. A struck span that "
+                    "does not say RETIRED does not excuse it: round 3's review hid a live "
+                    "instruction between two stray `~~` marks 807 characters apart, and the "
+                    "span cap alone let it through."
+                )

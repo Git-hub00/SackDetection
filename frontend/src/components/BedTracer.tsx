@@ -5,7 +5,9 @@
  * That was this file's one-line summary, and it named a screen this component has not
  * rendered since SAC-125 (`d69feb5`) put the counting line where bed tracing used to be.
  * Measured in the component body below: `traced` is built in exactly one place, as
- * `{ watched: WHOLE_FRAME, bed: [], band: DEFAULT_BAND, line }`, and `line` is the only one
+ * `{ watched: WHOLE_FRAME, bed: [], band: stored?.band ?? DEFAULT_BAND, line }` — the band
+ * reads from `stored` since SAC-156, because hard-coding the default here silently reset a
+ * custom one on every save — and `line` is the only one
  * of the four an operator's clicks can reach — `addPoint` appends to `pts`, the line's two
  * ends, and to nothing else. The four buttons are *Draw the counting line* / *Redraw the
  * counting line*, *Flip the in/out direction*, *Undo the last point* and *Save the counting
@@ -95,7 +97,8 @@
  * screen it is false, and has been so since SAC-125: "traced INSIDE the watched part" names
  * no click this component accepts, and "the whole reason tracing one matters" names no
  * control it renders. The runbook it appealed to says as much itself — `ops/first-camera.md`
- * §5 records that the bed-tracing screen it describes is the one SAC-125 replaced.
+ * §5 was rewritten for the counting line on 7 September (SAC-149) and records that the
+ * bed-tracing screen it USED to describe is the one SAC-125 replaced.
  *
  * What is still true is the wire format, and what this screen puts into it:
  *
@@ -707,7 +710,19 @@ export function BedTracer({
   const line: Point[] = complete
     ? [pts[0], pts[1], insidePointFor(pts[0], pts[1], inSide)]
     : [...pts]
-  const traced: Traced = { watched: WHOLE_FRAME, bed: [], band: DEFAULT_BAND, line }
+  // SAC-156. The STORED band, not the default. This screen has no band control and the write
+  // is a full replacement, so hard-coding DEFAULT_BAND here meant that pressing *Save the
+  // counting line* on a camera whose band had been set by `PUT .../calibration` silently
+  // reset it to 0.35–0.95 — no warning, nothing on screen showing it moved, and no way back
+  // except repeating the PUT. `stored` is already normalised by `tracingFromCalibration`,
+  // which applies DEFAULT_BAND when the field is absent, so the fallback here is only for a
+  // camera with no calibration at all.
+  const traced: Traced = {
+    watched: WHOLE_FRAME,
+    bed: [],
+    band: stored?.band ?? DEFAULT_BAND,
+    line,
+  }
 
   const addPoint = (event: React.MouseEvent<SVGSVGElement>) => {
     if (!armed || pts.length >= 2) return

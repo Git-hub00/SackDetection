@@ -1461,11 +1461,15 @@ biggest defects this product has had:
 
 1. **`counts_sacks` defaults to `false`.** Tick **Sacks** on the camera. Until you do, it
    streams a healthy tile and contributes nothing to any count.
-2. **A truck bed that was never traced does not count zero — it counts against the whole
-   picture**, so a sack that never went onto the truck still adds one. And a bed traced as the
-   *whole frame* is worse than none: it used to silence the diagnostic that would have told
-   you, and since SAC-80 it does not — the load carries a note naming the percentage — but the
-   bed still narrows nothing down.
+2. **A camera with no counting line and no bed does not count zero — it counts against the
+   whole picture**, so a sack that never went onto the truck still adds one. **Draw the
+   counting line**: it is the card headed **The counting line** on the camera's own page, and
+   since SAC-125 (31 August) it is the only calibration the dashboard can create. A bed still
+   works and is still supported, but it is set only by
+   `PUT /api/cameras/<id>/calibration`, and a bed covering the *whole frame* is worse than
+   none — it used to silence the diagnostic that would have told you, and since SAC-80 it does
+   not (the load carries a note naming the percentage), but the bed still narrows nothing
+   down.
 
 Both are [`ops/first-camera.md`](../ops/first-camera.md) §4 and §5, which is where the
 measurements live. Do not skip §5; it is worth more than every threshold in the system.

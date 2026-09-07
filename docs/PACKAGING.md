@@ -61,7 +61,7 @@ the real answer is 8,987. The two missing files are the two the script GENERATES
 > document, and treat the test failure as the reminder rather than as a fault.
 
 The bundle row counts **everything in the bundle**, `MANIFEST.txt` included. The script's
-own run prints `MANIFEST.txt: 212 files, 204.2 MB` a line earlier, which is the same bundle
+own run prints `MANIFEST.txt: 212 files, 204.3 MB` a line earlier, which is the same bundle
 measured without the manifest — see §3.1 for why that count is always one short of the total.
 (The manifest is the only file the script leaves out of its own count. `VERSION` is generated
 too and IS counted, which is why the bundle holds 213 files but only 211 of them come from the
@@ -89,21 +89,21 @@ above, and `ops/package.sh` prints the exact bytes on every run.*
 
 | | files | size |
 |---|---:|---:|
-| The git checkout | 9,198 | ~554 MB |
-| **The bundle** | **213** | **204.2 MB** |
+| The git checkout | 9,199 | ~554 MB |
+| **The bundle** | **213** | **204.3 MB** |
 | — as `.tar.gz` | 1 | 169.5 MB |
-| Left out | 8,987 | 350.2 MB |
+| Left out | 8,988 | 350.2 MB |
 | — of which `training/` | 8,826 | 346.1 MB |
 
 > **Re-measured again on 6 September, for SAC-144.** A root `ruff.toml` is a shipped file, so
-> the bundle is **208 / 204.2 MB** and the checkout **9,192 / 554.3 MB** — SAC-144 adds that
+> the bundle is **208 / 204.3 MB** and the checkout **9,192 / 554.3 MB** — SAC-144 adds that
 > config and `backend/tests/test_lint_gate.py`, and only the first of the two ships. `Left out`
 > **8,986 / 350.2 MB**, `docs/` **709 KiB**, `MANIFEST.txt` 20,595 bytes over 207 entries. The
 > table failed on 207 before this note existed, which is the pin working.
 >
 > **Re-measured on 6 September** (SAC-82 ships one new module, `backend/app/services/relay.py`):
 > one `ops/package.sh` run — with the archive this time — plus `git ls-tree -r --long`, every
-> figure below from that single run. The bundle is **207 files / 204.2 MB**, `Left out` **8,985
+> figure below from that single run. The bundle is **207 files / 204.3 MB**, `Left out` **8,985
 > / 350.1 MB**, the checkout **9,190 / 554.3 MB**, `docs/` **702 KiB**. `training/` did not
 > move: 8,826 files / 346.1 MB, unchanged. **The `.tar.gz` row WAS re-measured**, so it is no
 > longer the indicative 1 September figure the note below flags; it still rounds to 169.5 MB.
@@ -123,7 +123,7 @@ above, and `ops/package.sh` prints the exact bytes on every run.*
 > measured at all. **SAC-146 has now pinned the rest**, and §2's `docs/` figure with them, so
 > the sentence "until it lands they are prose, and prose rots" is RETIRED: as of 6 September
 > every row is asserted, plus §2's `docs/` census and its share of the bundle. Re-measured at this commit, from one `ops/package.sh --no-archive` run plus
-> `git ls-files`: bundle **207 / 204.2 MB**, checkout **9,190 / 554.3 MB**, `Left out`
+> `git ls-files`: bundle **207 / 204.3 MB**, checkout **9,190 / 554.3 MB**, `Left out`
 > **8,985 / 350.2 MB** (it was 350.1 and this commit's own test additions under
 > `backend/tests/`, which are not shipped, carried it over the boundary — the pin caught
 > that), `training/` **8,826 / 346.1 MB** unchanged, `docs/` **705 KiB**, MANIFEST.txt
@@ -212,7 +212,7 @@ derive it.
 | `frontend/` — `Dockerfile`, `package.json`, `package-lock.json`, `src/`, the build config | the dashboard. The image builds it (`frontend/Dockerfile`); with `--with-images` the **built** image ships instead and nothing is compiled on the target |
 | `models/` — 4 × `.onnx` plus each one's `.meta.json` / `.eval.json`, and `README.md` | **the sidecar JSON is not optional.** `app/vision/model_meta.py` reads `<weights>.meta.json` for the class map and `model_catalog.py` reads `<weights>.eval.json` for the measured accuracy. A bundle of bare `.onnx` files starts and then mislabels every box |
 | `ops/` — all of it | `deploy.sh`, `backup.sh`, `nginx.conf`, the ingest generator, the camera scripts, and every runbook. Every file in `ops/` is a deployment part |
-| `docs/` — all of it | 712 KiB across 16 files — **0.34% of the 204.2 MB default bundle**, the only denominator this table measures. Both figures are asserted by `test_the_doc_names_the_real_sizes_and_they_are_still_true`, against `git ls-files` and a real bundle, and so is the copy of them in that file's own docstring — they were repeated in two places and went stale in both. The number that decides this row is not either KiB boundary but the midpoint between them: at 7 September `docs/` is 711.75 KiB, 251 bytes past the 711/712 one, so it is 712, and an editor who adds a paragraph here should re-run the test rather than assume it survived. This sentence said 704.91 KiB while the figure at the START OF THIS SAME ROW said 709 — columns 24 and 497 of one line at `1830df8`, 473 characters apart, measured rather than guessed after two earlier versions of this note misdescribed the same thing: first as a row disagreeing with a header four lines above, then as two figures forty characters apart. Neither was true, and both were easier defects than the one actually here. The eight-byte margin the 6 September review found under the 701 figure is why this row now states its own clearance: a number that flips on a one-word edit reads as a measurement and behaves as a coin toss, and the reviewer who has to decide whether a failure is real deserves to know which of the two it is. The figure is re-derived by the test on every run, so the sentence you are reading is checked rather than remembered; if it disagrees with `git ls-files` the suite says so and names both numbers. A `--with-images` bundle's size is not measured anywhere in this repository, so no percentage is given against one (re-measured 1 September; it said 388 KB / 0.2%, wrong by 70%, with no date and no test — and then said 662 KiB, which was this file's size at the PARENT commit, stale before it was even committed, exactly as the note above §1 warns). Shipped whole so that every relative link between the runbooks resolves; a subset saves nothing and produces a manual full of dead links |
+| `docs/` — all of it | 729 KiB across 16 files — **0.35% of the 204.3 MB default bundle**, the only denominator this table measures. Both figures are asserted by `test_the_doc_names_the_real_sizes_and_they_are_still_true`, against `git ls-files` and a real bundle, and so is the copy of them in that file's own docstring — they were repeated in two places and went stale in both. The number that decides this row is not either KiB boundary but the midpoint between them: at 7 September `docs/` is 729.48 KiB, 22 bytes short of the 729/730 one, so it is 729, and at 22 bytes of clearance ANY edit to any docs/ file is likely to move it, so re-run the test rather than assume it survived. This sentence said 704.91 KiB while the figure at the START OF THIS SAME ROW said 709 — columns 24 and 497 of one line at `1830df8`, 473 characters apart, measured rather than guessed after two earlier versions of this note misdescribed the same thing: first as a row disagreeing with a header four lines above, then as two figures forty characters apart. Neither was true, and both were easier defects than the one actually here. The eight-byte margin the 6 September review found under the 701 figure is why this row now states its own clearance: a number that flips on a one-word edit reads as a measurement and behaves as a coin toss, and the reviewer who has to decide whether a failure is real deserves to know which of the two it is. The figure is re-derived by the test on every run, so the sentence you are reading is checked rather than remembered; if it disagrees with `git ls-files` the suite says so and names both numbers. A `--with-images` bundle's size is not measured anywhere in this repository, so no percentage is given against one (re-measured 1 September; it said 388 KB / 0.2%, wrong by 70%, with no date and no test — and then said 662 KiB, which was this file's size at the PARENT commit, stale before it was even committed, exactly as the note above §1 warns). Shipped whole so that every relative link between the runbooks resolves; a subset saves nothing and produces a manual full of dead links |
 | `README.md` | the entry point |
 | `VERSION`, `MANIFEST.txt` | what this is, and proof it arrived intact |
 
@@ -894,11 +894,14 @@ Open `http://<host>/` — port 80, or whatever §4.5 chose.
 3. **Tick *Sacks* on the camera.** `counts_sacks` defaults to `false`: until you tick it the
    camera streams a healthy picture and contributes nothing to any count. This is the single
    most common "it does not work" that is not a fault.
-4. **Trace the truck bed.** A camera with no bed traced does not count zero — it counts
-   against the WHOLE PICTURE, so a sack that never went onto the truck still adds one. A bed
-   traced as the whole frame is *worse* than none: it used to silence the diagnostic that
-   would have told you, and since SAC-80 it does not — the load carries a note naming the
-   percentage — but the bed still narrows nothing down.
+4. **Draw the counting line.** On the camera's own page, the card **The counting line**:
+   two clicks for the line's ends, **Flip the in/out direction** if the arrow points away
+   from the truck, then **Save the counting line**. A camera with no line and no bed does not
+   count zero — it counts against the WHOLE PICTURE, so a sack that never went onto the truck
+   still adds one. ~~Trace the truck bed.~~ — **RETIRED 7 September 2026 (SAC-149): that
+   screen was replaced on 31 August 2026 (SAC-125).** A bed is now set only by
+   `PUT /api/cameras/<id>/calibration`, and a bed covering the whole frame is *worse* than
+   none: the load carries a note naming the percentage, but the bed narrows nothing down.
 
 Saving is a **probe, not a save**: the server opens the stream and waits up to 8 s for a
 picture, and dials the address again to work out why if none comes. A long wait is not a

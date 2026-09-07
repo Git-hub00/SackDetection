@@ -623,6 +623,32 @@ describe('the screen itself', () => {
     expect(container.querySelector('line.count-line')).not.toBeNull()
   })
 
+  it('saves the STORED band, not the default — a custom band survives a line save', () => {
+    // SAC-156. The write is a full replacement and this screen has no band control, so
+    // building the payload with DEFAULT_BAND meant a camera whose band had been set to
+    // anything else by `PUT .../calibration` lost it the moment anyone pressed Save — with
+    // nothing on screen to show it had moved. `traced()` uses 0.4/0.9 precisely because it
+    // is NOT the 0.35/0.95 default, so this fails if the default is hard-coded again.
+    // The `?? DEFAULT_BAND` fallback is deliberately NOT tested here. It is reachable only
+    // with `stored === null`, which means the operator has to DRAW a line — and jsdom's
+    // default bounding rectangle is zero-sized, so `addPoint`'s zero-box guard refuses every
+    // click (the neighbouring 'refuses a click when the box has no size' test exists for
+    // that). A test that mounted it anyway would assert nothing. `tracingFromCalibration`
+    // already applies DEFAULT_BAND whenever the stored field is absent, and line 311 pins
+    // that, so the fallback here only covers a camera with no calibration row at all.
+    const onSave = vi.fn()
+    render(
+      <BedTracer
+        camera={cam}
+        stored={traced({ line: [[0.4, 0.1], [0.6, 0.9], [0.95, 0.5]] })}
+        onSave={onSave}
+      />,
+    )
+    fireEvent.click(screen.getByRole('button', { name: /Save the counting line/ }))
+    expect(onSave).toHaveBeenCalledTimes(1)
+    expect(onSave.mock.calls[0][0].band).toEqual({ y1: 0.4, y2: 0.9 })
+  })
+
   it('will not save until the line is complete', () => {
     const onSave = vi.fn()
     render(<BedTracer camera={cam} stored={traced({ line: [] })} onSave={onSave} />)

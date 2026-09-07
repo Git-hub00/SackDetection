@@ -34,6 +34,220 @@ release note that deletes last week's fault list reads as a product that never h
 
 ---
 
+## 7 September 2026 — `main` deploys itself, and three runbooks stopped naming a screen that does not exist
+
+**Four changes, one deployment mechanism, and one verdict the owner asked for.**
+
+### `main` now deploys to the VM on every push (SAC-150 … SAC-155)
+
+Nothing in this repository had ever deployed on a push. `.github/workflows/ci.yml` was the
+only workflow; every occurrence of "deploy" in it was a comment or a *test of*
+`ops/deploy.sh`. **Every deploy in this project's history — 18 August, 20 August,
+7 September — was a person pasting into the Azure Portal's Run command box**, because the VM
+held no git credential and answered `fatal: could not read Username for 'https://github.com'`.
+That one absence is the root cause of every hand-chunked patch deploy in this document,
+including the six-chunk 1,779,517-byte transfer over 151 files recorded on 20 August.
+
+`.github/workflows/deploy.yml` fires on push to `main` and on `workflow_dispatch`, running on
+a self-hosted runner installed on the VM. **Live and proven:** run 4 (push, `3f1b282`) and
+run 5 (dispatch) both succeeded, corroborated by the runner's own journal on the VM.
+
+**Why the runner dials out rather than CI reaching in.** A hosted runner touching production
+needs an Azure service principal or an SSH key in repository secrets, readable by every
+workflow run. A self-hosted runner needs no inbound credential at all. `actions/checkout`
+runs *on the VM* with the automatic per-run `GITHUB_TOKEN`, and the commit then moves into
+`/opt/sackcount/SackDetection` by a **local** fetch from the runner's workspace — no network,
+no credential — which keeps the checkout's history so `ops/deploy.sh --ref <sha>` rollback
+still works.
+
+**Runs 2 and 3 were cancelled, and that is the configured behaviour rather than a fault.**
+`concurrency: deploy-vm` with `cancel-in-progress: false` supersedes *queued* runs, so the tip
+lands and intermediate commits may be skipped. "Every push deploys" is imprecise; **"the
+latest push always lands"** is correct. Recorded because a cancelled run otherwise reads as a
+broken pipeline.
+
+**The health gate now reads the payload.** `serves_dashboard()` was a status-code check, and
+**nginx answers 200 with its own placeholder when the frontend image contains no bundle** — so
+it passed the exact failure it existed to catch. It asserts `<title>Sack Count</title>`, pinned
+by two tests plus a third that fails if any test name cited in shipped prose does not exist.
+
+**A root escalation shipped to `main` and was fixed before any host ran it (SAC-155).** The
+first sudoers fragment was `NOPASSWD: /usr/bin/git -C <app> *`, described in the runbook as
+"exactly two NOPASSWD rights". It is one right, and it is root: sudo matches arguments with
+`fnmatch` against them joined by single spaces, so a trailing `*` spans spaces, and
+`sudo -n git -C <app> -c 'alias.pwn=!id' pwn` returns `uid=0(root)`. `visudo -cf` parses it
+clean. Fixed by removing `git` from the sudo surface entirely — a root-owned
+`ops/ci-checkout.sh` does the fetch and detach, and the surface is two fully-named scripts
+with no wildcard reaching an option parser, with ownership asserted by the installer.
+`usermod -aG docker` was also removed as root-equivalent. **No host was exposed:** the
+installer had not been run when the rule was found.
+
+### The add-camera form stopped offering a choice nobody asked for
+
+The form carried a field headed **"How the video gets here"** with two options, built during a
+close-every-ticket sprint. The product owner asked why it was there and said they had not
+asked for it. **They had not.** Removed: the selector, the `RELAY` branch, `TRANSPORT_WORDS`,
+`PublishTargetDialog`, the relay create path and its dead state — **227 lines out, 31 in**.
+The `transport` type and API field **stay, deliberately**: the pilot VM's own camera row *is*
+`RELAY` and the backend must keep serving it. Confirmed on the live bundle after deploy: 0
+occurrences of the removed heading.
+
+**The test that replaced four broke the frontend build, and the VM's own gate caught it.** The
+replacement test called `renderCameras()`, a helper that has never existed in that file, and
+orphaned a fixture. Neither was catchable in an agent worktree, where the `node_modules` tree
+is absent so `tsc` and `vitest` cannot run. **The deploy failed at step 6/9 and rolled back
+cleanly before migrations**, leaving the stack healthy on the running version — which is what
+a working rollback looks like, recorded here as the first time the pipeline caught a real
+defect.
+
+### Three shipped documents stopped naming a screen that does not exist (SAC-149, SAC-147, SAC-141)
+
+`docs/TROUBLESHOOTING.md` §5 and `ops/first-camera.md` §5 told the operator to open a card
+called **"What this camera watches"** and press **"Save this tracing"**. SAC-125 replaced that
+screen on **31 August**. Neither string had been rendered since; the card is headed **The
+counting line** and its buttons are *Draw / Redraw the counting line*, *Flip the in/out
+direction*, *Undo the last point*, *Save the counting line*.
+
+**Both files already contained their own refutation.** `docs/TROUBLESHOOTING.md` §7 recorded
+the replacement on 6 September while §5 went on giving the instruction, **1,384 lines apart**;
+`ops/first-camera.md` §5 opened with a note saying the rewrite was "a separate change". This
+is that change. `docs/PACKAGING.md`'s first-camera step 4 said **"Trace the truck bed."** with
+no screen behind it, and is corrected in the same pass.
+
+This is the *first-camera* runbook, at the step its own heading calls "the step that decides
+everything". An operator who cannot complete it gets zero counts — explained zeros, since
+SAC-80 and SAC-143, but zeros — with no way to discover what the control is really called.
+
+**Three further false claims surfaced while rewriting**, none of them known when the ticket was
+filed:
+
+- the card was said **twice** to list every camera at the loading point with whether each has
+  a bed. **No screen renders that list at all.** `countingCams` is still called, but only to
+  guard the *counts sacks* toggle.
+- the **six-state pill** it described belongs to `tracingState`, which SAC-125 left behind and
+  which nothing outside its own tests calls. The rendered pill has **two** states.
+- the shape refusals are still enforced, **but by the API on the `PUT` and no longer by a
+  screen before it**. The card sends `fixed_bed_zone: null` on every save, so a bed is
+  API-only now, and "it tells you what is wrong before you save" is false when there is
+  nothing to press.
+
+**Pinned, which is what makes this the last pass over this surface.**
+`TestNoRunbookNamesAControlTheScreenDoesNotRender` asserts that every control a runbook names
+**appears in production `.tsx` source**, that every control the list names is still named by a
+runbook so the list cannot rot, that a retired control is never rendered again, and that no
+runbook names a retired control outside a strikethrough.
+
+**"Appears in source" is a proxy for "a screen renders it", not a proof.** Review broke the
+first version by adding a dead constant nothing references: every assertion passed while no
+screen rendered the control. Closing that needs the string's position in the JSX, which needs
+to parse TSX — and this guard lives in the Python suite precisely because
+the `node_modules` tree is absent in CI's backend job and in every agent worktree. What it
+catches reliably is the failure that produced SAC-149: prose left behind by a renamed or
+deleted control. SAC-125, SAC-142, SAC-145 and SAC-147 each read this surface
+and each left it standing; four readings is the argument for an assertion rather than a fifth.
+
+**The guard's first version did not work, and only trying to break it showed that.** Renaming
+the button in `BedTracer.tsx` did **not** fail the test: it globbed every `.tsx` under
+`frontend/src`, and two test files name **Save the counting line** in their own assertions — so
+**eleven test files were being counted as screens**. It measured "some `.tsx` mentions this
+string" rather than "a screen renders it", meaning a control could be deleted from the
+component and the guard stay green on the strength of the test that used to exercise it. That
+is the exact substitution the guard was written to catch, built into the guard. `__tests__` is
+now excluded, and the reason lives in the docstring rather than only in a ticket.
+
+SAC-141 is pinned separately: `test_traceability_audit.py` drives the real tool and asserts
+that `--markdown` leaves `docs/traceability.md` byte-identical, that stdout is the document and
+nothing else, and that a checkout missing a scanned tree is **refused with exit 2** naming what
+is absent — for `--write` as well as `--markdown`.
+
+All **nine** new assertions were proved load-bearing by perturbation and restored
+byte-identical, md5 verified.
+
+### A counting-line save silently reset a custom band (SAC-156)
+
+**Found by the independent review of the change above, while checking whether a *sentence* was
+true.** `ops/first-camera.md` said the calibration card "sends the band it is **showing**: the
+stored one". It never did: `BedTracer.tsx` built the payload with `band: DEFAULT_BAND`
+hard-coded, `saveTracing` sends it, and `set_calibration` writes `bed_band` as a **full
+replacement**.
+
+So on any camera whose band had been set to something other than 0.35–0.95 through
+`PUT /api/cameras/<id>/calibration`, **pressing "Save the counting line" silently reset it**.
+The screen has no band control, so nothing showed it happening; the save succeeded and the
+toast told the truth about the line; and the only way back was to repeat a `PUT` the operator
+had no reason to know about. The band is the vertical slice of the bed a sack must be inside,
+so this quietly changed what counts, on a camera somebody had just finished calibrating.
+
+**Fixed:** `band: stored?.band ?? DEFAULT_BAND`. Pinned by *"saves the STORED band, not the
+default"* in `bed-tracer.test.tsx`, whose fixture band is `{y1: 0.4, y2: 0.9}` precisely
+because it is not the default. Proved load-bearing — reverting the line gives
+`expected { y1: 0.35, y2: 0.95 } to deeply equal { y1: 0.4, y2: 0.9 }`.
+
+**No pilot impact:** the pilot camera holds the whole-frame placeholder with the default band,
+so there was nothing custom to lose. This would have bitten the first site that set one.
+
+**The watched part is replaced the same way, and that one is deliberate.** The card always
+sends the whole frame — a line camera has to watch the whole picture, or a sack crossing near
+the edge is discarded before the line sees it — but it is equally silent, and `contains()`
+tests every detection against that polygon, so §5 of the runbook now warns about it where it
+said nothing.
+
+**The process point outlives the fix.** This was a one-line change found by asking whether a
+sentence was true, and that sentence had been read past by SAC-125, SAC-142, SAC-145 and
+SAC-147. My first attempt wrote the loss into the runbook as permanent — *"this note is the
+workaround, not the fix"* — which is documenting a bug instead of fixing it.
+
+### The detector measured on four real videos, and the verdict is *not production ready*
+
+The product owner asked for the four site videos to be processed the way the application
+processes them, and for a production-readiness answer.
+
+| video | length | frames | net count | doubt events |
+|---|---|---|---|---|
+| 1 | 2:28 | 3,699 | 7 | 6 |
+| 2 | 4:56 | 8,876 | 39 | 82 |
+| 3 | 5:12 | 9,350 | 40 | 90 |
+| 4 | 13:17 | 23,925 | 130 | 210 |
+| **total** | **25:53** | **45,850** | **216** | **388** |
+
+**Not production ready**, for six reasons, each with what would move it:
+
+1. **No ground truth for this footage.** The only measured figures the project has are
+   **precision 0.83, recall 0.63** against a hand tally of 8.
+   `models/sack-detector-cuval-v1.eval.json` records `"verdict": "BRING_UP"`,
+   `"label_provenance": "none"`, and **NFR-204 NOT MET**. Every number in the table above is
+   unfalsifiable until a labelled set exists. *This is the single blocker.*
+2. **Recall 0.63** — roughly one sack in three is missed. A data problem, not a threshold.
+3. **A carried sack and a static pile are not distinguished.**
+4. **More doubt than counts**, and the reporting disagrees with itself: the summary says "82
+   counts flagged" for video 2 where `events.csv` holds exactly **39** `LOAD` rows.
+5. **All four ran with `TRUCK_BED_GUESSED`** — counted against the whole picture, because an
+   uploaded file is attributed to no camera.
+6. **Throughput 1.08–1.25× real time** on this VM. A 13-minute video takes about 13 minutes.
+
+`eta_seconds` is always `null` in the upload status payload.
+
+**What did work, and is worth separating from the verdict.** The zero-count case is
+*explained* rather than silent. The refusal guards hold — plain bytes named `.mp4` give
+`422 File is corrupt or unreadable` with the probe attached. SAC-143's placeholder-bed guard
+refuses a no-op `PUT` with the coverage percentage in the message. Overlays render onto every
+frame. **The plumbing is sound; the detector is not.**
+
+### Corrections to this document's own neighbours
+
+- **An invented GitHub Actions spending limit.** It was asserted four times as the
+  load-bearing reason to skip a CI gate, and appeared in SAC-152, in `ops/vm-autodeploy.sh`'s
+  header and three times on the 7 September Confluence page. Measured afterwards: **148 runs
+  have completed on `main`, and run 454 succeeded in 680 seconds on 6 September** — the day
+  before. `d11802c`'s own commit message records "an identical run that took eleven minutes
+  and passed the day before". Corrected everywhere to what is true: **CI is red since
+  7 September, the cause was never established, and a gate on a down CI means nothing
+  deploys.**
+- **`GATES.md:1450` still carries this deployment's public IP.** The packaging gate passes,
+  and correctly: `GATES.md` is not in the shipped bundle and the gate scans what ships. It is
+  the same category as this document's own "Running at" row — a dated record of where
+  something ran. Noted so the next person to grep does not read it as an escape.
+
 ## Two cameras on one truck now count each sack once, not the higher of two totals (SAC-117)
 
 **What was wrong.** With two cameras over one bed each camera keeps its own tally, and the

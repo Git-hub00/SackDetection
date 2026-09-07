@@ -500,17 +500,45 @@ have seen a truck and did not.
 Read the middle sentence. *Sacks were in the picture on 1,770 of 1,775 frames and the count
 was zero* — the footage was fine and the setup was not.
 
-**The fix.** Trace the truck bed for that camera. Open the camera in the dashboard: the card
-**What this camera watches** is on that camera's own page, over its live picture — click the
-corners of the watched part, then of the truck bed, then **Save this tracing**. It prints the
-share of the watched part your bed's counting box covers, and it disables **Save** with the
-reason named for the faults it can see from the shapes alone — an outline that MEETS itself
-(it crosses, touches or doubles back onto another part of itself), too few corners, a shape
-enclosing no area, an upside-down band, a bed whose box covers the
-watched part. Three refusals need the camera's frame size, which the screen
-does not have — a bed, a band or a watched part too small in **pixels** — and those come back
-as the server's own sentence after you press Save. [`ops/first-camera.md`](../ops/first-camera.md) §5 has the detail, and the same
-`PUT /api/cameras/<id>/calibration` body for a scripted install.
+**The fix.** ~~Trace the truck bed for that camera. Open the camera in the dashboard: the
+card **What this camera watches** is on that camera's own page … click the corners of the
+watched part, then of the truck bed, then **Save this tracing**.~~ — **RETIRED 7 September
+2026 (SAC-149): that screen was replaced on 31 August 2026 by the counting line (SAC-125,
+`d69feb5`). This section went on giving the instruction for the **seven days** after the
+screen was replaced — and for the **last of those seven** it contradicted §7 of this same
+file, which had recorded the replacement on 6 September.** Neither string is
+rendered anywhere in `frontend/src/`; the only remaining occurrence of "What this camera
+watches" is a stale section comment in `CameraDetail.tsx`.
+
+**Draw the counting line for that camera.** Open the camera in the dashboard. The card is
+headed **The counting line** — `CameraDetail.tsx` titles it, and the buttons below are
+`BedTracer.tsx`'s — on that camera's own page, over its live picture:
+
+1. **Draw the counting line.** Press it, then click **one end of the line, where sacks cross
+   into the truck**, then **the other end**. Put the line where sacks are actually carried
+   in: every crossing of it is one sack.
+2. **Check the arrow.** It points the way *into* the truck — a sack crossing toward it is
+   counted, the other way is a removal. **Flip the in/out direction** if it points the wrong
+   way. **Undo the last point** is available while you are drawing.
+3. **Save the counting line.**
+
+`Save` stays disabled, with the reason printed under the picture, while the line is
+unfinished or has both ends in the same place.
+
+**A line replaces the bed; it does not supplement it.** `Calibration.counts_on_a_line`
+is documented as *"whether this camera counts by line crossing rather than the zone FSM"*,
+so a camera with a line counts crossings and the bed plays no part.
+
+**The bed is now an API-only concept, which is why this section had to be rewritten rather
+than corrected.** The card sends `fixed_bed_zone: null` with every save, so it cannot trace
+a bed and it clears one that is stored. If you specifically need a bed-counted camera — a
+scripted install, or a camera that must use the zone FSM — the
+`PUT /api/cameras/<id>/calibration` body in [`ops/first-camera.md`](../ops/first-camera.md) §5
+is unchanged and is still the way to set one. Its shape refusals apply to that request and
+come back as the server's own sentence: an outline that MEETS itself (it crosses, touches or
+doubles back onto another part of itself), too few corners, a shape enclosing no area, an
+upside-down band, a bed whose box covers the watched part, and three that need the camera's
+frame size — a bed, a band or a watched part too small in **pixels**.
 
 Two traps in §5 worth naming here, because they produce this same zero:
 
@@ -653,9 +681,24 @@ state was returned to exactly the silence (g) had just been taken out of.
 **Why it is the sharpest of the set.** Membership is an even-odd ray cast, so on an outline
 that meets itself the region really tested is the odd-winding lobes rather than the shape
 drawn; and on one enclosing no area, no sack's bottom-centre can land on it, so the total is
-guaranteed zero rather than measured. **The fix** is to retrace the watched part on
+guaranteed zero rather than measured. ~~**The fix** is to retrace the watched part on
 the camera's own page — before the bed, since nothing about the bed can be checked until it
-is a usable shape.
+is a usable shape.~~ — **RETIRED 7 September 2026 (SAC-149): no screen has a watched-part
+control.** SAC-125 replaced bed tracing with the counting line on 31 August, and the card
+sends the whole frame as the watched part on every save. **The fix** is to send a usable
+`loading_zone` with `PUT /api/cameras/<id>/calibration` — see [`ops/first-camera.md`](../ops/first-camera.md) §5 — or,
+if this camera should count on a line instead, draw one with **Draw the counting line** on its
+own page and the watched part stops mattering.
+
+> **The server's own sentence quoted above says "Retrace the watched part on the camera's own
+> screen", and that instruction is equally impossible.** It is quoted here verbatim because
+> this section documents what the product prints, not what it ought to print. Tracked as
+> **SAC-157**, and deferred for the honest reason: it is a **shipped operator-facing product
+> string**, so changing it is a behaviour change and belongs in its own reviewed commit — not
+> because it is expensive. An earlier version of this note said correcting it "moves the
+> failure-message snapshots"; `docs/failure-messages.md` carries no `counting_region` load
+> note at all, so that cost does not exist. A deferral justified by a made-up cost is how a
+> deferral survives review.
 
 ---
 
@@ -669,7 +712,7 @@ is a usable shape.
   nothing more. Check Settings → *Where
   the count is cross-checked*: a loading point reading `nothing counting` has no camera
   counting there, and `A load started here would count nothing.`
-  (`frontend/src/pages/Settings.tsx:351`).
+  (`frontend/src/pages/Settings.tsx:268`).
 
 ---
 
@@ -1150,7 +1193,7 @@ are easy to miss.
 
 | The sentence | What it means | What to do |
 |---|---|---|
-| `Poor Camera View — Counting Accuracy May Be Affected` (`health.py:47`) | the lens is blocked, the picture is blurred or dark, **or the camera has been knocked** | look at the lens. **If it was knocked, re-trace the truck bed** — the old one no longer lines up with the picture, and every count against it is suspect. This is the one on this list that quietly invalidates the setup |
+| `Poor Camera View — Counting Accuracy May Be Affected` (`health.py:47`) | the lens is blocked, the picture is blurred or dark, **or the camera has been knocked** | look at the lens. **If it was knocked, redraw the calibration** — on a line-counted camera that is **Redraw the counting line** on its own page (§5); on a bed-counted one it is a fresh `PUT`. The old geometry no longer lines up with the picture, and every count against it is suspect. This is the one on this list that quietly invalidates the setup |
 | `Below recommended quality — accuracy not warranted` (`health.py:48`) | the stream is below the quality floor, or its frame rate cannot be measured at all | nothing, unless you want the accuracy claim. It still counts. A phone camera **always** shows this, because MJPEG has no readable frame rate |
 | `Analysing at N fps — only M looks per sack, counts may be low (needs 4 fps)` | too slow to follow a dropping sack | §3.4 |
 | `N cameras share this host — together they are analysed at about X fps, and N cameras need Y fps (4 each) to count reliably. Run fewer cameras on this host, or give it more cores or a GPU` | the other cameras on this host are why this one is slow: all the host's cameras together are analysed at less than the floor times their number. The same sentence is on every camera of the host | fewer cameras on this host, or more cores or a GPU — §3.4 |
@@ -1327,7 +1370,7 @@ separate.
 | **the camera's password** (rotated) | the probe says *something is listening and would not give up a picture* | `ffprobe` the URL (§4.1) — a `401` names it | update the address with the new password, percent-encoded (§3.1c) |
 | **a service stopped** | every camera Offline, or `No worker is processing this camera` | §4.3 | start it |
 | **the configuration, or the images** | every screen says it could not be read | §3.5(c) | rebuild — or revert the config key, with the caveat below |
-| **the camera was knocked** | a picture, and `Poor Camera View — Counting Accuracy May Be Affected` | compare the picture with where it used to point | re-aim it **and re-trace the truck bed**. This is the case that quietly invalidates every count until the bed is redone |
+| **the camera was knocked** | a picture, and `Poor Camera View — Counting Accuracy May Be Affected` | compare the picture with where it used to point | re-aim it **and redraw the calibration** — **Redraw the counting line** on a line-counted camera, a fresh `PUT` on a bed-counted one. This is the case that quietly invalidates every count until the geometry is redone |
 
 **The caveat on "revert the config key".** §3.5(c) is this host's own state:
 `config/config.yaml` carries `pipeline.max_sack_bed_width_frac` and

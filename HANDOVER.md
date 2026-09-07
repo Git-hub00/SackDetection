@@ -277,7 +277,11 @@ worth flagging to the owner, not something to "fix" blindly.)
 ## 9. Key technical facts & landmines (so you don't relearn them the hard way)
 
 - **The counting region IS the bounding BOX of the traced bed**, not the drawn polygon. The FSM tests
-  membership against a `Box`. The screen draws that box faintly and the coverage % is the box's.
+  membership against a `Box`, and the coverage % is the box's. ~~The screen draws that box faintly~~
+  — **RETIRED 7 September 2026 (SAC-149): nothing draws it.** SAC-125 replaced bed tracing with the
+  counting line on 31 August; `BedTracer.tsx` renders the line, the in-arrow and two points, and
+  `pathFor` (the polygon renderer) has no production caller. A bed is set only by
+  `PUT /api/cameras/<id>/calibration`, and the coverage figure comes back from the API.
 - **A camera with no bed traced counts against the WHOLE FRAME**, not zero — the shipped detector has
   only class `{0:"sack"}`, no `vehicle` class, so there's nothing to derive a region from. A wrong
   number then looks like a right one. This is the whole reason SAC-80's zero-state notes exist.

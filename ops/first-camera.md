@@ -668,7 +668,7 @@ was a real defect, fixed and tested.
 
 ---
 
-## 5. Trace the truck bed — the step that decides everything
+## 5. Draw the counting line — the step that decides everything
 
 **Do this before the first load.** A camera with no traced bed **counts against the whole
 picture** — every sack anywhere in shot, including sacks that never went onto the truck.
@@ -691,42 +691,85 @@ camera's total is not a count against the truck bed.
 > **RETIRED 6 September 2026: the screen this walkthrough describes was replaced on
 > 31 August 2026 (SAC-125, `d69feb5`).** The card on the camera's own page is now headed
 > **The counting line**. It draws one line and which side of it is into the truck; it draws
-> no bed, and it saves none — every save from that card sends `fixed_bed_zone: null`. So the
-> steps, the buttons and the six-state pill described below no longer exist. The
+> no bed, and it saves none — every save from that card sends `fixed_bed_zone: null`. The
 > `PUT /api/cameras/<id>/calibration` body further down is unchanged and is still how a bed
-> is traced. Rewriting this walkthrough for the counting line is a separate change; it is
-> marked here rather than left reading as current.
+> is traced.
+>
+> **UPDATED 7 September 2026 (SAC-149): the rewrite this note called a separate change has
+> been done.** ~~So the steps, the buttons and the six-state pill described below no longer
+> exist.~~ was true when written and is not now — **the steps and buttons below are the live
+> ones**. The six-state pill is still gone; it is retired in place further down.
 
-Open the camera in the dashboard. The card **What this camera watches** is on that camera's
-own page, over its live picture, and does the whole job:
+**This is the rewrite the note above said was a separate change (SAC-149).** The
+**walkthrough and the controls** below were read off `CameraDetail.tsx` and `BedTracer.tsx`
+rather than written from memory.
 
-1. **Draw the watched part** — click the corners of everything this camera should pay
-   attention to. Detections outside it are thrown away before anything else happens.
-2. **Draw the truck bed** — click the corners of where a sack has to end up to be counted.
-   Trace it **inside** the watched part and **generously**; see below.
-3. **Save this tracing.**
+Deliberately not "everything below is now true": an earlier version of this sentence said
+that, and the first review of this change found three sentences further down that it had
+certified without reading — one of which was hiding a real data loss (SAC-156). A blanket
+warranty over 300 lines is a claim nobody checks. Each section below carries its own dated
+note where it was corrected, and anything without one has not been re-verified by this pass.
+
+Open the camera in the dashboard. The card **The counting line** is on that camera's own
+page, over its live picture:
+
+1. **Draw the counting line** — press the button, then click **one end of the line, where
+   sacks cross into the truck**, then **the other end**. Put the line where sacks are
+   actually carried in. Every crossing of it is one sack.
+2. **Check the arrow.** It points the way *into* the truck: a sack crossing toward it is
+   counted, the other way is a removal. Press **Flip the in/out direction** if it points
+   the wrong way.
+3. **Save the counting line.**
 
 Three things about the card are worth knowing before you use it:
 
-* **It starts disarmed.** Nothing is drawn until you press one of the two buttons, so a
-  first click on the picture cannot leave a stray corner behind. **Undo the last corner**
-  and **Start this shape again** appear while you are drawing.
-* **It tells you what is wrong before you save — for the faults it can see from the
-  fractions alone.** Under the picture it prints the share of the watched part covered by the
-  faint **box around your bed's corners** — not by the outline you drew. The two are the same
-  only for a rectangle, and it is the box that the counting is done inside, so the box is what
-  the figure measures. **Save** is disabled with the reason named for the faults it can see
-  from the shapes alone: an outline that meets itself, a shape with too few corners, a watched
-  part or a bed that marks out no area, an upside-down band, and a bed whose box covers the
-  watched part. Three refusals need the camera's frame size, which the screen does
-  not have — a bed, a band or a watched part too small in **pixels** — and those come back as
-  the server's own sentence after you press Save, shown word for word. (Three, not *exactly*
-  three: a fourth needs the frame size too and takes an absurd calibration to reach — a watched
-  part and a band both small enough to land inside a single pixel — and its message is written
-  for a developer rather than for you.)
-* **The pill in the card head has six states, not two** — *no bed traced*, *watched part
-  unusable*, *bed meets itself*, *bed covers nothing*, *bed covers everything*, *bed traced*.
-  The four middle ones are calibrations that have corners and do no work:
+* **It starts disarmed.** Nothing is drawn until you press **Draw the counting line**, so a
+  first click on the picture cannot leave a stray point behind. **Undo the last point**
+  appears while you are drawing; pressing **Draw the counting line** again disarms it. Once
+  a line is complete the button reads **Redraw the counting line**.
+* **The pill in the card head has two states**, not six: *counting line set* and *no
+  counting line*. ~~The pill in the card head has six states, not two — *no bed traced*,
+  *watched part unusable*, *bed meets itself*, *bed covers nothing*, *bed covers everything*,
+  *bed traced*.~~ — **RETIRED 7 September 2026 (SAC-149).** Those six belong to
+  `tracingState`, which SAC-125 left behind: it is called by nothing outside its own tests,
+  so no screen shows any of them. The states are enumerated in `LINE_PILL`.
+* **`Save the counting line` is disabled while the line is unfinished**, or while both its
+  ends are in the same place, with the reason printed under the picture.
+
+### The bed, and where its rules now live
+
+**The card cannot trace a bed and it clears one that is stored** — every save from it sends
+`fixed_bed_zone: null`. A bed is now set only by the `PUT` below.
+
+**The measurements and refusals below are unchanged, but they are enforced by the API on that
+request and no longer by a screen before it** — the sentences arrive as the server's own words
+after the call rather than greying out a button. **Sentences about what "the screen" draws or
+sends are not covered by that**, and three of them below were false: each is struck where it
+stands. An earlier version of this paragraph asserted that everything remaining in the section
+was still true, which certified those three instead of catching them; review caught it.
+
+~~It tells you what is wrong before you save — for the faults it can see from the fractions
+alone.~~ — **RETIRED 7 September 2026 (SAC-149): there is no bed-drawing screen to warn
+before a save.** The measurements themselves are unchanged, and are what the request is
+judged on:
+
+* **What the coverage figure measures.** The share of the watched part covered by the
+  **box around your bed's corners** — not by the outline you sent. The two are the same only
+  for a rectangle, and it is the box that the counting is done inside, so the box is what the
+  figure measures.
+* **What the request is refused for.** An outline that meets itself, a shape with too few
+  corners, a watched part or a bed that marks out no area, an upside-down band, and a bed
+  whose box covers the watched part. Three more need the camera's frame size — a bed, a band
+  or a watched part too small in **pixels**. All of them come back as the server's own
+  sentence, word for word; none of them is caught before the call any more, because there is
+  no longer a screen making it. (Three, not *exactly* three: a fourth needs the frame size
+  too and takes an absurd calibration to reach — a watched part and a band both small enough
+  to land inside a single pixel — and its message is written for a developer rather than for
+  you.)
+* **The four calibrations that have corners and do no work.** These were once the middle
+  states of a six-state pill on the bed-tracing card; that pill is retired above and no
+  screen shows any of them. They are kept because **the shapes are still reachable through
+  the `PUT`**, and each is a stored calibration that looks set and counts nothing:
 
   * *watched part unusable* — the part of the picture the camera watches runs into itself, or
     it encloses no area at all. The area a sack is really tested against is then not the shape
@@ -748,15 +791,43 @@ Three things about the card are worth knowing before you use it:
   Calling any of them "traced" is what let them survive.
 * **What the percentage is about.** Counting happens inside the **box** around the bed's
   corners, not inside the outline — the system tests whether a sack is inside a rectangle
-  (FS-308). So the screen draws that box faintly over your outline and the percentage is the
-  box's. On a bed traced as a rectangle the two sit on top of each other; on any other shape
-  the gap between them is worth looking at, because the gap is counted too.
+  (FS-308). ~~So the screen draws that box faintly over your outline and the percentage is
+  the box's.~~ — **RETIRED 7 September 2026 (SAC-149): nothing draws either shape.** The SVG
+  in `BedTracer.tsx` renders three things and no more — the counting line, the in-arrow and
+  the two end points. `pathFor`, the polygon renderer, has no production caller; only
+  `bed-tracer.test.tsx` imports it. The **measurement** is unchanged and is still what the
+  `PUT` is judged on: on a bed sent as a rectangle the box and the outline coincide, and on
+  any other shape the gap between them is counted too — you just cannot see it, which is a
+  reason to send a rectangle unless you have a reason not to.
 
-Underneath the picture is **every camera at this loading point**, with whether each has a
-bed. **Each camera is traced separately, on its own picture** — see §7.
+~~Underneath the picture is **every camera at this loading point**, with whether each has a
+bed.~~ — **RETIRED 7 September 2026 (SAC-149): no screen renders that list.**
+`countingCams` is still called in `CameraDetail.tsx`, but its only use is to guard the
+*counts sacks* toggle — turning the last counting camera off raises the toast *"This is the
+only camera counting here — another one has to count first"*. **No screen names a camera and
+says whether it has a bed** — the nearest thing is the sentence a camera's own page prints
+when loads cannot start by themselves, *"every camera here has a bed marked out"*, which is
+about the whole loading point and never says which camera. Only a camera's *own* page shows
+whether it has a line —
+the pill in the counting-line card reads *counting line set* or *no counting line*. Neither
+fact appears on any list, so there is no screen that answers "which cameras here are
+calibrated" without opening each one. Two screens do
+list the cameras themselves: the camera's own page has a **Which camera** picker in its
+heading, over every camera, and choosing one goes straight to that camera's page; and
+Settings' *Where the count is cross-checked* shows, per loading point, which cameras are
+counting. So "which cameras are there" and "how many count here" are both answerable on
+screen, and **"which of them is calibrated" is not**.
+**Each camera is still calibrated separately, on its own picture** — see §7.
 
-The API call the screen makes is still there, and is the right thing for a scripted
-install:
+The API call is still there, and is the right thing for a scripted install — and, for a bed,
+now the only thing.
+
+**Decide which of the two a camera is first, because they are alternatives and not layers.**
+A stored `counting_line` makes the camera count crossings instead of running the zone FSM
+(`Calibration.counts_on_a_line`), so a `fixed_bed_zone` sent alongside one is stored and then
+plays no part in any count. Send **one** of these two bodies, not a merge of them.
+
+**A bed-counted camera** — the zone FSM, tested against the box around the bed:
 
 ```
 PUT /api/cameras/<id>/calibration
@@ -767,14 +838,72 @@ PUT /api/cameras/<id>/calibration
 }
 ```
 
+**A line-counted camera** — every crossing of the line is one sack, which is what the
+dashboard's own card creates:
+
+```
+PUT /api/cameras/<id>/calibration
+{
+  "loading_zone":   [[0.05,0.30],[0.95,0.30],[0.95,0.97],[0.05,0.97]],
+  "bed_band":       {"y1": 0.40, "y2": 0.90},
+  "counting_line":  {"a": [0.20,0.55], "b": [0.80,0.55], "inside": [0.50,0.85]}
+}
+```
+
+> **Both directions are silent, so read this before scripting either.** The write is a **full
+> replacement** of every field. `counting_line` defaults to `None`, so a call that omits it
+> **clears a line the camera had** and switches it back to the zone FSM — which, on the
+> shipped sack-only detector, means the whole-picture provisional region this section opens by
+> warning about. And a call that *includes* it **makes any `fixed_bed_zone` in the same body
+> inert**: it is stored, the camera reports a bed, and nothing counts against it. Neither
+> direction warns. Every version of this example before 7 September omitted `counting_line`
+> entirely, and no runbook mentioned the field at all.
+>
+> `a` and `b` are the line's two ends, `inside` is any point on the truck side of it — only
+> which side it falls on is read. Both ends here sit inside the watched part on purpose: a
+> line end outside it still works, because the line is tested geometrically rather than
+> clipped, but it invites the question of whether the discarded region matters.
+
 Coordinates are **fractions of the frame, 0 to 1** — `0,0` top-left, `1,1` bottom-right —
 not pixels, so a bed traced once survives the camera changing resolution. Pixel values are
-refused. The screen sends the same two polygons to the same endpoint, so a tracing made by
-hand and one made by clicking cannot disagree about the shapes. It sends `bed_band` too — it
-has to, the field is required — but it sends the band it is **showing**: the stored one, or
-the same 0.35–0.95 default an uncalibrated camera has always had. There is no band control on
-the screen, so a band other than those two has to be set with this call. `ref_frame` is the
-one field the screen omits; the server defaults it.
+refused.
+
+~~The screen sends the same two polygons to the same endpoint, so a tracing made by hand and
+one made by clicking cannot disagree about the shapes. It sends `bed_band` too — it has to,
+the field is required — but it sends the band it is **showing**: the stored one, or the same
+0.35–0.95 default an uncalibrated camera has always had.~~ — **RETIRED 7 September 2026
+(SAC-149): both halves are false, and the second one hides a real loss.**
+
+**What the card actually sends.** `BedTracer.tsx` builds one shape —
+`{ watched: WHOLE_FRAME, bed: [], band: stored?.band ?? DEFAULT_BAND, line }` — so every save
+from the screen sends the **whole frame** as the watched part, **no bed**, the **stored band**
+(the 0.35–0.95 default only on a camera with no calibration at all), and the line. It does not
+send the two polygons above; it cannot draw them.
+
+> **The watched part is replaced the same way the band used to be, and this one changes the
+> count.** A `loading_zone` you set with the call below — to keep a neighbouring bay out of
+> shot, say — is **discarded the next time anyone presses Save the counting line**, because
+> the card always sends the whole frame and the write is a full replacement. Unlike the band
+> this is deliberate: a camera counting on a line has to watch the whole picture, or a sack
+> crossing near the edge is thrown away before the line ever sees it. But it is silent, and
+> `contains()` tests every detection against that polygon, so an operator who set one gets no
+> notice that it is gone. **If you need both, send them in one call** — put `counting_line`
+> in the same `PUT` as `loading_zone`, using the body above. An earlier version of this note
+> said to set the line first and the watched part after; that is worse than useless, because
+> the second call clears the line it tells you to draw first. Review caught it before it
+> shipped.
+
+> **Saving a counting line used to overwrite a custom `bed_band`, silently — fixed
+> 7 September 2026 (SAC-156).** The write is a full replacement and the screen has no band
+> control, so while the payload hard-coded the 0.35–0.95 default, a camera whose band had
+> been set by the call below **lost it the next time anyone pressed Save the counting line**,
+> with no warning and nothing on screen showing it had moved. The card now sends the band it
+> was given, so a custom band survives a line save; the order you set them in no longer
+> matters. Pinned by *saves the STORED band, not the default* in `bed-tracer.test.tsx`.
+> Found by review of the change that wrote this section — the first version of this note
+> documented the loss as permanent instead of fixing it.
+
+`ref_frame` is the one field the screen omits; the server defaults it.
 
 `fixed_bed_zone` is the truck bed drawn directly, and it is what you want where **the
 camera looks down into the bed and the truck fills the frame** — nothing vehicle-shaped
@@ -824,7 +953,8 @@ before a request is made ... the card head reports it as *bed covers everything*
 as a traced bed~~ — **RETIRED 6 September 2026: both went stale on 31 August 2026 when the
 counting line replaced bed tracing (SAC-125, `d69feb5`).** The camera page now draws a
 counting line and never a bed, so it cannot create a placeholder at all, and no pill names a
-bed state — the bed-tracing screen this section describes above is the one SAC-125 replaced.
+bed state — the bed-tracing screen §5 **used to** describe is the one SAC-125 replaced, and
+§5 now describes the counting line that replaced it.
 Saving a counting line on that page clears a stored placeholder: the page sends
 `fixed_bed_zone: null` with every save and the API stores exactly that.
 
@@ -978,8 +1108,15 @@ history.
 An untraced second camera is the quiet version of this. It reports healthy on every other
 screen, its total is measured against the whole frame rather than against a bed, and the
 cross-check it was mounted for silently never happens — the two cameras are no longer
-counting the same thing. The **What this camera watches** card therefore lists every camera at the loading
-point with whether each has a bed, and an untraced one is a link straight to its page.
+counting the same thing. ~~The **What this camera watches** card therefore lists every camera
+at the loading point with whether each has a bed, and an untraced one is a link straight to
+its page.~~ — **RETIRED 7 September 2026 (SAC-149): false in both halves.** There is no card
+of that name — see §5. The **Which camera** picker in the camera page's heading does list
+every camera and does link to each, and Settings' *Where the count is cross-checked* names
+the cameras counting at each loading point. **Neither says anything about whether any of them
+is calibrated**, which is the half the retired sentence was for. So the quiet
+untraced-second-camera failure above is real and **nothing in the dashboard surfaces it**,
+which is why it is worth checking by hand.
 
 ### What it costs: frame rate, and more than you would guess
 

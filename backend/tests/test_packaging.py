@@ -223,9 +223,9 @@ CITED_LINES = (
     ("docs/github-completeness.md", 89, "ops/env.example"),
     ("docs/github-completeness.md", 90, "ops/make-ingest-config"),
     ("docs/github-completeness.md", 91, "ops/bin"),
-    ("docs/release-notes.md", 1534, "categories.py"),
+    ("docs/release-notes.md", 1748, "categories.py"),
     ("docs/release-notes.md", 8, "20.219.133.103"),
-    ("docs/release-notes.md", 1591, "20.219.133.103"),
+    ("docs/release-notes.md", 1805, "20.219.133.103"),
 )
 
 #: `docs/TROUBLESHOOTING.md` now does.
@@ -2012,12 +2012,12 @@ class TestTheDocumentAndTheScriptDoNotDrift:
     def test_every_relative_link_in_the_bundle_resolves_or_is_a_documented_casualty(
         self, bundle: Path
     ) -> None:
-        """`docs/` ships entire because of this: a subset saves 712 KiB and produces a manual
+        """`docs/` ships entire because of this: a subset saves 729 KiB and produces a manual
         full of dead links. The exact casualty set is in `docs/PACKAGING.md` §1 and is
         asserted here, so dropping a doc from the bundle fails a test instead of reaching a
         customer.
 
-        712 KiB is the 16 tracked files under `docs/`, and it is **0.34% of the 204.2 MB
+        729 KiB is the 16 tracked files under `docs/`, and it is **0.35% of the 204.3 MB
         default bundle** — the only denominator this tree actually measures.
 
         Round 9 (SAC-146): both figures in this paragraph are now ASSERTED, from this
