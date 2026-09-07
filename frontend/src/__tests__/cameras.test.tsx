@@ -199,43 +199,25 @@ describe('the cameras screen', () => {
     expect(await screen.findByLabelText('Name it the way the yard calls it')).toBeInTheDocument()
   })
 
-  /**
-   * SAC-82 — the push route, offered on the form rather than hidden in the database.
-   *
-   * The product owner's sentence was *"i just want that if i add a camera and put the rtsp
-   * link and add means it should show the live camera like the mobile cam shown"*, and for a
-   * camera on a mill LAN the form could not do it: the server pulls, and no address on that
-   * cable is reachable from Azure. The route that works has been running on the pilot VM the
-   * whole time and the only way to use it was to write a row into the database by hand.
-   *
-   * These four tests are the difference between offering it and describing it: the choice
-   * exists, choosing it sends NO address to a DIFFERENT endpoint, the answer's publish target
-   * reaches the screen, and a path the shipped ingest config does not already render says
-   * what has to be run before publishing to it will be accepted at all — that last one is the
-   * only warning an operator gets before a refused publish whose only symptom is at the
-   * camera end. The pull case beside them is what stops a fix here becoming a regression
-   * there — a camera that genuinely is routable must still be probed and stored exactly as
-   * before.
-   */
-  const relayed = {
-    camera: { ...camera({ id: 12, name: 'Mill gate' }), stream_url: 'rtsp://mediamtx:8554/phone/live' },
-    relay: {
-      path: 'phone/live',
-      publish_url: 'rtmp://sackcount.example:1935/phone/live',
-      publish_user_setting: 'MTX_PUBLISH_USER',
-      publish_pass_setting: 'MTX_PUBLISH_PASS',
-      config_command: './ops/make-ingest-config.sh',
-      ready: true,
-    },
-  }
-
   it('offers no transport choice, because the server always opens the camera', async () => {
     // The 'How the video gets here' selector, the relay branch and PublishTargetDialog were
     // removed on the owner's instruction: they came from SAC-82 and not from a request.
     // Pinned rather than merely deleted, because four tests used to drive that control and
     // a fifth silently passing on its absence would say nothing.
-    renderCameras()
-    await userEvent.click(await screen.findByRole('button', { name: 'Add camera' }))
+    //
+    // The first version of this test called a `renderCameras()` helper that does not exist
+    // in this file, and left the removed tests' `relayed` fixture behind unused. Both are
+    // tsc errors, neither was catchable here — `frontend/node_modules` is absent in this
+    // worktree so tsc and vitest cannot run — and the VM's `npm run build` caught them at
+    // deploy step 6/9, which rolled back cleanly. Written against the pattern its
+    // neighbours use rather than an invented one.
+    api = fakeApi({
+      '/api/areas': [area()],
+      '/api/cameras': [camera()],
+      '/api/sessions': sessionsRoute([]),
+    })
+    mount(<Cameras />)
+    await userEvent.click(await screen.findByRole('button', { name: '+ Add a camera' }))
     expect(screen.queryByLabelText('How the video gets here')).toBeNull()
     // The address field is what replaces it: one route, always asked for.
     expect(await screen.findByLabelText('Camera address')).toBeInTheDocument()
