@@ -280,3 +280,117 @@ def test_the_header_lists_the_steps_the_body_actually_runs() -> None:
         assert wanted in body_label.lower(), (
             f"header step {header_label!r} does not name the same stage as {body_label!r}"
         )
+
+
+# ── The dashboard gate's one string, pinned in all three places it is written ─────────
+#
+# `ops/deploy.sh`'s serves_dashboard() used to compare `%{http_code}` to 200, and its own
+# comment described the failure as "a 404". That is not the failure: nginx answers **200**
+# and serves its own placeholder when the frontend image has no bundle in it, so the check
+# passed the one thing it existed to catch — and `ops/vm-autodeploy.sh` would then log
+# "deployed <sha> — healthy" over a dead dashboard, unattended.
+#
+# It now asserts the page title instead. That makes the title load-bearing in a script
+# that can roll back production: rename it in `frontend/index.html` and the next deploy
+# rolls itself back, reporting a frontend failure that did not happen. Three files spell it
+# and nothing checked that they agreed, which is why this exists.
+DASHBOARD_TITLE = "<title>Sack Count</title>"
+
+#: Every file that has to spell it identically, and what each does with it.
+DASHBOARD_TITLE_SITES = (
+    ("frontend/index.html", "the page that actually emits it"),
+    ("ops/deploy.sh", "the health gate that rolls back if it is missing"),
+    ("ops/deploy-to-vm.sh", "the remote deploy's own verification of the same thing"),
+)
+
+
+@pytest.mark.parametrize(("relative_path", "role"), DASHBOARD_TITLE_SITES)
+def test_the_dashboard_title_is_the_same_string_everywhere_it_is_written(
+    relative_path: str, role: str
+) -> None:
+    """A rename in one of these three and the production deploy script rolls back a good
+    deploy. Asserted per file so the failure names which one drifted, and what it is for."""
+    text = (REPO_ROOT / relative_path).read_text(encoding="utf-8")
+    assert DASHBOARD_TITLE in text, (
+        f"{relative_path} no longer contains {DASHBOARD_TITLE!r} — {role}.\n"
+        f"ops/deploy.sh's serves_dashboard() asserts that exact string and rolls the deploy "
+        f"back when it is absent, so the three must agree. If the title was renamed on "
+        f"purpose, change it in all three and here."
+    )
+
+
+def test_the_dashboard_gate_reads_the_body_and_not_the_status_code() -> None:
+    """The regression is silent: a status-code check still passes every good deploy, so
+    nothing fails until the day the frontend image is broken and the gate waves it through.
+    Asserted against the function's source rather than its comment."""
+    script = (REPO_ROOT / "ops" / "deploy.sh").read_text(encoding="utf-8")
+    start = script.index("serves_dashboard() {")
+    body = script[start : script.index("\n}\n", start)]
+    assert "DASHBOARD_MARK" in body, (
+        "serves_dashboard() no longer checks the page body. nginx answers 200 with its own "
+        "placeholder when the frontend bundle is missing, so a status-code check passes the "
+        "exact failure this gate exists to catch — and ops/vm-autodeploy.sh deploys "
+        "unattended behind it."
+    )
+    assert "http_code" not in body, (
+        "serves_dashboard() is comparing a status code again. See the comment above it: the "
+        "placeholder nginx serves for a broken frontend image is a 200."
+    )
+
+
+# ── Cited test names have to exist ───────────────────────────────────────────────────
+#
+# `ops/deploy.sh` carried `test_deploy_dashboard_gate` for one commit. No such test has
+# ever existed — it was invented in the same diff that added the two real ones, four lines
+# from their definitions. Nothing caught it, because nothing checked.
+#
+# The scope is deliberate. `ops/` and `docs/` ship in the offline bundle and describe how
+# the system is verified TODAY, so a name in them that resolves to nothing is a reader sent
+# to run a test that is not there. `programs/.../reviews/` and `programs/.../solution-notes/`
+# are dated records of what was true on the day they were written; 40 of the names they cite
+# no longer resolve, correctly, because the tests were renamed or removed afterwards.
+# Rewriting a historical record to keep a citation green would falsify the record — the same
+# call `test_packaging.py` already makes for the pilot VM's address.
+CITING_TREES = ("ops", "docs")
+
+#: Bare module names are cited as often as function names (`test_pipeline` meaning
+#: `test_pipeline.py`), so both count as resolving.
+_NAME = re.compile(r"test_[a-z0-9_]{8,}")
+_DEF = re.compile(r"^\s*(?:async )?def (test_[A-Za-z0-9_]+)", re.M)
+
+
+def _every_real_test_name() -> set[str]:
+    names: set[str] = set()
+    for path in REPO_ROOT.rglob("*"):
+        if not path.is_file() or ".git" in path.parts or "dist" in path.parts:
+            continue
+        if path.name.startswith("test"):
+            names.add(path.stem.removesuffix(".test"))
+        if path.suffix in {".py", ".ts", ".tsx"}:
+            names.update(_DEF.findall(path.read_text(encoding="utf-8", errors="replace")))
+    return names
+
+
+def test_every_test_name_cited_in_shipped_prose_exists() -> None:
+    """A citation nobody can follow is worse than no citation: it reads as verification and
+    is not. Measured across `ops/` and `docs/`, which is what an operator receives."""
+    real = _every_real_test_name()
+    dangling: dict[str, list[str]] = {}
+    for tree in CITING_TREES:
+        for path in sorted((REPO_ROOT / tree).rglob("*")):
+            if not path.is_file() or path.suffix not in {".sh", ".md"}:
+                continue
+            rel = path.relative_to(REPO_ROOT)
+            for number, line in enumerate(
+                path.read_text(encoding="utf-8", errors="replace").split("\n"), 1
+            ):
+                for name in _NAME.findall(line):
+                    if name not in real:
+                        dangling.setdefault(name, []).append(f"{rel}:{number}")
+    assert not dangling, (
+        "these test names are cited in files that ship to an operator and resolve to no "
+        "test module and no test function:\n"
+        + "\n".join(f"    {n}\n        {', '.join(w)}" for n, w in sorted(dangling.items()))
+        + "\nEither the test was renamed and the citation was not, or the name was never "
+        "real. Both mislead a reader into thinking a claim is verified."
+    )

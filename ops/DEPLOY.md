@@ -63,11 +63,6 @@ What is published on the host, and to where:
 | 1935 | `0.0.0.0` | RTMP ingest, **only** with `--profile ingest` |
 | 5432, 6379, 8554 | not published | Reachable only between containers |
 
-The VM in the deployment record is **Ubuntu 22.04**, resource group `sackcount-rg`,
-and the checkout lives at **`/opt/sackcount/SackDetection`**. It has **no GPU** — no
-GPU size can be allocated on that Azure subscription — so do **not** pass `--gpu`.
-Adding the GPU overlay on a host with no NVIDIA runtime fails the deploy.
-
 ---
 
 ## 2. First run only: prepare the host
@@ -170,6 +165,233 @@ Exit codes, if you are calling it from something else:
 | 2 | deploy failed, rolled back, **still unhealthy — needs a person** |
 | 3 | preflight failed; nothing was changed |
 | 4 | another deploy is already running |
+
+---
+
+### 3.1 Deploying from a machine that is not the VM
+
+`ops/deploy-to-vm.sh` does the whole thing — preflight, transfer, `ops/deploy.sh`, verify —
+from anywhere `az` is authenticated. Run `./ops/deploy-to-vm.sh --dry-run` first: it prints
+every command it would send and changes nothing.
+
+It exists because the VM has been deployed by hand through `az vm run-command` three times
+— 20 August, 21 August and 7 September — and the procedure was reconstructed from scratch
+each time. `GATES.md` carries five `Deployed | YES` rows, but only three of them name
+`run-command` or the chunked patch; the other two record a deployed tree without a
+mechanism, so counting them would overstate what this script replaces. The record is the
+20 August entry in
+`docs/release-notes.md` and `GATES.md` rows 1294 and 1787.
+
+Four things about it are deliberate:
+
+* **It never handles a credential.** `az` must already be authenticated; the script checks
+  and refuses otherwise. Nothing sensitive goes into a run-command script body, because
+  Azure retains those bodies in the VM's command history.
+* **A dirty VM tree stops the deploy.** It is not overwritten. Somebody changed the machine
+  by hand and that is a decision for a person.
+* **The patch is hash-verified before it is applied.** On 21 August a chunked transfer was
+  silently truncated because one chunk never arrived (`GATES.md:1437`); only the sha256
+  caught it. The script refuses to apply a patch that fails its hash.
+* **Verification reads the payload, not the status code.** `/` must contain this app's
+  title, because nginx answers 200 with its own placeholder when the frontend image is
+  broken. That is SAC-72's finding; the ticket is in Jira and `GATES.md:1793` links its
+Confluence note, so the wording here is a paraphrase rather than a quotation — there is
+no solution-note file in this tree to quote from.
+
+Transport is decided at run time: it probes `git fetch` on the VM and falls back to the
+chunked patch when that fails, because the VM holds no git credential **until §3.2 is set
+up**. After that it holds a read-only deploy key and the fetch probe succeeds, so this
+script's patch path becomes the fallback it was always meant to be rather than the only
+route.
+
+The VM in the deployment record is **Ubuntu 22.04**, name **`sackcount`**, resource
+group **`SACKCOUNT-RG`**, and the checkout lives at **`/opt/sackcount/SackDetection`**.
+Its public IP is deliberately not written here, because this file ships in the offline
+bundle and an address belonging to one deployment must not travel to somebody else's site.
+`ops/deploy-to-vm.sh` resolves it from the VM name through `az`, and
+`test_no_real_address_or_mac_ships_outside_the_named_exemptions` fails if it comes back.
+What still ships is one exempt **file**, `docs/release-notes.md`, and the test's comment
+enumerates the three literals in it: the VM's address twice, and a MAC once. `GATES.md`
+carries the address too but is on `MUST_NOT_SHIP`, so it never reaches a bundle and this
+rule never sees it. Not "the one place" — that comment records an earlier version of
+itself saying exactly that and being wrong about its own subject, and this sentence is not
+going to be the second. The VM name is written here because it was not:
+§1 recorded the resource group alone (this section is new, and the paragraph moved here
+out of it), `ops/deploy-to-vm.sh` filled the gap with the repository's name, and
+`az vm show -g SACKCOUNT-RG -n SackDetection` answers `ResourceNotFound`. Resource-group
+names are case-insensitive in ARM, so `sackcount-rg` in §7.1 resolves too — the VM name
+was the only thing ever wrong. It has **no GPU** — no
+GPU size can be allocated on that Azure subscription — so do **not** pass `--gpu`.
+Adding the GPU overlay on a host with no NVIDIA runtime fails the deploy.
+
+---
+
+### 3.2 Deploying automatically when `main` moves
+
+**Prefer §3.3.** This section is the fallback for when Actions itself is unavailable, as it
+was on 7 September; §3.3's pipeline is the route to set up first.
+
+`.github/workflows/ci.yml` does not deploy. Its five jobs are `backend`, `security`,
+`compose`, `ops-scripts` and `frontend`, and every lowercase `deploy` in it is either a
+comment or a *test of* `ops/deploy.sh` — that it is executable, that `--help` runs, that
+no script in `ops/` can destroy the database — never a run of it. (`grep -in deploy` also
+finds line 208, an `::error::` message in the `compose` job's `.env.example` guard that
+names this file. Still not a deploy.) `deploy.yml`, added for §3.3, is the workflow that
+does; before it existed a push to `main` updated GitHub and left the VM on whatever commit
+it last pulled, which is what this timer was written for.
+
+Two scripts change that, and the direction they run in is the point: **the VM pulls.**
+
+| | |
+|---|---|
+| `ops/vm-autodeploy-install.sh` | run once, on the VM, as root |
+| `ops/vm-autodeploy.sh` | run by a systemd timer every 2 minutes thereafter |
+
+```bash
+# on the VM, once
+sudo /opt/sackcount/SackDetection/ops/vm-autodeploy-install.sh
+```
+
+It generates a deploy key, points `origin` at SSH, puts `HEAD` back on `main` with an
+upstream, installs `sackcount-autodeploy.timer`, and prints a public key. Add that key at
+**Settings → Deploy keys → Add deploy key**, leaving *Allow write access* **unchecked**.
+Within two minutes of adding it the VM deploys `main` on its own, and nothing needs
+pasting into a Run command box again.
+
+**Why the VM pulls rather than CI pushing.** A deploy job in Actions needs a credential
+that reaches production — an Azure service principal or an SSH key — stored in GitHub
+where every workflow run can read it. Pulling needs no inbound credential at all: the
+only secret is a read-only deploy key generated on the VM that never leaves it, so
+nothing outside the VM can start a deploy and nothing outside the VM has to be trusted
+with one. And it does not depend on CI, which **is currently down on this repository** —
+every run since 7 September dies in about four seconds with logs answering 404. It is not
+that CI never works: run 454 on `main` passed in 680 seconds on 6 September, the day before
+this section was written, and 148 runs have completed on `main`. That is the point. A deploy
+step in Actions is available exactly when Actions is, and the two outages this project has
+had were both in Actions. (Earlier prose in `docs/github-completeness.md` and
+`docs/release-notes.md` says CI "has never executed"; that was true when written and is not
+now. Corrected here rather than there, because those are dated records.)
+
+**Why a deploy key and not a PAT.** It is scoped to one repository, it cannot push, and
+revoking it is one click that breaks nothing else. The install script prints only the
+public half; the private half is written to `/root/.ssh/` and never printed, because the
+script is meant to be pasted into Azure's Run command box and Azure keeps those bodies in
+the VM's command history — a rule the 20 August release note states and which predates
+this section by three weeks. It was broken once, on 7 September, when a PAT went into a
+Run command body during a hand deploy and now has to be rotated; that deploy and its
+consequences are recorded in `docs/release-notes.md`.
+
+**What it refuses to do**, each of which is a deploy that does not happen rather than a
+deploy that goes wrong:
+
+| Situation | What happens |
+|---|---|
+| `main` has not moved | nothing, silently — a timer that logs every 2 minutes fills the disk it shares with the video |
+| any of the refusals below persists | logged **once**, then only when it changes. Each of them lasts until a person acts, and the one that made this necessary is the gap between running the install script and authorising the deploy key: `git fetch` fails throughout. `systemctl status sackcount-autodeploy` still says why the current run did nothing, because stderr is written every time |
+| `main` was force-pushed backwards | refused and logged. Reverting production unattended is a person's call |
+| the checkout is dirty, or on another branch | refused. Somebody is working there |
+| `HEAD` is detached | refused, naming the fix. The 7 September hand deploy's `git checkout FETCH_HEAD` left it that way (`docs/release-notes.md`), so this is not hypothetical |
+| the deploy fails its health gate | `ops/deploy.sh` rolls back and the log says which of its exit codes came out |
+
+**It does not gate on CI, deliberately.** `ops/deploy.sh` already health-checks through
+nginx reading the payload and rolls back on failure, so a bad commit costs a rollback and
+not an outage. Asking GitHub whether a commit is green would need an API token on the VM,
+and CI is down as of 7 September — a gate on it would mean nothing deploys at all until
+somebody fixes Actions, rather than deploying only what is green. When CI is healthy that
+gate is worth adding, and the note below says what it would take.
+
+Its exit codes, because a wrapper's codes are what a timer and an operator read:
+
+| Code | Meaning |
+|---|---|
+| 0 | nothing to do, or deployed and healthy |
+| **10** | **`ops/vm-autodeploy.sh` itself refused, before any deploy was attempted** — one of the rows above |
+| 1–4 | passed straight through from `ops/deploy.sh`; its header documents each |
+
+10 rather than 1 for a refusal, because `ops/deploy.sh` already uses 1 for something much
+worse — *deploy failed, rollback ran, the stack is healthy again on the OLD version.* The
+refusals are the codes this wrapper emits most often, and exiting 1 on them told
+`systemctl status` that production had been rolled back when nothing was attempted at all.
+A `set -e` abort inside the wrapper (an unreadable `$APP_DIR`, an unopenable lock file)
+still exits 1 and is indistinguishable from `ops/deploy.sh`'s 1 on the code alone — read
+the log, which names which one happened.
+
+Where to look when it matters:
+
+```bash
+tail -f /data/logs/autodeploy.log             # the record: what deployed, when, and the outcome
+systemctl status sackcount-autodeploy.service # the run happening now
+systemctl list-timers sackcount-autodeploy    # when it next fires
+systemctl disable --now sackcount-autodeploy.timer   # stop it deploying while you work on the host
+```
+
+---
+
+### 3.3 Deploying automatically on every push — the pipeline
+
+This is the route to prefer. `.github/workflows/deploy.yml` fires on every push to `main`
+and deploys the pushed commit to the VM, and **no credential is stored in GitHub for it.**
+
+```bash
+# on the VM, once — the token comes from the GitHub page named below
+sudo REG_TOKEN=<token> /opt/sackcount/SackDetection/ops/runner-install.sh
+```
+
+Get the token at **Settings → Actions → Runners → New self-hosted runner**. It is
+single-use, expires in an hour, and can only register a runner — the script stores it
+nowhere. That is the only step, and there is not a second one.
+
+**Why a self-hosted runner rather than a hosted one reaching in.** A hosted runner needs a
+credential that reaches production — an Azure service principal or an SSH key — held in
+repository secrets where every workflow run in the repository can read it. A self-hosted
+runner dials *out* to GitHub and GitHub never dials in, so there is nothing inbound to
+store and nothing to rotate.
+
+**It also solves the problem every hand deploy in this project came from.** The VM holds no
+git credential, which is why the tree has previously moved as a chunked patch. On a
+self-hosted runner `actions/checkout` runs *on the VM* using the automatic per-run
+`GITHUB_TOKEN`, so the code arrives with nothing pasted and nothing kept. The workflow then
+fetches that commit into `/opt/sackcount/SackDetection` **from the runner's own workspace on
+local disk** — no network, no credential — which keeps the deployed checkout's history, so
+`ops/deploy.sh --ref <sha>` rollback still works. `rsync` would have been simpler and would
+have left the deployed tree unable to say which commit it is.
+
+What the job does, in order, and what stops it:
+
+| Step | Refuses when |
+|---|---|
+| check out the pushed commit (full history, for rollback) | — |
+| fetch it into the deployed checkout and detach onto it | `/opt/sackcount/SackDetection` has uncommitted changes — somebody is working on the host |
+| `sudo ops/deploy.sh --no-git` | any of its own nine stages; it rolls back and the job fails with its exit code |
+| assert `<title>Sack Count</title>` and `/api/health` | `/` answers without the title — nginx serving its own placeholder — or `db`/`redis` are false |
+
+`--no-git` because the step before it already moved the tree; `ops/deploy.sh`'s own step 5/9
+would try to fast-forward from `origin`, which is the fetch the VM cannot do.
+
+The title is asserted rather than the status code for the reason §3.1 gives: nginx answers
+**200** with a placeholder when the frontend image has no bundle in it, so a status-code
+check passes the exact failure this gate exists to catch.
+
+**The runner is not root.** `ops/runner-install.sh` gives it its own unprivileged account
+and exactly two `NOPASSWD` rights — `ops/deploy.sh`, and `git -C` on the deployed checkout.
+A blanket `NOPASSWD: ALL` would make a workflow file a root shell on the production host,
+and a workflow file is editable by anyone who can push.
+
+`concurrency: deploy-vm` with `cancel-in-progress: false`: one deploy at a time, and never
+cancel one mid-flight, because `ops/deploy.sh` takes a database dump and moves image tags
+and being interrupted between those is the one state its rollback cannot reason about.
+
+Where to look:
+
+```bash
+journalctl -u 'actions.runner.*' -f          # the runner, on the VM
+cd /opt/actions-runner && ./svc.sh status    # is it up
+cd /opt/actions-runner && ./svc.sh stop      # stop deploying while you work on the host
+```
+
+§3.2's timer is the fallback for when Actions itself is down — as it was on 7 September.
+The two are safe together: the timer only acts when `main` has moved and the tree is clean,
+which a completed pipeline deploy has already made false.
 
 ---
 

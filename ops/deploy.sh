@@ -575,14 +575,38 @@ fetch_health() {
 # Is the DASHBOARD actually being served? Separate from the API on purpose: nginx can
 # be perfectly healthy, proxy /api correctly, and serve nothing at / — that is exactly
 # what a frontend image with no bundle in it looks like, and it presents as a blank
-# page rather than as a failed deploy. Checked here so a deploy cannot pass while the
-# thing people open is a 404.
+# page rather than as a failed deploy.
+#
+# The PAYLOAD, not the status code. This check used to compare `%{http_code}` to 200 and
+# its own comment described the failure as "a 404", but that is not the failure: nginx
+# answers 200 and serves its own placeholder when the frontend image has no bundle in it
+# (ops/DEPLOY.md §3.1, SAC-72). A status-code check passes that, and ops/vm-autodeploy.sh
+# then logs "deployed <sha> — healthy" over a dead dashboard with nobody watching. The
+# title is asserted because it is the shortest string only the real app emits — the same
+# thing ops/deploy-to-vm.sh greps for after a remote deploy, which was the only place in
+# the repository that checked it. No line number: the commit that wrote this citation as
+# ":205" also added three lines to that file's header and moved it to 208, inside the same
+# diff. test_the_dashboard_title_is_the_same_string_everywhere_it_is_written pins the
+# string in all three, and test_the_dashboard_gate_reads_the_body_and_not_the_status_code
+# pins this function. Both in backend/tests/test_deploy_preflight.py, alongside
+# test_every_test_name_cited_in_shipped_prose_exists, which now checks that the two names
+# above resolve — the first version of this comment cited a test that did not exist, and
+# that story is told in that test's own docstring rather than here, because a name written
+# to explain a dead citation is indistinguishable from a dead citation.
+DASHBOARD_MARK='<title>Sack Count</title>'
 serves_dashboard() {
+    local body
     if command -v curl >/dev/null 2>&1; then
-        [ "$(curl -sS -o /dev/null -w '%{http_code}' --max-time 10 http://127.0.0.1/ 2>/dev/null)" = "200" ]
+        body="$(curl -sS --max-time 10 http://127.0.0.1/ 2>/dev/null || true)"
     else
-        dc exec -T frontend wget -q -O /dev/null -T 10 http://127.0.0.1/ 2>/dev/null
+        body="$(dc exec -T frontend wget -q -O - -T 10 http://127.0.0.1/ 2>/dev/null || true)"
     fi
+    case "$body" in
+        *"$DASHBOARD_MARK"*) return 0 ;;
+        '') warn "/ returned nothing at all"; return 1 ;;
+        *) warn "/ answered, but without ${DASHBOARD_MARK} — nginx is serving a placeholder, not the app"
+           return 1 ;;
+    esac
 }
 
 # Assert on the payload with python3 if the host has one, otherwise with the python
@@ -621,11 +645,11 @@ wait_for_health() {
             if last="$(printf '%s' "$payload" | assert_health 2>&1)"; then
                 if serves_dashboard; then
                     printf '%s\n' "$last" | sed 's/^/    /'
-                    printf '    dashboard: http://127.0.0.1/ returns 200\n'
+                    printf '    dashboard: http://127.0.0.1/ serves the app (%s)\n' "$DASHBOARD_MARK"
                     return 0
                 fi
                 last="${last}
-FAIL: the api is healthy but http://127.0.0.1/ does not return 200 — nginx is up and the dashboard bundle is not being served. Rebuild the frontend image"
+FAIL: the api is healthy but http://127.0.0.1/ does not serve ${DASHBOARD_MARK} — nginx is up and the dashboard bundle is not being served. Note this is a PAYLOAD check, not a status code: nginx answers 200 with its own placeholder when the frontend image has no bundle in it, which is the failure being caught here. Rebuild the frontend image"
             fi
         else
             last="no answer yet from http://127.0.0.1/api/health"

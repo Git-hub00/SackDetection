@@ -1,0 +1,86 @@
+# Deploy to the pilot VM on every push to main.
+#
+# Runs on a SELF-HOSTED runner installed on the VM itself (ops/runner-install.sh).
+# That choice is the whole design:
+#
+#   * No credential is stored in GitHub. A hosted runner would need an Azure service
+#     principal or an SSH key in repository secrets, readable by every workflow run in the
+#     repository. This needs neither — the runner dials out to GitHub, GitHub never dials in.
+#   * The VM needs no git credential either. `actions/checkout` runs ON the VM using the
+#     automatic GITHUB_TOKEN, so the code arrives without anything being pasted anywhere.
+#     Every hand deploy in this project's history existed because the VM could not fetch.
+#   * Nothing sensitive goes into an `az vm run-command` body, which Azure retains in the
+#     VM's command history — the constraint the 20 August release note records.
+#
+# ops/DEPLOY.md §3.3 is the runbook.
+name: deploy
+
+on:
+  push:
+    branches: [main]
+  # So a failed deploy can be retried, and so the first run can be triggered by hand
+  # rather than by pushing something just to see it work.
+  workflow_dispatch:
+
+# One deploy at a time, and never cancel one in flight: ops/deploy.sh takes a database
+# dump and moves image tags, and interrupting it between those is the one state its
+# rollback cannot reason about.
+concurrency:
+  group: deploy-vm
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: [self-hosted, sackcount-vm]
+    # A build, five image pulls and migrations. The 360-minute default would let a wedged
+    # deploy hold the concurrency group all day.
+    timeout-minutes: 45
+    permissions:
+      contents: read
+
+    steps:
+      - name: Check out the pushed commit
+        uses: actions/checkout@v4
+        with:
+          # Full history: ops/deploy.sh records the previous commit for its rollback, and
+          # a shallow clone gives it nothing to record.
+          fetch-depth: 0
+
+      - name: Move the pushed commit into the deployed checkout
+        # A LOCAL fetch from the runner's workspace — no network, no credential, and the
+        # canonical checkout keeps its history so `--ref <sha>` rollback still works.
+        # Not rsync: that would leave the deployed tree with no idea what commit it is.
+        run: |
+          set -Eeuo pipefail
+          test -d "$APP_DIR/.git" || { echo "::error::$APP_DIR is not a git checkout"; exit 1; }
+          if [ -n "$(sudo git -C "$APP_DIR" status --porcelain)" ]; then
+            echo "::error::$APP_DIR has uncommitted changes. Somebody is working on the host;"
+            echo "::error::refusing to overwrite them. Sort the tree out and re-run this job."
+            exit 1
+          fi
+          sudo git -C "$APP_DIR" fetch --no-tags "$GITHUB_WORKSPACE" "$GITHUB_SHA"
+          sudo git -C "$APP_DIR" checkout --quiet --detach "$GITHUB_SHA"
+          echo "deployed checkout now at $(sudo git -C "$APP_DIR" rev-parse --short HEAD)"
+        env:
+          APP_DIR: /opt/sackcount/SackDetection
+
+      - name: Deploy
+        # --no-git because the step above already moved the tree; deploy.sh's own step 5/9
+        # would try to fast-forward from origin, which is the fetch the VM cannot do.
+        # Exit codes are ops/deploy.sh's own and are documented in its header.
+        run: sudo /opt/sackcount/SackDetection/ops/deploy.sh --no-git
+
+      - name: Prove the app answers, not just nginx
+        # ops/deploy.sh gates on this too. Repeated here from outside the script because a
+        # deploy that reports success while the dashboard is dead is the failure this
+        # project has actually had — nginx answers 200 with its own placeholder when the
+        # frontend image has no bundle in it, so the TITLE is what gets asserted.
+        run: |
+          set -Eeuo pipefail
+          body="$(curl -sS --max-time 20 http://127.0.0.1/)"
+          case "$body" in
+            *'<title>Sack Count</title>'*) echo "dashboard serves the app" ;;
+            *) echo "::error::/ answered without <title>Sack Count</title> — nginx is serving a placeholder"; exit 1 ;;
+          esac
+          curl -sS --max-time 20 http://127.0.0.1/api/health \
+            | python3 -c 'import json,sys; d=json.load(sys.stdin); print("health:", json.dumps(d)[:400]); sys.exit(0 if d.get("db") and d.get("redis") else 1)'

@@ -32,7 +32,7 @@ dist/sackcount-<version>.tar.gz    the same thing, as one file to move
 ### Measured, on this repository, at the tip of this branch
 
 Re-measured every round, and the checkout row does move: it was 9,122 files at `778e37e`,
-9,123 at `9307504`, and is 9,192 here. **The heading names the tree rather than a commit
+9,123 at `9307504`, and is 9,197 here. **The heading names the tree rather than a commit
 hash, because the hash was stale by construction:** every round labelled the table with the
 commit it was measured at, and the very act of editing this document moved the bundle figure
 off that commit. That row describes the tree the script is packaging,
@@ -47,8 +47,8 @@ which is whole MB on purpose: it moves with every commit and a tenth-of-a-MiB fi
 fails for a reason nobody can act on.
 
 `Left out` is measured as **tracked-minus-bundle**, and the test refuses to let that be
-"simplified" into a subtraction, because the subtraction is wrong: 9,190 − 207 = 8,983 and
-the real answer is 8,985. The two missing files are the two the script GENERATES —
+"simplified" into a subtraction, because the subtraction is wrong: 9,197 − 212 = 8,985 and
+the real answer is 8,987. The two missing files are the two the script GENERATES —
 `MANIFEST.txt` and `VERSION`, which are in the bundle and are not tracked.
 
 > **That precision does not in fact survive an edit to this document, and this line used to
@@ -61,11 +61,11 @@ the real answer is 8,985. The two missing files are the two the script GENERATES
 > document, and treat the test failure as the reminder rather than as a fault.
 
 The bundle row counts **everything in the bundle**, `MANIFEST.txt` included. The script's
-own run prints `MANIFEST.txt: 207 files, 204.1 MB` a line earlier, which is the same bundle
+own run prints `MANIFEST.txt: 211 files, 204.2 MB` a line earlier, which is the same bundle
 measured without the manifest — see §3.1 for why that count is always one short of the total.
 (The manifest is the only file the script leaves out of its own count. `VERSION` is generated
-too and IS counted, which is why the bundle holds 208 files but only 206 of them come from the
-checkout — 9,192 tracked less 8,986 left out, which is what makes `Left out` add up.)
+too and IS counted, which is why the bundle holds 212 files but only 210 of them come from the
+checkout — 9,197 tracked less 8,987 left out, which is what makes `Left out` add up.)
 
 **On the 3 September run the two figures differ in BOTH columns: 205 files / 204.0 MB from the
 script, 206 / 204.1 MB in the table.** The manifest's own ~19 KiB is what carries the
@@ -89,10 +89,10 @@ above, and `ops/package.sh` prints the exact bytes on every run.*
 
 | | files | size |
 |---|---:|---:|
-| The git checkout | 9,192 | ~554 MB |
-| **The bundle** | **208** | **204.2 MB** |
+| The git checkout | 9,197 | ~554 MB |
+| **The bundle** | **212** | **204.2 MB** |
 | — as `.tar.gz` | 1 | 169.5 MB |
-| Left out | 8,986 | 350.2 MB |
+| Left out | 8,987 | 350.2 MB |
 | — of which `training/` | 8,826 | 346.1 MB |
 
 > **Re-measured again on 6 September, for SAC-144.** A root `ruff.toml` is a shipped file, so
@@ -193,9 +193,9 @@ printed beside a reader is not a number anybody compares. All four are re-measur
 1 September; only the bundle row will tell you if it drifts again — and SAC-133 showed that
 even that one only tells you when the suite it lives in actually runs.
 
-**The row that adds up is `Left out` + the bundle's CHECKOUT files, which is 205 and not 207.**
+**The row that adds up is `Left out` + the bundle's CHECKOUT files, which is 210 and not 212.**
 Two of the bundle's files exist nowhere in the tree — `MANIFEST.txt` and `VERSION`, both
-written by the script — so 8,986 + 206 = 9,192 while 8,986 + 208 does not. This paragraph is
+written by the script — so 8,987 + 210 = 9,197 while 8,987 + 212 does not. This paragraph is
 here because the round-5 edit "corrected" `Left out` to 8,963 by subtracting 197 from 9,160
 rather than by measuring, and was wrong: the arithmetic that looks obvious is off by exactly
 the number of generated files. Measure it (`git ls-files` against the built bundle); do not
@@ -212,7 +212,7 @@ derive it.
 | `frontend/` — `Dockerfile`, `package.json`, `package-lock.json`, `src/`, the build config | the dashboard. The image builds it (`frontend/Dockerfile`); with `--with-images` the **built** image ships instead and nothing is compiled on the target |
 | `models/` — 4 × `.onnx` plus each one's `.meta.json` / `.eval.json`, and `README.md` | **the sidecar JSON is not optional.** `app/vision/model_meta.py` reads `<weights>.meta.json` for the class map and `model_catalog.py` reads `<weights>.eval.json` for the measured accuracy. A bundle of bare `.onnx` files starts and then mislabels every box |
 | `ops/` — all of it | `deploy.sh`, `backup.sh`, `nginx.conf`, the ingest generator, the camera scripts, and every runbook. Every file in `ops/` is a deployment part |
-| `docs/` — all of it | 709 KiB across 16 files — **0.34% of the 204.2 MB default bundle**, the only denominator this table measures. Both figures are asserted by `test_the_doc_names_the_real_sizes_and_they_are_still_true`, against `git ls-files` and a real bundle, and so is the copy of them in that file's own docstring — they were repeated in two places and went stale in both. The KiB figure is now parked away from its rounding boundary rather than eight bytes under it: at 6 September it is 704.91 KiB, half a KiB of room either side, and an editor who adds a paragraph here should re-run the test rather than assume it survived. The eight-byte margin the 6 September review found under the 701 figure is why this row now states its own clearance: a number that flips on a one-word edit reads as a measurement and behaves as a coin toss, and the reviewer who has to decide whether a failure is real deserves to know which of the two it is. The figure is re-derived by the test on every run, so the sentence you are reading is checked rather than remembered; if it disagrees with `git ls-files` the suite says so and names both numbers. A `--with-images` bundle's size is not measured anywhere in this repository, so no percentage is given against one (re-measured 1 September; it said 388 KB / 0.2%, wrong by 70%, with no date and no test — and then said 662 KiB, which was this file's size at the PARENT commit, stale before it was even committed, exactly as the note above §1 warns). Shipped whole so that every relative link between the runbooks resolves; a subset saves nothing and produces a manual full of dead links |
+| `docs/` — all of it | 712 KiB across 16 files — **0.34% of the 204.2 MB default bundle**, the only denominator this table measures. Both figures are asserted by `test_the_doc_names_the_real_sizes_and_they_are_still_true`, against `git ls-files` and a real bundle, and so is the copy of them in that file's own docstring — they were repeated in two places and went stale in both. The number that decides this row is not either KiB boundary but the midpoint between them: at 7 September `docs/` is 711.75 KiB, 251 bytes past the 711/712 one, so it is 712, and an editor who adds a paragraph here should re-run the test rather than assume it survived. This sentence said 704.91 KiB while the figure at the START OF THIS SAME ROW said 709 — columns 24 and 497 of one line at `1830df8`, 473 characters apart, measured rather than guessed after two earlier versions of this note misdescribed the same thing: first as a row disagreeing with a header four lines above, then as two figures forty characters apart. Neither was true, and both were easier defects than the one actually here. The eight-byte margin the 6 September review found under the 701 figure is why this row now states its own clearance: a number that flips on a one-word edit reads as a measurement and behaves as a coin toss, and the reviewer who has to decide whether a failure is real deserves to know which of the two it is. The figure is re-derived by the test on every run, so the sentence you are reading is checked rather than remembered; if it disagrees with `git ls-files` the suite says so and names both numbers. A `--with-images` bundle's size is not measured anywhere in this repository, so no percentage is given against one (re-measured 1 September; it said 388 KB / 0.2%, wrong by 70%, with no date and no test — and then said 662 KiB, which was this file's size at the PARENT commit, stale before it was even committed, exactly as the note above §1 warns). Shipped whole so that every relative link between the runbooks resolves; a subset saves nothing and produces a manual full of dead links |
 | `README.md` | the entry point |
 | `VERSION`, `MANIFEST.txt` | what this is, and proof it arrived intact |
 
@@ -413,7 +413,7 @@ wrong both times
 so it is not a number worth remembering, and pinning it would only produce a third wrong
 one. What is worth remembering is the count.
 
-**One less than the file count.** The bundle holds 208 files; `MANIFEST.txt` lists 207 of
+**One less than the file count.** The bundle holds 212 files; `MANIFEST.txt` lists 211 of
 them, because it cannot contain its own digest. That is the one number in the bundle that is
 deliberately one less than the other, and it is spelled out here so nobody spends ten minutes
 looking for the missing file.

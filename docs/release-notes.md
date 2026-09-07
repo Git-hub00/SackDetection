@@ -5,7 +5,7 @@
 | Version | `1.10-pilot` (supersedes `1.9-pilot`) |
 | Date | 26 August 2026 |
 | Branch | `main`. Everything in this document is merged; the default-branch click that this row used to be waiting on was made on 20 August (SAC-27). **This row and the two above it were stale for three releases** — the header said `1.5-pilot` while the sections below it had reached `1.7-pilot`, and the branch row described a merge that had already happened. Corrected here rather than quietly, because the version number at the top of a change record is the first thing a G6 reviewer reads. |
-| Running at | `http://20.219.133.103/cameras` — Azure VM `SackDetection`, `Standard_D16as_v5` |
+| Running at | `http://20.219.133.103/cameras` — Azure VM `sackcount` in resource group `SACKCOUNT-RG`, `Standard_D16as_v5`. **The VM name here said `SackDetection` for three weeks**, which is the repository's name and not the VM's; `az vm show -n SackDetection` answers `ResourceNotFound`, and `ops/deploy-to-vm.sh` inherited the mistake from this row and from `ops/DEPLOY.md`, which recorded the group and not the name. |
 | Intended use | **Pilot installation in bring-up mode.** Not a replacement for manual tally counting. |
 | Gates | G0 and G3 approved. **G1 approved at 1.0 only — re-approval outstanding at 1.1, 1.2, 1.3, 1.4 and now 1.10, which changes FS-506's ranking (see the G1 impact record in `GATES.md`).** G5 conditional pass (`docs/security-verdict.md`) and still AWAITING HUMAN. G6 is this document and is also AWAITING HUMAN, so **G7 cannot be reached**. |
 
@@ -1147,6 +1147,30 @@ What was true, and still is: **the VM holds no git credential.** So the tree cou
 moved as a **patch in six 120 KB chunks** through `run-command` — 1,779,517 bytes over 151 files,
 sha256-verified on arrival before `git apply` was permitted to touch anything. Nothing worth stealing
 went into a script body; those are retained in Azure's logs.
+
+> **Third hand deploy, 7 September 2026 — and the two things it left behind.** `d11802c` was
+> deployed by the owner pasting four lines into the Azure Portal's Run command box, because
+> nothing in this repository auto-deploys (`.github/workflows/ci.yml` has no deploy job) and
+> the VM still held no git credential. Recorded because two later records cite it:
+>
+> * The paste carried a **PAT** in the fetch URL, so it is now in the VM's Azure command
+>   history permanently and **must be rotated**. This does not change the rule above, which
+>   is three weeks older and already said nothing worth stealing goes into a script body —
+>   the PAT is an instance of that rule being broken under time pressure, not its origin.
+>   `ops/vm-autodeploy-install.sh` is written so the same thing cannot happen again: it
+>   generates a key on the VM and prints only the public half.
+> * It ended with `git checkout FETCH_HEAD`, so the VM's checkout was left **detached**.
+>   `ops/deploy.sh` step 5/9 cannot fast-forward from a detached HEAD, so the next deploy
+>   would have died at preflight; `ops/vm-autodeploy.sh` refuses that state by name and
+>   `ops/vm-autodeploy-install.sh` puts the branch back.
+>
+> The first attempt rolled back cleanly at step 5/9 on `could not read Username for
+> 'https://github.com'`, which is the rollback machinery working. The second succeeded:
+> migrations `f1b3d76c8e59` → `a2c9e15b7d34` → `b3f1a7c2d9e4` → `c7d4e91a52b8` →
+> `f8c1a4b7e2d9`, nine containers up, pre-deploy dump at
+> `/data/backups/predeploy-db-20260907-073155.sql.gz`, and the frontend bundle changed
+> `index-_ljrKdRL.js` → `index-WLneX41Z.js`, which is how a real rebuild is told from a
+> restart.
 
 **Deployed:** VM commit `307d641`, the tree of `d2f799c` minus the `.onnx` binaries already present.
 Nine containers up, `/api/health` 200 through nginx with `db=true redis=true`, and `alembic current`

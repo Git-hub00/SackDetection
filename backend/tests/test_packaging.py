@@ -204,7 +204,7 @@ EXPECTED_DEAD_LINKS = {
 #:     shipped documents and neither was backticked — which is worth knowing about its reach
 #:     rather than treating a green run as proof no such instruction exists.
 #: And one is a dated historical record:
-#:   * `backend/app/vision/categories.py` — `docs/release-notes.md:1510` records what SAC-41
+#:   * `backend/app/vision/categories.py` — `docs/release-notes.md` records what SAC-41
 #:     built. The module was deliberately deleted when the four-category feature was
 #:     removed. Editing the entry to quieten this sweep would falsify the record, which is
 #:     the same call already made for the pilot VM's address further down this file.
@@ -223,9 +223,9 @@ CITED_LINES = (
     ("docs/github-completeness.md", 89, "ops/env.example"),
     ("docs/github-completeness.md", 90, "ops/make-ingest-config"),
     ("docs/github-completeness.md", 91, "ops/bin"),
-    ("docs/release-notes.md", 1510, "categories.py"),
+    ("docs/release-notes.md", 1534, "categories.py"),
     ("docs/release-notes.md", 8, "20.219.133.103"),
-    ("docs/release-notes.md", 1567, "20.219.133.103"),
+    ("docs/release-notes.md", 1591, "20.219.133.103"),
 )
 
 #: `docs/TROUBLESHOOTING.md` now does.
@@ -242,17 +242,21 @@ EXPECTED_UNRESOLVABLE = {
 #: quietly true. `docs/release-notes.md` holds TWO, not one — an earlier version of this
 #: comment said "the one" and was wrong about its own subject:
 #:
-#:   * `20.219.133.103`, the pilot Azure VM's public address, at :8 and :1567;
+#:   * `20.219.133.103`, the pilot Azure VM's public address, at :8 and :1591;
 #:   * `80:00:00:48:fe:80`, the six-octet slice of an InfiniBand link address, at :399.
 #:
 #: Both are in a dated historical record of what ran where and what was measured. Editing
 #: it would falsify the record, and that call belongs to whoever owns the release notes,
 #: not to the packaging step. Every *script* default and example was fixed instead.
 #:
-#: `GATES.md` carries the same address at :1423 for the same reason — it quotes a page an
+#: `GATES.md` carries the same address for the same reason — it quotes a page an
 #: acceptance run actually opened. It is on MUST_NOT_SHIP, so it never reaches a bundle and
 #: this rule never sees it; it is named here so nobody concludes from a green run that the
-#: repository is clean of the address. It is not. The bundle is.
+#: repository is clean of the address. It is not. The bundle is. No line number is given:
+#: this comment said ":1423" and the address is at :1450 — GATES.md gains sections on every
+#: gate round, nothing asserts that number, and a citation no test checks is the liability
+#: this file's own CITED_LINES exists to remove. The two release-notes citations above ARE
+#: pinned, which is why they are still right.
 #:
 #: If this entry is ever emptied, delete it; the assertion is on the exact set, so leaving
 #: a stale exemption behind fails too.
@@ -2008,12 +2012,12 @@ class TestTheDocumentAndTheScriptDoNotDrift:
     def test_every_relative_link_in_the_bundle_resolves_or_is_a_documented_casualty(
         self, bundle: Path
     ) -> None:
-        """`docs/` ships entire because of this: a subset saves 709 KiB and produces a manual
+        """`docs/` ships entire because of this: a subset saves 712 KiB and produces a manual
         full of dead links. The exact casualty set is in `docs/PACKAGING.md` §1 and is
         asserted here, so dropping a doc from the bundle fails a test instead of reaching a
         customer.
 
-        709 KiB is the 16 tracked files under `docs/`, and it is **0.34% of the 204.2 MB
+        712 KiB is the 16 tracked files under `docs/`, and it is **0.34% of the 204.2 MB
         default bundle** — the only denominator this tree actually measures.
 
         Round 9 (SAC-146): both figures in this paragraph are now ASSERTED, from this
