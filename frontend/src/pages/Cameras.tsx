@@ -8,12 +8,11 @@
 
 import { useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { api, type RelayTarget } from '../api/client'
+import { api } from '../api/client'
 import { CameraTile } from '../components/CameraTile'
 import {
   AddCameraDialog,
   type CameraDraft,
-  PublishTargetDialog,
 } from '../components/SetupDialogs'
 import { useToast } from '../components/Toast'
 import { Btn, Card, CardBody, EmptyBecause } from '../components/ui'
@@ -33,12 +32,6 @@ export function Cameras() {
   const [adding, setAdding] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  // SAC-82. The publish target of the camera just added, kept until the operator has read
-  // it. A toast would be the obvious place and the wrong one: this is the only copy of an
-  // address they have to configure a camera with, and it must not time out.
-  const [published, setPublished] = useState<{ name: string; target: RelayTarget } | null>(
-    null,
-  )
 
   const allAreas = areas.data ?? []
   const allCameras = cameras.data ?? []
@@ -52,21 +45,6 @@ export function Cameras() {
     // installation order. Read once, so both routes below decide it the same way.
     const first = camerasAt(allCameras, draft.area_id).length === 0
     try {
-      if (draft.transport === 'RELAY') {
-        // SAC-82. No address is sent: the operator has none that works from here, which is
-        // what choosing this option said. The server allocates an ingest path no other
-        // camera holds and answers with where to publish.
-        const { camera, relay } = await api.createRelayCamera({
-          name: draft.name.trim() || 'New camera',
-          area_id: draft.area_id,
-          is_primary: first,
-          counts_sacks: first,
-        })
-        setAdding(false)
-        setPublished({ name: camera.name, target: relay })
-        cameras.reload()
-        return
-      }
       const created = await api.createCamera({
         name: draft.name.trim() || 'New camera',
         area_id: draft.area_id,
@@ -128,14 +106,6 @@ export function Cameras() {
             />
           ))}
         </div>
-      )}
-
-      {published && (
-        <PublishTargetDialog
-          cameraName={published.name}
-          target={published.target}
-          onClose={() => setPublished(null)}
-        />
       )}
 
       {adding && (

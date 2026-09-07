@@ -301,6 +301,7 @@ DASHBOARD_TITLE_SITES = (
     ("frontend/index.html", "the page that actually emits it"),
     ("ops/deploy.sh", "the health gate that rolls back if it is missing"),
     ("ops/deploy-to-vm.sh", "the remote deploy's own verification of the same thing"),
+    (".github/workflows/deploy.yml", "the pipeline's own check, which fails the job"),
 )
 
 

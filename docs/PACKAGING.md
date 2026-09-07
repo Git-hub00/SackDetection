@@ -32,7 +32,7 @@ dist/sackcount-<version>.tar.gz    the same thing, as one file to move
 ### Measured, on this repository, at the tip of this branch
 
 Re-measured every round, and the checkout row does move: it was 9,122 files at `778e37e`,
-9,123 at `9307504`, and is 9,197 here. **The heading names the tree rather than a commit
+9,123 at `9307504`, and is 9,198 here. **The heading names the tree rather than a commit
 hash, because the hash was stale by construction:** every round labelled the table with the
 commit it was measured at, and the very act of editing this document moved the bundle figure
 off that commit. That row describes the tree the script is packaging,
@@ -47,7 +47,7 @@ which is whole MB on purpose: it moves with every commit and a tenth-of-a-MiB fi
 fails for a reason nobody can act on.
 
 `Left out` is measured as **tracked-minus-bundle**, and the test refuses to let that be
-"simplified" into a subtraction, because the subtraction is wrong: 9,197 − 212 = 8,985 and
+"simplified" into a subtraction, because the subtraction is wrong: 9,198 − 213 = 8,985 and
 the real answer is 8,987. The two missing files are the two the script GENERATES —
 `MANIFEST.txt` and `VERSION`, which are in the bundle and are not tracked.
 
@@ -61,11 +61,11 @@ the real answer is 8,987. The two missing files are the two the script GENERATES
 > document, and treat the test failure as the reminder rather than as a fault.
 
 The bundle row counts **everything in the bundle**, `MANIFEST.txt` included. The script's
-own run prints `MANIFEST.txt: 211 files, 204.2 MB` a line earlier, which is the same bundle
+own run prints `MANIFEST.txt: 212 files, 204.2 MB` a line earlier, which is the same bundle
 measured without the manifest — see §3.1 for why that count is always one short of the total.
 (The manifest is the only file the script leaves out of its own count. `VERSION` is generated
-too and IS counted, which is why the bundle holds 212 files but only 210 of them come from the
-checkout — 9,197 tracked less 8,987 left out, which is what makes `Left out` add up.)
+too and IS counted, which is why the bundle holds 213 files but only 211 of them come from the
+checkout — 9,198 tracked less 8,987 left out, which is what makes `Left out` add up.)
 
 **On the 3 September run the two figures differ in BOTH columns: 205 files / 204.0 MB from the
 script, 206 / 204.1 MB in the table.** The manifest's own ~19 KiB is what carries the
@@ -89,8 +89,8 @@ above, and `ops/package.sh` prints the exact bytes on every run.*
 
 | | files | size |
 |---|---:|---:|
-| The git checkout | 9,197 | ~554 MB |
-| **The bundle** | **212** | **204.2 MB** |
+| The git checkout | 9,198 | ~554 MB |
+| **The bundle** | **213** | **204.2 MB** |
 | — as `.tar.gz` | 1 | 169.5 MB |
 | Left out | 8,987 | 350.2 MB |
 | — of which `training/` | 8,826 | 346.1 MB |
@@ -193,9 +193,9 @@ printed beside a reader is not a number anybody compares. All four are re-measur
 1 September; only the bundle row will tell you if it drifts again — and SAC-133 showed that
 even that one only tells you when the suite it lives in actually runs.
 
-**The row that adds up is `Left out` + the bundle's CHECKOUT files, which is 210 and not 212.**
+**The row that adds up is `Left out` + the bundle's CHECKOUT files, which is 211 and not 213.**
 Two of the bundle's files exist nowhere in the tree — `MANIFEST.txt` and `VERSION`, both
-written by the script — so 8,987 + 210 = 9,197 while 8,987 + 212 does not. This paragraph is
+written by the script — so 8,987 + 211 = 9,198 while 8,987 + 213 does not. This paragraph is
 here because the round-5 edit "corrected" `Left out` to 8,963 by subtracting 197 from 9,160
 rather than by measuring, and was wrong: the arithmetic that looks obvious is off by exactly
 the number of generated files. Measure it (`git ls-files` against the built bundle); do not
@@ -413,7 +413,7 @@ wrong both times
 so it is not a number worth remembering, and pinning it would only produce a third wrong
 one. What is worth remembering is the count.
 
-**One less than the file count.** The bundle holds 212 files; `MANIFEST.txt` lists 211 of
+**One less than the file count.** The bundle holds 213 files; `MANIFEST.txt` lists 212 of
 them, because it cannot contain its own digest. That is the one number in the bundle that is
 deliberately one less than the other, and it is spelled out here so nobody spends ten minutes
 looking for the missing file.

@@ -228,8 +228,12 @@ Adding the GPU overlay on a host with no NVIDIA runtime fails the deploy.
 
 ### 3.2 Deploying automatically when `main` moves
 
-**Prefer §3.3.** This section is the fallback for when Actions itself is unavailable, as it
-was on 7 September; §3.3's pipeline is the route to set up first.
+**Read §3.3 first, and note which of the two you can actually use today.** §3.3's pipeline
+is the better mechanism and needs GitHub Actions to be running. Actions on this repository
+is **down as of 7 September** — every run since dies in about four seconds with 404 logs —
+so until it recovers this timer is the route that works, and §3.3 is the one to set up when
+it does. Both can be installed; the timer stands down on its own while §3.3's runner is
+present.
 
 `.github/workflows/ci.yml` does not deploy. Its five jobs are `backend`, `security`,
 `compose`, `ops-scripts` and `frontend`, and every lowercase `deploy` in it is either a
@@ -329,8 +333,11 @@ systemctl disable --now sackcount-autodeploy.timer   # stop it deploying while y
 
 ### 3.3 Deploying automatically on every push — the pipeline
 
-This is the route to prefer. `.github/workflows/deploy.yml` fires on every push to `main`
-and deploys the pushed commit to the VM, and **no credential is stored in GitHub for it.**
+`.github/workflows/deploy.yml` runs on every push to `main` and deploys that commit to the
+VM, and **no credential is stored in GitHub for it.** One caveat on "every": with
+`concurrency` serialising deploys, a run queued behind one in flight is superseded when a
+newer push arrives — so the tip always lands and intermediate commits may be skipped, which
+is the right behaviour and not what "every push deploys" would suggest.
 
 ```bash
 # on the VM, once — the token comes from the GitHub page named below
@@ -389,9 +396,18 @@ cd /opt/actions-runner && ./svc.sh status    # is it up
 cd /opt/actions-runner && ./svc.sh stop      # stop deploying while you work on the host
 ```
 
-§3.2's timer is the fallback for when Actions itself is down — as it was on 7 September.
-The two are safe together: the timer only acts when `main` has moved and the tree is clean,
-which a completed pipeline deploy has already made false.
+§3.2's timer is the fallback for when Actions itself is down, **which it is as of
+7 September** — so on this host, today, §3.2 is what deploys and this section is what to
+set up when Actions recovers.
+
+The two are safe together, but not for the reason an earlier version of this line gave. It
+said the timer "only acts when `main` has moved and the tree is clean, which a completed
+pipeline deploy has already made false". Wrong in mechanism and in outcome: a pipeline
+deploy leaves the checkout **detached**, and the timer's first check refuses a detached
+HEAD — so it refused on every firing, exit 10, systemd permanently red, telling the
+operator to undo the pipeline's own state. What actually makes them safe is that
+`ops/vm-autodeploy.sh` now **stands down** while a runner service is installed, and says
+so. To hand deploys back to the timer, stop the runner.
 
 ---
 

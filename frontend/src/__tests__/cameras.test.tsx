@@ -229,106 +229,19 @@ describe('the cameras screen', () => {
     },
   }
 
-  it('offers sending the video to the server as a choice on the form', async () => {
-    api = fakeApi({
-      '/api/areas': [area()],
-      '/api/cameras': [camera()],
-      '/api/sessions': sessionsRoute([]),
-    })
-    mount(<Cameras />)
-    await userEvent.click(await screen.findByRole('button', { name: '+ Add a camera' }))
-    const choice = await screen.findByLabelText('How the video gets here')
-    // In the operator's words: nothing here names a protocol, a container or a port.
-    const options = [...choice.querySelectorAll('option')].map((o) => o.textContent ?? '')
-    expect(options.some((text) => /cannot be reached from the internet/i.test(text))).toBe(true)
-    // And pulling stays the default, because that is what every existing camera is.
-    expect(choice).toHaveValue('PULL')
-    expect(screen.getByLabelText('Camera address')).toBeInTheDocument()
+  it('offers no transport choice, because the server always opens the camera', async () => {
+    // The 'How the video gets here' selector, the relay branch and PublishTargetDialog were
+    // removed on the owner's instruction: they came from SAC-82 and not from a request.
+    // Pinned rather than merely deleted, because four tests used to drive that control and
+    // a fifth silently passing on its absence would say nothing.
+    renderCameras()
+    await userEvent.click(await screen.findByRole('button', { name: 'Add camera' }))
+    expect(screen.queryByLabelText('How the video gets here')).toBeNull()
+    // The address field is what replaces it: one route, always asked for.
+    expect(await screen.findByLabelText('Camera address')).toBeInTheDocument()
   })
 
-  it('sends no address at all when the camera is the one publishing', async () => {
-    api = fakeApi({
-      '/api/areas': [area(), area({ id: 2, name: 'Rear yard' })],
-      '/api/cameras': [camera()],
-      '/api/sessions': sessionsRoute([]),
-      'POST /api/cameras/relay': relayed,
-    })
-    mount(<Cameras />)
-    await userEvent.click(await screen.findByRole('button', { name: '+ Add a camera' }))
-    await userEvent.selectOptions(screen.getByLabelText('Which loading point'), '2')
-    await userEvent.selectOptions(screen.getByLabelText('How the video gets here'), 'RELAY')
-    // There is nothing to type, and the form must not ask for it: an address that works
-    // from here is exactly what this operator does not have.
-    expect(screen.queryByLabelText('Camera address')).not.toBeInTheDocument()
-    await userEvent.click(screen.getByRole('button', { name: 'Add camera' }))
-    await waitFor(() =>
-      expect(api.bodyOf('POST /api/cameras/relay')).toMatchObject({ area_id: 2, counts_sacks: true }),
-    )
-    // The pull endpoint was not called: a relayed camera must not be probed, because
-    // nothing has published to it yet by definition.
-    expect(api.calls.some((call) => call.path === '/api/cameras' && call.method === 'POST')).toBe(
-      false,
-    )
-    expect(api.bodyOf('POST /api/cameras/relay')).not.toHaveProperty('stream_url')
-  })
 
-  it('shows where to publish, and names the setting the password is read from', async () => {
-    api = fakeApi({
-      '/api/areas': [area()],
-      '/api/cameras': [camera()],
-      '/api/sessions': sessionsRoute([]),
-      'POST /api/cameras/relay': relayed,
-    })
-    mount(<Cameras />)
-    await userEvent.click(await screen.findByRole('button', { name: '+ Add a camera' }))
-    await userEvent.selectOptions(screen.getByLabelText('How the video gets here'), 'RELAY')
-    await userEvent.click(screen.getByRole('button', { name: 'Add camera' }))
-    // The generated address, in a field the operator can copy out of.
-    expect(await screen.findByLabelText('Publish this camera to')).toHaveValue(
-      'rtmp://sackcount.example:1935/phone/live',
-    )
-    // The NAME of the setting, never the secret itself: this screen has no login in front
-    // of it, so a password on it is a password in every screenshot of it.
-    expect(screen.getByText(/MTX_PUBLISH_PASS/)).toBeInTheDocument()
-    // And nothing in THIS DIALOG makes the operator learn the internals — `mediamtx` is how
-    // it is built. Scoped to the dialog and not to `document.body`, which is what it used to
-    // be: `CameraDetail` renders `camera.stream_url` in its Address row, so a relayed
-    // camera's own page does show `rtsp://mediamtx:8554/…` and always has. The body-wide
-    // version passed only because this fake camera list has no relayed row in it — an
-    // assertion broader than the product's guarantee, which review caught before a truthful
-    // list turned it red for the wrong reason.
-    const dialog = screen.getByRole('dialog', { name: "Send Mill gate's video here" })
-    expect(dialog.textContent).not.toMatch(/mediamtx/i)
-  })
-
-  it('says what has to be run first when the path is not configured yet', async () => {
-    api = fakeApi({
-      '/api/areas': [area()],
-      '/api/cameras': [camera()],
-      '/api/sessions': sessionsRoute([]),
-      'POST /api/cameras/relay': {
-        ...relayed,
-        relay: {
-          ...relayed.relay,
-          path: 'cam2/live',
-          publish_url: 'rtmp://sackcount.example:1935/cam2/live',
-          config_command: 'add cam2/live to MTX_INGEST_PATHS in .env, then run ./ops/make-ingest-config.sh',
-          ready: false,
-        },
-      },
-    })
-    mount(<Cameras />)
-    await userEvent.click(await screen.findByRole('button', { name: '+ Add a camera' }))
-    await userEvent.selectOptions(screen.getByLabelText('How the video gets here'), 'RELAY')
-    await userEvent.click(screen.getByRole('button', { name: 'Add camera' }))
-    // A path the ingest server has not been told about is refused as unconfigured and the
-    // only symptom is at the camera end, so this sentence is the whole difference between a
-    // setup that works and one that fails with nothing explaining it.
-    expect(await screen.findByText(/MTX_INGEST_PATHS/)).toBeInTheDocument()
-  })
-
-  /** Both cases assert the row that was WRITTEN, because that stored flag is what makes a
-   *  camera part of the cross-check — and the screen it lands on renders from the response. */
   it('makes the first camera at a loading point count the sacks there', async () => {
     api = fakeApi({
       '/api/areas': [area(), area({ id: 2, name: 'Rear yard' })],

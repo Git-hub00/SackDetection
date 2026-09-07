@@ -143,6 +143,22 @@ flock -n 9 || exit 0
 
 cd "$APP_DIR"
 
+# STAND DOWN while §3.3's pipeline owns deploys. Not politeness — necessity. A pipeline
+# deploy leaves the checkout DETACHED at the deployed commit, and the first check below
+# refuses a detached HEAD. So without this the timer refused on every single firing after
+# the first pipeline deploy, exit 10, with a systemd unit permanently in failure and a
+# message telling the operator to undo the pipeline's own state. Reproduced in review; the
+# claim that the two were "safe together" was wrong in both mechanism and outcome.
+#
+# The handover is the runner service's existence, because that is what makes the pipeline
+# real: to fall back to this timer when Actions is down, stop the runner
+# (`cd /opt/actions-runner && ./svc.sh stop`) and this starts acting on the next firing.
+if [ -n "$(ls /etc/systemd/system/actions.runner.*.service 2>/dev/null)" ]; then
+    printf '%s  standing down: the GitHub Actions runner is installed, so .github/workflows/deploy.yml owns deploys (ops/DEPLOY.md §3.3). Stop the runner to hand back to this timer.\n' "$(date -Is)" >&2
+    clear_refusal
+    exit 0
+fi
+
 # Detached HEAD has no @{upstream}, so deploy.sh step 5/9 cannot fast-forward and dies
 # at preflight. The VM was left detached by the 7 September hand deploy's
 # `git checkout FETCH_HEAD` (recorded in docs/release-notes.md's third-hand-deploy note),

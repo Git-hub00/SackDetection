@@ -1626,7 +1626,15 @@ class TestTheCardAndTheTracerDoNotSayTheSameWords:
         # All three are `TRANSPORT_WORDS`/the RELAY note in `SetupDialogs.tsx`, which the
         # camera page renders through its own add-camera dialog. This gate is about the two
         # surfaces not saying the SAME words, and it goes on doing that at the higher number.
-        assert len(cards) == 17, f"{len(cards)} prose runs, expected 17 — did one move or arrive?"
+        #
+        # **2026-09-07: 17 -> 14.** The same three runs, gone again, and it is the same three
+        # — measured, not assumed: `SetupDialogs.tsx` is back to 1 and every other file is
+        # unchanged, so nothing moved and nothing else was dropped. The owner removed the
+        # transport selector on the grounds that SAC-82 put it there and no request did. The
+        # dialog offers one route again, so those two options and the sentence explaining the
+        # one with no address field have nothing left to describe. Exactly the arrival above,
+        # reversed, which is why this note sits under it rather than replacing it.
+        assert len(cards) == 14, f"{len(cards)} prose runs, expected 14 — did one move or arrive?"
         assert len(tracer) == 16, (
             f"{len(tracer)} tracer sentences, expected 16. A new one is fine; update this number "
             "so the change is deliberate"

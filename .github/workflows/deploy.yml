@@ -42,32 +42,31 @@ jobs:
       - name: Check out the pushed commit
         uses: actions/checkout@v4
         with:
-          # Full history: ops/deploy.sh records the previous commit for its rollback, and
-          # a shallow clone gives it nothing to record.
+          # Not for the rollback — see ops/ci-checkout.sh on why deploy.sh --no-git cannot
+          # record a predecessor, and the first version of this comment claimed it could.
+          # Full history so a person debugging on the host has one, and so `git log` in the
+          # deployed checkout means something after the fetch below.
           fetch-depth: 0
 
       - name: Move the pushed commit into the deployed checkout
-        # A LOCAL fetch from the runner's workspace — no network, no credential, and the
-        # canonical checkout keeps its history so `--ref <sha>` rollback still works.
-        # Not rsync: that would leave the deployed tree with no idea what commit it is.
-        run: |
-          set -Eeuo pipefail
-          test -d "$APP_DIR/.git" || { echo "::error::$APP_DIR is not a git checkout"; exit 1; }
-          if [ -n "$(sudo git -C "$APP_DIR" status --porcelain)" ]; then
-            echo "::error::$APP_DIR has uncommitted changes. Somebody is working on the host;"
-            echo "::error::refusing to overwrite them. Sort the tree out and re-run this job."
-            exit 1
-          fi
-          sudo git -C "$APP_DIR" fetch --no-tags "$GITHUB_WORKSPACE" "$GITHUB_SHA"
-          sudo git -C "$APP_DIR" checkout --quiet --detach "$GITHUB_SHA"
-          echo "deployed checkout now at $(sudo git -C "$APP_DIR" rev-parse --short HEAD)"
-        env:
-          APP_DIR: /opt/sackcount/SackDetection
+        # ONE root-owned script, which validates both arguments and prints the commit to
+        # roll back to. Not `sudo git` — the sudoers rule that allowed that was a full root
+        # shell, because sudo's trailing `*` spans spaces and git runs commands from its own
+        # options. ops/ci-checkout.sh's header has the demonstration.
+        run: sudo /opt/sackcount/SackDetection/ops/ci-checkout.sh "$GITHUB_WORKSPACE" "$GITHUB_SHA"
 
       - name: Deploy
         # --no-git because the step above already moved the tree; deploy.sh's own step 5/9
         # would try to fast-forward from origin, which is the fetch the VM cannot do.
         # Exit codes are ops/deploy.sh's own and are documented in its header.
+        #
+        # What --no-git costs, stated because the first version of this file claimed the
+        # opposite: deploy.sh takes PREV_SHA from HEAD, which by now IS the commit being
+        # deployed, so it restores the :previous image tags on failure but does NOT move the
+        # tree back. The commit to return to is in the previous step's log and in
+        # .ci-previous-commit on the host. Going back to it needs `git fetch origin`, which
+        # this VM cannot do — so a rollback of the CODE is a re-run of this workflow on the
+        # earlier commit, not a command on the host.
         run: sudo /opt/sackcount/SackDetection/ops/deploy.sh --no-git
 
       - name: Prove the app answers, not just nginx
