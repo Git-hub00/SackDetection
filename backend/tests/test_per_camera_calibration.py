@@ -2173,3 +2173,60 @@ class TestTheStoredWholeFrameBedIsNoLongerSilent:
         )
         assert report.bed_covers_watched == pytest.approx(0.2593, abs=5e-4)
         assert report.note() is None
+
+
+class TestTheScreenDoesNotAdvertiseAShapeItCannotTrace:
+    """SAC-147. `BedTracer.tsx` opened with *"Trace the truck bed on the camera's own
+    picture"* and carried a section describing the operator tracing a watched part and a bed,
+    while the component hard-coded `bed: []` and rendered four counting-line controls and
+    nothing else. Twenty-five review rounds on this repo each found a false sentence; this one
+    was the module summary, which is the first thing anyone reads.
+
+    Pinned the way `TestTheScreenAndTheServerAgreeOnTheThreshold` pins the threshold: read out
+    of the real file. Nothing else can hold it — the frontend suite needs `frontend/node_modules`,
+    which a sparse worktree does not have, so no vitest test could be proven load-bearing here.
+
+    The pin is a COUPLING, not a word ban: the summary may not promise bed tracing *while*
+    the component is still building its tracing with an empty bed. Give this screen a bed
+    control again and the first assertion stops holding, which is the point.
+    """
+
+    SOURCE = (
+        Path(__file__).resolve().parents[2] / "frontend" / "src" / "components" / "BedTracer.tsx"
+    )
+
+    #: The one place `BedTracer` builds what it saves. Matched as a pattern rather than as a
+    #: literal, the way `test_troubleshooting_guide` matches the same statement, so rewrapping
+    #: the line does not fail a test about the prose above it.
+    BUILDS = re.compile(r"const\s+traced\s*:\s*Traced\s*=\s*\{([^}]*)\}")
+
+    def test_the_summary_line_does_not_promise_a_bed_the_component_never_traces(self) -> None:
+        source = self.SOURCE.read_text(encoding="utf-8")
+        built = self.BUILDS.findall(source)
+        assert len(built) == 1, f"{len(built)} tracings are built here, not one"
+        assert re.search(r"\bbed:\s*\[\s*\]", built[0]), built[0]
+        summary = source.splitlines()[1]
+        assert summary.startswith(" * "), summary
+        assert "truck bed" not in summary, (
+            f"the module summary promises a bed while the component saves `bed: []`: {summary}"
+        )
+
+    def test_the_retired_claims_are_quoted_rather_than_deleted(self) -> None:
+        """This repo retires claims; it does not remove them. Both quotes SAC-147 retired have
+        to stay findable, with the marker, or the next reader cannot tell what changed."""
+        source = self.SOURCE.read_text(encoding="utf-8")
+        for quoted in (
+            '~~"Trace the truck bed on the camera\'s own picture"~~',
+            '~~"Two shapes, and they are not interchangeable.',
+        ):
+            assert quoted in source, quoted
+        assert source.count("RETIRED 2026-09-06 (SAC-147)") == 3, source.count(
+            "RETIRED 2026-09-06 (SAC-147)"
+        )
+
+    def test_the_dead_drawing_type_stays_removed(self) -> None:
+        """`Drawing` had a declaration and no other mention anywhere under `frontend/src/`.
+        The quote of it inside the removal note is indented and backticked, so only a real
+        declaration at the start of a line matches."""
+        source = self.SOURCE.read_text(encoding="utf-8")
+        assert re.search(r"^export type Drawing\b", source, re.MULTILINE) is None

@@ -1,5 +1,17 @@
 /**
- * Trace the truck bed on the camera's own picture.
+ * Draw the counting line on the camera's own picture.
+ *
+ * ~~"Trace the truck bed on the camera's own picture"~~ — **RETIRED 2026-09-06 (SAC-147).**
+ * That was this file's one-line summary, and it named a screen this component has not
+ * rendered since SAC-125 (`d69feb5`) put the counting line where bed tracing used to be.
+ * Measured in the component body below: `traced` is built in exactly one place, as
+ * `{ watched: WHOLE_FRAME, bed: [], band: DEFAULT_BAND, line }`, and `line` is the only one
+ * of the four an operator's clicks can reach — `addPoint` appends to `pts`, the line's two
+ * ends, and to nothing else. The four buttons are *Draw the counting line* / *Redraw the
+ * counting line*, *Flip the in/out direction*, *Undo the last point* and *Save the counting
+ * line*; there is no watched-part control and no bed control here. The file keeps its name,
+ * and the bed geometry below keeps its reason to exist, because stored calibrations and the
+ * wire format still carry both zones — see **Two shapes** below.
  *
  * **This screen did not exist, and its absence is why a camera in the field has a truck bed
  * that is the whole picture.** `ops/first-camera.md` §5 said so in writing — *"the dashboard
@@ -8,9 +20,14 @@
  * behind it: somebody stored the whole picture as the bed to get past the form, and a
  * whole-frame bed silences every explanation the product has for a count of zero (SAC-80).
  *
- * So the point of this component is not convenience. A bed traced by eye on the real picture
- * is the only kind an operator can get right, and what the count is TAKEN AGAINST depends
- * entirely on it.
+ * ~~"So the point of this component is not convenience. A bed traced by eye on the real
+ * picture is the only kind an operator can get right, and what the count is TAKEN AGAINST
+ * depends entirely on it."~~ — **RETIRED 2026-09-06 (SAC-147).** True of the screen SAC-80
+ * built, and of no screen since SAC-125: this component traces nothing by eye except the
+ * counting line, and what the count is taken against on a camera it has calibrated is that
+ * line — three stored points switch the camera to counting crossings, and `bed: []` goes
+ * out with every save. The paragraph above is left standing as history, because the bed
+ * that is the whole picture is still in the field.
  *
  * **What it does not mean.** "No bed traced" does NOT mean the camera counts nothing — not
  * any more. Before the provisional counting region existed it did: the shipped detector found
@@ -68,18 +85,43 @@
  * state again — a region derived from a truck it has to find first, so on truckless footage it
  * counts nothing after all. No sentence here may promise a total OR promise a zero.
  *
- * **Two shapes, and they are not interchangeable.**
+ * **Two shapes in the wire format, and this screen traces neither.**
  *
- * * **The watched part** (`loading_zone`) — everything the camera should pay attention to.
- *   Detections outside it are thrown away before anything else happens.
- * * **The truck bed** (`fixed_bed_zone`) — where a sack has to end up to be counted. Traced
- *   INSIDE the watched part, and generously: the runbook asks for a boundary drawn wider
- *   than feels necessary, because a sack clipped by a tight bed is a sack not counted.
+ * ~~"Two shapes, and they are not interchangeable. ... **The truck bed** (`fixed_bed_zone`)
+ * — where a sack has to end up to be counted. Traced INSIDE the watched part, and
+ * generously: the runbook asks for a boundary drawn wider than feels necessary ... Neither is
+ * a measured bed, which is the whole reason tracing one matters."~~
+ * — **RETIRED 2026-09-06 (SAC-147).** As a description of what an operator does on this
+ * screen it is false, and has been so since SAC-125: "traced INSIDE the watched part" names
+ * no click this component accepts, and "the whole reason tracing one matters" names no
+ * control it renders. The runbook it appealed to says as much itself — `ops/first-camera.md`
+ * §5 records that the bed-tracing screen it describes is the one SAC-125 replaced.
  *
- * The bed is optional, and the two things that happen without it are both worse than having
- * one: the region is derived from a detected vehicle, and the shipped detector has no vehicle
- * class — so in practice it falls back to the provisional region above. Neither is a measured
- * bed, which is the whole reason tracing one matters.
+ * What is still true is the wire format, and what this screen puts into it:
+ *
+ * * **The watched part** (`loading_zone`) — everything the camera should pay attention to;
+ *   detections outside it are thrown away before anything else happens. This screen sends
+ *   `WHOLE_FRAME` for it on every save, never a box anybody drew.
+ * * **The truck bed** (`fixed_bed_zone`) — where a sack has to end up to be counted. This
+ *   screen sends `bed: []`, which `CameraDetail.tsx` writes out as `fixed_bed_zone: null`
+ *   (`traced.bed.length >= MIN_POINTS ? traced.bed : null`), so saving a counting line CLEARS
+ *   a stored bed rather than narrowing it.
+ *
+ * The bed is still optional to the PIPELINE and still worth having there: without one the
+ * region is derived from a detected vehicle, the shipped detector has no vehicle class, and
+ * so in practice it falls back to the provisional whole-picture region above, which nobody
+ * measured. That is a reason a bed matters to counting. It is not something this screen can
+ * give you.
+ *
+ * So the bed geometry below is neither dead nor reached from here. Measured by grep over
+ * `frontend/src/`: the only two files importing from this module are `CameraDetail.tsx`,
+ * which takes `BedTracer`, `MIN_POINTS`, `LINE_POINTS`, `tracingFromCalibration` and `Traced`
+ * — nothing else — and `bed-tracer.test.tsx`, which takes the rest. `tracingProblem` is
+ * called in production only by this component, with `bed: []` and `watched: WHOLE_FRAME`, so
+ * every bed and watched-part branch of it falls through exactly as the enumeration above
+ * says; `bedCoverage` is reached only through `tracingProblem` and `tracingState`, and
+ * `tracingState` has no caller outside `bed-tracer.test.tsx` (`docs/TROUBLESHOOTING.md` §7
+ * says the same).
  *
  * **Normalised 0-1, never pixels.** The wire format is fractions of the frame, so a bed
  * traced once survives the camera changing resolution. Pixel coordinates through this
@@ -95,9 +137,14 @@ import { Btn } from './ui'
 /** A point in the frame, as fractions. `[0,0]` top-left, `[1,1]` bottom-right. */
 export type Point = [number, number]
 
-/** Which shape a click adds to. Null means the operator is looking, not drawing — the
- *  default, because a screen that starts armed puts a stray point on the first click. */
-export type Drawing = 'watched' | 'bed' | 'line' | null
+/* ~~`export type Drawing = 'watched' | 'bed' | 'line' | null` — "Which shape a click adds
+   to. Null means the operator is looking, not drawing."~~ — **REMOVED 2026-09-06 (SAC-147).**
+   `grep -rn "Drawing\b" frontend/src/` returned that one declaration line and nothing else:
+   no import, no annotation, no test, in production or in tests. (The same grep now returns
+   this note, which is the only thing left carrying the word.) It typed a three-shape drawing
+   mode this screen stopped having when SAC-125 replaced bed tracing with the counting line,
+   and two of its three members named shapes that cannot be drawn here at all any more. What
+   is left of the state it described is the boolean `armed` in the component body. */
 
 export interface Traced {
   watched: Point[]

@@ -2590,3 +2590,140 @@ class TestTheBedPillTheGuideOnceDescribed:
             "the camera page no longer sends an explicit null for a bed it was not given, so "
             '"the page sends fixed_bed_zone: null with every save" is false'
         )
+
+
+def _without_comments(source: str) -> str:
+    """`source` with its comments removed, so a claim about CODE is read from code.
+
+    `CameraTile.tsx` names `CameraBanners` and `camera.banners` five times in its own
+    docstring, to record that it stopped rendering them on 2026-08-31. A plain substring
+    check over the file therefore cannot tell "this tile mounts the component" from "this
+    tile explains that it does not", and would fail on the file as it stands.
+    """
+    return re.sub(r"(?<!:)//[^\n]*", "", re.sub(r"/\*.*?\*/", "", source, flags=re.DOTALL))
+
+
+class TestTheOneScreenThatRendersTheHealthBanners:
+    """`09dd9af` (SAC-145) corrected fifteen places that said a camera TILE renders them.
+
+    Fifteen prose corrections guarded nothing: no test asserted where the component is
+    mounted, so adding a second render site, or removing the only one, broke nothing. That
+    is how the fifteen accumulated, and it is what these three tests close.
+
+    Held against the SOURCE, in the direction that catches drift: the render sites are found
+    by searching for `<CameraBanners` under `frontend/src/`, never by matching a sentence
+    that talks about one. The guide's own citations are then checked against what that search
+    measured, because a citation is a claim with a line number in it and line numbers move —
+    `09dd9af` had to move `CameraBanners.tsx:49` to `:52` for exactly that reason, after a
+    docstring edit that added no executable line.
+
+    The natural home for this is a vitest file next to the component; `frontend/node_modules`
+    is absent from these worktrees, so SAC-145 could not prove such a test load-bearing and
+    correctly did not add it unproven. SAC-148 puts it here instead, in the module that
+    already reads frontend sources as text and runs in CI without node.
+    """
+
+    #: What a render site looks like. The opening tag, not the identifier: an import, a type
+    #: annotation and a sentence about the component all mention the name without mounting it.
+    RENDER = "<CameraBanners"
+
+    #: The one screen, relative to `frontend/src/`. Named here so a failure says which file
+    #: the guide, `CameraTile.tsx`'s docstring and `docs/failure-messages.md` §1.2 are about.
+    SITE = "pages/CameraDetail.tsx"
+
+    def _render_sites(self) -> list[tuple[str, int]]:
+        """Every `frontend/src/` line that mounts the component, `__tests__/` excluded.
+
+        A component rendered only from a test file reaches no operator, which is the state
+        SAC-145's own commit message describes as the one before `68058ac`.
+        """
+        return [
+            (path.relative_to(FRONTEND).as_posix(), number)
+            for pattern in ("**/*.ts", "**/*.tsx")
+            for path in sorted(FRONTEND.glob(pattern))
+            if "__tests__" not in path.parts
+            for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1)
+            if self.RENDER in line
+        ]
+
+    def test_exactly_one_screen_mounts_the_component(self) -> None:
+        assert [path for path, _ in self._render_sites()] == [self.SITE], (
+            f"{self._render_sites()} mount {self.RENDER}>; the camera's own page "
+            f"({self.SITE}) is the only screen that may, and fifteen places in docs/, "
+            "frontend/src/ and ops/ say so — TROUBLESHOOTING §1.1b, §1.2, §1.3 and §3.4(a), "
+            "failure-messages.md §1.2a-e, ux-design.md, CameraTile.tsx's docstring and "
+            "CameraBanners.tsx's. Every one of them is now false: correct them in this commit "
+            "or take the new render site out"
+        )
+
+    def test_the_camera_tile_neither_imports_it_nor_reads_the_banners(self) -> None:
+        """The half that is about the screen the fifteen wrong sentences named.
+
+        Two claims, because a tile could regain the sentences either way round: by mounting
+        the component again, as it did from `68058ac` (2026-08-22) to `2dfea65` (2026-08-31),
+        or by printing `camera.banners` itself without it.
+        """
+        code = _without_comments((FRONTEND / "components" / "CameraTile.tsx").read_text("utf-8"))
+        assert "CameraBanners" not in code, (
+            "CameraTile.tsx imports or mounts CameraBanners again. It last did at 2dfea65 "
+            "(2026-08-31), when the owner asked the health sentences off the grid; §1.2 of "
+            "TROUBLESHOOTING and of failure-messages.md, and both retirements in this tile's "
+            "own docstring, say a tile carries no health sentence at all"
+        )
+        assert "banners" not in code, (
+            "CameraTile.tsx reads camera.banners directly, so the grid prints health "
+            "sentences again without going through CameraBanners — the same claims are false, "
+            "and the two surfaces can now word one camera's fault differently"
+        )
+
+    #: A citation of the render site: `pages/CameraDetail.tsx:356` or the bare `:356` §1.3
+    #: uses after naming the file. The lookbehind drops a number bound to a DIFFERENT file
+    #: (`CameraBanners.tsx:52`, `health.py:57-72`); the lookahead drops line ranges
+    #: (`:346-357`), which cite a strip of markup rather than the render itself.
+    CITE = re.compile(r"(?<![\w.])(?:CameraDetail\.tsx)?:(\d+)(?![\d-])")
+
+    def test_the_guide_cites_the_render_site_by_the_line_it_is_actually_on(
+        self, guide: str, guide_flat: str
+    ) -> None:
+        """§1.1b, §1.3 and §3.4(a) give the operator a file and a line. Both re-derived here.
+
+        Not trusted from the document: `09dd9af` shipped `CameraBanners.tsx:49` as "verified
+        correct and left alone" in a change that had itself moved the render to `:52`.
+        """
+        sites = self._render_sites()
+        assert len(sites) == 1, f"{sites}: pinned by test_exactly_one_screen_mounts_the_component"
+        path, number = sites[0]
+        assert f"{path}:{number}" in guide_flat, (
+            f"the guide cites no {path}:{number}, and {self.RENDER}> is on line {number} of "
+            "it. §1.1b sends the operator to the file and line that renders every sentence "
+            "about a camera's health; a wrong line is a wrong sentence"
+        )
+        misplaced = {
+            lineno: cited
+            for lineno, line in enumerate(guide.splitlines(), 1)
+            if "CameraBanners" in line
+            for cited in self.CITE.findall(line)
+            if int(cited) != number
+        }
+        assert not misplaced, (
+            f"{misplaced} (guide line: cited line) name the component and a line of "
+            f"{path} that is not {number}, where it is mounted"
+        )
+
+    def test_the_guide_cites_the_component_line_that_prints_each_sentence(self, guide: str) -> None:
+        """§3.4(a) cites the render inside the component, which is a second moving line.
+
+        This is the one `09dd9af` got wrong twice — 49 was right until that commit's own
+        docstring edit pushed the body down three lines, and nothing failed.
+        """
+        source = (FRONTEND / "components" / "CameraBanners.tsx").read_text(encoding="utf-8")
+        printed = [n for n, line in enumerate(source.splitlines(), 1) if ".map(" in line]
+        assert len(printed) == 1, (
+            f"{printed}: CameraBanners.tsx maps more than one list, so the line the guide "
+            "should cite as the one that prints each sentence is no longer unambiguous"
+        )
+        cited = {int(n) for n in re.findall(r"CameraBanners\.tsx:(\d+)(?![\d-])", guide)}
+        assert cited == {printed[0]}, (
+            f"§3.4(a) cites CameraBanners.tsx{sorted(cited)} for the line that renders the "
+            f"low-rate sentence; it is on line {printed[0]}"
+        )
