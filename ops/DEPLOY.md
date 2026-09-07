@@ -345,8 +345,9 @@ sudo REG_TOKEN=<token> /opt/sackcount/SackDetection/ops/runner-install.sh
 ```
 
 Get the token at **Settings → Actions → Runners → New self-hosted runner**. It is
-single-use, expires in an hour, and can only register a runner — the script stores it
-nowhere. That is the only step, and there is not a second one.
+expires in an hour and can only register a runner — the script stores it nowhere. (Earlier
+text here called it single-use as well; GitHub documents the expiry and not that, so the
+claim is dropped rather than repeated.) That is the only step, and there is not a second one.
 
 **Why a self-hosted runner rather than a hosted one reaching in.** A hosted runner needs a
 credential that reaches production — an Azure service principal or an SSH key — held in

@@ -134,7 +134,7 @@ else
         --labels "$LABELS" \
         --work _work \
         --unattended --replace \
-        || die "registration failed. The token is single-use and expires in an hour — get a
+        || die "registration failed. The token expires in an hour — get a
              fresh one from ${REPO_URL}/settings/actions/runners/new and re-run."
     echo "   registered as sackcount-vm with labels: ${LABELS}"
 fi
