@@ -2,7 +2,7 @@
 <#
 ops/package.ps1 — build the offline deployment bundle. Windows twin of ops/package.sh.
 
-    .\ops\package.ps1                 # the common case: source bundle, ~215 MB
+    .\ops\package.ps1                 # the common case: the source bundle
     .\ops\package.ps1 -WithImages     # air-gapped target: adds `docker save`, ~+1 GB
 
 The runbook is docs/PACKAGING.md. This header is the summary, not the instructions.

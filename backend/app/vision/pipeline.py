@@ -1400,6 +1400,34 @@ class CameraPipeline:
         thing standing between a guessed count and a screen presenting it as a measured
         one.
 
+        **This is the REGION-SELECTION switch, not a note flag**, and SAC-157 round 2 learned
+        that the hard way. `_derive_zones` reads it below to decide whether to build the
+        whole-frame provisional zone, so a version of this property that excluded
+        line-counted cameras — written to stop a note firing — gave every line camera with
+        no bed NO COUNTING REGION AT ALL, which is every camera calibrated through the UI.
+        Measured consequences, before review caught it: `frames_with_region` fell to 0, so
+        the note got WORSE (`TRUCK_BED_GUESSED`, filtered off the load page, became
+        `NO_TRUCK_BED`, which is rendered under the figure); FS-404 adoption died, because
+        `_maybe_adopt_preexisting` intersects with these zones, so a sack already on the
+        truck at session open was counted as a REMOVE and **the net went negative**; and
+        `sessions.preexisting_sacks` stopped being set — and that is worse than it sounds,
+        which the first version of this paragraph got backwards. The column is
+        `Boolean, nullable=False, default=False` (`app/models/tables.py:178-180`) and its
+        readers test `is False` to **buy** the line-placement verdict, not to decline it. So a
+        run whose adoption died reads as "arrived empty" and gets a backwards-line verdict
+        ASSERTED over a truck that arrived part-loaded, rather than merely losing a badge.
+
+        A wrong SIGN is the sharpest of those three, and the file that says why is
+        `line_placement.py` at its own `:26-27`: "a misplaced *zone* costs recall, a
+        misplaced *line* can invert the sign". (An earlier version of this paragraph said
+        that file "calls it worse than a zero". It does not — `grep worse` over it returns
+        two hits, neither about a negative count — and the phrasing was this author's own,
+        from `counting_region.py:82-85`, re-attributed with a line cite. A fabricated
+        citation reads as evidence that something was established.)
+
+        If a note about line cameras needs suppressing, suppress it in the note
+        predicates — `RegionReport.counts_on_a_line` — and never here.
+
         Fixed for the life of the run, because both of its inputs are: a `Calibration` is
         frozen and a class map belongs to a loaded file. So a caller may read it once, and
         both of them do.

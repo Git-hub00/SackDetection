@@ -34,7 +34,7 @@ from app.vision.stream import FileSource, Sampler
 from app.vision.tracker import TrackerBundle
 from tests.dbutil import fresh_migrated_engine
 from tests.fixtures import scenarios
-from tests.fixtures.scenarios import ALL_SCENARIOS, BED_BAND, FPS, LOADING_ZONE, Scenario
+from tests.fixtures.scenarios import ALL_SCENARIOS, BED_BAND, FPS, LOADING_ZONE, Scenario, Track
 
 pytestmark = pytest.mark.postgres
 
@@ -404,6 +404,12 @@ def _build(
     sink: Any = None,
     tracker: Any = None,
     calibration: Calibration | None = None,
+    #: The counting engine, for a test that needs the one a LINE camera really gets. Named
+    #: rather than passed through `**kwargs` because the default below is positional in the
+    #: constructor call, and a `fsm=` in kwargs would be a duplicate keyword argument.
+    #: Production picks this with `counting_engine_for`; so should any test that claims to
+    #: be driving a line camera.
+    fsm: Any = None,
     **kwargs: Any,
 ):
     video = scenario.write_video(tmp_path / f"{scenario.name}-{uuid4().hex[:6]}.mp4")
@@ -415,7 +421,7 @@ def _build(
         source=FileSource(str(video), sampler=Sampler(pipeline_fps=FPS), nominal_fps=FPS),
         detector=scenario.detector(),
         tracker=tracker or TrackerBundle(),
-        fsm=CountingFsm(FsmParams()),
+        fsm=fsm if fsm is not None else CountingFsm(FsmParams()),
         calibration=calibration or CALIBRATION,
         sink=sink if sink is not None else EventCommitter(factory, SpyPublisher()),
         **kwargs,
@@ -1762,6 +1768,54 @@ class TestTheProvisionalGateDoesNotOverfire:
         # The box the user saw labelled 'frame-band' is gone: the overlay gets no zone for it.
         assert PROVISIONAL_BED_KEY not in CameraPipeline._drawable_zones(first)  # noqa: SLF001
 
+    def test_a_line_does_not_change_which_region_the_camera_counts_in(self) -> None:
+        """SAC-157 round 3, and the assertion here used to say the OPPOSITE.
+
+        Round 2 read this property as a note flag and returned False for a camera with a
+        stored line, so that `TRUCK_BED_GUESSED` would stop firing on one. It is not a note
+        flag. `_derive_zones`, further down the same file, reads it to decide whether to build the
+        whole-frame provisional region, so that version gave every line camera with no bed
+        NO COUNTING REGION — which is every camera calibrated through the camera page,
+        because its save writes `fixed_bed_zone: null`. Measured consequences, all three
+        worse than the note: `frames_with_region` fell to 0 so the note became
+        `NO_TRUCK_BED`, which the load page RENDERS under the figure where
+        `TRUCK_BED_GUESSED` is filtered out; FS-404 adoption died, because
+        `_maybe_adopt_preexisting` intersects with these zones, so a sack already aboard and
+        then carried off scored a REMOVE and the net went NEGATIVE; and
+        `sessions.preexisting_sacks` stopped being set — and since that column defaults
+        False and its readers test `is False` to BUY the line-placement verdict, the load
+        reads as "arrived empty" and has a backwards-line verdict ASSERTED over it.
+
+        So the line must change nothing here, and the note family is where it is excluded —
+        `RegionReport.counts_on_a_line`. `TestALineCameraKeepsItsRegionAndLosesTheBedNotes`
+        drives real frames through both halves.
+        """
+        from app.vision.pipeline import CountingLine
+
+        line = Calibration(
+            loading_zone=LOADING_ZONE,
+            bed_band=BED_BAND,
+            counting_line=CountingLine.from_normalised(
+                (0.2, 0.55), (0.8, 0.55), (0.5, 0.85), width=320, height=240
+            ),
+        )
+        pipeline = self._pipeline_with(SimpleNamespace(class_map={0: "sack"}), line)
+        assert pipeline.calibration.counts_on_a_line is True, "precondition: it has a line"
+        assert pipeline.uses_provisional_region is True, (
+            "a line camera with no bed and a sack-only detector must still be given the "
+            "whole-frame region. Excluding it here is not a quieter note, it is no region: "
+            "no FS-404 adoption, no `preexisting_sacks`, and a net that can go negative."
+        )
+        # And the region it gets is the same one the camera without a line gets — the same
+        # single key, so nothing downstream can tell the two apart and count differently.
+        zones = pipeline._derive_zones([], frame_size=(320, 240))  # noqa: SLF001
+        assert list(zones) == [PROVISIONAL_BED_KEY]
+        assert list(
+            self._pipeline_with(SimpleNamespace(class_map={0: "sack"}), CALIBRATION)._derive_zones(
+                [], frame_size=(320, 240)
+            )  # noqa: SLF001
+        ) == [PROVISIONAL_BED_KEY]
+
     def test_a_detector_of_unknown_capability_keeps_todays_behaviour(self) -> None:
         """A detector with no `class_map` reads as unknown, which must mean 'assume it can
         emit anything' and change nothing — the ScriptedDetector and every test double is
@@ -1785,3 +1839,284 @@ class TestTheProvisionalGateDoesNotOverfire:
         zones = pipeline._derive_zones([], frame_size=(320, 240))  # noqa: SLF001
         assert list(zones) == [FIXED_BED_KEY]
         assert zones[FIXED_BED_KEY].bed_traced is True
+
+
+class TestALineCameraKeepsItsRegionAndLosesTheBedNotes:
+    """SAC-157 round 3. The two halves of the fix, driven through real frames.
+
+    Round 2 shipped the exclusion on `CameraPipeline.uses_provisional_region` and its test
+    asserted the flag and nothing else — on a bare `SimpleNamespace` detector with no frames
+    run — so it could not see that the region had vanished, that FS-404 adoption had died, or
+    what the note now said. Review found all three by running the product. This class is what
+    a test of that claim has to look like: a real MP4, the engine `counting_engine_for` really
+    hands a line camera, durable rows read back out of the database, and the note built by
+    **calling `uploads._region_note` itself**.
+
+    That last clause read "the note built through the identical `RegionReport` call
+    `uploads._region_note` makes" until round 5. It is the exact wording round 4 identified
+    as the defect — identical by TRANSCRIPTION, not by INVOCATION — left standing fifty lines
+    above the `_note` helper it had just corrected. A fix that leaves the claim it disproves
+    in the docstring above it has moved the defect, not removed it.
+
+    The three probes are the reviewer's, kept by name so a later change can be measured
+    against the same three questions:
+
+    * **A** — sack-only detector, no bed, a line drawn exactly as the note instructs. The
+      count must happen BY CROSSING and the note must not call it a guess.
+    * **B** — vehicle-capable detector, no bed, no truck in shot. `NO_TRUCK_BED` must not
+      fire: it says "there was nowhere for a sack to be counted onto", and there was a line.
+    * **C** — a sack already aboard at session open, then carried off. It must be ghosted, or
+      the load reports **−1**, and `line_placement.py:26-27` is the file that says why that
+      is the sharpest of the three: "a misplaced *zone* costs recall, a misplaced *line* can
+      invert the sign".
+    """
+
+    #: A vertical line at x = 140 px of the 320 px frame, truck side to the RIGHT. The
+    #: fixtures' `OUTSIDE` (60, 145) and `INSIDE` (225, 145) sit either side of it with 80 px
+    #: of clearance, so a scripted glide between them crosses it unambiguously and no
+    #: waypoint lands in the hysteresis band.
+    LINE = ((140.0 / 320.0, 0.05), (140.0 / 320.0, 0.95), (0.8, 0.5))
+
+    def _line_calibration(self, **kwargs: Any) -> Calibration:
+        from app.vision.pipeline import CountingLine
+
+        a, b, inside = self.LINE
+        return Calibration(
+            loading_zone=LOADING_ZONE,
+            bed_band=BED_BAND,
+            counting_line=CountingLine.from_normalised(a, b, inside, width=320, height=240),
+            **kwargs,
+        )
+
+    def _line_engine(self, calibration: Calibration) -> Any:
+        """The engine production gives this calibration, asserted rather than assumed.
+
+        `counting_engine_for` is what `upload_worker_main.py:259` and
+        `camera_worker.py:122` call. Building a `LineCrossingCounter` by hand here would
+        prove the counter and not the wiring, and the wiring is half of what round 2 got
+        wrong.
+        """
+        from app.vision.line_counter import LineCrossingCounter
+        from app.vision.pipeline import counting_engine_for
+
+        engine = counting_engine_for(calibration, FsmParams())
+        assert isinstance(engine, LineCrossingCounter), (
+            "this camera has a line, so production would count it by crossing — a test "
+            "driving the zone FSM here would be measuring a camera nobody has"
+        )
+        return engine
+
+    @staticmethod
+    def _note(pipeline: CameraPipeline, result: Any) -> dict[str, str] | None:
+        """The note an operator gets, from the METHOD that builds it in production.
+
+        Round 3 hand-built a `RegionReport` here and this docstring claimed the call was
+        "identical to the one `uploads._region_note` makes". Identical by TRANSCRIPTION and
+        not by INVOCATION — so review deleted both production lines that populate
+        `counts_on_a_line` from a real calibration — `UploadRunner._region_note`'s
+        `counts_on_a_line=bool(getattr(calibration, ...))` and `LoadCoverage.__init__`'s
+        `self._counts_on_a_line = getattr(calibration, "counting_line", None) is not None`,
+        the only two there are — and **the entire suite stayed
+        green, byte-identical to the unmutated run.** The fix had no wiring test at all.
+
+        That is round 2's failure one layer out, and worth naming as a pattern rather than
+        as an incident: round 2 asserted the flag and not the region it selects; round 3
+        asserted the predicate and not the wiring that feeds it. **A test that
+        re-implements the production call it advertises as proving cannot fail when
+        production stops making it.**
+
+        `_region_note` is a `@staticmethod` and takes the three arguments `_finish` passes
+        it, so there is nothing to reimplement. Delete its `counts_on_a_line=` argument and
+        probes A and B both fail.
+        """
+        from app.services.uploads import UploadRunner
+
+        # camera_id=1 rather than None: `_region_note` turns it into `camera_named`, and
+        # None would put every message below into case 1's "not attributed to a camera"
+        # branch — a different sentence about a different fault.
+        return UploadRunner._region_note(pipeline, result, 1)  # noqa: SLF001
+
+    def test_probe_a_it_counts_by_crossing_and_the_note_does_not_call_that_a_guess(
+        self, tmp_path: Path, factory: Any
+    ) -> None:
+        """Probe A. The load the round-2 fix broke, and the note round 2 was written for.
+
+        One sack carried across the line, a sack-only detector, no bed — the shipped
+        install's camera with a line drawn on it. Three things have to hold at once, and
+        each of the two candidate fixes breaks a different one:
+
+        * the count is 1, not 0 (round 2 kept this, by luck: the line does not need a zone);
+        * a region existed on every frame (round 2 broke this, to 0 of 36);
+        * and no note calls the count a guess (the shipped code before SAC-157 broke this).
+        """
+        carried_in = Scenario(
+            name="line_camera_counts_by_crossing",
+            frames=36,
+            tracks=[Track(track_id=1, waypoints=[(0, scenarios.OUTSIDE), (10, scenarios.INSIDE)])],
+            vehicle=False,
+        )
+        calibration = self._line_calibration()
+        pipeline, session_id, _ = _build(
+            carried_in,
+            tmp_path,
+            factory,
+            calibration=calibration,
+            fsm=self._line_engine(calibration),
+        )
+        pipeline.detector.class_map = {0: "sack"}
+        assert pipeline.uses_provisional_region is True, "precondition: the provisional mode"
+
+        result = pipeline.run()
+
+        loads, removes = _durable_counts(factory, session_id)
+        assert (loads, removes) == (1, 0), (
+            f"a sack carried across the line must count once, got {loads} on / {removes} off"
+        )
+        assert result.frames_with_region == result.frames_processed > 0, (
+            "the line camera lost its counting region — this is the round-2 regression, and "
+            "with no region there is no FS-404 adoption and no `preexisting_sacks`"
+        )
+        assert self._note(pipeline, result) is None, (
+            "a count taken by CROSSING must not be reported as one taken against the whole "
+            "picture: the sentence is false about how the number was reached, and its own "
+            "remedy is to draw the line the operator has already drawn"
+        )
+
+    def test_probe_b_no_truck_in_shot_no_longer_reads_as_nothing_to_count_onto(
+        self, tmp_path: Path, factory: Any
+    ) -> None:
+        """Probe B, the one review cared about most, and the note round 2 left untouched.
+
+        A vehicle-capable detector and no bed puts the region on FS-306 — a detected truck —
+        so footage with no truck in it derives no region on any frame and
+        `region_never_existed` holds. Before this, that load was told "No sacks were counted
+        on this video: no whole truck was ever in shot … so there was nowhere for a sack to
+        be counted onto", under a total the LINE had produced.
+
+        The second half is what makes this a test of the fix rather than of the fixture: the
+        same numbers with `counts_on_a_line=False` still produce `NO_TRUCK_BED`, so the flag
+        is what moved this load and not the footage.
+        """
+        from app.services.counting_region import NOTE_NO_TRUCK_BED, RegionReport
+
+        no_truck = Scenario(
+            name="line_camera_with_no_truck_in_shot",
+            frames=36,
+            tracks=[Track(track_id=1, waypoints=[(0, scenarios.OUTSIDE), (10, scenarios.INSIDE)])],
+            vehicle=False,
+        )
+        calibration = self._line_calibration()
+        pipeline, session_id, _ = _build(
+            no_truck,
+            tmp_path,
+            factory,
+            calibration=calibration,
+            fsm=self._line_engine(calibration),
+        )
+        # Vehicle-capable, so the provisional mode is off and FS-306 is in force — and the
+        # footage has no vehicle, so nothing is ever derived.
+        pipeline.detector.class_map = {0: "sack", 1: "vehicle"}
+        assert pipeline.uses_provisional_region is False, "precondition: FS-306, not the guess"
+
+        result = pipeline.run()
+
+        assert result.frames_with_region == 0, "precondition: no region was ever derived"
+        assert _durable_counts(factory, session_id)[0] == 1, (
+            "precondition: the line counted the crossing anyway, which is exactly why the "
+            "'nowhere for a sack to be counted onto' sentence is false here"
+        )
+        assert self._note(pipeline, result) is None, (
+            "NO_TRUCK_BED on a line camera says there was nowhere for a sack to be counted "
+            "onto, over a load the line counted. It is rendered directly under the figure "
+            "(`Caveats.tsx` -> `CountNotes`), so this one is read, not filtered away."
+        )
+        # The same measurements, minus the line: the note comes back. So the exclusion is
+        # doing the work, and this test would still fail if the footage stopped reaching
+        # `region_never_existed` for some unrelated reason.
+        without = RegionReport(
+            frames_analysed=result.frames_processed,
+            frames_with_region=result.frames_with_region,
+            frames_with_sacks=result.frames_with_sacks,
+            frames_with_sacks_thrown_away=result.frames_with_sacks_outside_zone,
+            frames_with_truck_thrown_away=result.frames_with_vehicle_outside_zone,
+            bed_traced=pipeline.calibration.uses_fixed_bed,
+            watched_traced=len(pipeline.calibration.loading_zone) >= 3,
+            camera_named=True,
+            region_provisional=pipeline.uses_provisional_region,
+            bed_covers_watched=pipeline.calibration.bed_covers_watched_share,
+            counts_on_a_line=False,
+        ).note()
+        assert without is not None and without["kind"] == NOTE_NO_TRUCK_BED
+
+    def test_probe_c_a_sack_already_aboard_is_ghosted_so_the_net_cannot_go_negative(
+        self, tmp_path: Path, factory: Any
+    ) -> None:
+        """Probe C. FS-404 on a line camera, which `test_preexisting_recount.py` never
+        covered — it has no reference to `counting_line` at all.
+
+        One sack on the truck side when the run opens, sitting there past the adoption
+        window, then carried off across the line. Ghosted, it contributes nothing. Not
+        ghosted, its departure is a REMOVE and the load reports **−1** — a figure with the
+        wrong sign, which `line_placement.py:26-27` is about: "a misplaced *zone* costs
+        recall, a misplaced *line* can invert the sign".
+
+        The earlier version of this paragraph said that file "calls it worse than a zero
+        because a zero makes somebody investigate and a negative makes them distrust the
+        system", and cited `:66-70`. **It says neither.** `:62-68` is the seeding half of
+        the `preexisting_sacks` gate, and what the file does say at `:70-71` is that the
+        fault "does NOT mean 'impossible'. It means the arithmetic went backwards". The
+        quoted reasoning was this author's own, adapted from `counting_region.py:82-85`
+        (which is about a wrong EXPLANATION, not a wrong sign) and given somebody else's
+        line number. A citation nobody checks reads as evidence that something was
+        established.
+
+        This is the assertion that would have caught the round-2 regression on its own:
+        adoption reads `sack.zones` intersected with the derived zones, so a line camera
+        with no region adopts nothing however plainly the sack is in shot.
+        """
+        already_aboard = Scenario(
+            name="line_camera_preexisting_carried_off",
+            frames=60,
+            tracks=[
+                Track(
+                    track_id=1,
+                    # Still on the truck side through the whole 1.5 s adoption window (18
+                    # frames at 12 fps), so adoption gets its confirmed in-side frame, then
+                    # carried off well after it.
+                    waypoints=[
+                        (0, scenarios.INSIDE),
+                        (24, scenarios.INSIDE),
+                        (48, scenarios.OUTSIDE),
+                    ],
+                )
+            ],
+            vehicle=False,
+        )
+        calibration = self._line_calibration()
+        adopted: list[list[int]] = []
+        pipeline, session_id, _ = _build(
+            already_aboard,
+            tmp_path,
+            factory,
+            calibration=calibration,
+            fsm=self._line_engine(calibration),
+            # What `upload_worker_main.py:273` sets, and the callback `uploads.py` uses to
+            # set `sessions.preexisting_sacks` — the flag `line_placement.py` reads to
+            # decline a direction verdict on a truck that arrived part-loaded.
+            adopt_preexisting_on_start=True,
+            on_preexisting=adopted.append,
+        )
+        pipeline.detector.class_map = {0: "sack"}
+
+        result = pipeline.run()
+
+        loads, removes = _durable_counts(factory, session_id)
+        assert (loads, removes) == (0, 0), (
+            f"a sack already aboard and then carried off must score nothing, got {loads} on "
+            f"/ {removes} off — a net of {loads - removes} has the wrong sign"
+        )
+        assert adopted == [[1]], (
+            "FS-404 adoption did not fire, so `sessions.preexisting_sacks` is never set and "
+            "the operator loses the badge that says NET means 'loaded during this session'"
+        )
+        assert result.frames_with_region == result.frames_processed > 0

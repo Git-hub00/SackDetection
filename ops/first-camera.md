@@ -647,8 +647,13 @@ this table.
 
 **The one field that will catch you: `counts_sacks` defaults to `false`.** A camera saved
 without it streams a picture, appears healthy, shows a live tile — and contributes
-**nothing** to any load's count. Tick **Sacks** on the camera. If you are adding through
-the API rather than the screens, send it:
+**nothing** to any load's count. On the camera's own page the row **Counts sacks here**
+reads `No — extra view only`, and the button at the bottom reads
+**Count sacks on this camera**. Press it. ~~Tick **Sacks** on the camera.~~ — **RETIRED 8 September 2026
+(SAC-159): there is no Sacks tick.** It went with the four object categories; `grep -rn
+">Sacks<" frontend/src --include=*.tsx` finds one hit, `LoadTable.tsx`'s loads-table column
+header, and no control anywhere. The cause is real and this is its control. If you are adding through the API rather
+than the screens, send it:
 
 ```json
 {"name":"Unload North CCTV","area_id":1,
@@ -1010,8 +1015,11 @@ under it, and the picture still looks fine.
 
 ## 6. Start counting
 
-1. Open the camera. Tick **Sacks** — Start stays disabled until something is ticked, on
-   purpose: a camera counting nothing is a camera nobody notices is misconfigured.
+1. Open the camera. If the row **Counts sacks here** reads `No — extra view only`, press
+   **Count sacks on this camera**. A camera counting nothing is a camera nobody notices is
+   misconfigured, which is why this is step 1 and not a footnote.
+   ~~Tick **Sacks** — Start stays disabled until something is ticked.~~ — **RETIRED
+   8 September 2026 (SAC-159): no such tick, and Start is not gated on it.**
 2. **Start loading.**
 3. Watch the count. It should move within a second or two of a sack going on.
 
@@ -1237,12 +1245,12 @@ wording per camera in its `banners` field. These are the ones you will meet:
 | **"No worker is processing this camera — nothing is being counted"** | the stream may be fine; **nothing is decoding it** | A service to restart, not a cable to chase. This appears alongside the offline sentence rather than instead of it, because both can be true |
 | **"Analysing at N fps — only M looks per sack, counts may be low (needs 4 fps)"** | the camera is online and sharp and **being looked at too slowly to follow a dropping sack.** The count drifts down | §7. Use the smaller stream, or add CPU, or run fewer cameras on this box |
 | **"Below recommended quality — accuracy not warranted"** | the stream is under 1920x1080, or is MJPEG | Nothing, unless you want the accuracy claim. It still counts. A phone always shows this |
-| **"Poor Camera View — Counting Accuracy May Be Affected"** | lens blocked, blurred, dark, **or the camera has been knocked** | Look at the lens. If it was knocked, **re-trace the bed** — the old one no longer lines up with the picture (§5). This one shows a picture with a green dot, so it is easy to miss |
+| **"Poor Camera View — Counting Accuracy May Be Affected"** | lens blocked, blurred, dark, **or the camera has been knocked** | Look at the lens. If it was knocked, **redraw the calibration** — **Redraw the counting line** on the camera's page, or send a fresh bed with the `PUT` in §5. The old geometry no longer lines up with the picture. This one shows a picture with a green dot, so it is easy to miss |
 | **A sentence naming a missing detector, a bad `config.yaml`, or a database it cannot reach** | the worker could not start, and the reason is **not** the camera | Fix what the sentence names. It is shown in place of "Camera Offline" precisely because "Camera Offline" is a false claim about a camera sitting there perfectly reachable, and it sent somebody to the cable and the switch |
 | **"The camera stopped sending — trying again"** | the picture dropped and the browser is retrying | Nothing. It does retry |
 | **"The cameras could not be read: …"**, with a **Try again** button | the dashboard could not reach the backend | Try again. If it persists, the backend, not the camera |
 | ***Start a load* greyed out** | it names which of three reasons: no camera on this loading point, the camera is offline, or a load is already open here | Three different fixes — add a camera in Settings, go and look at the camera, or finish the load that is open |
-| **A refusal naming a bed too small to hold a sack**, with the measurement in it | the traced bed, or the bed band, is too small for the count to ever happen in | §5. Re-trace it, more generously than feels necessary |
+| **A refusal naming a bed too small to hold a sack**, with the measurement in it | the traced bed, or the bed band, is too small for the count to ever happen in | §5. Send it again, more generously than feels necessary — or draw a counting line instead, which needs no bed |
 
 ### Things that fail silently — worth knowing exist
 
@@ -1320,8 +1328,9 @@ been connected to this system.**
    firmware serves HTTPS only, and that blocks the page, not RTSP on 554. The per-make
    notes of this kind are in [`ops/camera-brands.md`](camera-brands.md).
 5. **§3b** — prove it with `ffprobe` or VLC **on the machine running the stack**.
-6. **§4** — add it, tick **Sacks**.
-7. **§5** — trace the bed. This is still the step that decides whether you get a count.
+6. **§4** — add it, then press **Count sacks on this camera** (~~tick **Sacks**~~ —
+   **RETIRED 8 September 2026, SAC-159**: no such control).
+7. **§5** — draw the counting line. This is still the step that decides whether you get a count.
 
 ### 9.3 Two cameras over one bed
 

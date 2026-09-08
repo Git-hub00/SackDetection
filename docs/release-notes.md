@@ -34,6 +34,128 @@ release note that deletes last week's fault list reads as a product that never h
 
 ---
 
+## 8 September 2026 — the printed messages stopped naming a deleted screen, and the first fix for them broke the count (SAC-157, SAC-159, SAC-161)
+
+**What changed for an operator.** Four messages the server prints under a load's count told
+the operator to mark out the truck bed on this camera's picture — two of them said "that
+camera's", which is why the phrase is not quoted here as one string — a control deleted on
+31 August. Six fix sentences changed in all, counting the two that named other deleted
+wording, and every one now points at the screen that exists: **Draw the counting line.** Two
+of them add the fact the runbook had recorded and the message had not: **saving a line clears
+this camera's marked-out bed.**
+
+**On a camera that counts by line crossing, FOUR of the eight states a finished analysis can
+be in are declined**, and the notes for them do not appear. Those four describe a region
+deciding the count, and on a line camera no region is consulted —
+`LineCrossingCounter.step` never reads the vehicle boxes. THREE predicates carry the
+exclusion, not four, because one of them serves two states. Of the four states that keep
+every load they had, one is silence by design (a genuine zero has no fault to report), so
+**three of the seven notes survive on a line camera and four do not.** Every figure in this
+paragraph is derived from the code by a field-space sweep and asserted against this
+paragraph by `test_the_note_says_how_many_states_are_declined_and_the_sweep_agrees` and
+`test_the_note_says_how_many_notes_survive_and_the_sweep_agrees`. **Every one**, not only
+the phrases easiest to pin: an earlier version of this sentence made the same promise over
+figures nothing checked, and review falsified them with the whole suite green.
+
+**Two faults are now silent, both tracked and both pinned.** A watched part drawn so that it
+shuts the truck out is real on a line camera and no remaining note says so — and so is a
+traced bed that covers no area at this video's frame size, whose cause and remedy are both
+still true there. Both belong to **SAC-160**; the second also loses the adoption that keeps a
+part-loaded truck from scoring a negative. Two tests pin the current silence and are written
+to fail when SAC-160 ends it.
+
+**Also corrected.** §3.3 of the troubleshooting guide told an operator to tick a `Sacks`
+checkbox and read a `Counts: …` label; both went with the four object categories on
+31 August and neither exists on any screen. Retired in place, with the still-live cause kept:
+`counts_sacks` is a real per-camera flag, its control reads **Count sacks on this camera**,
+and the Cameras page creates every camera after the first with it off — so a second camera
+counting nothing is the commonest version of that complaint (SAC-159).
+
+**And one gate stopped rotting.** `test_packaging.py` cited four positions in this file by
+line number, and every dated section added at the top shifted the three below it. (Not
+all four: one sat in the header above the first dated section, which nothing shifts.) It now cites a token and
+how many times it must appear, which survives every insertion above it (SAC-161).
+
+### What this change cost, and the four rules that came out of it
+
+This took many review rounds. What they found was almost entirely in this document's own
+account of the work rather than in the behaviour, which is mutation-tested — see the matrix
+in the test file named below. **No count of the rounds and no tally of their findings:**
+successive versions of this sentence carried such counts, each stale within a round,
+and the paragraph below says why that was predictable. The account has been moved to the
+[8 September solution note](https://sharpmindlabs.atlassian.net/wiki/spaces/SackDetect1/pages/176422913),
+on a reviewer's recommendation and for the reason it gave: **prose about one's own
+review history cannot be gated, because no gate can assert a defect count.** What belongs
+here is what a reader can act on, and what is durable. (The method that replaces the
+tally: a count of a module's own enumerations is falsifiable by `grep -c` on that module —
+`grep -c "^NOTE_"` for the note kinds, `grep -cE "^[0-9]+\\. "` for the numbered states. Where
+another file merely restates the count, as `uploads.py` and `line_placement.py` do, the grep
+is run against `counting_region.py` and the restatement compared to it.)
+
+> **Before excluding a case in a shared predicate, ask *every* reader of that predicate
+> whether it wants the same answer — and exclude only where all of them do.** The first fix
+> gated line cameras at `CameraPipeline.uses_provisional_region`. Three things read it, and
+> one of them is the region-selection switch, so every line camera lost its counting region:
+> zero frames with a region where there had been all of them, a note that got *louder*
+> instead of quieter, and a sack carried off a part-loaded truck scoring **−1**. A wrong sign
+> is worse than a zero — a zero makes somebody investigate.
+
+> **Both directions of a deliberate choice need a test, or the choice is only a comment.**
+> Some of the eight states are declined on a line camera and some are deliberately kept;
+> the split is in the paragraph a sweep asserts, above. The three that are kept
+> were defended by nothing: adding the withheld clause to all of them left the suite
+> byte-identically green, because no test had ever built a camera with a traced bed *and* a
+> counting line. Both directions are pinned now, with a negative control.
+
+> **A test that re-implements the production call it advertises as proving cannot fail when
+> production stops making it.** The first probes hand-built the report while their docstring
+> claimed the call was "identical" to production's. Identical by transcription, not by
+> invocation: deleting both production wiring lines left everything green.
+
+> **Quote a rotting figure only where a gate asserts it.** A figure that is a function of the
+> tree — a test count, a file count, a bundle size, a line distance — is wrong by the time it
+> is read unless something fails when it drifts. This document quoted a backend pass count in
+> version after version and every one was wrong. The bundle sizes and their clearances are
+> quoted in `docs/PACKAGING.md` and gated there, the clearances generated by
+> `tools/measure-packaging.py` (the bundle row is measured by building a bundle, not by that
+> script) and asserted
+> against the tree by `test_the_doc_names_the_real_sizes_and_they_are_still_true`. `ops/package.sh` and its
+> PowerShell twin quoted bundle figures too, and stale ones, in the file this rule's exemplar
+> points at. Both usage lines have lost the stale one. `ops/package.sh`'s header keeps a shape
+> instead — "over half a gigabyte", "about 62%" — which is what a reader of a packaging
+> script needs and does not rot. Exact pairs survive in the per-exclusion comments of both
+> scripts, correct today and gated by nothing — said plainly rather than claimed away with
+> "and nowhere else".
+
+**Proved by:** tests on both paths — driving a real MP4 through the engine
+`counting_engine_for` really hands a line camera and reading the durable count rows back out
+of the database, driving `StubLiveSource` through `FrameHandler` and `LoadCoverage`, and
+pinning the silence SAC-160 will end. Most of them build their note through the call the
+worker actually makes rather than a copy of it. **No account of the rest here** — successive
+versions of that clause were false about the same test in different ways, each written
+to correct the one before. Each test's own docstring says what it drives and why.
+
+**No breakdown of them here, and that is the fourth rule applied to this sentence.**
+Successive versions gave one — how many tests, how many went through production, which ones
+did not — and each was false in a different way, some of them in the commits written to
+correct the version before. None of it is a fact a reader acts on, and no gate can hold it.
+**The mutation matrix that proves each production edit is covered lives beside
+the tests it kills**, in
+`TestTheThreeStatesALineCameraKeeps`'s docstring in `backend/tests/test_unexplained_zero.py`,
+with the harness command — a table in a release note has no defined scope, and went stale
+every time it was corrected.
+
+**Gates:** the whole backend suite passes; the whole frontend suite passes; `ruff check` and
+`ruff format --check` are clean **from the repository root** (a run from `backend/` misses
+lines the root gate catches); `mypy` reports no issues; `tsc --noEmit` exits 0. No absolute
+count appears in that sentence, for the reason in the fourth rule above.
+
+**GitHub Actions `ci.yml` is red and it is not this work.** Every run for the last ten fails
+in 3–5 seconds with no logs, including on `main` at the commit already deployed to the pilot;
+jobs die before executing a step. `deploy.yml` is healthy. An org admin needs to check the
+Actions billing limit. Every gate above was therefore run locally, which on this project is
+the real gate.
+
 ## 7 September 2026 — `main` deploys itself, and three runbooks stopped naming a screen that does not exist
 
 **Four changes, one deployment mechanism, and one verdict the owner asked for.**

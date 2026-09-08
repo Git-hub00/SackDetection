@@ -1012,7 +1012,7 @@ describe('a count that could not be attempted', () => {
     'camera, and no whole truck was ever in shot for the system to work it out on its own, ' +
     'so there was nowhere for a sack to be counted onto. Sacks were in the picture on ' +
     '1,770 of the 1,775 frames looked at, so this count of nothing is about the truck ' +
-    "bed and not about the video. Mark out the truck bed on this camera's picture and put " +
+    "bed and not about the video. Draw the counting line on this camera's page and put " +
     'the file through again.'
 
   /** An upload that finished, counted nothing, and knows why. */

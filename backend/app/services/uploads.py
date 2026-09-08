@@ -30,7 +30,7 @@ worse than an honest "unknown".
 
 **A finished analysis says whether it could be attempted.** A count of zero and a count
 that had nowhere to happen are different answers and used to be reported in identical
-words. `app/services/counting_region.py` decides which of the three states a run ended in
+words. `app/services/counting_region.py` decides which of the eight states a run ended in
 and puts it on `sessions.notes`; `_region_note` below is the wiring.
 
 **And a finished analysis says which of its counts it was not sure about.** The FSM's
@@ -632,7 +632,7 @@ class UploadRunner:
         """Say whether there was ever anywhere to count sacks onto (`counting_region`).
 
         A zero this run could not have avoided must not read like a zero it measured.
-        See `app/services/counting_region.py` for the three states and why silence is
+        See `app/services/counting_region.py` for the eight states and why silence is
         right for one of them.
 
         `bed_traced` is read off the calibration the analysis ACTUALLY RAN WITH rather
@@ -678,6 +678,15 @@ class UploadRunner:
             # does not answer counts against a region it derived some other way, which is
             # what every such object did before this mode existed.
             region_provisional=bool(getattr(pipeline, "uses_provisional_region", False)),
+            # SAC-157. Off the SAME `calibration` local as `bed_traced` above and for the
+            # same reason — a line drawn mid-run must not change what is said about the run.
+            #
+            # It read `getattr(getattr(pipeline, "calibration", None), ...)` while that local
+            # was in scope three lines up: a second way of asking one question, which is the
+            # shape this file corrects elsewhere. Fixed in round 4, then destroyed by a
+            # mutation-test restore from a `.bak` predating the fix, and re-applied in
+            # round 5 — which is the argument for committing before mutating, not after.
+            counts_on_a_line=bool(getattr(calibration, "counts_on_a_line", False)),
             # SAC-80. Off the CALIBRATION for the same reason `bed_traced` above is: the
             # camera row can be edited while a long analysis is in flight, and a coverage
             # figure taken from a bed retraced after this run started would describe a

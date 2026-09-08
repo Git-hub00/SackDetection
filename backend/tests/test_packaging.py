@@ -213,22 +213,63 @@ EXPECTED_DEAD_LINKS = {
 #: most likely to strand a stranger — nothing anywhere will resolve it. A model named
 #: `models/<id>` with no extension is NOT in that class and must not be added: the file is
 #: there under a real filename, so the fix is to name it (`...onnx`), which is what
-#: Every `<document>:<line>` citation the comments in this file make, paired with a token
-#: that must appear on that line. Round 8's reason for this existing is exact: four of these
-#: citations were wrong when written (off by 9, 9, 9 and 7), a fifth rotted DURING this pull
+#: `docs/TROUBLESHOOTING.md` now does.
+#:
+#: (Those two lines were one sentence severed in an earlier edit: the tail sat orphaned
+#: seventy lines below, above a different tuple, and the head ran straight into the comment
+#: for this one. Rejoined in round 8 — review found it while reading the block whose subject
+#: is stale self-description.)
+
+
+#: Every citation the comments in this file make into another document, as the TOKEN that
+#: must be there and how often. Round 8's reason for this existing is exact: four of these
+#: citations were wrong when written (off by 9, 9, 9 and 7), a fifth rotted DURING that pull
 #: request because the change added eleven lines above it — and the round-7 commit message
 #: claimed "each corrected citation was then checked by reading that line". Nothing asserted
 #: them, so nothing stopped the next one rotting. Now something does.
-CITED_LINES = (
-    ("docs/github-completeness.md", 89, "ops/env.example"),
-    ("docs/github-completeness.md", 90, "ops/make-ingest-config"),
-    ("docs/github-completeness.md", 91, "ops/bin"),
-    ("docs/release-notes.md", 1748, "categories.py"),
-    ("docs/release-notes.md", 8, "20.219.133.103"),
-    ("docs/release-notes.md", 1805, "20.219.133.103"),
+#:
+#: This paragraph described a `<document>:<line>` table until SAC-161, and the sentence
+#: survived the tuple it defined by one commit — a comment block whose own subject is stale
+#: self-description, left stale. Corrected in round 7.
+#: **SAC-161. Cited by CONTENT, not by line.** Each row is (document, token, how many
+#: times that token must appear in it).
+#:
+#: These were line citations for two days and the numbers were re-derived SIX times —
+#: 1748 -> 1829 -> 1841 -> 1914 -> 1997 -> broken again, and 1805 -> 1886 -> 1898 -> 1971
+#: -> 2054 -> broken again. `docs/release-notes.md` grows a dated section at the TOP on
+#: every round, so **every citation below line 8 shifts by the length of that section**,
+#: and the last break was caused by the very round that filed this ticket. Each time it was
+#: this assertion that noticed, which is it working — but six manual re-derivations is a
+#: structural problem, not bad luck.
+#:
+#: The old comment argued a line number was worth the churn because "the section this points
+#: into could be deleted without anything noticing". A content citation catches that case
+#: BETTER: the token vanishing fails here, and a count catches a token that is silently
+#: duplicated as well. What a line number caught over and above that is nothing — a
+#: paragraph moving between sections is not a defect. So the churn bought nothing.
+#:
+#: It is deliberately NOT self-updating. A count a script rewrites at commit time is a count
+#: nobody is told has changed; this fires, and a human decides whether the document or the
+#: expectation is wrong.
+CITED_TOKENS = (
+    ("docs/github-completeness.md", "ops/env.example", 2),
+    ("docs/github-completeness.md", "ops/make-ingest-config", 4),
+    ("docs/github-completeness.md", "ops/bin", 2),
+    ("docs/release-notes.md", "backend/app/vision/categories.py", 1),
+    # The pilot VM's public address, twice: once in the header's own deployment note and
+    # once inside a dated historical record of what ran where.
+    ("docs/release-notes.md", "20.219.133.103", 2),
+    # The six-octet slice of an InfiniBand link address, in the same historical record.
+    # SAC-157 round 3 pinned this and `GATES.md`'s copy of the address, both of which the
+    # comment below had described with wrong line numbers — ":8 and :1591" while the tuple
+    # above it said 1805, and ":399" for a line that was 694. Two of three wrong, in a
+    # comment whose own subject is stale citations.
+    ("docs/release-notes.md", "80:00:00:48:fe:80", 1),
+    # `GATES.md` is on MUST_NOT_SHIP so no bundle rule sees it; that is a reason not to
+    # strip the address, not a reason not to assert it.
+    ("GATES.md", "20.219.133.103", 1),
 )
 
-#: `docs/TROUBLESHOOTING.md` now does.
 EXPECTED_UNRESOLVABLE = {
     "backend/.env.production",
     "backend/app/vision/categories.py",
@@ -242,8 +283,14 @@ EXPECTED_UNRESOLVABLE = {
 #: quietly true. `docs/release-notes.md` holds TWO, not one — an earlier version of this
 #: comment said "the one" and was wrong about its own subject:
 #:
-#:   * `20.219.133.103`, the pilot Azure VM's public address, at :8 and :1591;
-#:   * `80:00:00:48:fe:80`, the six-octet slice of an InfiniBand link address, at :399.
+#:   * `20.219.133.103`, the pilot Azure VM's public address, twice;
+#:   * `80:00:00:48:fe:80`, the six-octet slice of an InfiniBand link address, once.
+#:
+#: **No line numbers, by rule (SAC-161).** This comment once gave three — :8, :1591 and
+#: :399 — while the tuple above it said 1805 for the second: two of the three wrong, in a
+#: comment whose own subject is stale citations. Every release-notes line number shifts by
+#: the length of each new dated section, so the tuple above now asserts the TOKEN and its
+#: COUNT instead, and this comment describes what is there rather than where.
 #:
 #: Both are in a dated historical record of what ran where and what was measured. Editing
 #: it would falsify the record, and that call belongs to whoever owns the release notes,
@@ -252,11 +299,14 @@ EXPECTED_UNRESOLVABLE = {
 #: `GATES.md` carries the same address for the same reason — it quotes a page an
 #: acceptance run actually opened. It is on MUST_NOT_SHIP, so it never reaches a bundle and
 #: this rule never sees it; it is named here so nobody concludes from a green run that the
-#: repository is clean of the address. It is not. The bundle is. No line number is given:
-#: this comment said ":1423" and the address is at :1450 — GATES.md gains sections on every
-#: gate round, nothing asserts that number, and a citation no test checks is the liability
-#: this file's own CITED_LINES exists to remove. The two release-notes citations above ARE
-#: pinned, which is why they are still right.
+#: repository is clean of the address. It is not. The bundle is. It IS asserted —
+#: `("GATES.md", "20.219.133.103", 1)` above. The earlier version of this comment said
+#: ":1423", corrected itself to ":1450" in the same breath, and then argued that GATES.md
+#: gaining a section on every gate round was a reason to give no number at all.
+#: **That conclusion was half right and the half it got wrong cost two days.** A drifting
+#: fact IS a reason to assert it — but asserting the LINE is what churned, six times over.
+#: Asserting the token and its count catches the deletion this cares about and survives
+#: every section added above it (SAC-161).
 #:
 #: If this entry is ever emptied, delete it; the assertion is on the exact set, so leaving
 #: a stale exemption behind fails too.
@@ -1978,46 +2028,68 @@ class TestTheDocumentAndTheScriptDoNotDrift:
         missing = {flag for flag in advertised if flag not in doc}
         assert missing == set(), f"undocumented flags: {sorted(missing)}"
 
-    def test_every_line_number_this_file_cites_still_points_at_what_it_claims(self) -> None:
-        """A citation nobody checks is a citation that rots, and five of ours did.
+    def test_every_token_this_file_cites_is_still_in_the_document_it_cites(self) -> None:
+        """A citation nobody checks is a citation that rots — and ours rotted six times.
 
-        Four were wrong the day they were written — `github-completeness.md:80/81/82` were
-        really 89/90/91, and `release-notes.md:1503` was 1510, off by 9, 9, 9 and 7 — in a
-        comment block whose whole subject is claims "reasoned about rather than run". The
-        fifth, `release-notes.md:1560`, was correct on `main` and rotted inside this very
-        pull request, which added eleven lines above it.
+        **This used to cite by LINE and that was the defect (SAC-161).** Four of the numbers
+        were wrong the day they were written — `github-completeness.md:80/81/82` were really
+        89/90/91, and `release-notes.md:1503` was 1510 — in a comment block whose whole
+        subject is claims "reasoned about rather than run". A fifth was correct on `main` and
+        rotted inside the pull request that added eleven lines above it. Then two numbers
+        were re-derived five more times in two days, and broke a sixth time in the round that
+        filed the ticket: `docs/release-notes.md` grows a dated section at the TOP on every
+        round, so every citation below line 8 shifts by that section's length.
 
-        The commit that fixed the first four said each one "was then checked by reading that
-        line". That was true and it was not enough: a one-off check does not survive the next
-        edit. This asserts them, so the next edit that moves a line fails here instead of
-        shipping a comment that points at the wrong thing.
+        So the citation is now the TOKEN and its COUNT, which is strictly stronger than a
+        line number for the case that matters. A section being deleted fails here, because
+        the token goes with it. A token silently duplicated fails here too, which no line
+        citation caught. And a paragraph moving between sections — the only thing a line
+        number detected that this does not — is not a defect.
+
+        The count is deliberately not self-updating: a number a script rewrites at commit
+        time is a number nobody is told has changed. This fires, and a human decides whether
+        the document or the expectation is wrong.
         """
-        for document, line_number, token in CITED_LINES:
+        # SAC-157 round 8. The same escape round 7 closed on `CONTENT_CITATIONS` and left
+        # open here, in the sibling tuple from the same commit: a parametrized-style loop
+        # over a tuple reports nothing when a ROW is deleted, so the gate can be silenced by
+        # removing the citation instead of fixing it. Review drove through it in one line.
+        assert {(d, t) for d, t, _ in CITED_TOKENS} == {
+            ("docs/github-completeness.md", "ops/env.example"),
+            ("docs/github-completeness.md", "ops/make-ingest-config"),
+            ("docs/github-completeness.md", "ops/bin"),
+            ("docs/release-notes.md", "backend/app/vision/categories.py"),
+            ("docs/release-notes.md", "20.219.133.103"),
+            ("docs/release-notes.md", "80:00:00:48:fe:80"),
+            ("GATES.md", "20.219.133.103"),
+        }, (
+            "a (document, token) pair has been added to or removed from CITED_TOKENS. If a "
+            "comment in this file really stopped citing that token, update this set in the "
+            "same commit; if it did not, restore the row rather than deleting the row to "
+            "silence the gate."
+        )
+        for document, token, expected in CITED_TOKENS:
             path = REPO_ROOT / document
             assert path.exists(), f"{document} is cited by this file and does not exist"
-            lines = path.read_text(encoding="utf-8").splitlines()
-            assert line_number <= len(lines), (
-                f"this file cites `{document}:{line_number}` and that document has only "
-                f"{len(lines)} lines."
-            )
-            actual = lines[line_number - 1]
-            assert token in actual, (
-                f"this file cites `{document}:{line_number}` for {token!r}, but that line "
-                f"reads:\n    {actual[:180]}\nThe line has moved. Find where {token!r} is "
-                f"now, update both CITED_LINES and the comment that quotes the number, and "
-                f"do not delete this assertion — it exists because five citations in this "
-                f"file went stale, one of them during the change that fixed the other four."
+            found = path.read_text(encoding="utf-8").count(token)
+            assert found == expected, (
+                f"this file cites {token!r} in `{document}` and expects it {expected} "
+                f"time(s); the document holds it {found} time(s). If the document changed "
+                f"deliberately, update the count in CITED_TOKENS. If it did not, something "
+                f"deleted or duplicated a reference this file depends on. Do not delete this "
+                f"assertion — it exists because citation after citation here went stale, one "
+                f"of them during the change that fixed the previous batch."
             )
 
     def test_every_relative_link_in_the_bundle_resolves_or_is_a_documented_casualty(
         self, bundle: Path
     ) -> None:
-        """`docs/` ships entire because of this: a subset saves 729 KiB and produces a manual
+        """`docs/` ships entire because of this: a subset saves 744 KiB and produces a manual
         full of dead links. The exact casualty set is in `docs/PACKAGING.md` §1 and is
         asserted here, so dropping a doc from the bundle fails a test instead of reaching a
         customer.
 
-        729 KiB is the 16 tracked files under `docs/`, and it is **0.35% of the 204.3 MB
+        744 KiB is the 16 tracked files under `docs/`, and it is **0.36% of the 204.3 MB
         default bundle** — the only denominator this tree actually measures.
 
         Round 9 (SAC-146): both figures in this paragraph are now ASSERTED, from this
@@ -2037,9 +2109,12 @@ class TestTheDocumentAndTheScriptDoNotDrift:
         Round 8 then found that the round-7 "fix" had deleted the claim from THIS docstring
         and simultaneously published it into `docs/PACKAGING.md:138` — a file that ships in
         every bundle — while the same document said at line 80 that the figure was the
-        checkout. Removed from both. The checkout row now reads `~554 MB` rather than a
-        tenth-of-a-megabyte figure, because the exact number moves with every commit and had
-        already drifted from 553.8 to 553.9 inside this pull request.
+        checkout. Removed from both. The checkout row is a whole-MB figure rather than a
+        tenth-of-a-megabyte one, because the exact number moves with every commit and had
+        already drifted from 553.8 to 553.9 inside this pull request. (It read `~554 MB`
+        here and at the docstring below until SAC-157 round 4, by which time the row itself
+        said `~555`: two unasserted copies of an asserted figure, in the file whose whole
+        subject is unasserted copies of asserted figures.)
         No `--with-images` size is measured anywhere in this tree — `ops/package.sh:6` says
         only that the flag "adds `docker save`, ~+1 GB" — so no percentage is stated against
         it here. Naming a denominator is worth nothing if the name is wrong."""
@@ -2244,9 +2319,19 @@ class TestTheDocumentAndTheScriptDoNotDrift:
         `Left out` is measured as **tracked-minus-bundle**, never by subtracting the bundle
         total from the checkout total. §1 explains why: the obvious arithmetic is off by
         exactly the two files the script GENERATES — `MANIFEST.txt` and `VERSION` — which are
-        in the bundle and are not tracked. At this commit 9,190 − 207 = 8,983 and the real
-        answer is 8,985. `assert_left_out_is_not_derived_by_subtraction` below pins that gap
-        so the shortcut cannot be reintroduced as a "simplification".
+        in the bundle and are not tracked. The gap is pinned twice below, in this test's own
+        body: `generated == ["MANIFEST.txt", "VERSION"]` names the two files, and
+        `len(tracked) - len(files) == len(left_out) - len(generated)` is the identity, so the
+        shortcut cannot be reintroduced as a "simplification".
+
+        **No worked example with numbers, and both reasons are round 7's own findings.** One
+        stood here — a subtraction over the counts of a commit two weeks past — with all four
+        figures stale and nothing asserting them, in the paragraph explaining why this row
+        must not be computed by subtraction. And it credited the pin to
+        `assert_left_out_is_not_derived_by_subtraction`, which no module in this repository
+        defines: a fabricated citation, in the file whose subject is citations that resolve to
+        nothing. (Not "exists nowhere" — these two sentences are themselves hits for it, as
+        review pointed out by running the grep the claim invites.)
 
         **Accept the consequence.** §1 already states it for the bundle row and it now holds
         for all four: a commit that adds or removes a tracked file, or that edits any document
@@ -2254,9 +2339,29 @@ class TestTheDocumentAndTheScriptDoNotDrift:
         updated. That is the point of a pin, not a fault in it — re-run
         `ops/package.sh --no-archive` and copy the figures it prints.
 
-        Units are chosen to sit off the rounding boundaries, because a figure one byte from
-        flipping is a figure that fails for no reason anybody can act on. The checkout row is
-        whole MB (`~554`), which has 200-odd KiB of clearance either side; the bundle,
+        Units are chosen so a figure is not one byte from flipping, because such a figure
+        fails for no reason anybody can act on. **No clearance number is quoted for any row
+        here, on purpose** — every one of them is a function of the tree and moves with every
+        commit. §1's own re-measurement note carries them, regenerated by
+        `tools/measure-packaging.py` along with the rows and asserted at the end of
+        `test_the_doc_names_the_real_sizes_and_they_are_still_true`. Named rather than
+        alluded to: "the loop that writes the rows" stood here while no loop was in the tree
+        at all, and "asserted" stood in four places while nothing asserted a clearance.
+
+        Three claims stood here and every one was measurably wrong, which is why none is
+        made now. "200-odd KiB of clearance either side" was out by an order of magnitude.
+        Its replacement, "the checkout row is the one that gets closest", was **also false**:
+        the checkout row is third of three, and the row genuinely nearest to flipping is the
+        one §2 already states a clearance for. The third attempt then restated all three
+        clearances four lines under the paragraph above promising none — with two of the
+        three wrong, including the 44.2 KiB figure the second attempt's own postmortem had
+        already identified as false. Three tries, and the failure each time was quoting a
+        number **here** that only §1's generator can keep true. So: the ranking claim stands,
+        because it is a fact about the tree's shape rather than a figure; the figures live in
+        §1 and §2, regenerated with the rows by `tools/measure-packaging.py` and asserted
+        against the tree at the end of this test's own body — which round 7 added, after two
+        rounds in which this sentence and three others said "asserted" and nothing was. The
+        bundle,
         `Left out` and `training/` rows are to a tenth of a MiB, which is what the script
         prints; `docs/` is whole KiB and its share of the bundle is two decimals.
         """
@@ -2265,11 +2370,16 @@ class TestTheDocumentAndTheScriptDoNotDrift:
         megabytes = sum((bundle / p).stat().st_size for p in files) / 1048576
 
         # --- the bundle row -------------------------------------------------------------
-        assert f"| **{len(files)}** |" in doc, (
-            f"docs/PACKAGING.md does not say the bundle is {len(files)} files"
-        )
-        assert f"{megabytes:.1f} MB" in doc, (
-            f"docs/PACKAGING.md does not say the bundle is {megabytes:.1f} MB"
+        # The whole ROW, as the other three rows are asserted — not a document-wide
+        # substring. Review falsified `204.3 MB` to `204.4` in the row and this passed,
+        # because other occurrences keep the substring alive — historical notes, §2's own
+        # clearance sentence, and a sample MANIFEST.txt line. The
+        # same "satisfied by another occurrence" hole this test closed for the docstring
+        # echo, still open on the row it is named for. Pre-existing on `main`; one line.
+        bundle_row = f"| **The bundle** | **{len(files)}** | **{megabytes:.1f} MB** |"
+        assert bundle_row in doc, (
+            f"docs/PACKAGING.md §1 does not carry the row\n    {bundle_row}\n"
+            f"the bundle measures {len(files)} files and {megabytes:.2f} MB."
         )
 
         # --- the checkout row -----------------------------------------------------------
@@ -2344,7 +2454,155 @@ class TestTheDocumentAndTheScriptDoNotDrift:
         # attribute, so the repetition cannot drift away from the document.
         echo = self.test_every_relative_link_in_the_bundle_resolves_or_is_a_documented_casualty
         repeated = echo.__doc__ or ""
-        assert kib in repeated and share in repeated, (
-            f"the docstring of {echo.__name__} repeats §2's `docs/` figure and no longer "
-            f"agrees with it: it must say {kib} and {share}."
+        # The two SENTENCES, not the two figures. `kib in repeated` was the check for two
+        # rounds and it is satisfied by either occurrence, so falsifying one of the pair
+        # survived: one of the pair could be falsified while the other kept the substring
+        # alive. (The illustration used to quote both phrasings with figures in them, and one
+        # of the two figures was a round stale — an ungated figure the loop's own regex could
+        # not even reach, because the phrase wraps mid-match. Described, not quoted.)
+        #
+        # Both phrasings are written by `tools/measure-packaging.py`, so both are asserted
+        # here in the exact form it writes them.
+        assert f"a subset saves {kib}" in repeated, (
+            f"the docstring of {echo.__name__} says how much a `docs/` subset saves and no "
+            f"longer agrees with the tree: it must say `a subset saves {kib}`."
+        )
+        assert f"{kib} is the {len(docs_files)} tracked files" in repeated, (
+            f"the docstring of {echo.__name__} restates §2's census and no longer agrees "
+            f"with the tree: it must say `{kib} is the {len(docs_files)} tracked files`."
+        )
+        # The SHARE and its DENOMINATOR. `share in repeated` alone was the check, and the
+        # loop also writes the `204.3 MB` beside it — a fourth ungated figure, found by
+        # review after round 8 asserted there were three. It is the only denominator this
+        # tree measures, so it is the one copy that could silently stop matching the bundle.
+        assert f"{share} of the {megabytes:.1f} MB" in repeated, (
+            f"the docstring of {echo.__name__} repeats §2's share and its denominator and no "
+            f"longer agrees with the tree: it must say `{share} of the {megabytes:.1f} MB`. "
+            f"The bundle measures {megabytes:.2f} MB."
+        )
+
+        # --- the three CLEARANCES, which were quoted for two rounds and asserted by nothing
+        #
+        # SAC-157 round 7 (blocker). Round 6 shipped the rule "quote a rotting figure only
+        # where a gate asserts it", named these three as the exemplar, and stated in FOUR
+        # places that this test asserted them. It did not. Two of the three were then false
+        # at HEAD, broken by round 6's own last commit — which changed one test file, moved
+        # the checkout total, and left the checkout clearance describing the commit before.
+        #
+        # A clearance is the distance from a rounded figure to the midpoint that would flip
+        # it, so it is the only number that says whether a drift failure is a real change or
+        # a rounding coin-toss. §2 states that in as many words. That makes it worth
+        # asserting and not worth deleting.
+        #
+        # Derived here rather than parsed out of the document: the test computes what the
+        # tree says and requires the document to contain that string, exactly as every row
+        # above works. Same accepted consequence as those rows — any commit that changes the
+        # tree size fails this until `tools/measure-packaging.py` is re-run — and that is the
+        # point of a pin. Run it LAST, after every other edit, because it measures the tree
+        # that contains the file it writes.
+        checkout_mib = round(tracked_bytes / 1048576)
+        checkout_clear = tracked_bytes - int((checkout_mib - 0.5) * 1048576)
+        checkout_short = int((checkout_mib + 0.5) * 1048576) - tracked_bytes
+        checkout_sentence = (
+            f"{checkout_clear / 1024:,.1f} KiB clear of the {checkout_mib - 1}/{checkout_mib} "
+            f"midpoint and {checkout_short / 1024:,.1f} KiB short of the "
+            f"{checkout_mib}/{checkout_mib + 1} one"
+        )
+        assert checkout_sentence in doc, (
+            f"docs/PACKAGING.md §1's checkout clearance does not match this tree. It must "
+            f"read:\n    {checkout_sentence}\nThe checkout is {tracked_bytes:,} bytes over "
+            f"{len(tracked):,} tracked files. Re-run `tools/measure-packaging.py` — and re-run "
+            f"it after your LAST edit, since any change to any tracked file moves this."
+        )
+
+        docs_kib_round = round(docs_bytes / 1024)
+        docs_clear = docs_bytes - int((docs_kib_round - 0.5) * 1024)
+        docs_short = int((docs_kib_round + 0.5) * 1024) - docs_bytes
+        # To the end of the CLAUSE, not to "one". `so it is {kib_round}` is a fifth figure the
+        # loop writes, and stopping the assertion one word early left it ungated — review
+        # falsified 741 to 174 byte-neutrally and the packaging suite stayed green. Three
+        # rounds have now shipped "nothing here writes a figure the gate does not check";
+        # this is the boundary that kept making it false.
+        docs_sentence = (
+            f"{docs_bytes / 1024:.2f} KiB, {docs_clear:,} bytes clear of the "
+            f"{docs_kib_round - 1}/{docs_kib_round} midpoint and {docs_short:,} bytes short "
+            f"of the {docs_kib_round}/{docs_kib_round + 1} one, so it is {docs_kib_round},"
+        )
+        assert docs_sentence in doc, (
+            f"docs/PACKAGING.md §2's `docs/` clearance does not match this tree. It must "
+            f"read:\n    {docs_sentence}\n`docs/` is {docs_bytes:,} bytes. Re-run "
+            f"`tools/measure-packaging.py`."
+        )
+
+        # §1's ranking sentence quotes `docs/`'s nearest boundary as well, and round 7 shipped
+        # that one unasserted under a sentence promising the whole sentence was asserted —
+        # round 6's blocker surviving inside the sentence written to close it. Asserted here.
+        assert f"`docs/` is {min(docs_clear, docs_short)} bytes from its nearest boundary" in doc, (
+            f"docs/PACKAGING.md §1's ranking sentence gives `docs/`'s nearest boundary and "
+            f"disagrees with this tree: it is {min(docs_clear, docs_short)} bytes. Re-run "
+            f"`tools/measure-packaging.py`."
+        )
+
+        # `training/` is a tenth-of-a-MiB row, so its midpoints sit 0.05 MiB either side.
+        training_mib = round(training_bytes / 1048576, 1)
+        training_clear = training_bytes - int((training_mib - 0.05) * 1048576)
+        training_short = int((training_mib + 0.05) * 1048576) - training_bytes
+        training_nearest = min(training_clear, training_short)
+        assert f"`training/` {training_nearest / 1024:,.1f} KiB from its own" in doc, (
+            f"docs/PACKAGING.md §1 ranks the rows by how close each is to flipping and gives "
+            f"`training/` as {training_nearest / 1024:,.1f} KiB from its own boundary; the "
+            f"document disagrees. `training/` is {training_bytes:,} bytes. Re-run "
+            f"`tools/measure-packaging.py`."
+        )
+
+        # And the ranking claim itself, which is a fact about the tree's shape rather than a
+        # figure — the one part of that sentence three successive rounds got wrong by
+        # reasoning instead of measuring.
+        #
+        # **What this pin is and is not**, because review was right to ask. The three
+        # clearances are compared as absolute BYTES across rows rounded at three different
+        # granularities — `docs/` to the KiB, `training/` to a tenth of a MiB, the checkout to
+        # the whole MB — so the ordering is largely a consequence of those unit choices and
+        # the pin will hold across most trees. It is not a deep invariant. It is still worth
+        # asserting: the sentence it guards makes exactly this ranking claim to a reviewer
+        # deciding whether a drift failure is real, three rounds stated it from reasoning and
+        # got it wrong, and a change of unit on any row — or `training/` shrinking by two
+        # orders of magnitude — flips it. Cheap, and it fires where the prose would go stale.
+        nearest = min(checkout_clear, checkout_short)
+
+        # The document's own RANKING WORDS, not just the tree's ordering. Review falsified
+        # "third of the three" to "first of the three" byte-neutrally and the whole packaging
+        # suite stayed green: the inequality below asserts what the TREE says, and nothing
+        # asserted what the DOCUMENT says about it. That is the last survivor of 23
+        # byte-neutral falsifications, and it falsified the generator's own claim that every
+        # figure it writes is checked here.
+        ordered = sorted(
+            (
+                (min(docs_clear, docs_short), "`docs/`"),
+                (training_nearest, "`training/`"),
+                (nearest, "the checkout"),
+            )
+        )
+        place = {name: rank for rank, (_, name) in enumerate(ordered)}
+        assert place["the checkout"] == 2, (
+            "docs/PACKAGING.md §1's ranking sentence says the checkout is third of the three "
+            f"and the tree now ranks it {place['the checkout'] + 1}. Rewrite the sentence — "
+            f"`tools/measure-packaging.py` writes the words as well as the figures."
+        )
+        assert "It is not the row nearest to flipping" in doc, (
+            "docs/PACKAGING.md §1's ranking sentence must say the checkout is not the row "
+            "nearest to flipping. The generator writes this clause and the same sentence's "
+            "other ranking claim was gated without it. Re-run `tools/measure-packaging.py`."
+        )
+        assert "so the checkout is third of the three" in doc, (
+            "docs/PACKAGING.md §1 must say the checkout is third of the three; the tree agrees "
+            "and the document does not. Re-run `tools/measure-packaging.py`."
+        )
+
+        assert min(docs_clear, docs_short) < training_nearest < nearest, (
+            "docs/PACKAGING.md §1 says `docs/` is nearest to flipping, `training/` second "
+            "and the checkout third. Measured now: docs/ "
+            f"{min(docs_clear, docs_short):,} B, training/ {training_nearest:,.0f} B, "
+            f"checkout {nearest:,.0f} B. The ranking sentence needs rewriting, not the "
+            "figures."
         )

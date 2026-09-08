@@ -377,3 +377,374 @@ class TestAnUnknownIsNotSpentAsAFact:
         assert [n for n in notes if n["kind"] == FAULT_ALONG_PATH], (
             "the along-path fault needs no such flag and must still be reported"
         )
+
+
+class TestTheTwoLineTestsAgree:
+    """`camera_worker.LoadCoverage` restates `Calibration.counts_on_a_line`, so pin them.
+
+    SAC-157 round 5. `LoadCoverage.__init__` reads
+    `getattr(calibration, "counting_line", None) is not None` while `Calibration` answers the
+    same question through `counts_on_a_line`, which is defined from `counting_line_in_use` and
+    therefore rejects a degenerate line. Two homes for one condition, which
+    `CameraPipeline.counting_line_in_use`'s own docstring warns against in as many words:
+    "the condition then has two homes that can drift apart".
+
+    **Round 4's review proposed removing one home and that broke NINE tests**, because
+    `LoadCoverage` takes a calibration-LIKE object and `test_line_placement_live.py` passes a
+    stub carrying only `counting_line`. The restatement is what makes the constructor
+    duck-typed, so it stays — and the equality is asserted here instead, on the REAL
+    `Calibration`, which is the only place the two could actually diverge.
+
+    The interesting case is the third: a line whose two ends coincide has no side to cross,
+    so `counting_line_in_use` refuses it and `counts_on_a_line` is False while the raw
+    attribute is set. `Calibration.validate()` refuses such a line at construction, which is
+    why the two agree in production — and this test is what says so out loud, so that
+    relaxing `validate()` fails here rather than silently giving the live worker a different
+    answer from the engine selector.
+    """
+
+    @staticmethod
+    def _both(**kwargs: object) -> tuple[bool, bool]:
+        """(`Calibration.counts_on_a_line`, the live worker's restatement of it)."""
+        from app.vision.pipeline import Calibration
+
+        cal = Calibration(
+            loading_zone=[(10.0, 10.0), (310.0, 10.0), (310.0, 230.0), (10.0, 230.0)],
+            bed_band=(100.0, 190.0),
+            **kwargs,  # type: ignore[arg-type]
+        )
+        restated = getattr(cal, "counting_line", None) is not None
+        return cal.counts_on_a_line, restated
+
+    def test_no_line_at_all(self) -> None:
+        assert self._both() == (False, False)
+
+    def test_a_usable_line(self) -> None:
+        from app.vision.pipeline import CountingLine
+
+        line = CountingLine.from_normalised(
+            (0.4, 0.05), (0.4, 0.95), (0.8, 0.5), width=320, height=240
+        )
+        assert self._both(counting_line=line) == (True, True)
+
+    def test_the_one_input_they_could_disagree_on_cannot_BE_CONSTRUCTED(self) -> None:
+        """Both ends in one place: no side to cross, so `counting_line_in_use` refuses it
+        while the raw attribute is set — the single input on which the property and the live
+        worker's restatement give different answers.
+
+        **`Calibration` refuses it in its own constructor**, not merely in `validate()`, so
+        the divergence cannot reach either reader. That is a stronger guarantee than the one
+        this class was written expecting, and it is the reason the two homes are safe: they
+        are not equal by coincidence, they are equal over every `Calibration` that can exist.
+
+        If a later change moves the line check out of construction into `validate()` alone,
+        this test fails and says why — which is the whole point of pinning an equality
+        instead of removing one of its sides.
+        """
+        import pytest as _pytest
+
+        from app.vision.pipeline import Calibration, CountingLine
+
+        degenerate = CountingLine(p1=(100.0, 100.0), p2=(100.0, 100.0), in_sign=1, margin_px=8.0)
+        assert degenerate.is_degenerate(), "precondition: this is the divergent input"
+
+        with _pytest.raises(ValueError, match="two ends are in the same place"):
+            Calibration(
+                loading_zone=[(10.0, 10.0), (310.0, 10.0), (310.0, 230.0), (10.0, 230.0)],
+                bed_band=(100.0, 190.0),
+                counting_line=degenerate,
+            )
+
+
+#: SAC-157 round 6. Every citation this feature's prose makes of another file's CONTENT,
+#: as (citing file, cited file, the text that must be there). A tuple rather than a
+#: line-number table on purpose — see `TestEveryCitationResolvesByContent` below.
+CONTENT_CITATIONS = (
+    (
+        "tests/test_pipeline.py",
+        "app/services/uploads.py",
+        'counts_on_a_line=bool(getattr(calibration, "counts_on_a_line", False)),',
+    ),
+    (
+        "tests/test_pipeline.py",
+        "app/vision/camera_worker.py",
+        'self._counts_on_a_line = getattr(calibration, "counting_line", None) is not None',
+    ),
+    (
+        "tests/test_live_zero_note.py",
+        "app/vision/camera_worker.py",
+        'provisional_region=bool(getattr(pipeline, "uses_provisional_region", False)),',
+    ),
+    (
+        "tests/test_live_zero_note.py",
+        "app/services/counting_region.py",
+        "a clause that changes no note anybody reads is a clause a suite that only",
+    ),
+    (
+        "app/services/counting_region.py",
+        "app/services/counting_region.py",
+        "Only their wording drifts, and that is SAC-158.",
+    ),
+    (
+        "tests/test_line_placement_wiring.py",
+        "app/vision/pipeline.py",
+        "has two homes that can drift apart",
+    ),
+    (
+        "app/services/counting_region.py",
+        "app/services/counting_region.py",
+        'return f"the truck bed marked out for this camera covers nothing on {self.PICTURE}"',
+    ),
+    (
+        "docs/TROUBLESHOOTING.md",
+        "frontend/src/pages/Cameras.tsx",
+        "counts_sacks: first,",
+    ),
+    (
+        "ops/first-camera.md",
+        "frontend/src/components/LoadTable.tsx",
+        '<th className="r">Sacks</th>',
+    ),
+    # SAC-157 round 9. The eight citations this feature's prose still made BY LINE NUMBER,
+    # now covered by content as well. Review found them under the docstring below claiming
+    # this gate covered everything that depends on a citation: they are not "elsewhere in the
+    # tree", they are in this feature's own prose and this PR added them. Every one resolved
+    # correctly when review checked — the exposure was that nothing would notice when one
+    # stopped, which is precisely how rounds 3, 4 and 5 each shipped a rotten one.
+    (
+        "app/vision/pipeline.py",
+        "app/services/counting_region.py",
+        "zero makes somebody investigate; a confidently wrong explanation",
+    ),
+    (
+        "tests/test_pipeline.py",
+        "app/services/counting_region.py",
+        "zero makes somebody investigate; a confidently wrong explanation",
+    ),
+    (
+        "app/vision/pipeline.py",
+        "app/models/tables.py",
+        "preexisting_sacks: Mapped[bool] = mapped_column(",
+    ),
+    (
+        "tests/test_pipeline.py",
+        "app/vision/camera_worker.py",
+        "fsm=counting_engine_for(",
+    ),
+    (
+        "tests/test_live_zero_note.py",
+        "app/vision/line_counter.py",
+        'LINE_VEHICLE_KEY = "counting-line"',
+    ),
+    (
+        "tests/test_pipeline.py",
+        "app/services/line_placement.py",
+        "*zone* costs recall, a misplaced *line* can invert the sign",
+    ),
+    (
+        "tests/test_pipeline.py",
+        "app/services/upload_worker_main.py",
+        "adopt_preexisting_on_start=True,",
+    ),
+)
+
+
+#: SAC-157 round 10. The same rows as `CONTENT_CITATIONS`, as an exhaustive pin. Round 9's
+#: derived row count (`len(...) >= len(pair set)`) was 16 >= 14 and caught nothing: four rows
+#: share a (citing, cited) pair, and review deleted one of those four with the module still
+#: green. A second literal is the price of an exhaustive assertion, and it is the right price:
+#: the alternative is a gate silenced by dropping a row instead of fixing a citation.
+EXPECTED_CITATIONS = (
+    (
+        "tests/test_pipeline.py",
+        "app/services/uploads.py",
+        'counts_on_a_line=bool(getattr(calibration, "counts_on_a_line", False)),',
+    ),
+    (
+        "tests/test_pipeline.py",
+        "app/vision/camera_worker.py",
+        'self._counts_on_a_line = getattr(calibration, "counting_line", None) is not None',
+    ),
+    (
+        "tests/test_live_zero_note.py",
+        "app/vision/camera_worker.py",
+        'provisional_region=bool(getattr(pipeline, "uses_provisional_region", False)),',
+    ),
+    (
+        "tests/test_live_zero_note.py",
+        "app/services/counting_region.py",
+        "a clause that changes no note anybody reads is a clause a suite that only",
+    ),
+    (
+        "app/services/counting_region.py",
+        "app/services/counting_region.py",
+        "Only their wording drifts, and that is SAC-158.",
+    ),
+    (
+        "tests/test_line_placement_wiring.py",
+        "app/vision/pipeline.py",
+        "has two homes that can drift apart",
+    ),
+    (
+        "app/services/counting_region.py",
+        "app/services/counting_region.py",
+        'return f"the truck bed marked out for this camera covers nothing on {self.PICTURE}"',
+    ),
+    ("docs/TROUBLESHOOTING.md", "frontend/src/pages/Cameras.tsx", "counts_sacks: first,"),
+    (
+        "ops/first-camera.md",
+        "frontend/src/components/LoadTable.tsx",
+        '<th className="r">Sacks</th>',
+    ),
+    (
+        "app/vision/pipeline.py",
+        "app/services/counting_region.py",
+        "zero makes somebody investigate; a confidently wrong explanation",
+    ),
+    (
+        "tests/test_pipeline.py",
+        "app/services/counting_region.py",
+        "zero makes somebody investigate; a confidently wrong explanation",
+    ),
+    (
+        "app/vision/pipeline.py",
+        "app/models/tables.py",
+        "preexisting_sacks: Mapped[bool] = mapped_column(",
+    ),
+    ("tests/test_pipeline.py", "app/vision/camera_worker.py", "fsm=counting_engine_for("),
+    (
+        "tests/test_live_zero_note.py",
+        "app/vision/line_counter.py",
+        'LINE_VEHICLE_KEY = "counting-line"',
+    ),
+    (
+        "tests/test_pipeline.py",
+        "app/services/line_placement.py",
+        "*zone* costs recall, a misplaced *line* can invert the sign",
+    ),
+    (
+        "tests/test_pipeline.py",
+        "app/services/upload_worker_main.py",
+        "adopt_preexisting_on_start=True,",
+    ),
+)
+
+
+class TestEveryCitationResolvesByContent:
+    """SAC-157 round 6 (blocker 2). **A line number is not a citation of a moving file.**
+
+    Rounds 3, 4 and 5 each shipped a citation of a file position that had moved, and the
+    rot compounded: round 4 fabricated one, round 5's fix for it named a second wrong range
+    because round 5 had inserted thirteen lines above the sentence in the same commit, and
+    review then found three more that round 5's own +18-line comment block had displaced —
+    all in prose about `counts_on_a_line`, and each landing on a blank line, a decorator, a
+    docstring delimiter or an unrelated `return`.
+
+    Nothing caught any of them. `test_every_test_name_cited_in_shipped_prose_exists` checks
+    `test_*` names in `ops/` and `docs/` only; no gate has ever read a `file.py:NN`.
+
+    A line-number table would not fix it either — that was `CITED_LINES` in
+    `test_packaging.py`, whose four numbers were re-derived five times in two days and broke
+    a sixth time in this round. SAC-161 retired it in the same commit as this class, for the
+    same reason and to the same shape: `CITED_TOKENS` cites a token and its count. So both
+    gates now cite by CONTENT — here the enclosing property or method by name plus the text
+    itself. Content moves with the line, and this asserts the text is still there.
+
+    Scope is this feature's prose, which is what the rotten rounds were — and round 9 had to
+    widen it, because the claim that used to stand here was false. It said the remaining
+    line-number citations were "elsewhere in the tree"; eight of them were in this feature's
+    own prose, added by this PR, resolving correctly and covered by nothing. Every citation
+    this PR makes is now a row above, whether the prose gives a line number beside it or not.
+
+    Line numbers are still written next to some of them, and deliberately: a reader following
+    a citation wants somewhere to start, and a number that is right today earns its place as
+    long as the CONTENT is what the gate holds. What must never happen again is a citation
+    whose only anchor is a position in a file that moves.
+    """
+
+    def test_no_row_can_be_deleted_instead_of_fixed(self) -> None:
+        """The gap review found: silencing this gate by deleting the row, not the citation.
+
+        A parametrized test over a tuple reports one case per row, so removing a row removes
+        a passing test rather than failing one: the collected count drops and nothing goes
+        red. That is the same escape `test_packaging.py` closes for
+        `SITE_SPECIFIC_EXEMPTIONS`, whose comment says why — "the assertion is on the exact
+        set, so leaving a stale exemption behind fails too" — and does the same for
+        `EXPECTED_UNRESOLVABLE`. **Round 8 closed it for `CITED_TOKENS` as well**, which
+        round 7 left open in the sibling tuple from the same commit while writing this test.
+
+        No before-and-after test count here. Round 7's version gave one and the same commit
+        falsified it, by adding this test.
+
+        Asserted on the SET and not only the length, because a length alone is satisfied by
+        swapping a load-bearing row for a trivial one. Deleting a citation from the prose is
+        a legitimate change; it just has to be a deliberate one, made here as well.
+        """
+        assert {(c, d) for c, d, _ in CONTENT_CITATIONS} == {
+            ("app/services/counting_region.py", "app/services/counting_region.py"),
+            ("app/vision/pipeline.py", "app/models/tables.py"),
+            ("app/vision/pipeline.py", "app/services/counting_region.py"),
+            ("docs/TROUBLESHOOTING.md", "frontend/src/pages/Cameras.tsx"),
+            ("ops/first-camera.md", "frontend/src/components/LoadTable.tsx"),
+            ("tests/test_line_placement_wiring.py", "app/vision/pipeline.py"),
+            ("tests/test_live_zero_note.py", "app/services/counting_region.py"),
+            ("tests/test_live_zero_note.py", "app/vision/camera_worker.py"),
+            ("tests/test_live_zero_note.py", "app/vision/line_counter.py"),
+            ("tests/test_pipeline.py", "app/services/counting_region.py"),
+            ("tests/test_pipeline.py", "app/services/line_placement.py"),
+            ("tests/test_pipeline.py", "app/services/upload_worker_main.py"),
+            ("tests/test_pipeline.py", "app/services/uploads.py"),
+            ("tests/test_pipeline.py", "app/vision/camera_worker.py"),
+        }, (
+            "a (citing, cited) pair has been added or removed. If the prose really stopped "
+            "citing that file, update this set in the same commit; if it did not, restore "
+            "the row rather than deleting the row to silence the gate."
+        )
+        # SAC-157 round 10. The pair set above does NOT catch every deletion: four rows share
+        # a (citing, cited) pair with another row — the same file cited for two different
+        # sentences. Round 9 replaced an exact row count with `len(...) >= len(pair set)`,
+        # which is 16 >= 14 and true whatever you delete; review dropped one of those four
+        # and the module stayed green, re-opening the hole round 7 closed for this tuple and
+        # round 8 for its sibling.
+        #
+        # So the pin is on the full TRIPLES. Both assertions earn their place: the pair set
+        # above fails with the file names in the message, and this one is exhaustive.
+        assert {(c, d, t) for c, d, t in CONTENT_CITATIONS} == set(EXPECTED_CITATIONS), (
+            "a CONTENT_CITATIONS row has been added, removed or reworded. If the prose "
+            "really changed, update EXPECTED_CITATIONS in the same commit; if it did not, "
+            "restore the row rather than deleting it to silence the gate."
+        )
+        assert len(CONTENT_CITATIONS) == len({(c, d, t) for c, d, t in CONTENT_CITATIONS}), (
+            "CONTENT_CITATIONS holds a duplicate row. Two identical citations assert one "
+            "fact twice and hide a deletion: remove the duplicate."
+        )
+
+    @pytest.mark.parametrize(("citing", "cited", "text"), CONTENT_CITATIONS)
+    def test_the_cited_text_is_in_the_cited_file(self, citing: str, cited: str, text: str) -> None:
+        root = Path(__file__).resolve().parents[2]
+        backend = root / "backend"
+        cited_path = (backend / cited) if (backend / cited).exists() else (root / cited)
+        assert cited_path.exists(), f"{cited} does not exist"
+        body = cited_path.read_text(encoding="utf-8")
+        assert text in body, f"{citing} cites {cited} for text that is no longer there: {text!r}"
+
+    @pytest.mark.parametrize(("citing", "cited", "text"), CONTENT_CITATIONS)
+    def test_and_the_citing_file_still_makes_the_citation(
+        self, citing: str, cited: str, text: str
+    ) -> None:
+        """The other half, without which the table rots the opposite way.
+
+        A row whose citing file no longer mentions the cited one is a row asserting a fact
+        about nothing — the same liability as a wrong line number, wearing the costume of a
+        passing test. This checks the citing side by the cited file's basename, which is
+        what the prose actually names.
+        """
+        root = Path(__file__).resolve().parents[2]
+        backend = root / "backend"
+        citing_path = (backend / citing) if (backend / citing).exists() else (root / citing)
+        assert citing_path.exists(), f"{citing} does not exist"
+        basename = Path(cited).name
+        body = citing_path.read_text(encoding="utf-8")
+        assert basename in body, (
+            f"{citing} no longer cites {basename}; drop the row or fix the prose"
+        )

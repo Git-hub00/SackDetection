@@ -1495,34 +1495,54 @@ COMPOSED_SENTENCES = _by_sentence(
     (
         "app.services.counting_region (case 7, the bed over the watched part)",
         "The box the counting happens inside covers 100% of the part of the picture this "
-        "camera watches, so it barely narrows anything down. (Counting happens inside the box "
-        "around the marked-out bed, not inside its outline, so a bed that is not a rectangle "
-        "has a bigger box than shape.) A sack seen almost anywhere in the watched part is "
-        "inside that box, so the count on this video is not a count against the truck bed — "
-        "and neither is a count of nothing: every check that would explain one compares the "
-        "bed against the watched part, and here there is next to nothing between them. Mark "
-        "the bed out around the truck bed itself and put the file through again for a count "
-        "taken against the bed itself.",
+        "camera watches, so it barely narrows anything down. (Counting happens inside the "
+        "box around the marked-out bed, not inside its outline, so a bed that is not a "
+        "rectangle has a bigger box than shape.) A sack seen almost anywhere in the "
+        "watched part is inside that box, so the count on this video is not a count "
+        "against the truck bed — and neither is a count of nothing: every check that would "
+        "explain one compares the bed against the watched part, and here there is next to "
+        "nothing between them. Draw the counting line on this camera's page instead — a "
+        "line counts each sack as it crosses rather than testing it against the bed — and "
+        "put the file through again for a count that is not taken against the whole "
+        "picture. Saving the line clears this camera's marked-out bed, which is the shape "
+        "this note is about.",
     ),
     (
-        # SAC-157, and a warning for whoever picks it up. This sentence instructs the operator
-        # to "Retrace the watched part on the camera's own screen" — a control no screen has
-        # had since SAC-125 (31 August 2026) replaced bed tracing with the counting line. It is
-        # a shipped product string, so correcting it is a behaviour change and its own commit.
+        # SAC-157, FIXED 8 September 2026. This sentence used to end "Retrace the watched part
+        # on the camera's own screen" — a control no screen has had since SAC-125 (31 August)
+        # replaced bed tracing with the counting line. It now names the one control that does
+        # fix it, and `contains()` gates detections on every frame while the engine only sees
+        # what survives, so an unusable watched part breaks a line-counted camera too — which
+        # is why this state is NOT one of the four the line exclusion declines. ("BEFORE the
+        # counting engine is chosen" is what this said, and the ordering is wrong:
+        # `counting_engine_for` is called once at construction, before a frame is decoded.)
         #
-        # The trap when you go looking: `grep "Retrace the watched part" backend/app/` returns
-        # NOTHING. The phrase breaks across two f-string lines at counting_region.py:896-897,
-        # so every contiguous-phrase sweep this project has run would have missed it — and this
-        # tuple is the only place in the tree that holds the sentence assembled. Search for a
-        # distinctive fragment on ONE line, or search here.
+        # Round 3 changed the two claims in its tail, both after reading the save path rather
+        # than reasoning about it. `BedTracer` builds its tracing as `{watched: WHOLE_FRAME,
+        # bed: []}` and `CameraDetail.saveTracing` posts that, so (a) the save really does
+        # replace the unusable shape with the whole frame and the Save button cannot be blocked
+        # by the stored shape, because `tracingProblem` is called against `WHOLE_FRAME`; and
+        # (b) it ALSO writes `fixed_bed_zone: null`, which the old wording did not say — this
+        # state and case 7 are the only two that require a bed, so they are the only two that
+        # have one to lose, and both now say so.
+        #
+        # The lesson that outlives the fix, because it is why this survived five passes over
+        # the same surface: `grep "Retrace the watched part" backend/app/` returned NOTHING.
+        # The phrase broke across two f-string lines, so every contiguous-phrase sweep this
+        # project has run would have missed it — and this tuple is still the only place in the
+        # tree holding these sentences assembled. Search a distinctive fragment on ONE line,
+        # or search here.
         "app.services.counting_region (case 8, the unusable watched part)",
-        "The part of the picture this camera watches is not a shape that can be measured, so "
-        "nothing about the count on this video could be checked against the truck bed. Its "
-        "outline either meets itself or encloses no area at all. What the camera really "
-        "counted inside is not the shape anybody drew — and where it encloses no area, "
-        "nothing could be inside it at all, which makes a count of zero certain rather than "
-        "measured. Retrace the watched part on the camera's own screen and put the file "
-        "through again for a count taken against the bed itself.",
+        "The part of the picture this camera watches is not a shape that can be measured, "
+        "so nothing about the count on this video could be checked against the truck bed. "
+        "Its outline either meets itself or encloses no area at all. What the camera "
+        "really counted inside is not the shape anybody drew — and where it encloses no "
+        "area, nothing could be inside it at all, which makes a count of zero certain "
+        "rather than measured. Draw the counting line on this camera's page — saving it "
+        "drops the shape that cannot be measured so the camera watches everything it can "
+        "see — and put the file through again for a count that is not taken against the "
+        "whole picture. Saving the line also clears the truck bed marked out for this "
+        "camera, which the line does not count against.",
     ),
     (
         "app.services.counts (the disagreement note)",
@@ -1531,11 +1551,11 @@ COMPOSED_SENTENCES = _by_sentence(
     (
         "app.services.counting_region (case 1)",
         "No sacks were counted on this load: the truck bed has not been marked out for this "
-        "camera, and no whole truck was ever in shot for the system to work it out on its own, "
-        "so there was nowhere for a sack to be counted onto. Sacks were in the picture on 1,770 "
-        "of the 1,775 frames looked at, so this count of nothing is about the truck bed and not "
-        "about what the camera saw. Mark out the truck bed on this camera's picture so the next "
-        "load can be counted.",
+        "camera, and no whole truck was ever in shot for the system to work it out on its "
+        "own, so there was nowhere for a sack to be counted onto. Sacks were in the picture "
+        "on 1,770 of the 1,775 frames looked at, so this count of nothing is about the truck "
+        "bed and not about what the camera saw. Draw the counting line on this camera's page "
+        "so the next load can be counted.",
     ),
     (
         "app.services.counting_region (case 4, SAC-76)",
@@ -1559,12 +1579,12 @@ COMPOSED_SENTENCES = _by_sentence(
     (
         "app.services.counting_region (case 1, upload wording)",
         "No sacks were counted on this video: this file was not attributed to a camera, so "
-        "nothing said which part of the picture is the truck bed, and no whole truck was ever in "
-        "shot for the system to work that out on its own, so there was nowhere for a sack to be "
-        "counted onto. Sacks were in the picture on 1,770 of the 1,775 frames looked at, so this "
-        "count of nothing is about the truck bed and not about the video. Say which camera this "
-        "footage came from, mark out the truck bed on that camera's picture, and put the file "
-        "through again.",
+        "nothing said which part of the picture is the truck bed, and no whole truck was ever "
+        "in shot for the system to work that out on its own, so there was nowhere for a sack "
+        "to be counted onto. Sacks were in the picture on 1,770 of the 1,775 frames looked "
+        "at, so this count of nothing is about the truck bed and not about the video. Say "
+        "which camera this footage came from, then draw the counting line on that camera's "
+        "page, and put the file through again.",
     ),
     (
         "app.services.counting_region (partial coverage)",
@@ -1576,8 +1596,8 @@ COMPOSED_SENTENCES = _by_sentence(
         "The sacks on this load were counted against the whole picture and not against the "
         "truck bed: no truck bed has been marked out for this camera, and the system cannot "
         "recognise the truck itself to work out where the bed is. A sack that never went onto "
-        "the truck can be counted the same as one that did. Mark out the truck bed on this "
-        "camera's picture so the next load is counted against the bed itself.",
+        "the truck can be counted the same as one that did. Draw the counting line on this "
+        "camera's page so the next load is not counted against the whole picture.",
     ),
     (
         "app.services.counts (the agreement note)",
@@ -2763,8 +2783,11 @@ class TestNoRunbookNamesAControlTheScreenDoesNotRender:
     stops the list rotting in the other direction.
     """
 
-    #: Every control string the operator runbooks tell somebody to look for or press, read
-    #: off `CameraDetail.tsx` (the card head) and `BedTracer.tsx` (the four buttons).
+    #: Every string the operator runbooks tell somebody to look for or press, read off
+    #: `CameraDetail.tsx` (the card head) and `BedTracer.tsx` (the four buttons). Named
+    #: CONTROLS because all but one are; the exception is noted at its own entry, and it is
+    #: here for the same reason as the rest — a string a runbook tells an operator to read
+    #: has to be a string some screen still renders.
     CONTROLS = (
         "The counting line",
         "Draw the counting line",
@@ -2772,6 +2795,16 @@ class TestNoRunbookNamesAControlTheScreenDoesNotRender:
         "Flip the in/out direction",
         "Undo the last point",
         "Save the counting line",
+        # SAC-159 round 5. The control that replaced the deleted "Sacks" tick, added here
+        # because the round that wrote it into two runbooks left it covered by nothing —
+        # which is how the tick it replaced survived two sweeps. `CameraDetail.tsx` renders
+        # it as the card-head button.
+        "Count sacks on this camera",
+        # NOT a control: this is the read-only KV row above that button, which the runbook
+        # tells the operator to READ ("reads `No — extra view only`"). It is covered here
+        # because a runbook naming a row no screen renders fails an operator exactly as
+        # badly as one naming a deleted button, and this tuple is the only gate that checks.
+        "Counts sacks here",
     )
 
     #: Removed from the screen by SAC-125 (`d69feb5`, 31 August 2026). A runbook may mention

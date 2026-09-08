@@ -38,9 +38,14 @@ wrong.
 
 ## What each part pins
 
-1. **The decision** (`RegionReport`) — which of the four states a run ended in, including
+1. **The decision** (`RegionReport`) — which of the eight states a run ended in, including
    the one that must stay silent. A note on every zero is worth what no note is worth.
-2. **The measurement** (`CameraPipeline`) — that the three per-frame counters the decision
+   (It said "four" until SAC-157 round 5 — one of a run of wrong statements of this module's
+   own state count, this one in the feature's test file, found after a release note had
+   claimed the whole run was corrected. **No ordinal**: round 5 called this "the eighth" and
+   round 7 gave the same number to a different one, so the tally became its own miscount.
+   What the run argues for is the method — count by `grep -c`, not by memory.)
+2. **The measurement** (`CameraPipeline`) — that the five per-frame counters the decision
    rests on are the real thing, taken over a real MP4 with a real FSM, and that they come
    out DIFFERENT for footage that could be counted and footage that could not.
 3. **The report** (`UploadRunner`) — that the sentence reaches `sessions.notes`, which is
@@ -96,8 +101,10 @@ That is pinned by its own pair of fixtures over the real pipeline.
 
 from __future__ import annotations
 
+import itertools
 import json
 import os
+import re
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -119,6 +126,7 @@ from app.services.counting_region import (
     NOTE_TRUCK_NOT_WATCHED,
     NOTE_WATCHED_UNUSABLE,
     VEHICLE_SHARE_THAT_MEANS_THE_TRUCK_WAS_SHUT_OUT,
+    LiveLoadReport,
     RegionReport,
 )
 from app.services.events import EventCommitter
@@ -147,6 +155,59 @@ def factory(engine: sa.engine.Engine) -> Any:
 
 
 # ── Part 1: which kind of zero is this ─────────────────────────────────────────
+
+
+#: SAC-157 round 10. The sweep the release note's counts are derived from, shared by
+#: `TestTheReleaseNoteAgreesWithTheCode` below. Cached because it builds 27,648 reports.
+_VANISHED: frozenset[str] | None = None
+
+#: This module's own source, for the counts that are falsifiable by counting.
+SOURCE = (Path(__file__).resolve().parents[1] / "app/services/counting_region.py").read_text(
+    encoding="utf-8"
+)
+
+
+#: Number words, because the release note is prose and the assertions have to check the
+#: words it uses. Small and closed on purpose: a figure needing a word outside this range is
+#: a figure that should not be in a release note.
+_WORDS = {1: "one", 2: "two", 3: "three", 4: "four", 5: "five", 6: "six", 7: "seven", 8: "eight"}
+
+
+def _kinds_that_vanish_on_a_line_camera() -> frozenset[str]:
+    """Which note kinds are reachable with the flag off and unreachable with it on.
+
+    The whole field space, both report classes, so the answer is measured rather than read
+    off the three gated predicates — a predicate can be shared, which is exactly the
+    distinction four rounds of prose got wrong.
+    """
+    global _VANISHED
+    if _VANISHED is None:
+        axes: dict[str, tuple[Any, ...]] = {
+            "frames_analysed": (0, 48),
+            "frames_with_region": (0, 20, 48),
+            "frames_with_sacks": (0, 48),
+            "frames_with_sacks_thrown_away": (0, 2, 40),
+            "frames_with_truck_thrown_away": (0, 2, 40),
+            "bed_traced": (False, True),
+            "camera_named": (False, True),
+            "region_provisional": (False, True),
+            "watched_traced": (False, True),
+            "bed_covers_watched": (None, 0.0, 0.62, 1.0),
+        }
+        keys = list(axes)
+        off: set[str] = set()
+        on: set[str] = set()
+        for cls in (RegionReport, LiveLoadReport):
+            for combo in itertools.product(*(axes[k] for k in keys)):
+                fields = dict(zip(keys, combo, strict=True))
+                lit = cls(counts_on_a_line=False, **fields).note()
+                line = cls(counts_on_a_line=True, **fields).note()
+                if lit:
+                    off.add(lit["kind"])
+                if line:
+                    on.add(line["kind"])
+        _VANISHED = frozenset(off - on)
+    return _VANISHED
 
 
 def _report(**overrides: Any) -> RegionReport:
@@ -857,7 +918,7 @@ class TestAWatchedPartThatCannotBeMeasured:
         case 7 does, and with that clause every overlap closes at once.
 
         So this enumerates the field space instead of naming states: 432 combinations of the
-        seven fields that decide a verdict, filtered to those case 8's predicate holds for,
+        seven fields this test varies, filtered to those case 8's predicate holds for,
         and each must ALSO come out of the real chain as case 8. A hand-written list of "the
         ones that cannot reach it" is exactly what was wrong twice.
         """
@@ -1117,6 +1178,209 @@ class TestABedTracedOverTheWholeWatchedPart:
         assert (both.note() or {})["kind"] == NOTE_BED_NOT_WATCHED
         assert both.the_bed_covers_the_watched_part is True
         assert _covers_first(both) == NOTE_BED_COVERS_WATCHED
+
+
+class TestTheThreeStatesALineCameraKeeps:
+    """SAC-157 round 6. The three states this change deliberately did NOT decline.
+
+    Cases 1, 3, 5 and 6 are declined on a line camera because their sentences are false
+    there — FOUR states through THREE predicates, because `region_never_existed` serves
+    case 1 and case 5 both. Counting the predicates and calling it three states is the
+    conflation four rounds of prose kept making.
+
+    Cases 4, 7 and 8 are kept, and each of their docstrings calls that "a decision
+    rather than an omission" — case 4's adds that "a note declined here would be silence
+    on a live misconfiguration, which is the fault this module exists to end".
+
+    **Round 5's review found that decision defended by nothing.** It added the withheld
+    clause — `if self.counts_on_a_line: return False` — to all three predicates and the
+    full suite stayed byte-identically green — same pass count, same skip count, before and
+    after. (The count itself is not quoted here: it changes on any commit that adds a test
+    and no gate asserts it, which is how version after version of the release note shipped
+    a wrong one. The load-bearing fact is that the two runs were identical.)
+    The root cause was a gap in the fixtures rather than in the states: no test in the
+    suite built a camera with a traced bed AND a counting line, so `counts_on_a_line` was
+    False in every report that could reach cases 4, 7 or 8, and a clause reading it could
+    not change an answer.
+
+    That is round 3's B1 seen in the mirror. There, a clause that was present had no test
+    that could fail; here, a clause that is absent has none either. Both leave the next
+    round free to make the edit, and this class is the four assertions that stop it — one
+    per state, plus the contrast that makes them mean something: the same flag on the same
+    fixture DOES silence the three states that are gated. Without that last one the class
+    would pass on a `counts_on_a_line` nobody reads at all.
+
+    **Why these build the report directly instead of going through
+    `UploadRunner._region_note`.** That is the trap `test_pipeline.py`'s `_note` names —
+    identical by transcription, not by invocation — and the reviewer of round 5 asked the
+    question here. The answer is that the two tests answer two different questions and this
+    class is only the second one. Whether production *makes* the call is pinned by probes A
+    and B and by the live pair, which go through `UploadRunner._region_note` and
+    `LoadCoverage` respectively, and by `CONTENT_CITATIONS` in
+    `test_line_placement_wiring.py`. What was undefended is the PREDICATE: whether the three
+    kept states still answer True when the flag is set. That lives in `RegionReport`, so a
+    direct construction is where a mutation of it dies — and the mutation was run to prove
+    it, all three gates applied at once, failing each of these three tests. **No total**: two
+    tests added in the same round as this sentence's previous version also fire on that
+    mutation, which made "exactly three and nothing else" false in the commit that wrote it.
+
+    ## The mutation matrix for the whole feature, measured, with its harness
+
+    Moved here from `docs/release-notes.md` in SAC-157 round 9, on a reviewer's
+    recommendation. A table in a release note has no defined scope: it was re-read round
+    after round, and nobody noticed that rows under-reported, because
+    `test_and_the_same_flag_on_the_same_fixture_does_silence_the_gated_three` fires on every
+    gate-deletion row and was listed in none of them. Beside the tests it names, a reader can
+    run it.
+
+    **Harness** — from `backend/`, reverting between rows::
+
+        python -m pytest tests/test_unexplained_zero.py tests/test_pipeline.py \
+            tests/test_live_zero_note.py tests/test_line_placement_wiring.py \
+            tests/test_line_placement_live.py -q -p no:randomly
+
+    **A whole-suite run of any row also fails the packaging clearance gate**, because that
+    gate measures the tree and every row below edits a tracked file. Expected, not a
+    regression. Re-run `tools/measure-packaging.py` first if you want it green.
+
+    Each row is a mutation. **No list of which tests fail**, and that is deliberate.
+
+    Round 8 shipped such a list and it under-reported. Round 9 measured every row and
+    shipped a correct one. Round 10 then added the sweep pair below, which fires on every
+    gate-deletion row and on the ADD row, and made the list stale again in the commit that
+    added it. A hand-maintained list of failures is a rotting figure by this
+    project's own rule, and no gate can assert it: run the harness and read the failures,
+    which is the same work and cannot go out of date.
+
+    What each mutation must do is FAIL SOMETHING, and the rows exist so a reader knows which
+    edits are covered:
+
+    * delete `uploads.py`'s wiring
+    * delete `camera_worker.py`'s wiring
+    * delete case 1's gate
+    * delete case 3's gate
+    * delete case 6's gate
+    * re-apply round 2's change to `uses_provisional_region`
+    * delete the live pair's `fsm=` argument
+    * **ADD** the gate to cases 4, 7 and 8
+
+    Every one of them has been run at every round since round 4 and every one fails at least
+    one test. Nothing in this list is a count, so nothing in it can rot.
+
+    """
+
+    def test_a_camera_can_hold_both_a_bed_and_a_line_and_the_api_is_how(self) -> None:
+        """Reachability first, because a state nothing can reach needs no test at all.
+
+        Case 4's docstring says the overlap "needs a bed AND a line on one camera, which
+        only `PUT /api/cameras/{id}/calibration` can produce, because `BedTracer` always
+        posts `bed: []`". That is an argument, and arguments are what this project keeps
+        getting wrong. This constructs the object the way that endpoint does — one
+        `Calibration.from_normalised` call carrying both `fixed_bed_zone` and
+        `counting_line`, as the router's own single call site passes them — and reads the
+        two properties back.
+
+        Both come out True, so the camera the three states below describe exists.
+        """
+        from app.vision.pipeline import Calibration
+
+        calibration = Calibration.from_normalised(
+            [(0.05, 0.05), (0.95, 0.05), (0.95, 0.95), (0.05, 0.95)],
+            (0.30, 0.70),
+            width=FRAME_W,
+            height=FRAME_H,
+            fixed_bed_zone=[(0.10, 0.35), (0.60, 0.35), (0.60, 0.80), (0.10, 0.80)],
+            counting_line={"a": [0.20, 0.10], "b": [0.80, 0.90], "inside": [0.10, 0.90]},
+        )
+        assert calibration.counts_on_a_line is True
+        assert calibration.uses_fixed_bed is True
+
+    def test_case_four_still_speaks_on_a_line_camera(self) -> None:
+        """Two shapes that miss each other still cost every sack, whichever engine runs.
+
+        `contains()` throws a detection outside the watched part away in `_process` before
+        the engine is stepped, so the sacks are gone before the line could test them. The
+        count really is nothing and widening the watched part really is the fix. Only the
+        WORDING drifts, and that is SAC-158.
+        """
+        note = _unwatched_bed(counts_on_a_line=True).note()
+        assert note is not None, "declining this note is silence on a live misconfiguration"
+        assert note["kind"] == NOTE_BED_NOT_WATCHED
+
+    def test_case_seven_still_speaks_on_a_line_camera(self) -> None:
+        """A bed over the whole watched part still means no zero here can be explained.
+
+        Every check this product has compares the bed against the watched part, and on this
+        camera there is next to nothing between them — which is true on a line as on a bed.
+        The fix is curative either way: saving the line clears the bed, and the bed is this
+        state's precondition.
+        """
+        note = _report(bed_covers_watched=1.0, counts_on_a_line=True).note()
+        assert note is not None, "the diagnosis this state reports gone is gone on a line too"
+        assert note["kind"] == NOTE_BED_COVERS_WATCHED
+
+    def test_case_eight_still_speaks_on_a_line_camera(self) -> None:
+        """A watched part enclosing no area holds nothing, so the zero is as certain.
+
+        And the remedy is the same on both: `BedTracer` sends `WHOLE_FRAME` as the watched
+        part on every save from that screen, and the Save button's own guard reads the
+        shape being sent rather than the stored one, so an unusable stored watched part
+        cannot block the save that replaces it.
+        """
+        note = _report(bed_covers_watched=None, counts_on_a_line=True).note()
+        assert note is not None, "a shape enclosing no area holds nothing on a line either"
+        assert note["kind"] == NOTE_WATCHED_UNUSABLE
+
+    def test_and_the_same_flag_on_the_same_fixture_does_silence_the_gated_three(self) -> None:
+        """The contrast, without which the four assertions above prove nothing.
+
+        A `counts_on_a_line` that no predicate read would satisfy every test in this class.
+        These three are the states whose sentences ARE false on a line camera, asserted on
+        the same fixtures the rest of the file uses, so the flag is shown to be selective
+        rather than inert.
+        """
+        # Case 1: no bed traced, no truck ever tracked — "trace the bed" is not the fix
+        # for a camera that counts on a line.
+        assert _no_truck_at_all(counts_on_a_line=True).note() is None
+        # Case 3: a region on part of the run is a fact about a region a line camera's
+        # count does not come from.
+        assert _report(frames_with_region=412, counts_on_a_line=True).note() is None
+        # Case 6: the count was not taken against a guessed bed — it was taken on the line.
+        assert _guessed_bed(counts_on_a_line=True).note() is None
+
+
+class TestTheSilenceThisChangeCreatedAndSacOneSixtyCloses:
+    """SAC-157 round 6, pinning SAC-160's subject in its CURRENT, wrong state.
+
+    Declining case 1 on a line camera also declines its third cause — a bed that covers no
+    area at this video's frame size — and declining case 5 (`TRUCK_OUTSIDE_WATCHED_PART`)
+    silences a truck the watched part shut out. `region_never_existed`'s own docstring says
+    both `_cause` and `_fix` "are both still TRUE and still curative on a line camera", and
+    that "those loads now say nothing".
+
+    Round 5's review called that an operator-facing silence on a reachable
+    misconfiguration, shipped and deferred, **with no test pinning it in either
+    direction** — so nothing records that the silence is deliberate rather than
+    accidental, and nothing fails when SAC-160 ends it.
+
+    These two assertions are that record. They are written to FAIL when SAC-160 lands,
+    which is the point: the ticket's fix must come with the change to this class that says
+    the silence is over, rather than passing unnoticed through a suite that never asked.
+    """
+
+    def test_a_truck_the_watched_part_shut_out_says_nothing_on_a_line_camera(self) -> None:
+        """Case 5, silenced. SAC-160 gives it a sentence about the LINE and flips this."""
+        assert _truck_shut_out(counts_on_a_line=True).note() is None
+
+    def test_nor_does_a_bed_that_covers_no_area_at_this_frame_size(self) -> None:
+        """Case 1's third cause, silenced. Its cause and its fix are both still true here.
+
+        A bed IS traced, and it still produced a region on no frame — which on a bed
+        camera is `_cause`'s third branch. SAC-160 is the sentence that says so on a line.
+        """
+        assert (
+            _report(frames_with_region=0, frames_with_sacks=0, counts_on_a_line=True).note() is None
+        )
 
 
 # ── Part 2: the three numbers the diagnosis rests on ───────────────────────────
@@ -2312,3 +2576,105 @@ class TestProgressIsInTheSameUnitAsItsDenominator:
         # Every reading is the decode position: with `progress_every=5` analysed frames,
         # roughly 5 * 25/12 ≈ 10 frames of the file per checkpoint.
         assert readings[0] > 5 / self.FRAMES
+
+
+class TestTheReleaseNoteAgreesWithTheCode:
+    """SAC-157 round 10. The counts in the shipped release note, derived from the module.
+
+    **Every one of the four blockers in round 9's replacement text was a count I typed from
+    memory.** "Four of the eight coverage notes" (there are seven notes and eight states),
+    "three states are declined" (four are; three predicates carry the clause), "five
+    messages" (four), "all nine build their note through production" (six do). The narrative
+    was cut because it could not be gated. These counts CAN be — they are facts about the
+    code — so quoting them without a gate was the same defect one layer in.
+
+    Ten rounds of review have found their blockers almost entirely in un-derived numbers.
+    This is the smallest thing that ends that class for the release note: the sweep decides,
+    and the document has to agree with it.
+    """
+
+    #: The paragraph these assertions guard. Matched by content, not by line.
+    PARAGRAPH_MARK = "On a camera that counts by line crossing"
+
+    def _paragraph(self) -> str:
+        note = (Path(__file__).resolve().parents[2] / "docs/release-notes.md").read_text(
+            encoding="utf-8"
+        )
+        assert self.PARAGRAPH_MARK in note, (
+            "docs/release-notes.md no longer holds the paragraph these counts are about. If "
+            "it was rewritten, re-derive the numbers and update this class; do not delete it."
+        )
+        start = note.index(self.PARAGRAPH_MARK)
+        return note[start : note.index("\n\n", start)]
+
+    def test_the_note_says_how_many_states_are_declined_and_the_sweep_agrees(self) -> None:
+        """Four states, not three. Three PREDICATES, because one serves two states.
+
+        The two are different numbers and the module's own comment exists because an earlier
+        version of it conflated them. Both are asserted, from the code, in the words the
+        paragraph uses.
+        """
+        gates = SOURCE.count("if self.counts_on_a_line:")
+        assert gates == 3, f"the number of gated predicates changed to {gates}"
+
+        declined = _kinds_that_vanish_on_a_line_camera()
+        # Four note kinds vanish, and each belongs to one state — cases 1, 3, 5 and 6. Case
+        # 1's predicate serves case 5 as well, which is why the predicate count is three.
+        assert len(declined) == 4, f"the sweep finds {len(declined)} kinds vanishing: {declined}"
+
+        # The STATE count, derived. It was a fixed literal inside the expected string below,
+        # so a ninth silence-only state would have left the sentence false with the suite
+        # green — and the document's own method paragraph names this grep.
+        states = len(re.findall(r"^[0-9]+\. ", SOURCE, re.M))
+        assert states == 8, f"the module now enumerates {states} states, not eight"
+
+        paragraph = self._paragraph()
+        assert f"FOUR of the {_WORDS[states]} states" in paragraph, (
+            f"the release note must say FOUR of the {_WORDS[states]} states are declined; the "
+            f"sweep finds {len(declined)} note kinds vanishing, one per state, over "
+            f"{states} enumerated states."
+        )
+        assert "THREE predicates carry the" in paragraph, (
+            f"the release note must say THREE predicates carry the exclusion; there are {gates}."
+        )
+
+        # **Every OTHER figure in that paragraph, because the paragraph says every one of
+        # them is asserted here and an earlier version left figures nothing checked.** Each
+        # restates a number derived above, and each is checked in the words the paragraph
+        # uses — the promise is the thing under test, not the phrases easiest to pin.
+        assert f"Those {_WORDS[len(declined)]} describe a region" in paragraph, (
+            f"the paragraph must say those {_WORDS[len(declined)]} describe a region; the "
+            f"sweep finds {len(declined)} kinds vanishing."
+        )
+        assert f"not {_WORDS[len(declined)]}, because one of them serves two states" in (
+            paragraph
+        ), (
+            f"the paragraph contrasts {gates} predicates against {len(declined)} states and "
+            "must name the second number in words."
+        )
+        kept = states - len(declined)
+        assert f"Of the {_WORDS[kept]} states that keep" in paragraph, (
+            f"{kept} states keep every load they had ({states} enumerated less "
+            f"{len(declined)} declined); the paragraph disagrees."
+        )
+        # One of the kept states is silence by design — state 2, the genuine zero. Derived
+        # as "kept states minus surviving note kinds" rather than asserted as a constant.
+        silent = kept - (len(COUNT_COVERAGE_KINDS) - len(declined))
+        assert silent == 1, f"{silent} kept states have no note, not one"
+        assert f"{_WORDS[silent]} is silence by design" in paragraph, (
+            f"the paragraph must say {_WORDS[silent]} of the kept states is silence by design."
+        )
+
+    def test_the_note_says_how_many_notes_survive_and_the_sweep_agrees(self) -> None:
+        """Seven kinds defined, four vanish, three survive — and one state is silence."""
+        assert len(COUNT_COVERAGE_KINDS) == 7, (
+            f"{len(COUNT_COVERAGE_KINDS)} coverage kinds are defined, not seven"
+        )
+        survive = 7 - len(_kinds_that_vanish_on_a_line_camera())
+        assert survive == 3, f"{survive} kinds survive on a line camera"
+        assert "three of the seven notes survive on a line camera and four do not" in (
+            self._paragraph()
+        ), (
+            "the release note must say three of the seven notes survive and four do not; the "
+            f"sweep finds {survive} surviving of {len(COUNT_COVERAGE_KINDS)} defined."
+        )

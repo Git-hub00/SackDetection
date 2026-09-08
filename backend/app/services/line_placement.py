@@ -21,7 +21,7 @@ sentence anywhere. That silence is the defect; the counter itself is behaving ex
 specified.
 
 This is the SAC-80 ruling carried to the other counting engine. `counting_region.py` gives
-seven named states for why a **zone**-counted figure is what it is, precisely so a zero
+eight named states for why a **zone**-counted figure is what it is, precisely so a zero
 that could not be attempted is never indistinguishable from a real zero. Line counting had
 no equivalent at all, and it needs one for the same reason with a sharper edge: a misplaced
 *zone* costs recall, a misplaced *line* can invert the sign.

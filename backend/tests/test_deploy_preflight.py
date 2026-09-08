@@ -354,6 +354,15 @@ def test_the_dashboard_gate_reads_the_body_and_not_the_status_code() -> None:
 # call `test_packaging.py` already makes for the pilot VM's address.
 CITING_TREES = ("ops", "docs")
 
+#: SAC-157 round 10. Python files whose PROSE cites test names, swept for the same reason as
+#: the trees above. `CITING_TREES` covers `.sh` and `.md` only, so when round 9 moved a
+#: mutation table out of `docs/release-notes.md` and into a test docstring, its twelve cited
+#: names left the only gate that watched them: review corrupted two of them byte-neutrally
+#: and the full backend suite stayed byte-identical. Named individually rather than sweeping
+#: `backend/` whole, because a test file is full of real definitions and the point here is the
+#: prose that CITES them.
+CITING_SOURCES = ("backend/tests/test_unexplained_zero.py",)
+
 #: Bare module names are cited as often as function names (`test_pipeline` meaning
 #: `test_pipeline.py`), so both count as resolving.
 _NAME = re.compile(r"test_[a-z0-9_]{8,}")
@@ -374,20 +383,25 @@ def _every_real_test_name() -> set[str]:
 
 def test_every_test_name_cited_in_shipped_prose_exists() -> None:
     """A citation nobody can follow is worse than no citation: it reads as verification and
-    is not. Measured across `ops/` and `docs/`, which is what an operator receives."""
+    is not. Measured across `ops/` and `docs/` — what an operator receives — plus the files in
+    `CITING_SOURCES`, which an operator does not, added because a mutation table moved into
+    a test docstring took its cited names out of every gate's reach."""
     real = _every_real_test_name()
     dangling: dict[str, list[str]] = {}
-    for tree in CITING_TREES:
-        for path in sorted((REPO_ROOT / tree).rglob("*")):
-            if not path.is_file() or path.suffix not in {".sh", ".md"}:
-                continue
-            rel = path.relative_to(REPO_ROOT)
-            for number, line in enumerate(
-                path.read_text(encoding="utf-8", errors="replace").split("\n"), 1
-            ):
-                for name in _NAME.findall(line):
-                    if name not in real:
-                        dangling.setdefault(name, []).append(f"{rel}:{number}")
+    cited_paths = [
+        path
+        for tree in CITING_TREES
+        for path in sorted((REPO_ROOT / tree).rglob("*"))
+        if path.is_file() and path.suffix in {".sh", ".md"}
+    ] + [REPO_ROOT / q for q in CITING_SOURCES]
+    for path in cited_paths:
+        rel = path.relative_to(REPO_ROOT)
+        for number, line in enumerate(
+            path.read_text(encoding="utf-8", errors="replace").split("\n"), 1
+        ):
+            for name in _NAME.findall(line):
+                if name not in real:
+                    dangling.setdefault(name, []).append(f"{rel}:{number}")
     assert not dangling, (
         "these test names are cited in files that ship to an operator and resolve to no "
         "test module and no test function:\n"

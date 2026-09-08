@@ -494,8 +494,8 @@ have seen a truck and did not.
 > camera, and no whole truck was ever in shot for the system to work it out on its own, so
 > there was nowhere for a sack to be counted onto. Sacks were in the picture on 1,770 of
 > the 1,775 frames looked at, so this count of nothing is about the truck bed and not about
-> what the camera saw. Mark out the truck bed on this camera's picture so the next load can
-> be counted.`
+> what the camera saw. Draw the counting line on this camera's page so the next load can be
+> counted.`
 
 Read the middle sentence. *Sacks were in the picture on 1,770 of 1,775 frames and the count
 was zero* — the footage was fine and the setup was not.
@@ -617,8 +617,8 @@ counts against the whole picture rather than counting nothing.
 > `The sacks on this load were counted against the whole picture and not against the truck
 > bed: no truck bed has been marked out for this camera, and the system cannot recognise the
 > truck itself to work out where the bed is. A sack that never went onto the truck can be
-> counted the same as one that did. Mark out the truck bed on this camera's picture so the
-> next load is counted against the bed itself.`
+> counted the same as one that did. Draw the counting line on this camera's page so the next
+> load is not counted against the whole picture.`
 
 **Not a zero.** This is one of the three that sit under a figure that counted — (g) and (h)
 are the others — and what it says is where the figure came from: a sack resting on the ground
@@ -650,12 +650,14 @@ to arrive with no sentence at all. It fires from 95% (SAC-80).
 
 > `The box the counting happens inside covers 100% of the part of the picture this camera
 > watches, so it barely narrows anything down. (Counting happens inside the box around the
-> marked-out bed, not inside its outline, so a bed that is not a rectangle has a bigger box
-> than shape.) A sack seen almost anywhere in the watched part is inside that box, so the
-> count on this video is not a count against the truck bed — and neither is a count of
-> nothing: every check that would explain one compares the bed against the watched part, and
-> here there is next to nothing between them. Mark the bed out around the truck bed itself and
-> put the file through again for a count taken against the bed itself.`
+> marked-out bed, not inside its outline, so a bed that is not a rectangle has a bigger box than
+> shape.) A sack seen almost anywhere in the watched part is inside that box, so the count on
+> this video is not a count against the truck bed — and neither is a count of nothing: every
+> check that would explain one compares the bed against the watched part, and here there is next
+> to nothing between them. Draw the counting line on this camera's page instead — a line counts
+> each sack as it crosses rather than testing it against the bed — and put the file through again
+> for a count that is not taken against the whole picture. Saving the line clears this camera's
+> marked-out bed, which is the shape this note is about.`
 
 **The percentage is printed** because a sentence saying "covers the whole watched part" about
 a bed measuring 96% would be the nearly-true label this whole diagnosis exists to refuse — and
@@ -672,11 +674,14 @@ meets its own outline or encloses no area at all — so for one round a camera i
 state was returned to exactly the silence (g) had just been taken out of.
 
 > `The part of the picture this camera watches is not a shape that can be measured, so nothing
-> about the count on this video could be checked against the truck bed. Its outline either
-> meets itself or encloses no area at all. What the camera really counted inside is not the
-> shape anybody drew — and where it encloses no area, nothing could be inside it at all, which
-> makes a count of zero certain rather than measured. Retrace the watched part on the camera's
-> own screen and put the file through again for a count taken against the bed itself.`
+> about the count on this video could be checked against the truck bed. Its outline either meets
+> itself or encloses no area at all. What the camera really counted inside is not the shape
+> anybody drew — and where it encloses no area, nothing could be inside it at all, which makes a
+> count of zero certain rather than measured. Draw the counting line on this camera's page —
+> saving it drops the shape that cannot be measured so the camera watches everything it can see —
+> and put the file through again for a count that is not taken against the whole picture. Saving
+> the line also clears the truck bed marked out for this camera, which the line does not count
+> against.`
 
 **Why it is the sharpest of the set.** Membership is an even-odd ray cast, so on an outline
 that meets itself the region really tested is the odd-winding lobes rather than the shape
@@ -690,15 +695,30 @@ sends the whole frame as the watched part on every save. **The fix** is to send 
 if this camera should count on a line instead, draw one with **Draw the counting line** on its
 own page and the watched part stops mattering.
 
-> **The server's own sentence quoted above says "Retrace the watched part on the camera's own
-> screen", and that instruction is equally impossible.** It is quoted here verbatim because
-> this section documents what the product prints, not what it ought to print. Tracked as
-> **SAC-157**, and deferred for the honest reason: it is a **shipped operator-facing product
-> string**, so changing it is a behaviour change and belongs in its own reviewed commit — not
-> because it is expensive. An earlier version of this note said correcting it "moves the
-> failure-message snapshots"; `docs/failure-messages.md` carries no `counting_region` load
-> note at all, so that cost does not exist. A deferral justified by a made-up cost is how a
-> deferral survives review.
+> **The server's sentence quoted above used to say "Retrace the watched part on the camera's
+> own screen" — fixed 8 September 2026 (SAC-157), twice over.** The first fix said no screen
+> could redraw the watched part and sent the operator to find whoever installed the camera.
+> **Review proved that false:** the counting-line card sends `loading_zone: WHOLE_FRAME` on
+> every save, so pressing **Save the counting line** replaces an unusable shape with a usable
+> one in one click, on the page the operator is already looking at — which is what the
+> paragraph directly above this one says. The sentence now names that button. The quote above
+> is the corrected wording; this section documents what the product prints.
+>
+> **Five messages carried the same fault, not the one SAC-157 named.** Four told the operator
+> to "mark out the truck bed on this camera's picture" — no screen has drawn a bed since
+> 31 August either — and they now say **Draw the counting line on this camera's page**, which
+> is a control that exists and is the mechanism that actually counts. Both shared tails were
+> reworded too: they promised a count "against the bed itself", which is false when the remedy
+> is a line.
+>
+> **Round 3 added one clause to this section and to (g): saving the line CLEARS the marked-out
+> bed.** `BedTracer` builds its tracing as `{watched: WHOLE_FRAME, bed: []}`, so
+> `CameraDetail.saveTracing` posts `fixed_bed_zone: null` and the server writes `None`. Both
+> of these two states require a traced bed to fire at all, so both had one to lose, and
+> neither sentence said so — a stored shape disappearing with nothing on any screen saying it
+> moved is the same silence this whole section documents. On (g) the loss is the point: the
+> bed it is about is the useless one, so re-saving the line ends the state rather than
+> repeating it. On (h) the bed may be perfectly good, which is why the sentence names it.
 
 ---
 
@@ -706,8 +726,26 @@ own page and the watched part stops mattering.
 
 **Two more causes worth ruling out before you re-trace anything:**
 
-- **`Counts: …` on the tile does not include sacks.** A camera set to watch only people and
-  vehicles counts no sacks and is behaving correctly. Open the camera and tick Sacks.
+- **This camera is set not to count.** Open the camera: the row **Counts sacks here** reads
+  `No — extra view only`, and the button at the bottom reads **Count sacks on this camera**.
+  Press it. **This is the default for every camera after the first** —
+  `frontend/src/pages/Cameras.tsx` creates them with `counts_sacks: first` — false for every
+  camera but the first at a point — deliberately,
+  so that installation order does not decide which camera is authoritative — so a second
+  camera added to a bay and counting nothing is behaving exactly as configured.
+
+  > ~~**`Counts: …` on the tile does not include sacks.** A camera set to watch only people
+  > and vehicles counts no sacks and is behaving correctly. Open the camera and tick Sacks.~~
+  > — **RETIRED 8 September 2026 (SAC-159): both control names were deleted, and the bullet
+  > above replaces it.** There is no `Counts: …` label on any tile (`grep -r "Counts:"
+  > frontend/src` returns nothing — `-r`, because without it grep reports that a directory
+  > is a directory and exits 2, which is not the same as finding nothing) and no Sacks checkbox; the four counting categories went with
+  > people-and-animal detection, so "set to watch only people and vehicles" is not a state a
+  > camera can be in. **Round 4 correction: the first version of this retirement deleted the
+  > cause along with the wording** and said "this cause cannot arise". It can — `counts_sacks`
+  > is still a real per-camera flag with a real control, under a different name. Retiring a
+  > true cause because its old control names were wrong is the same class of harm as keeping
+  > the wrong names: both leave the operator without the step that fixes it.
 - **This camera is not a counting camera.** The tile says `Watching` and, since 2026-08-31,
   nothing more. Check Settings → *Where
   the count is cross-checked*: a loading point reading `nothing counting` has no camera
@@ -1471,7 +1509,7 @@ against, and its zero says exactly that:
 > the system to work that out on its own, so there was nowhere for a sack to be counted
 > onto. Sacks were in the picture on 1,770 of the 1,775 frames looked at, so this count of
 > nothing is about the truck bed and not about the video. Say which camera this footage came
-> from, mark out the truck bed on that camera's picture, and put the file through again.`
+> from, then draw the counting line on that camera's page, and put the file through again.`
 
 #### (c) The analysis failed
 

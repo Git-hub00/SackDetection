@@ -586,6 +586,24 @@ class LoadCoverage:
         #: would describe a different load. A zone-counted camera gets no line note — its
         #: LOAD/REMOVE pattern means something else entirely, and a sentence naming a line it
         #: has no line for would be worse than silence. Same rule as `uploads._line_notes`.
+        #: SAC-157 round 5, and this is a RESTATEMENT of `Calibration.counts_on_a_line` on
+        #: purpose. Round 4's review called it a drift risk with a "one-line fix: read
+        #: `calibration.counts_on_a_line`" and "not reachable today". **Both halves were
+        #: wrong, and the fix broke NINE tests, all in `test_line_placement_live.py`.**
+        #:
+        #: `LoadCoverage` takes a calibration-LIKE object: `test_line_placement_live.py`
+        #: passes a local `_Calibration(counting_line=...)` stub with no such property, so
+        #: reading it returns the `False` default and every line note silently stops firing.
+        #: The restatement is what makes this constructor duck-typed, which is the same
+        #: reason `uploads._region_note` reaches for its fields with `getattr`.
+        #:
+        #: The drift risk is real but small, and the answer to it is to PIN THE EQUALITY
+        #: rather than remove one of the two homes —
+        #: `test_line_placement_wiring.py::TestTheTwoLineTestsAgree` does that on the real
+        #: `Calibration`, including the degenerate line the two could disagree about. Read
+        #: once for the same reason as `_bed_traced` above: the camera row can be edited
+        #: mid-load, and a note derived from a line drawn after this load started would
+        #: describe a different load.
         self._counts_on_a_line = getattr(calibration, "counting_line", None) is not None
         self._session_id = NO_SESSION
         self._opened_at = RegionCounters()
@@ -648,6 +666,9 @@ class LoadCoverage:
             # this one. The "no camera was named" state belongs to uploads alone.
             camera_named=True,
             region_provisional=self._provisional_region,
+            # SAC-157. Already read once at construction for the line note, and reused here
+            # rather than re-read, so one load cannot get two answers about its own mode.
+            counts_on_a_line=self._counts_on_a_line,
             bed_covers_watched=self._bed_covers_watched,
         ).note()
         if note is None:

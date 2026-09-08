@@ -71,7 +71,7 @@ import pytest
 import sqlalchemy as sa
 
 from app.core.db import make_session_factory
-from app.models import Camera, LoadingArea, SessionRow
+from app.models import Camera, CountEvent, LoadingArea, SessionRow
 from app.services.counting_region import (
     COUNT_COVERAGE_KINDS,
     NOTE_NO_TRUCK_BED,
@@ -89,6 +89,7 @@ from app.vision.camera_worker import (
 )
 from app.vision.counting_fsm import CountingFsm, FsmParams
 from app.vision.detect import Detection, ScriptedDetector
+from app.vision.line_counter import LINE_VEHICLE_KEY
 from app.vision.pipeline import CameraPipeline, PipelineResult
 from app.vision.stream import Frame, Sampler, SourceHealth
 from app.vision.tracker import TrackerBundle
@@ -181,6 +182,46 @@ def _script(
     return out
 
 
+def _carried_across_the_line(frames: int, *, truck: range | None = None) -> list[list[Detection]]:
+    """A sack CARRIED from the out-side of the line to the truck side, in one glide.
+
+    SAC-157 round 5, replacing `_script(frames, truck=...)`, whose sack sits at one fixed
+    point for the whole run. **That sack never crossed the line, so the load counted
+    nothing** — a test using it asserts a note over a load with zero counts, on a camera
+    whose engine never fired at all. Found only by asserting WHICH engine produced the count.
+
+    Continuous motion, not a teleport: ~8 px a frame for a 24 px box, well inside the
+    tracker's `max_jump_box_multiple * box_size` allowance, so one identity survives the
+    crossing. A jump would land two ids either side of the line and count nothing.
+
+    Round 12 lifted this out of one test class and gave it `truck`, because the SECOND live
+    pair had the same defect and review found it the same way: its `fsm=` argument could be
+    deleted with everything green, and adding the engine assertion showed the load had
+    committed no counts at all. `truck` puts a vehicle in shot for those frames, so a
+    partial counting region and a real line count can hold at once.
+    """
+    x0, x1 = scenarios.OUTSIDE[0], scenarios.INSIDE[0]
+    y = scenarios.OUTSIDE[1]
+    start, span = 5, 20
+    out: list[list[Detection]] = []
+    for index in range(frames):
+        share = min(1.0, max(0.0, (index - start) / span))
+        x = x0 + (x1 - x0) * share
+        frame = [
+            Detection(
+                bbox=(x - 12.0, y - 12.0, x + 12.0, y + 12.0),
+                confidence=0.9,
+                class_name="sack",
+            )
+        ]
+        if truck is not None and index in truck:
+            frame.append(
+                Detection(bbox=scenarios.VEHICLE_BBOX, confidence=0.95, class_name="vehicle")
+            )
+        out.append(frame)
+    return out
+
+
 def _camera(factory: Any, *, calibration: dict | None) -> tuple[int, int]:
     """One primary camera on its own area. `calibration=None` is an untraced truck bed."""
     with factory() as db:
@@ -244,6 +285,20 @@ class LiveWorker:
         frames: int,
         script: list[list[Detection]],
         assignments: FakeAssignments,
+        #: The counting engine, for a load on a camera with a drawn counting line. Named
+        #: rather than left to the default below because production picks it with
+        #: `counting_engine_for` (`camera_worker.py:122`) and a harness that always builds
+        #: the zone FSM cannot represent a line camera at all — which is why the live path
+        #: had no coverage of `counts_on_a_line` before SAC-157 round 4.
+        fsm: Any = None,
+        #: The detector's class map, stamped on BEFORE `FrameHandler` is built. It has to be
+        #: here rather than set by the caller afterwards: `LoadCoverage` reads
+        #: `pipeline.uses_provisional_region` once at construction — `FrameHandler.__init__`
+        #: passes `provisional_region=bool(getattr(pipeline, "uses_provisional_region", False))`
+        #: into it — and that property reads the class map, so a stamp applied after
+        #: this constructor returns is too late and the load is reported as counting against
+        #: a derived region it never had. Found by that exact mistake.
+        class_map: dict[int, str] | None = None,
     ) -> None:
         sampler = Sampler(FPS)
         self.sink = SessionGatedSink(EventCommitter(factory, publisher=None))
@@ -254,13 +309,15 @@ class LiveWorker:
             source=StubLiveSource(frames),
             detector=ScriptedDetector(script),
             tracker=TrackerBundle(),
-            fsm=CountingFsm(FsmParams()),
+            fsm=fsm if fsm is not None else CountingFsm(FsmParams()),
             calibration=calibration_from_stored(calibration, FRAME_W, FRAME_H),
             sink=self.sink,
             source_tag="LIVE",
             sampler=sampler,
             measure_health=False,
         )
+        if class_map is not None:
+            self.pipeline.detector.class_map = class_map
         self.result = PipelineResult(retain=self.pipeline.retain)
         self.handler = FrameHandler(
             pipeline=self.pipeline,
@@ -301,6 +358,24 @@ def _finalize(factory: Any, session_id: int) -> None:
     """COMPLETED, exactly as `SessionCoordinator._finalize` writes it."""
     at = datetime.now(UTC)
     SqlSessionStore(factory).set_status(session_id, COMPLETED, ended_at=at, finalized_at=at)
+
+
+def _committed_vehicle_keys(factory: Any, session_id: int) -> set[str | None]:
+    """The `vehicle_key` on every LOAD row of this session — read out of `extra`.
+
+    SAC-157 round 5. This is how a test tells WHICH counting engine produced a durable
+    count rather than merely that one exists: `LineCrossingCounter` stamps
+    `LINE_VEHICLE_KEY`, the zone FSM stamps a bed or `vehicle-<id>` key. `test_pipeline.py`
+    has the same helper for the upload path and the live path had none — which is why the
+    `fsm=` argument that selects the engine went a whole round without changing an outcome.
+    """
+    from app.services.count_integrity import VEHICLE_KEY
+
+    with factory() as db:
+        rows = db.execute(
+            sa.select(CountEvent.type, CountEvent.extra).where(CountEvent.session_id == session_id)
+        ).all()
+    return {(row.extra or {}).get(VEHICLE_KEY) for row in rows if row.type == "LOAD"}
 
 
 def _coverage_notes(factory: Any, session_id: int) -> list[dict]:
@@ -1245,3 +1320,254 @@ class TestOnlyOnePlaceDecides:
             # Same state, same measurements, different words — which is the entire
             # difference there is licence for.
             assert upload["message"] != live["message"]
+
+
+#: A camera calibrated the way the dashboard calibrates one: the whole frame as the watched
+#: part, no traced bed, and a counting line. `BedTracer` posts exactly this shape —
+#: `{watched: WHOLE_FRAME, bed: []}` plus the line — so this is not a contrived state but
+#: the state of every camera set up through the product since 31 August.
+#:
+#: The line is vertical at x = 140 of 320 with the truck side to the right, so the fixtures'
+#: `OUTSIDE` (60, 145) and `INSIDE` (225, 145) sit either side of it with 80 px of clearance.
+LINE_ONLY_CALIBRATION = {
+    "current": {
+        "loading_zone": [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+        "bed_band": {
+            "y1": scenarios.BED_BAND[0] / FRAME_H,
+            "y2": scenarios.BED_BAND[1] / FRAME_H,
+        },
+        "counting_line": {
+            "a": [140.0 / FRAME_W, 0.05],
+            "b": [140.0 / FRAME_W, 0.95],
+            "inside": [0.8, 0.5],
+        },
+    }
+}
+
+
+class TestALiveLoadOnALineCameraIsNotToldItsCountWasAGuess:
+    """SAC-157 round 4, and the live path had **no** coverage of this at all.
+
+    Round 3 moved the line exclusion into the note predicates and populated
+    `RegionReport.counts_on_a_line` from two places: `UploadRunner._region_note` for a file
+    and `LoadCoverage.__init__` for a live load. Review deleted BOTH and the whole suite
+    stayed green — `grep -c counts_on_a_line tests/test_live_zero_note.py` was 0. So the
+    live half of the fix was defended by nothing, on the path a mill meets first: somebody
+    connects a camera, draws a line, and the first real truck of the day closes.
+
+    This is the pair that kills that mutant. It goes through `FrameHandler` and
+    `LoadCoverage` — the worker's own parts, wired as `run()` wires them — so a test here
+    fails if the flag is dropped anywhere between the stored calibration and the note.
+    """
+
+    def _run(self, factory: Any, calibration: dict) -> tuple[int, Any]:
+        from app.vision.pipeline import counting_engine_for
+
+        area_id, camera_id = _camera(factory, calibration=calibration)
+        session_id = _open_load(factory, area_id)
+        pixels = calibration_from_stored(calibration, FRAME_W, FRAME_H)
+        worker = LiveWorker(
+            factory,
+            camera_id=camera_id,
+            calibration=calibration,
+            frames=WORKER_FRAMES,
+            # No truck, and one sack carried across the line during the load window: with no
+            # bed and a sack-only class map the region is the provisional whole frame, which
+            # is the state case 6 is about — so this load WOULD carry `TRUCK_BED_GUESSED` if
+            # the line were not excluded, and the pair below proves that is what decides it.
+            script=_carried_across_the_line(WORKER_FRAMES),
+            assignments=FakeAssignments({OPENS_AT: session_id, CLOSES_AT: NO_SESSION}),
+            # What production would hand this camera. On the line calibration this is a
+            # `LineCrossingCounter`; on the no-line one it is the zone FSM.
+            fsm=counting_engine_for(pixels, FsmParams()),
+            # The shipped model's class map, and it must be set through the constructor:
+            # `LoadCoverage` reads `uses_provisional_region` once when `FrameHandler` builds
+            # it, so stamping the detector after `LiveWorker(...)` returned left this load
+            # reported as NOT provisional — and the control test then FAILED loudly, losing
+            # its `TRUCK_BED_GUESSED`, which is exactly what a pair is for. Not silent.
+            class_map={0: "sack"},
+        )
+        result = worker.run()
+        _finalize(factory, session_id)
+        return session_id, result
+
+    def test_a_line_camera_gets_no_note_about_being_counted_against_the_whole_picture(
+        self, factory: Any
+    ) -> None:
+        """The load an operator sees. `TRUCK_BED_GUESSED` says the sacks "were counted
+        against the whole picture and not against the truck bed", and on this camera each
+        crossing was decided by the line — `LineCrossingCounter.step` never reads
+        `frame.vehicles`. Its own remedy is "draw the counting line", so before round 3 it
+        told this operator to re-create the state that produced it.
+        """
+        session_id, result = self._run(factory, LINE_ONLY_CALIBRATION)
+
+        # The precondition, measured rather than assumed: the region really is the
+        # provisional whole frame, so case 6's predicate holds on everything except the line.
+        assert result.frames_with_region == result.frames_processed > 0
+        # SAC-157 round 5. **The count came from the LINE, not from the zone FSM.**
+        # `LineCrossingCounter._event` stamps `vehicle_key="counting-line"`
+        # (`line_counter.py:57, 319`); the zone FSM stamps a bed or `vehicle-<id>` key.
+        # Without this the `fsm=counting_engine_for(...)` argument was inert — review deleted
+        # it and all 49 tests here still passed — so the pair proved that note suppression
+        # follows the stored calibration and NOT that the count was by crossing. Suppressing
+        # `TRUCK_BED_GUESSED` while the ZONE FSM decided the total is precisely the state in
+        # which suppressing it would be wrong.
+        assert _committed_vehicle_keys(factory, session_id) == {LINE_VEHICLE_KEY}, (
+            "this load's counts did not come from the counting line, so the note this test "
+            "asserts is absent was suppressed on a camera whose total the ZONE FSM decided"
+        )
+        assert _coverage_notes(factory, session_id) == [], (
+            "a live load counted BY CROSSING must not be told it was counted against the "
+            "whole picture — and this is the path a mill meets first"
+        )
+
+    def test_the_same_camera_without_the_line_does_get_that_note(self, factory: Any) -> None:
+        """The other half, and the reason the first is about the line rather than about the
+        fixture. One key comes out of the stored calibration and the note comes back."""
+        from app.services.counting_region import NOTE_BED_GUESSED
+
+        no_line = {"current": dict(LINE_ONLY_CALIBRATION["current"])}
+        del no_line["current"]["counting_line"]
+
+        session_id, result = self._run(factory, no_line)
+
+        assert result.frames_with_region == result.frames_processed > 0
+        notes = _coverage_notes(factory, session_id)
+        assert [note["kind"] for note in notes] == [NOTE_BED_GUESSED], (
+            "the guessed-region note must still fire on a camera with no line — otherwise "
+            "the test above passes because nothing fires here at all"
+        )
+        # A load's words, not a file's: the live subclass is what built this.
+        assert "on this load" in notes[0]["message"]
+
+
+class TestALineCameraIsNotToldItsCountCoversPartOfTheLoad:
+    """SAC-157 round 4. Case 3's exclusion, which round 3 shipped with no test at all.
+
+    Review deleted `if self.counts_on_a_line: return False` from `region_was_partial` and
+    the whole suite stayed green. Two of the three exclusions round 3 added
+    were pinned by the probes it wrote; this one was not, and I added it on my own
+    initiative after sweeping the field space, then wrote probes for the two states review
+    had named. This module's own doctrine is explicit about that
+    (`RegionReport.truck_was_never_watched`'s docstring in `counting_region.py`): "a clause
+    that changes no note anybody reads is a clause a suite that only asks for notes will not
+    defend."
+
+    **Why the clause is right.** `TRUCK_SEEN_PART_OF_THE_TIME` says the count "is a count of
+    that part and not of the whole load". On a line camera it is a count of the whole load:
+    `LineCrossingCounter.step` tests every sack against the line on every frame and never
+    reads `frame.vehicles`, so a region that came and went restricted nothing. Telling an
+    operator otherwise sends them to re-shoot footage for a completeness problem their count
+    does not have.
+
+    **Why it is reachable**, which is what makes an untested clause a live one rather than a
+    dead one: it needs a vehicle-capable detector (`sack-detector-north-out-v1`,
+    `coco-context-yolov8m/n`), no traced bed, and a truck in shot for part of the load — so
+    FS-306 derives a region for some frames and not others.
+    """
+
+    TRUCK_IN_SHOT = range(0, 20)
+
+    def _run(self, factory: Any, calibration: dict) -> tuple[int, Any]:
+        from app.vision.pipeline import counting_engine_for
+
+        area_id, camera_id = _camera(factory, calibration=calibration)
+        session_id = _open_load(factory, area_id)
+        pixels = calibration_from_stored(calibration, FRAME_W, FRAME_H)
+        worker = LiveWorker(
+            factory,
+            camera_id=camera_id,
+            calibration=calibration,
+            frames=WORKER_FRAMES,
+            # The truck leaves part-way through the load window (frames 3-51), so the
+            # region is derived for some of this load's frames and not others.
+            script=_carried_across_the_line(WORKER_FRAMES, truck=self.TRUCK_IN_SHOT),
+            assignments=FakeAssignments({OPENS_AT: session_id, CLOSES_AT: NO_SESSION}),
+            fsm=counting_engine_for(pixels, FsmParams()),
+            # Vehicle-capable, so FS-306 is in force and the region comes from the truck
+            # rather than from the provisional whole frame.
+            #
+            # **It changes nothing on this fixture, and the first version of this comment
+            # claimed it did** ("Without this the region is on every frame and case 3 cannot
+            # arise at all"). False: `ScriptedDetector` carries no `class_map`, so
+            # `counting_classes_of` answers None, `_detector_can_emit_vehicle()` reads
+            # unknown as "assume it can emit anything" and returns True, and
+            # `uses_provisional_region` is already False — the vehicle-derived branch is
+            # taken either way. Deleting this line leaves every test in this file passing.
+            #
+            # It stays because a fixture should say what the camera IS rather than lean on a
+            # default that happens to agree, and the assertion below now pins that: if the
+            # unknown-detector default is ever flipped, this test says so instead of quietly
+            # becoming a provisional-region test wearing a vehicle-capable label.
+            class_map={0: "sack", 1: "vehicle"},
+        )
+        assert worker.pipeline.uses_provisional_region is False, (
+            "this class is about a region derived from a detected truck (FS-306). With the "
+            "provisional whole-frame region the region is on every frame, case 3's predicate "
+            "cannot hold, and the test below would pass for the wrong reason."
+        )
+        result = worker.run()
+        _finalize(factory, session_id)
+        return session_id, result
+
+    def test_a_partial_region_says_nothing_on_a_camera_that_counts_on_a_line(
+        self, factory: Any
+    ) -> None:
+        session_id, result = self._run(factory, LINE_ONLY_CALIBRATION)
+
+        # Case 3's predicate is a region on some frames and not others. This reads the
+        # WORKER-LIFETIME counters, and `LoadCoverage` builds the note from a delta over the
+        # LOAD's own span — so the two are not the same measurement.
+        #
+        # **Round 4 called this "measured rather than assumed" and it is weaker than that.**
+        # Review proved it: with `TRUCK_IN_SHOT = range(0, 3)` — the truck gone before the
+        # load even opens at frame 3 — this assertion still holds while the load's own span
+        # is `frames_with_region=0`, a case-1 run and not a case-3 one. The thing that
+        # actually pins the fixture is the CONTROL test below, which asserts the load's note
+        # is `TRUCK_SEEN_PART_OF_THE_TIME` and quotes the load's own frames. Kept as a cheap
+        # sanity check on the worker, labelled for what it is.
+        #
+        # Getting the load's span here would mean reaching into `LoadCoverage`'s private
+        # deltas; the pair is the honest way to pin it and the pair is what does.
+        assert 0 < result.frames_with_region < result.frames_processed, (
+            f"the worker never saw a partial region at all: "
+            f"{result.frames_with_region} of {result.frames_processed}"
+        )
+        # SAC-157 round 12. The engine that produced the count, asserted — because review
+        # deleted this class's `fsm=counting_engine_for(...)` argument and every test in the
+        # docstring's own harness stayed green. Round 5 closed exactly this hole for the
+        # sibling class above and left it open here.
+        #
+        # Without it, "case 3 is suppressed on a line camera" is indistinguishable from
+        # "case 3 is suppressed while the ZONE fsm decided the total" — the note under test
+        # would be right for a load counted by the wrong engine, which is this feature's
+        # whole subject.
+        assert _committed_vehicle_keys(factory, session_id) == {LINE_VEHICLE_KEY}, (
+            "this load's counts did not come from the line counter. The note asserted below "
+            "is about a line camera's coverage, so a count produced by the zone FSM makes it "
+            "true of the wrong thing. Check the `fsm=` argument on the worker above."
+        )
+        assert _coverage_notes(factory, session_id) == [], (
+            "a line camera counted every crossing on every frame, so its count covers the "
+            "whole load — a note saying it covers part of it is false about the number"
+        )
+
+    def test_the_same_load_without_the_line_does_report_its_proportion(self, factory: Any) -> None:
+        """The pair, and the reason the test above is about the line and not the fixture.
+        One key comes out of the stored calibration and the note comes back."""
+        from app.services.counting_region import NOTE_PART_OF_THE_VIDEO
+
+        no_line = {"current": dict(LINE_ONLY_CALIBRATION["current"])}
+        del no_line["current"]["counting_line"]
+
+        session_id, result = self._run(factory, no_line)
+
+        assert 0 < result.frames_with_region < result.frames_processed
+        notes = _coverage_notes(factory, session_id)
+        assert [note["kind"] for note in notes] == [NOTE_PART_OF_THE_VIDEO], (
+            "the partial-region note must still fire without a line — otherwise the test "
+            "above passes because nothing fires here at all"
+        )
+        # A load's words, and its own frames rather than the worker's.
+        assert "part of this load" in notes[0]["message"]
