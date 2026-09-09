@@ -123,6 +123,7 @@ from app.services.counting_region import (
     NOTE_BED_NOT_WATCHED,
     NOTE_NO_TRUCK_BED,
     NOTE_PART_OF_THE_VIDEO,
+    NOTE_SACKS_SHUT_OUT,
     NOTE_TRUCK_NOT_WATCHED,
     NOTE_WATCHED_UNUSABLE,
     VEHICLE_SHARE_THAT_MEANS_THE_TRUCK_WAS_SHUT_OUT,
@@ -170,7 +171,18 @@ SOURCE = (Path(__file__).resolve().parents[1] / "app/services/counting_region.py
 #: Number words, because the release note is prose and the assertions have to check the
 #: words it uses. Small and closed on purpose: a figure needing a word outside this range is
 #: a figure that should not be in a release note.
-_WORDS = {1: "one", 2: "two", 3: "three", 4: "four", 5: "five", 6: "six", 7: "seven", 8: "eight"}
+_WORDS = {
+    1: "one",
+    2: "two",
+    3: "three",
+    4: "four",
+    5: "five",
+    6: "six",
+    7: "seven",
+    8: "eight",
+    9: "nine",
+    10: "ten",
+}
 
 
 def _kinds_that_vanish_on_a_line_camera() -> frozenset[str]:
@@ -425,7 +437,7 @@ class TestWhichKindOfZeroThisIs:
         # Parses as a timestamp — the load page and the archive both read this field.
         datetime.fromisoformat(note["at"])
 
-    def test_the_seven_kinds_are_distinct_and_pinned_as_stored(self) -> None:
+    def test_the_eight_kinds_are_distinct_and_pinned_as_stored(self) -> None:
         """The kinds are wire values, so they are asserted as LITERALS.
 
         Every other assertion here compares a note's kind against the constant that
@@ -433,7 +445,11 @@ class TestWhichKindOfZeroThisIs:
         testing collapsed both kinds to one string and all 24 tests passed. A kind is
         written into `sessions.notes`, comes back out of `GET /api/sessions/{id}`, and is
         matched by name in `frontend/src/components/Caveats.tsx` — the literals are the
-        contract, and the seven being DISTINCT is the point of there being seven.
+        contract, and their being DISTINCT is the point of there being more than one.
+
+        The count in this method's name is derived nowhere, so it is asserted below
+        against `COUNT_COVERAGE_KINDS` itself rather than trusted: adding a kind without
+        adding it here fails on the set comparison, whatever the name says.
         """
         assert NOTE_NO_TRUCK_BED == "NO_TRUCK_BED"
         assert NOTE_PART_OF_THE_VIDEO == "TRUCK_SEEN_PART_OF_THE_TIME"
@@ -442,6 +458,7 @@ class TestWhichKindOfZeroThisIs:
         assert NOTE_BED_GUESSED == "TRUCK_BED_GUESSED"
         assert NOTE_BED_COVERS_WATCHED == "TRUCK_BED_COVERS_WATCHED_PART"
         assert NOTE_WATCHED_UNUSABLE == "WATCHED_PART_UNUSABLE"
+        assert NOTE_SACKS_SHUT_OUT == "SACKS_OUTSIDE_WATCHED_PART"
         assert COUNT_COVERAGE_KINDS == {
             "NO_TRUCK_BED",
             "TRUCK_SEEN_PART_OF_THE_TIME",
@@ -450,6 +467,7 @@ class TestWhichKindOfZeroThisIs:
             "TRUCK_BED_GUESSED",
             "TRUCK_BED_COVERS_WATCHED_PART",
             "WATCHED_PART_UNUSABLE",
+            "SACKS_OUTSIDE_WATCHED_PART",
         }
 
         nowhere = _report(frames_with_region=0, bed_traced=False).note()
@@ -1349,34 +1367,311 @@ class TestTheThreeStatesALineCameraKeeps:
         assert _guessed_bed(counts_on_a_line=True).note() is None
 
 
-class TestTheSilenceThisChangeCreatedAndSacOneSixtyCloses:
-    """SAC-157 round 6, pinning SAC-160's subject in its CURRENT, wrong state.
+class TestStateNineSpeaksWhereTheLossWasMeasured:
+    """SAC-160. The half of the silence state 9 closes, driven through `note()` itself.
 
-    Declining case 1 on a line camera also declines its third cause — a bed that covers no
-    area at this video's frame size — and declining case 5 (`TRUCK_OUTSIDE_WATCHED_PART`)
-    silences a truck the watched part shut out. `region_never_existed`'s own docstring says
-    both `_cause` and `_fix` "are both still TRUE and still curative on a line camera", and
-    that "those loads now say nothing".
-
-    Round 5's review called that an operator-facing silence on a reachable
-    misconfiguration, shipped and deferred, **with no test pinning it in either
-    direction** — so nothing records that the silence is deliberate rather than
-    accidental, and nothing fails when SAC-160 ends it.
-
-    These two assertions are that record. They are written to FAIL when SAC-160 lands,
-    which is the point: the ticket's fix must come with the change to this class that says
-    the silence is over, rather than passing unnoticed through a suite that never asked.
+    Every case below is a real `RegionReport` through the real predicate chain. The point
+    of the set is not that state 9 fires — one assertion would show that — but that it
+    fires **only** where a sack loss was measured, and that it takes no load away from the
+    eight states that already spoke.
     """
 
-    def test_a_truck_the_watched_part_shut_out_says_nothing_on_a_line_camera(self) -> None:
-        """Case 5, silenced. SAC-160 gives it a sentence about the LINE and flips this."""
+    LINE = {"counts_on_a_line": True, "bed_traced": False, "frames_with_region": 0}
+
+    def _kind(self, **overrides: Any) -> str | None:
+        note = _report(**overrides).note()
+        return None if note is None else note["kind"]
+
+    def test_a_line_camera_whose_watched_part_discarded_the_sacks_now_says_so(self) -> None:
+        """The load SAC-160 was filed for: no bed, counting on a line, sacks thrown away.
+
+        Before state 9 this was silence — case 4 and case 8 both require a traced bed, and
+        a camera calibrated through the dashboard has none, because saving a counting line
+        writes `fixed_bed_zone: null`.
+        """
+        assert (
+            self._kind(**self.LINE, frames_with_sacks=1770, frames_with_sacks_thrown_away=1500)
+            == NOTE_SACKS_SHUT_OUT
+        )
+
+    def test_and_its_sentence_names_no_bed_and_claims_no_zero(self) -> None:
+        """Both halves of SAC-160's wording requirement, read off the sentence itself.
+
+        A bed is the wrong yardstick here by construction — none is traced — and the state
+        fires at a fifth of the frames, so most of the run may hold sacks that crossed the
+        line. A sentence opening "No sacks were counted" would be false on a load that
+        counted some.
+        """
+        note = _report(
+            **self.LINE, frames_with_sacks=1770, frames_with_sacks_thrown_away=1500
+        ).note()
+        assert note is not None
+        sentence = note["message"]
+        assert "bed" not in sentence.lower(), f"state 9 names a bed: {sentence!r}"
+        assert "No sacks were counted" not in sentence, (
+            f"state 9 asserts a total it cannot measure: {sentence!r}"
+        )
+
+    def test_it_stays_silent_just_below_the_share_that_means_anything(self) -> None:
+        """A sack outside the watched part on a handful of frames is ordinary yard traffic.
+
+        Deliberately one frame under the boundary rather than a token 3, so a predicate
+        using `>` where it should use `>=` — or the wrong denominator — is caught.
+        """
+        analysed = 1775
+        boundary = int(analysed * 0.2)
+        assert (
+            self._kind(
+                **self.LINE,
+                frames_analysed=analysed,
+                frames_with_sacks=1770,
+                frames_with_sacks_thrown_away=boundary - 1,
+            )
+            is None
+        )
+        assert (
+            self._kind(
+                **self.LINE,
+                frames_analysed=analysed,
+                frames_with_sacks=1770,
+                frames_with_sacks_thrown_away=boundary,
+            )
+            == NOTE_SACKS_SHUT_OUT
+        )
+
+    def test_a_run_that_analysed_nothing_is_not_told_its_sacks_were_discarded(self) -> None:
+        """The vacuous threshold, which `0 >= 0 * 0.2` would have made true.
+
+        A file that decoded no frames measured no loss. Deleting the floor clause in
+        `counting_region.py` makes this fail, which is what makes the clause load-bearing
+        rather than decorative.
+        """
+        assert (
+            self._kind(
+                **self.LINE,
+                frames_analysed=0,
+                frames_with_sacks=0,
+                frames_with_sacks_thrown_away=0,
+            )
+            is None
+        )
+
+    def test_it_takes_no_load_from_a_state_that_already_spoke(self) -> None:
+        """A bed camera with the same discarded-sack count still gets its own note.
+
+        **This does NOT pin the ORDER, and an earlier version of this docstring said it
+        did** — "reordering state 9 above the others in `_verdict` makes this fail". Review
+        moved state 9 above case 4 and the whole suite stayed green. It cannot fail on a
+        reorder: the fixture sets `counts_on_a_line=False`, so state 9's first clause is
+        False wherever it sits in the chain, and a test that cannot fail for the reason it
+        names is worth less than no test.
+
+        What it does pin is real and worth keeping: a camera with a traced bed and
+        discarded sacks gets the BED state's note, not state 9's.
+
+        The order is not the safety argument and `counting_region.py` says so at the field —
+        the states are DISJOINT, which the field-space sweep asserts, and being tested last
+        is a convention on top of that. `TestStateNineDoesNotReachPastItsOwnBoundary` is
+        where the exclusion that makes them disjoint is pinned.
+        """
+        assert (
+            self._kind(
+                counts_on_a_line=False,
+                bed_traced=True,
+                frames_with_region=0,
+                frames_with_sacks=1770,
+                frames_with_sacks_thrown_away=1500,
+            )
+            != NOTE_SACKS_SHUT_OUT
+        )
+
+    def test_the_new_kind_is_on_the_load_pages_filter(self) -> None:
+        """Otherwise the note is written to `sessions.notes` and rendered by nothing.
+
+        `Caveats.tsx` filters against an explicit allow-list and that file's own comment
+        records this happening once already, to SAC-130. It happened again here: the patch
+        that added the kind did not add it to either list, and this assertion is why that
+        was found before it shipped rather than after.
+        """
+        assert NOTE_SACKS_SHUT_OUT in COUNT_COVERAGE_KINDS
+        caveats = Path(__file__).resolve().parents[2] / "frontend/src/components/Caveats.tsx"
+        assert NOTE_SACKS_SHUT_OUT in caveats.read_text(encoding="utf-8"), (
+            "the load page's allow-list does not carry the kind, so the note would be "
+            "stored on every load that earns it and shown on none."
+        )
+
+
+class TestSacOneFiveEightSentencesNameTheShapeTheCameraActuallyUses:
+    """SAC-158, read off the SENTENCE rather than off the predicate.
+
+    The ticket asks for exactly this — "pinned by a test that reads the sentence, not the
+    predicate" — and mutation testing showed why the wording alone is not enough. Making
+    both helpers return the bed phrase unconditionally left the whole suite green, because
+    case 4's sentence mentions a counting line elsewhere too: a substring check for
+    "counting line" passes whichever branch ran. What is asserted here is the helper's
+    EXACT phrase, in both directions, so a helper that stops forking fails.
+
+    Case 4 is the probe because it uses both helpers in one sentence and keeps every load
+    on a line camera, so the same fixture differs in one field.
+    """
+
+    #: Case 4: a bed and a watched part that do not meet, and not one sack reached inside.
+    CASE_4 = {
+        "frames_with_region": 1775,
+        "frames_with_sacks": 0,
+        "frames_with_sacks_thrown_away": 1500,
+        "bed_traced": True,
+        "bed_covers_watched": 0.5,
+    }
+
+    def _message(self, *, on_a_line: bool) -> str:
+        note = _report(**self.CASE_4, counts_on_a_line=on_a_line).note()
+        assert note is not None, "case 4 must speak on both engines; the fixture is wrong"
+        assert note["kind"] == NOTE_BED_NOT_WATCHED, note["kind"]
+        return note["message"]
+
+    def test_a_line_camera_is_told_about_its_counting_line(self) -> None:
+        """Both helpers, both directions, on the engine that counts crossings."""
+        message = self._message(on_a_line=True)
+        assert "the counting line drawn for this camera" in message, message
+        assert "the whole counting line" in message, message
+        assert "the truck bed marked out for this camera" not in message, message
+        assert "the whole truck bed" not in message, message
+
+    def test_and_a_bed_camera_is_still_told_about_its_bed(self) -> None:
+        """The negative control. Without it, a helper hard-coded to the LINE phrase passes.
+
+        One field differs from the test above. Everything a reader might suspect of
+        carrying the difference — the discarded share, the bed, the frame counts — is held
+        identical, so the engine is the only thing that can explain the two sentences.
+        """
+        message = self._message(on_a_line=False)
+        assert "the truck bed marked out for this camera" in message, message
+        assert "the whole truck bed" in message, message
+        assert "the counting line drawn for this camera" not in message, message
+
+    def test_the_two_sentences_differ_only_in_the_shape_they_name(self) -> None:
+        """Neither engine gets a different FAULT or a different REMEDY, only a different
+        shape. SAC-158's whole claim is that the fault and the fix were already right.
+        """
+        on_line = self._message(on_a_line=True)
+        on_bed = self._message(on_a_line=False)
+        assert on_line != on_bed
+        normalised = on_line.replace(
+            "the counting line drawn for this camera", "the truck bed marked out for this camera"
+        ).replace("the whole counting line", "the whole truck bed")
+        assert normalised == on_bed, (
+            "the two sentences differ by more than the shape they name:\n"
+            f"  line: {normalised!r}\n  bed:  {on_bed!r}"
+        )
+
+
+class TestStateNineDoesNotReachPastItsOwnBoundary:
+    """SAC-160's `not bed_traced` clause, which nothing defended until mutation said so.
+
+    Deleting that clause left the whole suite green. The reason is that state 9 is tested
+    LAST, so wherever an earlier state speaks it changes nothing — and the fixtures all
+    had an earlier state speaking. The configuration where it DOES change an answer is
+    narrow and had no test: a bed IS traced, a region existed throughout, some sacks got
+    through and a fifth of the frames had one thrown away. Case 4 does not fire there
+    because it requires that NO sack reached inside, and nothing else fires either.
+
+    Today that load is silent, and the silence is the deliberate boundary: with a bed
+    drawn, `_derive_zones` returns it on every frame whatever the detector saw, so the
+    discarded sacks are case 4's subject and not this state's. Pinning it records the
+    decision — which is the same rule the three kept states were pinned under.
+    """
+
+    def test_a_bed_camera_on_a_line_is_not_given_the_no_bed_states_note(self) -> None:
+        """Delete `not self.bed_traced` from state 9 and this fails."""
+        note = _report(
+            frames_with_region=1775,
+            frames_with_sacks=1770,
+            frames_with_sacks_thrown_away=1500,
+            bed_traced=True,
+            bed_covers_watched=0.5,
+            counts_on_a_line=True,
+        ).note()
+        assert note is None, (
+            "state 9 claimed a load with a traced bed. Its sentence is about a watched "
+            f"part on a camera with no bed, and case 4 owns the bed case: {note}"
+        )
+
+    def test_a_camera_with_no_watched_part_drawn_is_not_told_one_threw_sacks_away(
+        self,
+    ) -> None:
+        """State 9's `watched_traced` clause, which review deleted with the suite green.
+
+        Its own docstring calls the four clauses load-bearing and this one "a belt on a
+        measurement that should already be zero" — which is a candid statement that nothing
+        falsifies it. In a file whose discipline is that such clauses get pinned, that is a
+        defect rather than a caveat.
+
+        The belt is worth keeping and worth testing. With no watched part drawn there is no
+        shape to discard a sack against, so `frames_with_sacks_thrown_away` should be 0 by
+        construction; the clause exists for the case where it is NOT, because a stored
+        calibration written straight through the API can disagree with what the run
+        measured. A note blaming a watched part nobody drew would send the operator to
+        widen a shape that does not exist.
+        """
+        assert (
+            _report(
+                frames_with_region=0,
+                frames_with_sacks=1770,
+                frames_with_sacks_thrown_away=1500,
+                bed_traced=False,
+                watched_traced=False,
+                counts_on_a_line=True,
+            ).note()
+            is None
+        ), "state 9 blamed a watched part that was never drawn"
+
+
+class TestTheSilenceSacOneSixtyLeavesBehindOnPurpose:
+    """What SAC-160 did NOT close, and why leaving it silent is the honest answer.
+
+    Written as the class SAC-157 round 6 asked for — a record that these two silences are
+    deliberate rather than accidental — and **corrected when SAC-160 landed, because its
+    prediction was wrong.** That docstring said these two assertions "are written to FAIL
+    when SAC-160 lands". They do not fail. State 9 leaves both silent, and it is right to.
+
+    State 9 says *sacks were seen and the watched part threw them away*. It reads
+    `frames_with_sacks_thrown_away`, which is a MEASUREMENT of sack loss. Neither fixture
+    below has any:
+
+    * `_truck_shut_out` discards 1,743 **trucks** and zero sacks. A truck shut out of the
+      watched part is evidence about the truck, and SAC-160's own text only claims it
+      "very probably" shuts the sacks out too. State 9 does not report a probability — on
+      this run nothing measured a sack being thrown away, so a note claiming one would be
+      asserting a loss the run did not see.
+    * the second has `frames_with_sacks=0`: no sack was detected anywhere, so none could
+      be discarded.
+
+    **That is the boundary worth pinning, and it is the same rule the other eight states
+    follow**: a note names what was measured. The silence that SAC-160 closed is the one
+    where the loss IS measured, and `TestStateNineSpeaksWhereTheLossWasMeasured` below is
+    that half. The two halves together are the whole claim.
+
+    A load matching either fixture still gets nothing, and the reason it gets nothing is
+    now a tested statement rather than an omission.
+    """
+
+    def test_a_truck_shut_out_with_no_sack_ever_discarded_still_says_nothing(self) -> None:
+        """Case 5, declined — and state 9 declines it too, on the measurement.
+
+        1,743 trucks thrown away, zero sacks. Flipping this assertion means state 9 has
+        started reporting sack loss from a truck count, which is the one thing its
+        docstring forbids.
+        """
         assert _truck_shut_out(counts_on_a_line=True).note() is None
 
-    def test_nor_does_a_bed_that_covers_no_area_at_this_frame_size(self) -> None:
-        """Case 1's third cause, silenced. Its cause and its fix are both still true here.
+    def test_nor_does_a_bed_that_covers_no_area_when_no_sack_was_seen(self) -> None:
+        """Case 1's third cause, declined, over a run that detected no sack at all.
 
-        A bed IS traced, and it still produced a region on no frame — which on a bed
-        camera is `_cause`'s third branch. SAC-160 is the sentence that says so on a line.
+        A bed IS traced and it still produced a region on no frame — `_cause`'s third
+        branch on a bed camera. State 9 cannot speak here either: `frames_with_sacks` is
+        0, so there is no discarded sack to report. Both halves of the silence are
+        measured rather than assumed.
         """
         assert (
             _report(frames_with_region=0, frames_with_sacks=0, counts_on_a_line=True).note() is None
@@ -2581,12 +2876,15 @@ class TestProgressIsInTheSameUnitAsItsDenominator:
 class TestTheReleaseNoteAgreesWithTheCode:
     """SAC-157 round 10. The counts in the shipped release note, derived from the module.
 
-    **Every one of the four blockers in round 9's replacement text was a count I typed from
-    memory.** "Four of the eight coverage notes" (there are seven notes and eight states),
-    "three states are declined" (four are; three predicates carry the clause), "five
-    messages" (four), "all nine build their note through production" (six do). The narrative
-    was cut because it could not be gated. These counts CAN be — they are facts about the
-    code — so quoting them without a gate was the same defect one layer in.
+    **Every blocker in round 9's replacement text was a count typed from memory** — notes
+    confused with states, states declined confused with predicates declining them, messages
+    miscounted, and a claim about how many tests go through production that was wrong. The
+    numbers are not repeated here: they were facts about the code, they have since changed,
+    and a corrected copy of them in this docstring would rot exactly as the originals did.
+
+    The lesson is the one this class exists to enforce. A count that is a fact about the
+    code CAN be derived and asserted, so quoting it without a gate is the same defect one
+    layer in — and every figure below is derived from the module rather than typed.
 
     Ten rounds of review have found their blockers almost entirely in un-derived numbers.
     This is the smallest thing that ends that class for the release note: the sweep decides,
@@ -2614,8 +2912,23 @@ class TestTheReleaseNoteAgreesWithTheCode:
         version of it conflated them. Both are asserted, from the code, in the words the
         paragraph uses.
         """
-        gates = SOURCE.count("if self.counts_on_a_line:")
+        # The EXCLUSION pattern, not every mention of the flag. SAC-158 added two
+        # `if self.counts_on_a_line:` helpers that return a phrase — "the counting line
+        # drawn for this camera" rather than "the truck bed marked out for this camera" —
+        # and a bare occurrence count read those as two more declined states, which they
+        # are not. What this paragraph claims is how many predicates DECLINE, so what is
+        # counted is the clause that declines: the flag followed by `return False`.
+        gates = len(
+            re.findall(
+                r"if self\.counts_on_a_line:\s*\n\s*return False",
+                SOURCE,
+            )
+        )
         assert gates == 3, f"the number of gated predicates changed to {gates}"
+        assert SOURCE.count("if self.counts_on_a_line:") >= gates, (
+            "the exclusion regex matched more clauses than the flag appears in, which "
+            "means the pattern above no longer describes the code."
+        )
 
         declined = _kinds_that_vanish_on_a_line_camera()
         # Four note kinds vanish, and each belongs to one state — cases 1, 3, 5 and 6. Case
@@ -2626,7 +2939,7 @@ class TestTheReleaseNoteAgreesWithTheCode:
         # so a ninth silence-only state would have left the sentence false with the suite
         # green — and the document's own method paragraph names this grep.
         states = len(re.findall(r"^[0-9]+\. ", SOURCE, re.M))
-        assert states == 8, f"the module now enumerates {states} states, not eight"
+        assert states == 9, f"the module now enumerates {states} states, not nine"
 
         paragraph = self._paragraph()
         assert f"FOUR of the {_WORDS[states]} states" in paragraph, (
@@ -2653,8 +2966,12 @@ class TestTheReleaseNoteAgreesWithTheCode:
             "must name the second number in words."
         )
         kept = states - len(declined)
-        assert f"Of the {_WORDS[kept]} states that keep" in paragraph, (
-            f"{kept} states keep every load they had ({states} enumerated less "
+        # "the states a line camera KEEPS", not "keep every load they had" — which the
+        # paragraph said until review pointed out that state 9 is among these five and had
+        # no loads to keep. It GAINS them: before SAC-160 those runs were silent. The
+        # arithmetic was right and the words were wrong about one of the five.
+        assert f"Of the {_WORDS[kept]} states a line\ncamera keeps" in paragraph, (
+            f"{kept} states survive on a line camera ({states} enumerated less "
             f"{len(declined)} declined); the paragraph disagrees."
         )
         # One of the kept states is silence by design — state 2, the genuine zero. Derived
@@ -2666,15 +2983,25 @@ class TestTheReleaseNoteAgreesWithTheCode:
         )
 
     def test_the_note_says_how_many_notes_survive_and_the_sweep_agrees(self) -> None:
-        """Seven kinds defined, four vanish, three survive — and one state is silence."""
-        assert len(COUNT_COVERAGE_KINDS) == 7, (
-            f"{len(COUNT_COVERAGE_KINDS)} coverage kinds are defined, not seven"
+        """How many kinds are defined, vanish and survive — every figure derived.
+
+        And that exactly one kept state is silence by design.
+        """
+        assert len(COUNT_COVERAGE_KINDS) == 8, (
+            f"{len(COUNT_COVERAGE_KINDS)} coverage kinds are defined, not the number "
+            "this test expects"
         )
-        survive = 7 - len(_kinds_that_vanish_on_a_line_camera())
-        assert survive == 3, f"{survive} kinds survive on a line camera"
-        assert "three of the seven notes survive on a line camera and four do not" in (
+        # DERIVED from the set, not from a literal. This read `7 - len(...)` while eight
+        # kinds were defined, so it computed 3 and reported "3 surviving of 8 defined" in
+        # the same message — an ungated literal inside the gate whose whole purpose is to
+        # catch ungated literals. SAC-160's eighth kind is what exposed it.
+        vanished = _kinds_that_vanish_on_a_line_camera()
+        survive = len(COUNT_COVERAGE_KINDS) - len(vanished)
+        assert survive == 4, f"{survive} kinds survive on a line camera"
+        assert "four of the eight notes survive on a line camera and four do not" in (
             self._paragraph()
         ), (
-            "the release note must say three of the seven notes survive and four do not; the "
+            "the release note must say how many notes survive and how many do not, in the words "
+            "the paragraph uses; the "
             f"sweep finds {survive} surviving of {len(COUNT_COVERAGE_KINDS)} defined."
         )

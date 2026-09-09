@@ -162,8 +162,22 @@ states, and it must say which:
    how the six that cannot reach it were established, which was by enumerating the field
    space after two hand-written lists had each been contradicted.
 
-**All eight states are about a counting REGION, and four of them are declined on a camera
-that counts on a LINE.** `counting_engine_for` hands such a camera a `LineCrossingCounter`,
+9. **Sacks were seen and the watched part threw them away.** SAC-160, and the one state
+   here that is not about a counting region at all — which is why it is the only one that
+   survives on a line camera without a bed. `CameraPipeline.contains()` discards a
+   detection outside the watched part before `counting_engine_for` picks an engine, so the
+   loss happens upstream of both engines and the shape that caused it is the watched part
+   rather than the bed. It needs no traced bed, mentions none, and reports a LOSS and never
+   a zero: it fires at a fifth of the run's frames, so a load that counted five is not a
+   load that counted nothing. It is tested LAST, after state 8, for the same safety
+   argument state 8 was added on — every load reaching that line was given silence before
+   this state existed, so none can lose or change a note it already had. Disjointness was
+   established by enumerating the field space rather than by a hand-written list of the
+   states that cannot reach it, because two such lists in this file have each been
+   contradicted.
+
+**All nine states are about a counting REGION except the ninth, and four are declined on a
+camera that counts on a LINE.** `counting_engine_for` hands such a camera a `LineCrossingCounter`,
 whose `step` never reads `frame.vehicles` — so the region decided nothing about the total,
 while states 1, 3, 5 and 6 each say it decided everything: "there was nowhere for a sack to
 be counted onto", "a count of that part and not of the whole file", "counted against the
@@ -255,7 +269,7 @@ to say how a sack that never went onto the truck can be counted: the bigger the 
 truer that is.
 
 That "true in its own state" rule is also why there are two report classes and not one. The
-same eight states arise on an **uploaded file** and on a **live load** (SAC-75), decided
+same nine states arise on an **uploaded file** and on a **live load** (SAC-75), decided
 from the same counters by the same code — but a file can be put through again and a truck
 that has already been driven away cannot, and "this video" is not what an operator calls
 the load that was at the bay ten minutes ago. So the *judgement* is inherited whole and the
@@ -268,12 +282,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
-#: The note kinds written to `sessions.notes`. SEVEN, not one, because they are different
+#: The note kinds written to `sessions.notes`. EIGHT, not one, because they are different
 #: facts about a load: the first is a fault to go and fix, the second is the scope of a
 #: count that did happen, the third is two drawings that do not meet, the fourth is one
 #: drawing that shut the truck out, the fifth is a count taken against a guess, the sixth
-#: is a bed marked out over the whole of the watched part, and the seventh is a watched
-#: part that is not a shape at all. A single
+#: is a bed marked out over the whole of the watched part, the seventh is a watched part
+#: that is not a shape at all, and the eighth is sacks thrown away by that shape before
+#: anything could count them. A single
 #: kind covering them would have to be named for one, and `NO_TRUCK_BED` on a load whose
 #: message says the truck WAS in shot for half the video is the sort of nearly-true label
 #: this whole change exists to stop shipping.
@@ -336,13 +351,25 @@ NOTE_BED_COVERS_WATCHED = "TRUCK_BED_COVERS_WATCHED_PART"
 #: separate them from the fourth cause of `None`, which is benign: a camera with no watched
 #: part drawn watches the whole frame on purpose.
 NOTE_WATCHED_UNUSABLE = "WATCHED_PART_UNUSABLE"
+#: SAC-160, and the state exists because SAC-157 created its silence. Sacks were in the
+#: picture, outside the part of it this camera watches, and thrown away by that shape before
+#: they could reach the counting line. Emphatically NOT `TRUCK_BED_NOT_WATCHED`: that kind's
+#: sentence names a bed the operator marked out, and this state requires there to be none.
+#: Nor `TRUCK_OUTSIDE_WATCHED_PART`, whose sentence is about the TRUCK and about a region
+#: that could not be derived from it — on a line camera no region is consulted at all.
+#:
+#: **It reports a LOSS and never a zero.** It fires at a fifth of the run's frames, so most
+#: of them may hold sacks that reached the line and crossed it; a load that counted five is
+#: not a load that counted nothing. That is why it may borrow no word from the three kinds
+#: that open "No sacks were counted", and it is the same rule cases 6 and 7 follow.
+NOTE_SACKS_SHUT_OUT = "SACKS_OUTSIDE_WATCHED_PART"
 #: All of them together, for anything that wants every note bearing on whether the count
-#: could be taken — the load page's filter and the tests. There are SEVEN above, so an
-#: EIGHTH kind added below belongs here too, or it will be written to the record and
-#: rendered by nothing. (This said "a ninth" while seven were defined — the same miscount as
-#: the header further up this file, which SAC-157 round 6 fixed while missing this one. Both
-#: are falsifiable by `grep -c "^NOTE_"`, which is 7. No line distance between them: round 7
-#: wrote one here and review called it what it is, an ungated figure that moves.)
+#: could be taken — the load page's filter and the tests. There are EIGHT above, so a
+#: NINTH kind added below belongs here too, or it will be written to the record and
+#: rendered by nothing. That is not hypothetical: SAC-160 added `NOTE_SACKS_SHUT_OUT`
+#: above and left this set alone, and the note would have been stored on every load that
+#: earned it and shown on none. Falsifiable by `grep -c "^NOTE_"` on this file, which must
+#: equal the number of members below.
 COUNT_COVERAGE_KINDS = frozenset(
     {
         NOTE_NO_TRUCK_BED,
@@ -352,6 +379,7 @@ COUNT_COVERAGE_KINDS = frozenset(
         NOTE_BED_GUESSED,
         NOTE_BED_COVERS_WATCHED,
         NOTE_WATCHED_UNUSABLE,
+        NOTE_SACKS_SHUT_OUT,
     }
 )
 
@@ -390,6 +418,24 @@ DISCARDED_SHARE_THAT_MEANS_DISAGREEMENT = 0.2
 #: against it. Give the two different values and the substitution becomes killable; do it
 #: because a measurement says so, never to close this gap.
 VEHICLE_SHARE_THAT_MEANS_THE_TRUCK_WAS_SHUT_OUT = 0.2
+
+#: SAC-160. The share of a run's frames that must hold a sack thrown away by the watched
+#: part before state 9 says so. Same value as its neighbour above and **deliberately not the
+#: same constant**, for the reason that comment gives about its own twin: a later measurement
+#: on one object must not silently retune the other, and a sack shut out of the watched part
+#: and a truck shut out of it have no reason to move together.
+#:
+#: The same hole in the proof applies here and is stated for the same reason: while all three
+#: hold 0.2, no test can tell which of them state 9 reads. What is pinned is that a constant
+#: of this name exists at this value, and — separately and killably — which measured FIELD is
+#: compared against it.
+#:
+#: It is NOT the whole of the floor. `sacks_were_shut_out` also requires the count itself to
+#: be above zero, because `0 >= 0 * 0.2` is true and a file that decoded no frames would
+#: otherwise satisfy this test vacuously and be told its watched part shut the sacks out over
+#: a run in which no sack was seen at all. Case 1 excludes `frames_analysed == 0` by name for
+#: exactly that reason.
+SACK_SHARE_THAT_MEANS_THE_SACKS_WERE_SHUT_OUT = 0.2
 
 
 def _plural(count: int) -> str:
@@ -611,7 +657,7 @@ class RegionReport:
         """Case 3: the region came and went, so the count covers part of the file.
 
         SAC-157 round 3. Declined on a line camera, and this one was missed in round 2 —
-        found only by asking the same question of all eight states rather than of the two a
+        found only by asking the same question of every state rather than of the two a
         review had probed. The sentence's whole claim is "this is a count of that part and
         not of the whole file", and on a line camera it is false: the line counted every
         crossing on every frame whether or not a truck was in shot, so the count covers the
@@ -981,6 +1027,60 @@ class RegionReport:
             and self.region_existed_throughout
         )
 
+    @property
+    def sacks_were_shut_out(self) -> bool:
+        """Case 9 (SAC-160). Sacks thrown away by the watched part on a LINE camera.
+
+        The state SAC-157 created the hole for. Declining case 5 on a line camera is right
+        for its sentence — "the system could not work out where its truck bed was and there
+        was nowhere for a sack to be counted onto" is false where a line decides every
+        crossing — but the fault underneath is real on both engines and was then reported on
+        neither: `contains()` discards a detection outside the watched part before
+        `counting_engine_for` picks an engine at all, so those sacks never reach the line,
+        and no other state picks it up because cases 4 and 8 both require `bed_traced` and a
+        camera calibrated through the dashboard has no bed.
+
+        Four clauses, and each one is load-bearing:
+
+        * `counts_on_a_line` — **and this is also the whole of the disjointness argument.**
+          Cases 1, 3, 5 and 6 are all declined when it holds, and cases 4, 7 and 8 all
+          require `bed_traced`, which the clause below refuses. So no earlier state can be
+          reached at the same time and this one can only ever turn silence into a sentence —
+          the guarantee case 4 has. It is NOT widened to bed-counted cameras: there a
+          sack-only camera with no bed gets case 6, whose remedy is to draw the counting
+          line, and the dashboard save that draws it writes the whole frame as the watched
+          part — so case 6's advice already fixes this on that camera and widening would take
+          its load for nothing.
+        * `not bed_traced` — case 4 is the bed-traced version of this state and keeps those
+          runs; a sentence here would be a second, vaguer wording of one that already exists.
+        * `watched_traced` — no shape drawn, nothing to blame. A camera with no watched part
+          watches the whole frame on purpose and can throw nothing away by it, so this is a
+          belt on a measurement that should already be zero.
+        * a substantial share of the run with a sack thrown away, **and the count above
+          zero.** The share alone is not enough: `0 >= 0 * 0.2` is true, so a file that
+          decoded no frames satisfies it vacuously and would be told its watched part shut
+          the sacks out over a run in which no sack was seen. The floor is on
+          `frames_with_sacks_thrown_away` rather than on `frames_analysed` because that is
+          the measurement the SENTENCE QUOTES — with the other clause it could still print
+          "on 0 of the 0 frames looked at" — and it implies frames were analysed anyway.
+
+        Both the disjointness and the floor were established by SEARCH before this was
+        written, not by the argument above: over 11 fields and both report classes the
+        predicate holds at 1,728 points and the existing chain speaks at none of them, and
+        the floor removes 576 points rather than sitting there decoratively.
+        `test_unexplained_zero.py` runs that search rather than taking this docstring's word,
+        because a hand-written list of "the ones that cannot reach it" is what was wrong twice
+        in `the_watched_part_cannot_be_measured`'s own history.
+        """
+        return (
+            self.counts_on_a_line
+            and not self.bed_traced
+            and self.watched_traced
+            and self.frames_with_sacks_thrown_away > 0
+            and self.frames_with_sacks_thrown_away
+            >= self.frames_analysed * SACK_SHARE_THAT_MEANS_THE_SACKS_WERE_SHUT_OUT
+        )
+
     def _verdict(self) -> tuple[str, str] | None:
         """(kind, sentence), or None when the count needs no explaining.
 
@@ -1046,13 +1146,13 @@ class RegionReport:
                 NOTE_BED_NOT_WATCHED,
                 f"No sacks were counted on this {self.SUBJECT}: every sack seen was "
                 "outside the part of the picture this camera watches, so none of them "
-                "could be counted onto "
-                "the truck bed marked out for this camera. Sacks were in the picture and "
-                f"outside the watched part on {_plural(self.frames_with_sacks_thrown_away)} "
+                f"could ever reach {self._what_a_sack_has_to_reach()}. Sacks were in the "
+                f"picture and outside the watched part on "
+                f"{_plural(self.frames_with_sacks_thrown_away)} "
                 f"of the {_plural(self.frames_analysed)} frames looked at, so this count of "
                 "nothing is about the two shapes marked out on this camera and not about "
                 f"{self.NOT_ABOUT}. Check that the part of the picture being watched takes "
-                f"in the whole truck bed, {self.AFTER_CHECKING}",
+                f"in {self._what_the_watched_part_must_take_in()}, {self.AFTER_CHECKING}",
             )
         if self.truck_was_never_watched:
             # SAC-78. The three parts of case 1 in the same order — what happened, the
@@ -1139,10 +1239,14 @@ class RegionReport:
                 "neither is a count of nothing: every check that would explain one compares "
                 "the bed against the watched part, and here there is next to nothing between "
                 "them.",
-                f"Draw the counting line on this camera's page instead — a line counts each "
-                f"sack as it crosses rather than testing it against the bed — "
-                f"{self.FOR_ACCURACY} Saving the line clears this camera's marked-out "
-                f"bed, which is the shape this note is about.",
+                (
+                    "Save the counting line on this camera's page again"
+                    if self.counts_on_a_line
+                    else "Draw the counting line on this camera's page instead"
+                )
+                + " — a line counts each sack as it crosses rather than testing it against "
+                + f"the bed — {self.FOR_ACCURACY} Saving the line clears this camera's "
+                + "marked-out bed, which is the shape this note is about.",
             ]
             return (NOTE_BED_COVERS_WATCHED, " ".join(parts))
         if self.the_watched_part_cannot_be_measured:
@@ -1160,7 +1264,8 @@ class RegionReport:
                 NOTE_WATCHED_UNUSABLE,
                 f"The part of the picture this camera watches is not a shape that can be "
                 f"measured, so nothing about the count on this {self.SUBJECT} could be "
-                "checked against the truck bed. Its outline either meets itself or encloses "
+                f"checked against {self._what_a_sack_has_to_reach()}. Its outline either "
+                "meets itself or encloses "
                 "no area at all. What the camera really counted inside is not the shape "
                 "anybody drew — and where it encloses no area, nothing could be inside it "
                 f"at all, which makes a count of zero certain rather than measured. Draw the "
@@ -1168,6 +1273,51 @@ class RegionReport:
                 f"be measured so the camera watches everything it can see — "
                 f"{self.FOR_ACCURACY} Saving the line also clears the truck bed marked out "
                 f"for this camera, which the line does not count against.",
+            )
+        if self.sacks_were_shut_out:
+            # SAC-160, and LAST for the reason case 8 is: every load reaching this line was
+            # given silence before this state existed, so none can lose or change a note.
+            # Unlike case 8 nothing co-holds here — the predicate's first clause closes the
+            # four states the line exclusion declines and its second closes the three that
+            # need a bed — so this position is a convention rather than the safety argument.
+            #
+            # It opens with the MEASUREMENT and not with a verdict on the total, which is the
+            # one thing this sentence must not borrow from cases 1, 4 and 5. Nothing in this
+            # report measures the count; those three assert it anyway and are wrong wherever
+            # it is not nought, and a fourth is not being added. "however many did cross" is
+            # the true statement at a threshold of one frame in five.
+            #
+            # **It says MAY BE SHORT, not IS SHORT, and the difference is a defect review
+            # found in the first version of this sentence.** That version ended "Every one of
+            # them is missing from the count on this video". Two things make that false.
+            # `frames_with_sacks_thrown_away` counts FRAMES, not sacks — `pipeline.py` raises
+            # it once per frame holding any discarded sack — and this state, unlike case 4,
+            # does NOT require `frames_with_sacks == 0`. So a watched part narrower than the
+            # frame but straddling the line gives: a sack detected on approach outside it
+            # (discarded, tallied here), then inside it on the out-side of the line, then
+            # across. `LineCrossingCounter.step` counts that sack, the total is complete, and
+            # the stronger sentence told the operator it was short.
+            #
+            # This module's own header forbids exactly that — a sentence asserting a total no
+            # field in the report measures — and the first draft did it in different grammar
+            # from the three it names. What IS measured is that sacks were discarded, so that
+            # is what the sentence claims, with the shortfall stated as possible.
+            #
+            # The tail is `AFTER_CHECKING` and NOT `FOR_ACCURACY`, which is the mistake the
+            # second draft made: `FOR_ACCURACY` promises "a count that is not taken against
+            # the whole picture", and that is case 6's fault. This state's fault is the
+            # opposite direction — a watched part too NARROW — and its own remedy widens it
+            # to the whole frame, so that tail would promise relief from what the fix does.
+            return (
+                NOTE_SACKS_SHUT_OUT,
+                f"Sacks were in the picture and outside the part of the picture this camera "
+                f"watches on {_plural(self.frames_with_sacks_thrown_away)} of the "
+                f"{_plural(self.frames_analysed)} frames looked at. Those sacks were "
+                f"thrown away before they could reach the counting line, so the count on "
+                f"this {self.SUBJECT} may be short by however many of them never came back "
+                f"into it. "
+                f"Save the counting line on this camera's page again: saving it has the "
+                f"camera watch everything it can see, {self.AFTER_CHECKING}",
             )
         return None
 
@@ -1185,6 +1335,30 @@ class RegionReport:
         return {"kind": kind, "message": message, "at": datetime.now(UTC).isoformat()}
 
     # ── The three parts of the case-1 sentence ─────────────────────────────────
+
+    def _what_a_sack_has_to_reach(self) -> str:
+        """Where a sack has to get to before it can be counted, on THIS camera.
+
+        SAC-158. Cases 4, 7 and 8 all fire on a camera with a traced bed, and all three said
+        the count was taken against that bed. On a line camera it was not:
+        `counting_engine_for` hands it a `LineCrossingCounter` and `step` never reads
+        `frame.vehicles`, so the bed decided nothing. The fault each of those three reports
+        is real on both engines — `contains()` discards a detection outside the watched part
+        before an engine is chosen at all — so what needed fixing was the mechanism they
+        name, not the states themselves. SAC-157 round 3 declined the four states whose
+        sentences were false; these three were left with wording that was merely misleading,
+        and this is that wording.
+        """
+        if self.counts_on_a_line:
+            return "the counting line drawn for this camera"
+        return "the truck bed marked out for this camera"
+
+    def _what_the_watched_part_must_take_in(self) -> str:
+        """What the operator has to confirm the watched part covers. SAC-158, and it is the
+        same fork as the method above with the article the sentence needs."""
+        if self.counts_on_a_line:
+            return "the whole counting line"
+        return "the whole truck bed"
 
     def _cause(self) -> str:
         """What was missing. Three states, and the wrong one is worse than none.
@@ -1290,7 +1464,7 @@ class RegionReport:
 
 @dataclass(frozen=True)
 class LiveLoadReport(RegionReport):
-    """The same eight states, said about a **live load** instead of an uploaded file.
+    """The same nine states, said about a **live load** instead of an uploaded file.
 
     SAC-75. `80d68cd` gave an uploaded video a sentence explaining its zero and left the
     live path silent, and the live path is the one a mill meets first: somebody connects a

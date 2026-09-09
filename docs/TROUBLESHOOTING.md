@@ -470,7 +470,7 @@ this. Open `/loads/<id>` for the load that counted zero and read the sentence di
 under the figure (`frontend/src/pages/LoadDetail.tsx:329`, rendered by
 `frontend/src/components/Caveats.tsx:142`).
 
-There are **eight** states — seven sentences and a deliberate silence — and the sentence
+There are **nine** states — eight sentences and a deliberate silence — and the sentence
 names which one it is. Quoted as `backend/app/services/counting_region.py` produces them.
 
 *This said "six" for two rounds after the seventh arrived and again after the eighth, and
@@ -564,7 +564,7 @@ Two traps in §5 worth naming here, because they produce this same zero:
 #### (b) The bed was marked out and the watched part misses it
 
 > `No sacks were counted on this load: every sack seen was outside the part of the picture
-> this camera watches, so none of them could be counted onto the truck bed marked out for
+> this camera watches, so none of them could ever reach the truck bed marked out for
 > this camera. Sacks were in the picture and outside the watched part on 900 of the 1,775
 > frames looked at, so this count of nothing is about the two shapes marked out on this
 > camera and not about what the camera saw. Check that the part of the picture being watched
@@ -674,7 +674,7 @@ meets its own outline or encloses no area at all — so for one round a camera i
 state was returned to exactly the silence (g) had just been taken out of.
 
 > `The part of the picture this camera watches is not a shape that can be measured, so nothing
-> about the count on this video could be checked against the truck bed. Its outline either meets
+> about the count on this video could be checked against the truck bed marked out for this camera. Its outline either meets
 > itself or encloses no area at all. What the camera really counted inside is not the shape
 > anybody drew — and where it encloses no area, nothing could be inside it at all, which makes a
 > count of zero certain rather than measured. Draw the counting line on this camera's page —
@@ -753,6 +753,33 @@ own page and the watched part stops mattering.
   (`frontend/src/pages/Settings.tsx:268`).
 
 ---
+
+#### (i) Sacks were seen and the part of the picture being watched threw them away
+
+**SAC-160, and the only state here that is not about a counting region.** The other eight
+ask what the count was taken against; this one says the sacks never reached the counting
+place at all. `CameraPipeline.contains()` discards a detection outside the watched part
+before `counting_engine_for` picks an engine, so the loss happens upstream of both engines
+and the shape responsible is the watched part rather than the bed.
+
+> `Sacks were in the picture and outside the part of the picture this camera watches on 900 of
+> the 1,775 frames looked at. Those sacks were thrown away before they could reach the
+> counting line, so the count on this video may be short by however many of them never came
+> back into it. Save the counting line on this camera's page again: saving it has the camera
+> watch everything it can see, and put the file through again.`
+
+**It reports a LOSS and never a zero.** It fires when a fifth of the analysed frames held a
+discarded sack, so most of the run may hold sacks that reached the line and crossed it: a
+load that counted five is not a load that counted nothing. That is why it borrows no word
+from the states that open "No sacks were counted".
+
+**Why it exists.** Before it, a camera counting on a line with no marked-out bed had no
+state for this at all — (b) and (h) both need a bed, and saving a counting line clears the
+bed. So the commonest way to lose every sack on a line camera produced silence.
+
+**It says only what was measured.** A run where the watched part shut the *truck* out but no
+sack was ever seen outside it stays silent: nothing measured a sack being lost, and a note
+there would be inferring a sack loss from a truck count.
 
 ### 3.4 "The count is going up but the numbers look wrong"
 
@@ -1497,7 +1524,7 @@ paperwork.
 
 #### (b) It was accepted and the count came back zero
 
-This is §3.3, and it is the same eight states — but the wording is about a *file* rather than
+This is §3.3, and it is the same nine states — but the wording is about a *file* rather than
 a load, and it tells you to put the file through again once you have traced the bed. Open
 the resulting load's page at `/loads/<id>` and read the sentence under the figure.
 

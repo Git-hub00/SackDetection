@@ -123,6 +123,13 @@ export const hasCaveats = (load: SessionSummary): boolean =>
  * counted in is not the one drawn, and on a shape with no area nothing can be inside it and a
  * count of zero is certain rather than measured.
  *
+ * The EIGHTH is `SACKS_OUTSIDE_WATCHED_PART` (SAC-160), and it is the only member that is
+ * not about the region the count was taken against: it says the sacks never reached the
+ * counting place, because the watched part discarded them before either counting engine
+ * saw them. It reports a possible shortfall rather than a zero, so it may sit under a
+ * total that is not nought — which is why it borrows no word from the members that open
+ * "No sacks were counted".
+ *
  * The list is kept as bare strings, one a line and no comments between them, because
  * `backend/tests/test_unexplained_zero.py` reads this declaration out of this file to prove
  * the page renders every kind the server writes.
@@ -135,6 +142,7 @@ export const COUNT_NOTE_KINDS = [
   'TRUCK_BED_GUESSED',
   'TRUCK_BED_COVERS_WATCHED_PART',
   'WATCHED_PART_UNUSABLE',
+  'SACKS_OUTSIDE_WATCHED_PART',
 ]
 
 /**

@@ -659,7 +659,7 @@ class TestTheDeliberateSilenceOverAGenuineZeroIsUntouched:
                 "`counting_region.py`'s deliberate silence lives on that channel"
             )
 
-    def test_the_coverage_note_kinds_are_the_seven_that_are_meant_to_be_there(self) -> None:
+    def test_the_coverage_note_kinds_are_the_ones_that_are_meant_to_be_there(self) -> None:
         """The parity test's own set, restated as a guard on this change.
 
         `Caveats.tsx` holds `COUNT_NOTE_KINDS` and `FLAGGED_EVENT_NOTE_KINDS` and
@@ -691,6 +691,18 @@ class TestTheDeliberateSilenceOverAGenuineZeroIsUntouched:
         membership is an even-odd ray cast, so the region really counted in is not the one
         drawn, and on a watched part with no area nothing can be inside it at all, which makes
         a count of zero certain rather than measured.
+
+        `SACKS_OUTSIDE_WATCHED_PART` is the eighth (SAC-160), and it is the only one of the
+        set that is not about a counting region at all: it says the sacks never reached the
+        counting place, because the watched part discarded them upstream of both engines. It
+        is a deliberate widening for the same reason as the three above it — a camera losing
+        every sack to a mis-drawn watched part, on a camera counting by line crossing with no
+        bed, was reported in exactly the silence this class protects.
+
+        **No count of the members appears in this docstring or in the method's name.** An
+        earlier version of both said "seven" and the eighth arrived without either being
+        edited, which is the drift the exact-set assertion below is for. The set is the
+        contract; a number beside it is a second copy of the same fact that nothing checks.
         """
         source = (
             Path(__file__).resolve().parents[2] / "frontend" / "src" / "components" / "Caveats.tsx"
@@ -699,6 +711,7 @@ class TestTheDeliberateSilenceOverAGenuineZeroIsUntouched:
         coverage = coverage[: coverage.index("]")]
         assert sorted(re.findall(r"'([A-Z_]+)'", coverage)) == [
             "NO_TRUCK_BED",
+            "SACKS_OUTSIDE_WATCHED_PART",
             "TRUCK_BED_COVERS_WATCHED_PART",
             "TRUCK_BED_GUESSED",
             "TRUCK_BED_NOT_WATCHED",

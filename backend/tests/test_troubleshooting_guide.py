@@ -1493,6 +1493,14 @@ COMPOSED_SENTENCES = _by_sentence(
         "database does.",
     ),
     (
+        "app.services.counting_region (case 9, the sacks the watched part threw away)",
+        "Sacks were in the picture and outside the part of the picture this camera watches on 900 "
+        "of the 1,775 frames looked at. Those sacks were thrown away before they could reach the "
+        "counting line, so the count on this video may be short by however many of them never "
+        "came back into it. Save the counting line on this camera's page again: saving it has the "
+        "camera watch everything it can see, and put the file through again.",
+    ),
+    (
         "app.services.counting_region (case 7, the bed over the watched part)",
         "The box the counting happens inside covers 100% of the part of the picture this "
         "camera watches, so it barely narrows anything down. (Counting happens inside the "
@@ -1534,7 +1542,8 @@ COMPOSED_SENTENCES = _by_sentence(
         # or search here.
         "app.services.counting_region (case 8, the unusable watched part)",
         "The part of the picture this camera watches is not a shape that can be measured, "
-        "so nothing about the count on this video could be checked against the truck bed. "
+        "so nothing about the count on this video could be checked against the truck bed "
+        "marked out for this camera. "
         "Its outline either meets itself or encloses no area at all. What the camera "
         "really counted inside is not the shape anybody drew — and where it encloses no "
         "area, nothing could be inside it at all, which makes a count of zero certain "
@@ -1560,7 +1569,7 @@ COMPOSED_SENTENCES = _by_sentence(
     (
         "app.services.counting_region (case 4, SAC-76)",
         "No sacks were counted on this load: every sack seen was outside the part of the picture "
-        "this camera watches, so none of them could be counted onto the truck bed marked out for "
+        "this camera watches, so none of them could ever reach the truck bed marked out for "
         "this camera. Sacks were in the picture and outside the watched part on 900 of the 1,775 "
         "frames looked at, so this count of nothing is about the two shapes marked out on this "
         "camera and not about what the camera saw. Check that the part of the picture being "
@@ -1886,6 +1895,24 @@ def _sentences_every_builder_produces() -> dict[str, str]:
                 bed_covers_watched=1.0,
             )
         ): "app.services.counting_region (case 7, the bed over the watched part)",
+        # SAC-160 case 9: a camera counting on a line, no bed, and the watched part throwing
+        # the sacks away. 900 of 1,775 rather than a round share, so a sentence reading its
+        # numerator off `frames_with_sacks` or `frames_analysed` produces a different string.
+        said(
+            RegionReport(
+                frames_analysed=analysed,
+                frames_with_region=0,
+                frames_with_sacks=with_sacks,
+                frames_with_sacks_thrown_away=900,
+                frames_with_truck_thrown_away=0,
+                watched_traced=True,
+                bed_traced=False,
+                camera_named=True,
+                region_provisional=False,
+                bed_covers_watched=None,
+                counts_on_a_line=True,
+            )
+        ): "app.services.counting_region (case 9, the sacks the watched part threw away)",
         # SAC-80 case 8: the watched part itself cannot be measured. `bed_covers_watched`
         # is None WITH a watched part drawn, which is the whole distinction the field
         # `watched_traced` was added to carry.

@@ -1982,6 +1982,82 @@ class TestALineCameraKeepsItsRegionAndLosesTheBedNotes:
             "remedy is to draw the line the operator has already drawn"
         )
 
+    def test_probe_d_the_watched_part_throwing_the_sacks_away_now_says_so(
+        self, tmp_path: Path, factory: Any
+    ) -> None:
+        """Probe D. SAC-160's state, driven through real frames rather than a built report.
+
+        SAC-160 asks for exactly this — the state "driven through real frames on both
+        engines, like `TestALineCameraKeepsItsRegionAndLosesTheBedNotes`" — because every
+        other test of it hands `RegionReport` its fields directly. Those prove the
+        predicate; this proves that a real run through `CameraPipeline` produces those
+        fields, which is the half round 4 showed can rot silently.
+
+        The camera is the shipped install's: a counting line, no bed, a sack-only detector.
+        The watched part is narrowed to the RIGHT of the frame and the sack is scripted to
+        sit at `OUTSIDE` (60, 145) throughout, so `contains()` discards it on every frame
+        and it never reaches the line. The count is nothing, for a real and fixable reason,
+        and before state 9 that load said nothing at all.
+        """
+        # The watched part, narrowed so that OUTSIDE (60, 145) falls outside it and INSIDE
+        # (225, 145) falls within. Not the fixtures' LOADING_ZONE, which spans x 10..315 and
+        # therefore contains both — a run with that zone discards nothing and the state
+        # cannot fire, which is what makes this geometry the point of the probe.
+        watched_right_half = [(200.0, 60.0), (315.0, 60.0), (315.0, 235.0), (200.0, 235.0)]
+        shut_out = Scenario(
+            name="line_camera_watched_part_throws_the_sacks_away",
+            frames=36,
+            tracks=[Track(track_id=1, waypoints=[(0, scenarios.OUTSIDE), (35, scenarios.OUTSIDE)])],
+            vehicle=False,
+        )
+        # `Calibration` is frozen, so the zone is replaced rather than assigned — and the
+        # line is the one `_line_calibration` builds, so the engine is still the production
+        # `LineCrossingCounter` for this camera.
+        a, b, inside = self.LINE
+        from app.vision.pipeline import CountingLine
+
+        calibration = Calibration(
+            loading_zone=watched_right_half,
+            bed_band=BED_BAND,
+            counting_line=CountingLine.from_normalised(a, b, inside, width=320, height=240),
+        )
+        pipeline, session_id, _ = _build(
+            shut_out,
+            tmp_path,
+            factory,
+            calibration=calibration,
+            fsm=self._line_engine(calibration),
+        )
+        pipeline.detector.class_map = {0: "sack"}
+
+        result = pipeline.run()
+
+        loads, removes = _durable_counts(factory, session_id)
+        assert (loads, removes) == (0, 0), (
+            f"a sack that never reached the line cannot be counted, got {loads}/{removes}"
+        )
+        # `PipelineResult` calls it `frames_with_sacks_outside_zone`; `RegionReport` carries
+        # the same measurement as `frames_with_sacks_thrown_away`. Asserted on the pipeline's
+        # own name, because this is the half that proves a real run produces the field.
+        assert result.frames_with_sacks_outside_zone > 0, (
+            "the run discarded no sack, so the fixture is not exercising `contains()` and "
+            "the assertion below would pass for the wrong reason"
+        )
+
+        note = self._note(pipeline, result)
+        assert note is not None, (
+            "this is the silence SAC-160 exists to end: sacks were seen, the watched part "
+            "threw all of them away, and the load reported nothing"
+        )
+        assert note["kind"] == "SACKS_OUTSIDE_WATCHED_PART", note
+        message = note["message"]
+        assert "bed" not in message.lower(), (
+            f"no bed is marked out on this camera, so naming one is the SAC-158 fault: {message!r}"
+        )
+        assert "No sacks were counted" not in message, (
+            f"the state reports a loss, not a total it cannot measure: {message!r}"
+        )
+
     def test_probe_b_no_truck_in_shot_no_longer_reads_as_nothing_to_count_onto(
         self, tmp_path: Path, factory: Any
     ) -> None:

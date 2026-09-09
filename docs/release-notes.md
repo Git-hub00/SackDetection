@@ -34,6 +34,33 @@ release note that deletes last week's fault list reads as a product that never h
 
 ---
 
+## 9 September 2026 — the ninth thing a finished analysis can be, and three sentences that named the wrong shape (SAC-160, SAC-158)
+
+**A line camera whose watched part throws the sacks away now says so.** Marking the watched
+part so that it cuts the sacks out is a real and fixable mistake, and until now a camera
+counting on a line reported nothing when it happened: the two states that name that fault
+both need a traced bed, and saving a counting line clears the bed. The note names the
+watched part, names no bed, and reports a **loss rather than a zero** — it fires when a
+fifth of the analysed frames held a sack outside the watched part, so a load that counted
+five is not a load that counted nothing (SAC-160).
+
+It reports what was measured and nothing more. A run where the watched part shut the
+*truck* out but no sack was ever seen outside it stays silent, because nothing measured a
+sack being lost; a note there would be asserting a loss from a truck count. Both halves —
+where it speaks and where it does not — are pinned by tests over real reports.
+
+**Three printed sentences named a truck bed as the thing the count was taken against, on
+cameras that count by line crossing.** The fault each described was real and the remedy
+each gave was right; only the mechanism was wrong. Two now use wording true on both
+engines — "none of them could ever reach the truck bed" rather than "be counted onto" it —
+and two helpers say "the counting line drawn for this camera" where the camera counts on a
+line (SAC-158).
+
+**No state changed which loads it claims.** The three predicates that decline on a line
+camera are the same three, for the same reasons. A wording fix that quietly declined a
+fourth state would be the regression the previous change exists to prevent, and the count
+of declining predicates is asserted against the code by a sweep.
+
 ## 8 September 2026 — the printed messages stopped naming a deleted screen, and the first fix for them broke the count (SAC-157, SAC-159, SAC-161)
 
 **What changed for an operator.** Four messages the server prints under a load's count told
@@ -44,13 +71,13 @@ wording, and every one now points at the screen that exists: **Draw the counting
 of them add the fact the runbook had recorded and the message had not: **saving a line clears
 this camera's marked-out bed.**
 
-**On a camera that counts by line crossing, FOUR of the eight states a finished analysis can
+**On a camera that counts by line crossing, FOUR of the nine states a finished analysis can
 be in are declined**, and the notes for them do not appear. Those four describe a region
 deciding the count, and on a line camera no region is consulted —
 `LineCrossingCounter.step` never reads the vehicle boxes. THREE predicates carry the
-exclusion, not four, because one of them serves two states. Of the four states that keep
-every load they had, one is silence by design (a genuine zero has no fault to report), so
-**three of the seven notes survive on a line camera and four do not.** Every figure in this
+exclusion, not four, because one of them serves two states. Of the five states a line
+camera keeps, one is silence by design (a genuine zero has no fault to report), so
+**four of the eight notes survive on a line camera and four do not.** Every figure in this
 paragraph is derived from the code by a field-space sweep and asserted against this
 paragraph by `test_the_note_says_how_many_states_are_declined_and_the_sweep_agrees` and
 `test_the_note_says_how_many_notes_survive_and_the_sweep_agrees`. **Every one**, not only
@@ -101,7 +128,7 @@ is run against `counting_region.py` and the restatement compared to it.)
 > is worse than a zero — a zero makes somebody investigate.
 
 > **Both directions of a deliberate choice need a test, or the choice is only a comment.**
-> Some of the eight states are declined on a line camera and some are deliberately kept;
+> Some of the nine states are declined on a line camera and some are deliberately kept;
 > the split is in the paragraph a sweep asserts, above. The three that are kept
 > were defended by nothing: adding the withheld clause to all of them left the suite
 > byte-identically green, because no test had ever built a camera with a traced bed *and* a

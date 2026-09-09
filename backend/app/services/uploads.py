@@ -30,7 +30,7 @@ worse than an honest "unknown".
 
 **A finished analysis says whether it could be attempted.** A count of zero and a count
 that had nowhere to happen are different answers and used to be reported in identical
-words. `app/services/counting_region.py` decides which of the eight states a run ended in
+words. `app/services/counting_region.py` decides which of the nine states a run ended in
 and puts it on `sessions.notes`; `_region_note` below is the wiring.
 
 **And a finished analysis says which of its counts it was not sure about.** The FSM's
@@ -632,7 +632,7 @@ class UploadRunner:
         """Say whether there was ever anywhere to count sacks onto (`counting_region`).
 
         A zero this run could not have avoided must not read like a zero it measured.
-        See `app/services/counting_region.py` for the eight states and why silence is
+        See `app/services/counting_region.py` for the nine states and why silence is
         right for one of them.
 
         `bed_traced` is read off the calibration the analysis ACTUALLY RAN WITH rather
